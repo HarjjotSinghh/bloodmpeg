@@ -1,7 +1,8 @@
 /// Reads an input that the user named by an http or https URL, through the system's libcurl.
 ///
-/// One GET goes straight to the host in the URL. Redirects, proxies, cookies, netrc files and
-/// credentials are never used, and TLS certificates are always verified.
+/// One GET goes straight to the host in the URL. Redirects are followed only by `fetch_part`, and only
+/// within the origin of the URL. Proxies, cookies, netrc files and credentials are never used, and TLS
+/// certificates are always verified.
 namespace netinput
 
 /// Largest body, 256 MiB.
@@ -10,6 +11,8 @@ pub const MAX_BYTES: u64 = 268435456
 /// transfer stops after about 30 seconds without data.
 pub const MAX_MS: u64 = 600000
 const MAX_URL: u64 = 8192
+/// Room for an error text or a redirect location.
+const MESSAGE: u64 = 8192
 
 @derive(Show, Eq)
 pub struct Error { pub reason: str }
@@ -20,7 +23,7 @@ pub fn wait_ms(ms: u64) needs { Native } { Native.pause(std.num.min(ms, 60000)) 
 
 pub extern service Native {
     fn pause(ms: u64) -> () = "bmpeg_net_pause";
-    fn get(url: [u8], limit: u64, timeout_ms: u64, mut handle: u64, mut length: u64, mut status: u64, mut message: [u8], mut said: u64) -> u32 = "bmpeg_net_get";
+    fn get(url: [u8], limit: u64, timeout_ms: u64, range_from: u64, range_length: u64, mut handle: u64, mut length: u64, mut status: u64, mut message: [u8], mut said: u64) -> u32 = "bmpeg_net_get";
     fn copy(handle: u64, mut out: [u8]) -> () = "bmpeg_net_copy";
     fn close(handle: u64) -> () = "bmpeg_net_close";
 }
@@ -31,17 +34,89 @@ pub fn is_url(name: str) -> bool { scheme_length(name) != 0 }
 /// The body of a 200 response, at most `MAX_BYTES`. Everything else fails.
 pub fn fetch(url: str) -> Vec<u8> needs { Native } fails { Error } { fetch_within(url, MAX_BYTES, MAX_MS)? }
 
-/// `fetch` with tighter limits.
+/// `fetch` with tighter limits. A redirect is an error here.
 pub fn fetch_within(url: str, limit: u64, timeout_ms: u64) -> Vec<u8> needs { Native } fails { Error } {
+    check_limits(limit, timeout_ms)?
+    let reply = request(url, 0, 0, limit, timeout_ms)?
+    if reply.status >= 300 { fail Error { reason: "the server answered with a redirect (${reply.status}), which is not followed" } }
+    move reply.body
+}
+
+/// A body and the URL that it came from, which differs from the one asked for after a redirect.
+pub struct Fetched { pub body: Vec<u8>, pub url: str }
+
+/// Redirects that `fetch_part` obeys one after another.
+pub const MAX_REDIRECTS: u64 = 5
+
+/// Like `fetch_within`, but follows up to `MAX_REDIRECTS` redirects that stay on the origin of `url`
+/// (scheme, host and port), so a page can move without sending the program to another server.
+/// A `length` above 0 asks for that many bytes from offset `from` and fails if fewer or more arrive.
+pub fn fetch_part(url: str, from: u64, length: u64, limit: u64, timeout_ms: u64) -> Fetched needs { Native } fails { Error } {
+    check_limits(limit, timeout_ms)?
+    if length > limit || from > MAX_BYTES * 1024 || length > MAX_BYTES { fail Error { reason: "the byte range is too large" } }
+    let home = origin_of(url)
+    let current = url.clone()
+    for _ in 0..MAX_REDIRECTS + 1 {
+        let reply = request(current, from, length, limit, timeout_ms)?
+        if reply.status < 300 {
+            if length != 0 && reply.body.len() != length { fail Error { reason: "the server did not send the byte range that was asked for" } }
+            return Fetched { body: move reply.body, url: move current }
+        }
+        if reply.location.is_empty() {
+            fail Error { reason: "the server answered with a redirect (${reply.status}) without a usable location" }
+        }
+        check_url(reply.location)?
+        if origin_of(reply.location) != home {
+            fail Error { reason: "the server redirected to another origin (${reply.location}), which is not followed" }
+        }
+        current = reply.location.clone()
+    }
+    fail Error { reason: "more than $MAX_REDIRECTS redirects" }
+}
+
+/// `scheme://host[:port]` in lowercase, without the default port. Empty if `url` is not an http or https URL.
+pub fn origin_of(url: str) -> str {
+    let start = scheme_length(url)
+    if start == 0 { return "" }
+    let end = start
+    while end < url.len() && url.byte(end) != 47 && url.byte(end) != 63 && url.byte(end) != 35 { end += 1 }
+    let scheme = if start == 7 { "http://" } else { "https://" }
+    let host = lower(url[start..end])
+    let port = if start == 7 { ":80" } else { ":443" }
+    if host.ends_with(port) { host = host[0..host.len() - port.len()].clone() }
+    if host.ends_with(":") { host = host[0..host.len() - 1].clone() }
+    "$scheme$host"
+}
+
+priv fn lower(text: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn check_limits(limit: u64, timeout_ms: u64) fails { Error } {
     if limit == 0 || limit > MAX_BYTES { fail Error { reason: "the size limit must be from 1 to $MAX_BYTES bytes" } }
     if timeout_ms == 0 || timeout_ms > MAX_MS { fail Error { reason: "the timeout must be from 1 to $MAX_MS ms" } }
+}
+
+/// What one request gave: the body, or for a redirect its status and location.
+priv struct Reply { body: Vec<u8>, status: u64, location: str }
+
+priv fn request(url: str, from: u64, length: u64, limit: u64, timeout_ms: u64) -> Reply needs { Native } fails { Error } {
     check_url(url)?
     let handle: u64 = 0
-    let length: u64 = 0
+    let size: u64 = 0
     let status: u64 = 0
     let said: u64 = 0
-    let message = Vec.zeroed_u8(256)
-    let code = Native.get(std.bytes.of_str(url), limit, timeout_ms, mut handle, mut length, mut status, mut message, mut said)
+    let message = Vec.zeroed_u8(MESSAGE)
+    let code = Native.get(std.bytes.of_str(url), limit, timeout_ms, from, length, mut handle, mut size, mut status, mut message, mut said)
+    if code == 6 && status >= 300 && status < 400 {
+        let place = std.text.from_utf8_slice(message[0..said]) ?? ""
+        return Reply { body: [], status, location: place.clone() }
+    }
     if code != 0 {
         fail Error { reason: match code {
             1 => "reading a URL needs the system's libcurl",
@@ -49,14 +124,13 @@ pub fn fetch_within(url: str, limit: u64, timeout_ms: u64) -> Vec<u8> needs { Na
             3 => "the system's libcurl lacks a required safety option",
             4 => "the download failed: ${std.text.from_utf8_slice(message[0..said]) ?? "unknown error"}",
             5 => "the download is larger than $limit bytes",
-            _ => if status >= 300 && status < 400 { "the server answered with a redirect ($status), which is not followed" }
-                else { "the server answered with status $status" }
+            _ => "the server answered with status $status"
         } }
     }
-    let out = Vec.zeroed_u8(length)
+    let out = Vec.zeroed_u8(size)
     Native.copy(handle, mut out)
     Native.close(handle)
-    move out
+    Reply { body: move out, status: 200, location: "" }
 }
 
 /// Bytes in a leading `http://` or `https://`, or 0.
