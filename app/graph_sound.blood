@@ -1,0 +1,152 @@
+namespace app
+
+// Sound in a filter graph. Tracks are 16-bit PCM in WAV files. Filters with one input are collected
+// and run together, so a chain rounds its samples once, as `-af` does.
+
+/// One sound link. `late` marks sound that `atrim` cut at the front: its times no longer start at
+/// 0, which only `asetpts=PTS-STARTPTS` can put right.
+struct GraphTrack { input: u64, wav: Vec<u8>, filters: Vec<str>, late: bool }
+
+/// The finished samples of a track.
+fn track_wav(move t: GraphTrack) -> Vec<u8> fails { Problem } {
+    if t.late { fail Problem { message: "atrim with a start needs asetpts=PTS-STARTPTS after it" } }
+    let GraphTrack { wav, filters, .. } = move t
+    if filters.is_empty() { return move wav }
+    let spec = ""
+    for i in 0..filters.len() { spec = if i == 0 { filters[i].clone() } else { "$spec,${filters[i]}" } }
+    audio_filters(wav, spec)?
+}
+
+priv fn sound_cuts_front(text: str) -> bool fails { Problem } {
+    let keys = ["start|starti", "end|endi", "start_pts", "end_pts", "duration|durationi", "start_sample", "end_sample"]
+    let args = parse_args("atrim", text, keys)?
+    for key in ["start", "start_pts", "start_sample"] {
+        if args.get(key) is .Some(v) {
+            let zero = try { std.num.parse_f64(v)? == 0.0 } catch { std.Malformed { .. } => false }
+            if !zero { return true }
+        }
+    }
+    false
+}
+
+/// Names the first two values of `atrim=0.2:0.8`, because the sound filters take named ones only.
+priv fn sound_named_trim(text: str) -> str fails { Problem } {
+    let parts: Vec<str> = split_top(text, 58)?
+    let out = "atrim="
+    let names = ["start", "end"]
+    for i in 0..parts.len() {
+        if i > 0 { out = "$out:" }
+        out = if i < 2 && !parts[i].contains("=") { "$out${names[i]}=${parts[i]}" } else { "$out${parts[i]}" }
+    }
+    out
+}
+
+/// Runs one sound filter other than concat.
+fn sound_node(mut b: GraphBuild, item: str, from: [u64], outputs: [str]) fails { Problem } {
+    let (name, text) = build_item(item)
+    if name == "amix" || name == "acrossfade" {
+        let wavs: Vec<Vec<u8>> = []
+        for pad in from { wavs.push(track_wav(b.take_track(pad))?) }
+        let wav = if name == "amix" { amix(wavs, item)? } else { sound_crossfade(wavs[0], wavs[1], text)? }
+        b.track(outputs[0], GraphTrack { input: 0, wav, filters: [], late: false })
+        return
+    }
+    let track = b.take_track(from[0])
+    if name == "asplit" {
+        for out in outputs {
+            b.track(out, GraphTrack { input: 0, wav: track.wav.clone(), filters: track.filters.clone(), late: track.late })
+        }
+        return
+    }
+    if name != "anull" {
+        let item = if name == "atrim" { sound_named_trim(text)? } else { item.clone() }
+        audio_plan(item)?
+        if track.late && name != "asetpts" { fail Problem { message: "atrim with a start needs asetpts=PTS-STARTPTS after it" } }
+        if name == "asetpts" && text.replace(" ", "") == "PTS-STARTPTS" { track.late = false }
+        if name == "atrim" && sound_cuts_front(text)? { track.late = true }
+        track.filters.push(item)
+    }
+    b.track(outputs[0], move track)
+}
+
+/// Joins segments. `starts` holds the start of every segment on the picture side in microseconds;
+/// sound that ends before the next segment starts is followed by silence. The last one is not padded.
+fn sound_concat(tracks: [sound.Pcm], starts: [i64]) -> GraphTrack fails { Problem } {
+    let out: Vec<u8> = []
+    let rate = tracks[0].rate
+    let channels = tracks[0].channels
+    for s in 0..tracks.len() {
+        let begin = out.len()
+        if begin + tracks[s].bytes.len() > LIMIT { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+        out.push_bytes(tracks[s].bytes)
+        if s + 1 < starts.len() {
+            let span = (starts[s + 1] - starts[s]).to_u64()
+            let frames = (span / 1000000) * rate + (span % 1000000 * rate + 500000) / 1000000
+            if frames > LIMIT { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+            let target = begin + frames * channels * 2
+            if target > LIMIT { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+            if out.len() < target { out.reserve(target - out.len()) }
+            while out.len() < target { out.push(0) }
+        }
+    }
+    GraphTrack { input: 0, wav: write_wav(out, rate, channels)?, filters: [], late: false }
+}
+
+priv fn sound_sample(pcm: [u8], at: u64) -> f64 {
+    let v = pcm[at].to_i64() + pcm[at + 1].to_i64() * 256
+    (if v >= 32768 { v - 65536 } else { v }).to_f64()
+}
+
+// Appends one 16-bit sample, cut to its range.
+priv fn sound_put(mut out: Vec<u8>, v: f64) {
+    let n = std.f64.trunc(std.f64.clamp(v, -32768.0, 32767.0)).to_i64()
+    let bits = if n < 0 { (n + 65536).to_u64() } else { n.to_u64() }
+    out.push((bits & 255).to_u8())
+    out.push((bits >> 8).to_u8())
+}
+
+/// `acrossfade`: the end of `a` fades into the start of `b` while both play.
+fn sound_crossfade(a: [u8], b: [u8], text: str) -> Vec<u8> fails { Problem } {
+    let keys = ["inputs|n", "nb_samples|ns", "duration|d", "overlap|o", "curve1|c1", "curve2|c2"]
+    let args = parse_args("acrossfade", text, keys)?
+    if args.text("inputs", "2") != "2" { fail Problem { message: "acrossfade joins two inputs" } }
+    let overlap = args.text("overlap", "1")
+    let mixed = overlap == "1" || overlap == "true"
+    if !mixed && overlap != "0" && overlap != "false" { fail Problem { message: "acrossfade overlap must be 0 or 1" } }
+    let first = fade_curve(args.text("curve1", "tri"))?
+    let second = fade_curve(args.text("curve2", "tri"))?
+    let x = read_wav(a)?
+    let y = read_wav(b)?
+    if x.rate != y.rate || x.channels != y.channels {
+        fail Problem { message: "acrossfade inputs must share one sample rate and channel count" }
+    }
+    let length = number(args.text("nb_samples", "44100"))?
+    if args.get("duration") is .Some(d) {
+        let us = timing_us(d, "acrossfade duration")?
+        if us > 0 { length = (us.to_u64() * x.rate + 500000) / 1000000 }
+    }
+    let frame = x.channels * 2
+    let nx = x.bytes.len() / frame
+    let ny = y.bytes.len() / frame
+    if length == 0 || length > nx || length > ny { fail Problem { message: "acrossfade is longer than one of its inputs" } }
+    if x.bytes.len() + y.bytes.len() > LIMIT { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+    let out: Vec<u8> = Vec.with_capacity(x.bytes.len() + y.bytes.len())
+    out.push_bytes(x.bytes[0..(nx - length) * frame])
+    let range = length.to_f64()
+    // Without overlap the first input fades out completely before the second one fades in.
+    if !mixed {
+        for i in 0..length * x.channels {
+            let down = fade_level(first, (length - 1 - i / x.channels).to_f64() / range)
+            sound_put(mut out, sound_sample(x.bytes, (nx - length) * frame + i * 2) * down)
+        }
+    }
+    for i in 0..length {
+        let down = if mixed { fade_level(first, (length - 1 - i).to_f64() / range) } else { 0.0 }
+        let up = fade_level(second, i.to_f64() / range)
+        for c in 0..x.channels {
+            sound_put(mut out, sound_sample(x.bytes, (nx - length + i) * frame + c * 2) * down + sound_sample(y.bytes, i * frame + c * 2) * up)
+        }
+    }
+    out.push_bytes(y.bytes[length * frame..ny * frame])
+    write_wav(out, x.rate, x.channels)?
+}

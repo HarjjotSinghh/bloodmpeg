@@ -40,7 +40,7 @@ bmpeg -i clip.mp4 -ss 2.5 -t 5 -vn speech.wav
 bmpeg -i large.mp4 -c copy another.mp4
 ```
 
-`--probe` prints JSON for local H.264 MP4 and MOV, AAC M4A or ADTS, FFV1 MKV, WAV, FLAC and Y4M files. Use seconds or a clock time for `-ss` and `-t`. The first sets the start, the second sets the duration. H.264 decoding starts at the nearest usable preceding IDR frame. Other decoders may have to process the whole prefix. Copied cuts to MP4 can start anywhere: the file keeps the pictures from the previous keyframe and an edit list hides them, as FFmpeg does. `bmpeg` cannot read such a file back yet. Copied cuts to other formats start at a keyframe. AAC edits use delay and padding. Raw ADTS cannot carry those edits.
+`--probe` prints JSON for local H.264 MP4 and MOV, AAC M4A or ADTS, FFV1 MKV, WAV, FLAC and Y4M files. Use seconds or a clock time for `-ss` and `-t`. The first sets the start, the second sets the duration. H.264 decoding starts at the nearest usable preceding IDR frame. Other decoders may have to process the whole prefix. Copied cuts to MP4 can start anywhere: the file keeps the pictures from the previous keyframe and an edit list hides them, as FFmpeg does. Reading such a file leaves them out again. Copied cuts to other formats start at a keyframe. AAC edits use delay and padding. Raw ADTS cannot carry those edits.
 
 For regular local H.264 MP4 inputs above 256 MiB, the CLI indexes up to one million video packets and reads them on demand. It accepts a movie index and individual pictures up to 64 MiB each. Audio still has to fit in 256 MiB. Use `-c copy` for a regular MP4 copy, with `-ss`, `-t` and `-metadata` if needed. This reads video twice and writes the output incrementally. Audio-only conversion between WAV, FLAC, M4A, ADTS and MP4 reads and writes in chunks when it needs no filter, tag, mix or resampling.
 
@@ -77,7 +77,7 @@ bmpeg -i show.mkv -map 0 -c copy same-tracks.mkv
 bmpeg -i show.mkv -map 0:s:0 captions.srt
 ```
 
-MOV and fragmented MP4 are read into memory, up to 256 MiB. MPEG-TS files can have any size. MOV carries AAC or integer PCM audio and no tags. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. `-map 0` keeps every track, chapter and tag from MKV to MKV. Text subtitles in MKV also go to SRT, WebVTT or ASS files.
+MP4, fragmented MP4, MOV and MPEG-TS files can have any size. From a URL, fragmented MP4 is limited to 256 MiB. MOV carries AAC or PCM audio, with tags, covers, chapters and rotation. MP4 also takes copied MP3, Opus, FLAC and AC-3 tracks, and `-map 0` keeps every track. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. `-map 0` keeps every track, chapter and tag from MKV to MKV. Text subtitles in MKV also go to SRT, WebVTT or ASS files.
 
 ### Use AVI, Motion JPEG and older video
 
@@ -125,7 +125,7 @@ bmpeg -i talk.webm -c:a copy original.opus
 bmpeg -i talk.webm -vn decoded.wav
 ```
 
-- AC-3, E-AC-3, Ogg Vorbis and Apple Lossless inputs are decoded without a library, up to 256 MiB each. `-c:a alac` writes Apple Lossless to M4A. These tracks can be converted but not copied.
+- AC-3, E-AC-3, Ogg Vorbis and Apple Lossless inputs are decoded without a library, up to 256 MiB each. `-c:a alac` writes Apple Lossless to M4A. AC-3, E-AC-3 and Apple Lossless can be copied into MP4 and, except E-AC-3, into M4A. Vorbis can be converted but not copied.
 - MP3 uses mpg123 and LAME. Without `-b:a`, MP3 takes LAME's bitrate for the sample rate and channels: 128 kbit/s for stereo and 64 for mono at 44.1 and 48 kHz. Other values take the closest bitrate that MP3 has. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass`, `areverse`, `adelay`, `atrim`, `asetpts`, `aresample`, `pan`, `equalizer`, `bass`, `treble` and `silencedetect`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo, also to mix 5.1 down. The level of the mix follows FFmpeg: into AAC, and from float sound into MP3 or Opus, it is about 3 dB louder than into WAV or FLAC, and loud passages can clip.
 - VP9 uses libvpx. AV1 decoding uses dav1d. Encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
 - WebM combines constant-rate VP9 or AV1 with one mono or stereo Opus track. Packet copy preserves the audio pre-skip and end trim. Use `-an` to drop audio when converting to video-only IVF. Laced tracks, timestamp gaps and multiple audio tracks are unsupported. For AAC in MP4 or FFV1 MKV, specify `-c:a opus` to include audio.
@@ -165,7 +165,15 @@ bmpeg -i main.mp4 -i logo.mp4 -filter_complex "[0:v][1:v]overlay=10:10" marked.m
 bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]" -map "[v]" -map "[a]" joined.mp4
 ```
 
-Graphs with 2 to 16 MP4 inputs support `overlay`, `hstack`, `vstack` and `concat`, with `shortest` and `eof_action`. Overlay offsets must be even. Joined clips need the same picture size, sample rate and channel count. Cuts, `-vf`, `-af` and `amix` cannot be combined with these graphs yet.
+Graphs take 1 to 16 inputs. An input is an MP4, MOV, MKV or MPEG-TS video, a PNG or JPEG picture, or a sound file. Repeat a picture with `-loop 1 -t SECONDS` before its `-i`. PNG alpha is kept, so a logo can be transparent.
+
+```sh
+bmpeg -i main.mp4 -i logo.png -filter_complex "[0:v][1:v]overlay=W-w-10:H-h-10:enable='between(t,1,4)'" logo.mp4
+bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=1:offset=4[v];[0:a][1:a]acrossfade=d=1[a]" -map "[v]" -map "[a]" faded.mp4
+bmpeg -i one.mp4 -i music.wav -filter_complex "[0:v]hflip[v];[0:a][1:a]amix=inputs=2:duration=first[a]" -map "[v]" -map "[a]" scored.mp4
+```
+
+Every branch can use the filters of `-vf`, except `drawtext`, `subtitles` and `ass`, and the filters of `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `concat`, `xfade`, `acrossfade` and `amix`. `xfade` knows `fade`, `dissolve`, `fadeblack`, `fadewhite`, and `wipe` and `slide` to the left, right, up and down. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 ### Encode and remux
 
@@ -238,7 +246,7 @@ bmpeg -i out/archive.mkv -vf gray out/gray.mkv
 
 Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska supports FFV1 v3 video with an optional AAC-LC track, including files written by `bmpeg`. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
 
-Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (black only), `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
+Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif` (progressive pictures only), `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
 
 Draw text or burn in a subtitle file with `-vf`:
 
