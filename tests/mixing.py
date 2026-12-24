@@ -173,16 +173,28 @@ def transition():
     print("PASS default dropout transition")
 
 
+def layouts(counts):
+    """Graph text that gives each input one layout, and the pads to mix.
+
+    bmpeg mixes in stereo if any input is stereo. FFmpeg's choice for mono with stereo depends on
+    its version and the input order, so its reference graph names the layout.
+    """
+    layout = "stereo" if max(counts) == 2 else "mono"
+    return ("".join(f"[{i}:a]aformat=channel_layouts={layout}[a{i}];" for i in range(len(counts)))
+            + "".join(f"[a{i}]" for i in range(len(counts))))
+
+
 def channel_counts():
     for name, channels, seed in (("m0", 1, 600), ("m1", 1, 601), ("s0", 2, 602), ("s1", 2, 603)):
         write_wav(name + ".wav", noise(channels, 12007, seed, 10000), channels, RATE)
     cases = [(("m0", "m1"), 2), (("s0", "s1"), 1), (("m0", "s0"), 2), (("s0", "m0"), 2),
              (("s0", "m0"), 1)]
     for index, (names, channels) in enumerate(cases):
-        args = [*inputs(*(name + ".wav" for name in names)), "-filter_complex",
-                "[0:a][1:a]amix=inputs=2:weights='1 2'[out]", *OUT, "-ac", str(channels)]
-        expected = reference(*args)
-        convert(*args, f"channels{index}.wav")
+        paths, tail = inputs(*(name + ".wav" for name in names)), (*OUT, "-ac", str(channels))
+        mix = "amix=inputs=2:weights='1 2'[out]"
+        named = layouts([2 if name.startswith("s") else 1 for name in names])
+        expected = reference(*paths, "-filter_complex", named + mix, *tail)
+        convert(*paths, "-filter_complex", f"[0:a][1:a]{mix}", *tail, f"channels{index}.wav")
         actual = read_wav(f"channels{index}.wav", channels, RATE)
         error = worst((names, channels), actual, expected)
         assert error <= 1, (names, channels, "sample error", error)
@@ -200,11 +212,10 @@ def rates():
             write_wav(name, tones(counts[i], before[i] // 2, before[i], 700 + 10 * index + i),
                       counts[i], before[i])
         pads = "".join(f"[{i}:a]" for i in range(len(names)))
-        args = [*inputs(*names), "-filter_complex",
-                f"{pads}amix=inputs={len(names)}:dropout_transition=0[out]", *OUT,
-                "-ar", str(after), "-ac", str(channels)]
-        expected = reference(*args)
-        convert(*args, f"rates{index}.wav")
+        mix = f"amix=inputs={len(names)}:dropout_transition=0[out]"
+        tail = (*OUT, "-ar", str(after), "-ac", str(channels))
+        expected = reference(*inputs(*names), "-filter_complex", layouts(counts) + mix, *tail)
+        convert(*inputs(*names), "-filter_complex", pads + mix, *tail, f"rates{index}.wav")
         actual = read_wav(f"rates{index}.wav", channels, after)
         for kind, samples in (("actual", actual), ("fixture", expected)):
             frames = len(samples) // channels
