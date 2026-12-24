@@ -1,17 +1,15 @@
 namespace app
 
 // Output in the older formats: Motion JPEG pictures in AVI and MOV, and AVI files with Motion JPEG
-// or H.264 video and PCM or MP3 sound.
+// or H.264 video and PCM, MP3, AAC or copied sound.
 //
 // An AVI file is made in two steps. The usual MP4 code makes the video without sound, which is then
-// moved into the AVI frame by frame; the sound is converted on its own like for a WAV or MP3 file.
+// moved into the AVI frame by frame; the sound is converted on its own like for an audio file.
 
-/// Most frame periods in an AVI file, counting the empty ones.
-const OLD_SLOTS: u64 = 1000000
-
-/// Options of these outputs. `sound` is the codec of the sound in an AVI file. `deep` is the
-/// `-pix_fmt` that asks for the samples of ProRes video as they are, and `small` is set when it asks
-/// for 8-bit 4:2:0 by name.
+/// Options of these outputs. `sound` is the codec of the sound in an AVI file: pcm, mp3, aac or
+/// copy. `deep` is the `-pix_fmt` that asks for the samples of ProRes video as they are, and `small`
+/// is set when it asks for 8-bit 4:2:0 by name. Motion JPEG pictures for an AVI file wait in the
+/// temporary file `spill`.
 struct OldOut {
     deep: str = ""
     small: bool = false
@@ -19,6 +17,7 @@ struct OldOut {
     mjpeg: bool = false
     sound: str = ""
     ab: u64 = 0
+    spill: str = ""
 }
 
 /// Takes `-pix_fmt` with a name that `old_deep` knows. Returns false for any other option, so that it is
@@ -55,18 +54,15 @@ fn old_options(mut o: Options, fragmented: bool) fails { Problem } {
     old_refuse(o.audio_only, "AVI output needs video")?
     old_refuse(fragmented || o.to_pipe(), "AVI output cannot be fragmented or written to a pipe")?
     old_refuse(!o.metadata.is_empty(), "metadata requires MP4 or M4A")?
-    old_refuse(o.bframes > 0, "AVI output does not take B pictures")?
     old_refuse(o.video == "copy" && o.trim(), "AVI output cannot copy a part of the video, encode it")?
-    // Keeps a preset from adding B pictures.
-    o.bframes_set = true
     let mp3_sound = o.audio == "mp3" || o.audio == "libmp3lame"
     let copied = o.audio == "copy" && !o.no_audio
-    old_refuse(copied, "AVI output takes PCM or MP3 sound; use -c:a pcm_s16le or -c:a mp3, or -an")?
-    let known = mp3_sound || o.audio.is_empty() || o.audio == "pcm_s16le" || o.audio == "copy"
-    old_refuse(!known, "AVI output takes -c:a pcm_s16le or -c:a mp3, not ${o.audio}")?
+    let plain = o.audio.is_empty() || o.audio == "pcm_s16le"
+    old_refuse(!mp3_sound && !copied && !plain && o.audio != "aac" && o.audio != "copy",
+        "AVI output takes -c:a pcm_s16le, mp3, aac or copy, not ${o.audio}")?
     old_refuse(o.no_audio && (o.ab > 0 || (!o.audio.is_empty() && o.audio != "copy")), "audio requested with video-only output")?
-    old_refuse(o.ab > 0 && !mp3_sound, "-b:a requires -c:a mp3 in AVI output")?
-    o.old.sound = if mp3_sound { "mp3" } else { "pcm" }
+    old_refuse(o.ab > 0 && !mp3_sound && o.audio != "aac", "-b:a requires -c:a mp3 or aac in AVI output")?
+    o.old.sound = if mp3_sound { "mp3" } else if copied { "copy" } else if o.audio == "aac" { "aac" } else { "pcm" }
     o.old.ab = o.ab
     o.ab = 0
     o.audio = ""
@@ -74,12 +70,15 @@ fn old_options(mut o: Options, fragmented: bool) fails { Problem } {
     o.old.avi = true
 }
 
-/// Collects Motion JPEG frames in place of the H.264 encoder.
+/// Collects Motion JPEG frames in place of the H.264 encoder. For an AVI file they go to the
+/// temporary file `spill`, and only their sizes stay in memory.
 struct OldJpeg {
     on: bool
-    avi: bool
+    spill: str
     quality: u64
     used: u64 = 0
+    spilled: u64 = 0
+    sizes: Vec<u64> = []
     frames: Vec<Vec<u8>> = []
     stamps: Vec<u64> = []
     /// Pictures that are not encoded yet, enough to give each thread one.
@@ -94,7 +93,7 @@ struct OldMade {
 }
 
 fn old_jpeg(o: Options) -> OldJpeg {
-    OldJpeg { on: o.old.mjpeg, avi: o.old.avi, quality: o.img.quality }
+    OldJpeg { on: o.old.mjpeg, spill: o.old.spill.clone(), quality: o.img.quality }
 }
 
 /// The full-range value of every limited-range sample: luma first, then chroma.
@@ -122,7 +121,8 @@ fn old_jpeg_made(frame: [u8], size: Geometry, quality: u64, full: [u8; 512]) -> 
 }
 
 /// Takes one frame that starts `stamp` nanoseconds into the output.
-fn OldJpeg.push(mut j: OldJpeg, frame: [u8], size: Geometry, stamp: u64) needs { std.tasks.Tasks } fails { Problem } {
+fn OldJpeg.push(mut j: OldJpeg, frame: [u8], size: Geometry, stamp: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     j.size = size
     j.stamps.push(stamp)
     j.waiting.push(frame.to_vec())
@@ -130,7 +130,7 @@ fn OldJpeg.push(mut j: OldJpeg, frame: [u8], size: Geometry, stamp: u64) needs {
 }
 
 /// Encodes the waiting pictures, each on a thread of its own.
-priv fn OldJpeg.encode(mut j: OldJpeg) needs { std.tasks.Tasks } fails { Problem } {
+priv fn OldJpeg.encode(mut j: OldJpeg) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let waiting = std.mem.take(mut j.waiting)
     let (size, quality) = (j.size, j.quality)
     let full = old_full_tables()
@@ -139,93 +139,60 @@ priv fn OldJpeg.encode(mut j: OldJpeg) needs { std.tasks.Tasks } fails { Problem
         let OldMade { bytes, failure } = move made
         if failure is .Some(reason) { fail Problem { message: "JPEG: $reason" } }
         j.used += bytes.len()
-        old_refuse(j.used > LIMIT, "encoded packets exceed 256 MiB")?
+        j.sizes.push(bytes.len())
+        old_refuse(j.spill.is_empty() && j.used > LIMIT, "encoded packets exceed 256 MiB")?
         j.frames.push(move bytes)
     }
+    if !j.spill.is_empty() && j.used - j.spilled >= OLD_PIECE { j.save()? }
 }
 
-/// The finished file: an AVI without sound, or an MP4 file with the sound of the job, which the
-/// caller turns into a MOV.
+/// Moves the encoded pictures into the temporary file.
+priv fn OldJpeg.save(mut j: OldJpeg) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let piece: Vec<u8> = Vec.with_capacity(j.used - j.spilled)
+    for f in std.mem.take(mut j.frames) { piece.push_bytes(f) }
+    old_spill(j.spill, j.spilled, piece)?
+    j.spilled = j.used
+}
+
+/// An MP4 file with the sound of the job, which the caller turns into a MOV. For an AVI file it is
+/// the list that `old_reel_read` takes.
 fn old_jpeg_finish(mut j: OldJpeg, size: Geometry, frame_ns: u64, audio: Option<mp4read.Audio>) -> Vec<u8>
-    needs { std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     j.encode()?
-    old_refuse(j.frames.is_empty(), "no video frames")?
+    old_refuse(j.sizes.is_empty(), "no video frames")?
+    if !j.spill.is_empty() {
+        if j.used > j.spilled { j.save()? }
+        return old_reel_list(size, frame_ns, j.sizes, j.stamps)
+    }
     packet_budget(j.used, audio)?
-    if !j.avi { return old_jpeg_movie(size.w, size.h, j.frames, j.stamps, frame_ns, audio)? }
-    let video = old_avi_video("MJPG", size.w, size.h, std.mem.take(mut j.frames), [], j.stamps, frame_ns)?
-    old_avi_file(video, .None)?
+    old_jpeg_movie(size.w, size.h, j.frames, j.stamps, frame_ns, audio)?
 }
 
-/// The frame period of each picture when they are `rate.den / rate.num` seconds apart. AVI has no
-/// other clock, so a picture that is far from every period is refused. The slack of one
-/// millisecond is for times that went through an MP4 file.
-fn old_slots(stamps: [u64], rate: ProbeRatio) -> Vec<u64> fails { Problem } {
-    let slots: Vec<u64> = []
-    let per_ns = rate.num.to_f64() / (rate.den.to_f64() * 1000000000.0)
-    for t in stamps {
-        let exact = t.to_f64() * per_ns
-        old_refuse(exact >= OLD_SLOTS.to_f64(), "the video is too long for AVI output")?
-        let slot = std.f64.floor(exact + 0.5)
-        let off = std.f64.abs(exact - slot)
-        let n = slot.to_u64()
-        let taken = slots.len() > 0 && n <= slots[slots.len() - 1]
-        old_refuse(taken || (off > 0.25 && off / per_ns > 1000000.0), "AVI needs a constant frame rate; add -r or -vf fps=N")?
-        slots.push(n)
-    }
-    slots
-}
-
-/// Puts the packets in their frame periods, with empty chunks where there is none. `keys` says which
-/// are key frames; empty means all of them.
-fn old_avi_video(codec: str, w: u64, h: u64, move packets: Vec<Vec<u8>>, keys: [bool], stamps: [u64], frame_ns: u64) -> avi.VideoOut fails { Problem } {
-    let rate = probe_rate(frame_ns)
-    old_refuse(rate.num == 0, "zero frame duration")?
-    let slots = old_slots(stamps, rate)?
-    let frames: Vec<avi.Frame> = []
-    let i: u64 = 0
-    for p in mut packets {
-        while frames.len() < slots[i] { frames.push(avi.Frame { data: [], key: false }) }
-        frames.push(avi.Frame { data: std.mem.take(mut p), key: keys.is_empty() || keys[i] })
-        i += 1
-    }
-    avi.VideoOut { codec: codec.clone(), width: w, height: h, scale: rate.den, rate: rate.num, frames: move frames }
-}
-
-priv fn old_avi_file(video: avi.VideoOut, audio: Option<avi.AudioOut>) -> Vec<u8> fails { Problem } {
-    try { avi.write(video, audio)? } catch { avi.Error { reason } => fail Problem { message: "AVI: $reason" } }
-}
-
-/// The H.264 video of an MP4 file for AVI: start codes in place of sizes, and the parameter sets in
-/// front of each IDR picture.
-priv fn old_avi_h264(made: [u8]) -> avi.VideoOut fails { Problem } {
+/// The H.264 video of an MP4 file for AVI, in the order of decoding: start codes in place of sizes,
+/// and the parameter sets in front of each IDR picture.
+priv fn old_avi_h264(made: [u8]) -> OldReel fails { Problem } {
     let m = try { mp4read.parse(made)? } catch { mp4read.Error { reason, .. } => fail Problem { message: "MP4: $reason" } }
-    let keys: Vec<bool> = []
-    let packets: Vec<Vec<u8>> = []
-    let stamps: Vec<u64> = []
+    let r = OldReel { codec: "H264", width: m.width, height: m.height, frame_ns: m.frame_ns }
     for i in 0..m.packets.len() {
-        old_refuse(i > 0 && m.times_ms[i] <= m.times_ms[i - 1], "AVI output does not take B pictures; encode the video instead of copying it")?
-        stamps.push(m.times_ms[i] * 1000000)
+        r.stamps.push(m.times_ms[i] * 1000000)
         try {
-            keys.push(mp4write.is_idr(m.config, m.packets[i])?)
-            packets.push(mp4write.annex_packet(m.config, std.mem.take(mut m.packets[i]), i == 0)?)
+            r.keys.push(mp4write.is_idr(m.config, m.packets[i])?)
+            r.packets.push(mp4write.annex_packet(m.config, std.mem.take(mut m.packets[i]), i == 0)?)
         } catch { mp4write.Error { reason } => fail Problem { message: "H.264: $reason" } }
+        r.sizes.push(r.packets[i].len())
     }
-    old_avi_video("H264", m.width, m.height, move packets, keys, stamps, m.frame_ns)?
+    old_refuse(r.sizes.is_empty(), "no video frames")?
+    move r
 }
 
-/// The Motion JPEG video of an AVI file made by `old_jpeg_finish`.
-priv fn old_avi_again(made: [u8]) -> avi.VideoOut fails { Problem } {
-    let m = old_avi_read(made)?
-    let .Some(v) = m.video else { fail Problem { message: "no video frames" } }
-    let frames: Vec<avi.Frame> = []
-    for c in v.chunks { frames.push(avi.Frame { data: made[c.at..c.at + c.size].to_vec(), key: c.key }) }
-    avi.VideoOut { codec: "MJPG", width: v.width, height: v.height, scale: v.scale, rate: v.rate, frames: move frames }
-}
-
-/// Makes the AVI file that the options ask for.
-fn old_avi(mut o: Options) -> Vec<u8>
+/// Writes the AVI file that the options ask for and says so.
+fn old_avi(mut o: Options)
     needs { vtenc.Native, vtdec.Toolbox, vp9.Native, av1.Native, hevc.Native, std.sys.Fs, std.sys.Stdio, mp3.Native, opus.Native, netinput.Native, std.tasks.Tasks }
     fails { Problem, std.sys.IoError } {
+    let output = o.output.clone()
+    let spill = if o.old.mjpeg { carry_temp(o, "jpgs")? } else { "" }
+    defer old_drop(spill)
+    o.old.spill = spill.clone()
     let silent = o.no_audio
     // Reading the sound changes the options, so these are kept from before.
     let (early, shortest) = (o.ends_early(), o.shortest)
@@ -235,126 +202,23 @@ fn old_avi(mut o: Options) -> Vec<u8>
     o.require_audio = false
     let none: Vec<u8> = []
     let made = convert(o, mut none, .None)?
-    let video = if o.old.mjpeg { old_avi_again(made)? } else { old_avi_h264(made)? }
+    let reel = if o.old.mjpeg { old_reel_read(made, spill)? } else { old_avi_h264(made)? }
+    made.clear()
+    let plan = old_plan(reel.stamps, reel.frame_ns)?
     let picture_only = extra.is_empty() && (o.raw_input() || o.image_input() || o.input.ends_with(".ivf") ||
         o.input.ends_with(".hevc") || o.input.ends_with(".h265"))
     if picture_only && needed { fail Problem { message: "no audio track" } }
-    if silent || picture_only { return old_avi_file(video, .None)? }
     if !extra.is_empty() { o.input = move extra }
-    let sound = try { old_avi_wav(mut o)? } catch {
-        Problem { message } => {
-            // A video without sound is fine unless the sound was asked for.
-            if needed || !old_is_silent(message) { fail Problem { message } }
-            []
-        },
-        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
-    }
-    if sound.is_empty() { return old_avi_file(video, .None)? }
-    if early { sound = old_avi_ends(mut video, sound, shortest)? }
-    let track = if o.old.sound == "mp3" { old_avi_mp3(sound, o.old.ab)? } else { old_avi_pcm(sound)? }
-    old_avi_file(video, .Some(track))?
-}
-
-/// Ends the pictures with the sound for `-shortest`, and the sound with the pictures. `-frames:v` has
-/// cut the pictures already. No picture depends on a later one, so any number of them can go.
-priv fn old_avi_ends(mut video: avi.VideoOut, wav: [u8], shortest: bool) -> Vec<u8> fails { Problem } {
-    let pcm = try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "WAV: $e" } }
-    let block = pcm.channels * 2
-    let samples = pcm.bytes.len() / block
-    // A picture is shown for scale/rate seconds.
-    let (long, short) = (video.scale * pcm.rate, video.rate)
-    if shortest {
-        video.frames.truncate(std.num.max(1, (samples * short + long - 1) / long))
-    }
-    let kept = std.num.min(samples, video.frames.len() * long / short)
-    old_wav(1, pcm.channels, pcm.rate, 16, pcm.bytes[..kept * block])?
-}
-
-/// Whether an audio reader says that there is no sound at all.
-priv fn old_is_silent(message: str) -> bool {
-    message == "no audio track" || message.ends_with("no audio track") || message == "expected an audio track"
-}
-
-/// The sound of input `o.input` as a WAV file, with the edits of the options.
-priv fn old_avi_wav(mut o: Options) -> Vec<u8>
-    needs { std.sys.Fs, mp3.Native, opus.Native, netinput.Native } fails { Problem, std.sys.IoError } {
-    // The sound can have a window and filters of its own.
-    o = cli_sound(o)
-    o.no_audio = false
-    o.audio_only = true
-    o.mov = false
-    o.video = ""
-    o.spec = ""
-    o.graph = ""
-    o.format = "wav"
-    if mkv_audio_job(o)? {
-        let file = mkv_audio_file(o)?
-        o.input = file.name.clone()
-        return export_audio(file.data, mut o)?
-    }
-    let data = input_data(o.input)?
-    if old_family(o.input) {
-        let s = old_sound_of(o.input, data)?
-        let wav = old_delayed(old_sound_wav(s)?, s.start)?
-        o.input = "decoded.wav"
-        return audio_output(wav, o)?
-    }
-    export_audio(data, mut o)?
-}
-
-priv fn old_avi_pcm(wav: [u8]) -> avi.AudioOut fails { Problem } {
-    let pcm = try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "WAV: $e" } }
-    avi.AudioOut { mp3: false, channels: pcm.channels, rate: pcm.rate, bit_rate: 0, samples: 0, chunks: [std.mem.take(mut pcm.bytes)] }
-}
-
-/// What the header of an MP3 frame says.
-@derive(Copy)
-struct OldMp3Frame {
-    size: u64
-    samples: u64
-    rate: u64
-    channels: u64
-    bit_rate: u64
-}
-
-const OLD_MP3_KBPS: [u64; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
-const OLD_MP3_LOW_KBPS: [u64; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
-const OLD_MP3_RATES: [u64; 3] = [44100, 48000, 32000]
-
-/// Reads the Layer III frame header at `at`. None when there is no whole frame.
-fn old_mp3_frame(d: [u8], at: u64) -> Option<OldMp3Frame> {
-    if at + 4 > d.len() || d[at] != 0xFF || d[at + 1] & 0xE6 != 0xE2 { return .None }
-    let version = (d[at + 1] >> 3) & 3
-    let index = (d[at + 2] >> 4).to_u64()
-    let which = ((d[at + 2] >> 2) & 3).to_u64()
-    if version == 1 || index == 0 || index == 15 || which == 3 { return .None }
-    let full = version == 3
-    let bit_rate = 1000 * (if full { OLD_MP3_KBPS[index - 1] } else { OLD_MP3_LOW_KBPS[index - 1] })
-    let rate = OLD_MP3_RATES[which] / (if full { 1 } else if version == 2 { 2 } else { 4 })
-    let samples: u64 = if full { 1152 } else { 576 }
-    let size = samples / 8 * bit_rate / rate + ((d[at + 2] >> 1) & 1).to_u64()
-    if size > d.len() - at { return .None }
-    .Some(OldMp3Frame { size, samples, rate, channels: if d[at + 3] >> 6 == 3 { 1 } else { 2 }, bit_rate })
-}
-
-/// Encodes the sound and cuts it into frames. The first frame that LAME makes holds only notes for
-/// players and is left out, as FFmpeg does.
-priv fn old_avi_mp3(wav: [u8], bit_rate: u64) -> avi.AudioOut needs { mp3.Native } fails { Problem } {
-    let d = try { mp3.encode(wav, bit_rate)? } catch { mp3.Error { reason } => fail Problem { message: "MP3: $reason" } }
-    let out = avi.AudioOut { mp3: true, channels: 0, rate: 0, bit_rate: 0, samples: 0, chunks: [] }
-    let at: u64 = 0
-    while old_mp3_frame(d, at) is .Some(f) {
-        let head = d[at..at + std.num.min(f.size, 48)]
-        let notes = at == 0 && (std.bytes.find(head, 0, head.len(), b"Info") < head.len() || std.bytes.find(head, 0, head.len(), b"Xing") < head.len())
-        if !notes {
-            out.channels = f.channels
-            out.rate = f.rate
-            out.bit_rate = f.bit_rate
-            out.samples = f.samples
-            out.chunks.push(d[at..at + f.size].to_vec())
+    let track: Option<avi.Sound> = if silent || picture_only { .None } else {
+        try { .Some(old_avi_music(mut o, mut plan, reel.stamps, early, shortest)?) } catch {
+            Problem { message } => {
+                // A video without sound is fine unless the sound was asked for.
+                if needed || !old_is_silent(message) { fail Problem { message } }
+                .None
+            },
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
         }
-        at += f.size
     }
-    old_refuse(out.chunks.is_empty() || at != d.len(), "unexpected MP3 stream")?
-    move out
+    let size = old_avi_save(output, reel, plan, move track)?
+    std.sys.Stdio.eprintln("wrote $output ($size bytes)")
 }
