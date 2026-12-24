@@ -252,7 +252,8 @@ def memory():
         result = subprocess.run([sys.executable, "-c", code, str(binary), "-i", str(source), "-c:v", "h264", str(out)],
                                 capture_output=True, timeout=600)
         assert result.returncode == 0, result.stderr[-300:]
-        peak = int(result.stdout.split()[-1]) * 1024
+        # macOS counts bytes, Linux counts kibibytes.
+        peak = int(result.stdout.split()[-1]) * (1 if sys.platform == "darwin" else 1024)
         print(f"     peak {peak >> 20} MiB for {raw >> 20} MiB of pictures")
         assert peak < raw // 2, f"peak {peak >> 20} MiB"
         assert len(times_of(out, "v:0")) == 500
