@@ -369,7 +369,7 @@ def refusals():
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", "[0:v]split[x][y];[x][y]hstack", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack", "-map", "0:v", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack[v]", "-map", "[w]", out, output=out)
-    for option in (["-ss", "0.5"], ["-vf", "hflip"], ["-vn"], ["-r", "10"],
+    for option in (["-ss", "9"], ["-vf", "hflip"], ["-vn"], ["-r", "10"],
                    ["-hls_time", "2"]):
         refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack", *option, out, output=out)
     refuse(*inputs("c1.mp4", "c2.mp4"), "-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1",
