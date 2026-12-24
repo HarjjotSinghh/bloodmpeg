@@ -194,6 +194,7 @@ REFUSALS = [
     "crop=16:16:x=0:nope=1", "format=rgb24", "format=yuv444p", "format=gray|yuv420p", "drawbox=1:2:8:8:red@0.5",
     "drawbox=replace=1", "drawbox=4:2:8:8:red:-1", "drawbox=color=nonsense", "drawbox=1:2:3:4:red:1:0:9",
     "boxblur=-1", "boxblur=500", "boxblur=2:1:2:1:2", "boxblur=bogus=1",
+    "crop=w=clip(32\\,40\\,20):h=16",
     "eq=contrast=-1", "eq=gamma_r=2", "eq=saturation=4", "eq=brightness=2", "eq=eval=frame", "eq=bogus=1",
     "setsar=2", "setdar=16/9", "setsar=1:2:3", "setsar=bogus=1", "hflip=1", "scale=64:32,", "scale='iw/2",
     "hue=h=30:H=1", "hue=bogus=1", "hue=h=n",
