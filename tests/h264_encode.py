@@ -267,11 +267,30 @@ def check_decoding(folder, clips, *extra, label="crf"):
     print(f"PASS {label}: FFmpeg (-err_detect explode) and bmpeg decode alike on {len(clips)} clips")
 
 
+def check_profiles(folder, clips):
+    """Presets and profiles pick real features: the profile in the stream says what was used."""
+    source = clips["flat"]
+    for args, profile in ((("-preset", "ultrafast"), "Constrained Baseline"), (("-preset", "veryfast"), "Main"),
+                          (("-preset", "medium"), "Main"), (("-preset", "slow"), "Main"),
+                          (("-preset", "medium", "-profile:v", "baseline"), "Constrained Baseline"),
+                          (("-profile:v", "main", "-coder", "cabac"), "Main"),
+                          (("-preset", "medium", "-coder", "cavlc", "-bframes", "0"), "Constrained Baseline")):
+        mp4 = folder / "profile.mp4"
+        mp4.unlink(missing_ok=True)
+        bmpeg("-i", source, "-crf", "26", *args, mp4)
+        info = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=profile",
+                   "-of", "csv=p=0", mp4)
+        assert info.stdout.decode().strip() == profile, (args, info.stdout)
+    print("PASS presets: profiles in the streams follow the preset and the profile cap")
+
+
 def check_refusals(folder, clips):
     source = clips["motion"]
     for args in (("-crf", "52"), ("-crf", "23", "-qp", "20"), ("-crf", "23", "-b:v", "1M"),
                  ("-crf", "x"), ("-crf", "23", "-bframes", "4"), ("-crf", "23", "-bframes", "1", "-b:v", "1M"),
-                 ("-bframes", "1", "-qp", "0"), ("-crf", "23", "-coder", "arith"), ("-qp", "0", "-coder", "cabac"), ("-crf", "23", "-bframes", "1", "-f", "mpegts")):
+                 ("-bframes", "1", "-qp", "0"), ("-crf", "23", "-coder", "arith"), ("-qp", "0", "-coder", "cabac"),
+                 ("-preset", "turbo"), ("-profile:v", "extended"), ("-profile:v", "baseline", "-coder", "cabac"),
+                 ("-profile:v", "baseline", "-bframes", "2"), ("-preset", "medium", "-c:v", "h264_videotoolbox"), ("-crf", "23", "-bframes", "1", "-f", "mpegts")):
         result = subprocess.run([binary, "-i", source, *args, folder / "refused.mp4"],
                                 capture_output=True, env={**os.environ, "PATH": "/nonexistent"})
         assert result.returncode != 0 and b"bmpeg:" in result.stderr, (args, result.stderr)
@@ -293,6 +312,10 @@ def main():
         check_decoding(folder, clips, "-crf", "3", "-bframes", "3", "-coder", "cabac", label="cabac-low")
         check_decoding(folder, clips, "-qp", "30", "-g", "7", "-coder", "cabac", label="cabac-qp")
         check_decoding(folder, clips, "-b:v", "300k", "-coder", "cabac", label="cabac-rate")
+        for preset in ("ultrafast", "veryfast", "fast", "medium", "slow"):
+            check_decoding(folder, clips, "-crf", "23", "-preset", preset, label=f"preset-{preset}")
+        check_decoding(folder, clips, "-preset", "medium", label="preset-qp")
+        check_profiles(folder, clips)
         table, seconds = measure(folder, clips)
         show(table, seconds)
         if not report_only:
