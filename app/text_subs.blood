@@ -1,0 +1,245 @@
+namespace app
+
+// The `subtitles` and `ass` filters: burns SRT, WebVTT or ASS captions into the picture. SRT and
+// WebVTT go through the same conversion as `-f ass`, so all three share one path.
+//
+// Refused options: `enable` (as in FFmpeg), `original_size`, `charenc`, `stream_index`, `alpha`, `shaping`,
+// `wrap_unicode`. Input files must be UTF-8.
+const SUB_MAX_FILE: u64 = 67108864
+const SUB_MAX_FONTS: u64 = 32
+/// Coverage bytes held for the events on screen at one time.
+priv const SUB_MAX_MASKS: u64 = 536870912
+
+/// An event on screen. `box` is where it sits, and only events that may be moved have one.
+priv struct SubShown { event: u64, box: Option<SubBox>, drawn: SubDrawn, fade_in: f64, fade_out: f64 }
+
+@derive(Copy)
+struct SubBox { left: f64, top: f64, right: f64, bottom: f64 }
+
+struct SubLayer {
+    filter: str, file: str, force: str, folder: str
+    script: AssScript, events: Vec<Cue>, fonts: SubFonts
+    shown: Vec<SubShown>
+}
+
+/// Reads the options after `name=`. No file is opened here.
+fn sub_layer_parse(name: str, text: str) -> SubLayer fails { Problem } {
+    let args = text_args(name, text, ["filename|f", "force_style", "fontsdir"])?
+    let file = args.text("filename", "")
+    if file.is_empty() { fail Problem { message: "$name: no subtitle file given" } }
+    let force = args.text("force_style", "")
+    let layer = SubLayer {
+        filter: name.clone(), file, force, folder: args.text("fontsdir", "")
+        script: AssScript { styles: [AssStyle {}] }, events: [], fonts: SubFonts { list: [], known: Map.new<str, u64>() }, shown: []
+    }
+    // A mistake in the styles shows up before any file is read.
+    sub_force(name, layer.force, mut layer.script)?
+    layer
+}
+
+/// Applies `Key=Value` or `Style.Key=Value` entries, split by commas, to the styles or the script.
+fn sub_force(filter: str, force: str, mut script: AssScript) fails { Problem } {
+    for entry in force.split(",") {
+        if entry.trim().is_empty() { continue }
+        let at = entry.find("=") ?? entry.len()
+        if at == entry.len() { fail Problem { message: "$filter: force_style needs Key=Value, not '$entry'" } }
+        let key = entry[0..at].trim().clone()
+        let value = entry[at + 1..entry.len()].trim().clone()
+        let style = ""
+        for i in 0..key.len() { if key.byte(i) == 46 { style = key[0..i].clone() } }
+        if !style.is_empty() { key = key[style.len() + 1..key.len()].clone() }
+        let name = sub_lower(key)
+        if style.is_empty() && script.set(name, value) { continue }
+        let probe = AssStyle {}
+        if name == "name" || !probe.set(name, value, true) { fail Problem { message: "$filter: unknown force_style key '$key'" } }
+        for i in 0..script.styles.len() {
+            if style.is_empty() || sub_lower(script.styles[i].name) == sub_lower(style) { script.styles[i].set(name, value, true) }
+        }
+    }
+}
+
+/// Reads the subtitles and every font they need, and prints which fonts are used.
+fn SubLayer.load(mut l: SubLayer, host: TextHost) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let text = text_read_file(l.filter, l.file, SUB_MAX_FILE)?
+    let subs = try { sub_read(std.bytes.of_str(text))? }
+    catch { Problem { message } => fail Problem { message: "${l.filter}: '${l.file}': $message" } }
+    let events = ass_from(move subs)
+    l.script = ass_script(events)?
+    sub_force(l.filter, l.force, mut l.script)?
+    if l.script.wide <= 0.0 || l.script.high <= 0.0 { fail Problem { message: "${l.filter}: PlayResX and PlayResY must be positive" } }
+    let odd = SubOdd { tags: [] }
+    let files: Vec<str> = []
+    if !l.folder.is_empty() { files = sub_folder(l.filter, l.folder)? }
+    for path in text_font_files(host.home) { files.push(path.clone()) }
+    for cue in events.cues {
+        let e = sub_text(l.script, cue, mut odd)
+        for look in e.looks { l.font(files, look)? }
+    }
+    if !odd.tags.is_empty() {
+        let names = ""
+        for tag in odd.tags { names.push(if names.is_empty() { tag } else { ", $tag" }) }
+        std.sys.Stdio.eprintln("${l.filter}: these override tags are not drawn: $names")
+    }
+    l.sort(events.cues)
+    l.missing()
+}
+
+priv fn sub_folder(filter: str, folder: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(folder)? } catch { e => fail Problem { message: "$filter: cannot read the folder '$folder': $e" } }
+    for entry in entries {
+        let name = sub_lower(entry.name)
+        if (name.ends_with(".ttf") || name.ends_with(".ttc")) && out.len() < TEXT_MAX_FONT_FILES { out.push("$folder/${entry.name}") }
+    }
+    out.sort()
+    out
+}
+
+priv fn SubLayer.font(mut l: SubLayer, files: [str], look: AssStyle) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let key = sub_font_key(look)
+    if l.fonts.known.get_cloned(key).is_some() { return }
+    let path = text_find_font(files, look.font, look.bold, look.italic) ?? ""
+    for i in 0..l.fonts.list.len() {
+        if l.fonts.list[i].path == path { l.fonts.known.insert(key, i); return }
+    }
+    if l.fonts.list.len() >= SUB_MAX_FONTS { fail Problem { message: "${l.filter}: more than $SUB_MAX_FONTS fonts" } }
+    let font = text_system_font(l.filter, files, look.font, look.bold, look.italic)?
+    l.fonts.known.insert(key, l.fonts.list.len())
+    l.fonts.list.push(move font)
+}
+
+/// Orders the events the way they are painted: by layer, then as in the file.
+priv fn SubLayer.sort(mut l: SubLayer, cues: [Cue]) {
+    for cue in cues { l.events.push(cue.clone()) }
+    std.slice.sort_by(mut l.events, |a, b| -> std.Ordering {
+        let x = sub_layer_of(a)
+        let y = sub_layer_of(b)
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    })
+}
+
+fn sub_layer_of(cue: Cue) -> u64 { std.num.parse_u64(cue.id) ?? 0 }
+
+/// Prints one warning when a font lacks characters of the text.
+priv fn SubLayer.missing(l: SubLayer) needs { std.sys.Stdio } {
+    let odd = SubOdd { tags: [] }
+    for cue in l.events {
+        let e = sub_text(l.script, cue, mut odd)
+        for i in 0..e.chars.len() {
+            let c = e.chars[i]
+            if c <= 32 || c == 160 { continue }
+            let font = l.fonts.of(e.looks[e.which[i]])
+            if l.fonts.list[font].font.glyph(c) == 0 {
+                std.sys.Stdio.eprintln("${l.filter}: ${l.fonts.list[font].path} lacks some characters of the text")
+                return
+            }
+        }
+    }
+}
+
+/// How far `box` must move so that it covers none of `taken`: up for text at the bottom, else down.
+fn sub_fit(box: SubBox, taken: [SubBox], up: bool) -> f64 {
+    let order: Vec<SubBox> = []
+    for t in taken { order.push(t) }
+    std.slice.sort_by(mut order, |a, b| -> std.Ordering {
+        let less = if up { a.bottom > b.bottom } else { a.top < b.top }
+        let more = if up { a.bottom < b.bottom } else { a.top > b.top }
+        if less { .Less } else if more { .Greater } else { .Equal }
+    })
+    let shift = 0.0
+    for t in order {
+        if box.right <= t.left || box.left >= t.right || box.bottom + shift <= t.top || box.top + shift >= t.bottom { continue }
+        shift = if up { t.top - box.bottom } else { t.bottom - box.top }
+    }
+    shift
+}
+
+/// Lays out and draws event `i`, out of the way of `taken`.
+priv fn SubLayer.show(l: SubLayer, i: u64, g: Geometry, taken: [SubBox]) -> SubShown fails { Problem } {
+    let odd = SubOdd { tags: [] }
+    let e = sub_text(l.script, l.events[i], mut odd)
+    let y = g.h.to_f64() / l.script.high
+    let x = g.w.to_f64() / l.script.wide
+    let scale = SubScale { x, y, edge_x: if l.script.scaled { x } else { 1.0 }, edge_y: if l.script.scaled { y } else { 1.0 } }
+    let flat = sub_layout(e, l.script, l.fonts, g, scale)?
+    let shift = 0.0
+    let box: Option<SubBox> = .None
+    if e.placed.is_none() && !flat.glyphs.is_empty() {
+        let across = 0.0
+        let down = 0.0
+        for look in e.looks {
+            across = std.f64.max(across, sub_border(look, scale.edge_x))
+            down = std.f64.max(down, sub_border(look, scale.edge_y))
+        }
+        let b = SubBox { left: sub_round(flat.left - across), top: sub_round(flat.top - down),
+            right: sub_round(flat.right + across), bottom: sub_round(flat.bottom + down) }
+        shift = sub_fit(b, taken, e.align <= 3)
+        box = .Some(SubBox { left: b.left, top: b.top + shift, right: b.right, bottom: b.bottom + shift })
+    }
+    SubShown { event: i, box, drawn: sub_draw(flat, e, l.fonts, g, scale, shift)?, fade_in: e.fade_in, fade_out: e.fade_out }
+}
+
+/// Brings `shown` up to date. Events that stay on screen keep their pictures and their places.
+priv fn SubLayer.update(mut l: SubLayer, g: Geometry, now: u64) fails { Problem } {
+    let wanted: Vec<u64> = []
+    for i in 0..l.events.len() { if l.events[i].start <= now && now < l.events[i].end { wanted.push(i) } }
+    let same = wanted.len() == l.shown.len()
+    for i in 0..wanted.len() { if same && l.shown[i].event != wanted[i] { same = false } }
+    if same { return }
+    let kept: Vec<Option<SubShown>> = []
+    for _ in wanted { kept.push(.None) }
+    let boxes: Vec<SubBox> = []
+    let layers: Vec<u64> = []
+    // Both lists go up, so one pass from the end pairs them.
+    let next = wanted.len()
+    let bytes: u64 = 0
+    while !l.shown.is_empty() {
+        let old = try { l.shown.pop()? } catch { std.NotFound => break }
+        while next > 0 && wanted[next - 1] > old.event { next -= 1 }
+        if next == 0 || wanted[next - 1] != old.event { continue }
+        if old.box is .Some(b) { boxes.push(b); layers.push(sub_layer_of(l.events[old.event])) }
+        bytes += old.drawn.bytes
+        kept[next - 1] = .Some(move old)
+    }
+    for i in 0..wanted.len() {
+        let old = kept[i].take()
+        if move old is .Some(s) { l.shown.push(move s); continue }
+        let layer = sub_layer_of(l.events[wanted[i]])
+        let taken: Vec<SubBox> = []
+        for k in 0..boxes.len() { if layers[k] == layer { taken.push(boxes[k]) } }
+        let s = l.show(wanted[i], g, taken)?
+        if s.box is .Some(b) { boxes.push(b); layers.push(layer) }
+        bytes += s.drawn.bytes
+        if bytes > SUB_MAX_MASKS { fail Problem { message: "${l.filter}: too much text on screen at once" } }
+        l.shown.push(move s)
+    }
+}
+
+/// The transparency, 0 to 255, that `\fad` gives an event `at` milliseconds after its start.
+fn sub_fade(fade_in: f64, fade_out: f64, at: f64, length: f64) -> u64 {
+    let v = if at < fade_in { 255.0 - 255.0 * at / fade_in }
+        else if at > length - fade_out { 255.0 * (at - (length - fade_out)) / fade_out } else { 0.0 }
+    std.num.clamp(v, 0.0, 255.0).to_u64()
+}
+
+priv fn sub_paint(mut pixels: Vec<u8>, g: Geometry, images: [SubImage], fade: u64) {
+    for image in images {
+        let ink = image.ink
+        ink.alpha = ink.alpha * (255 - fade) / 255
+        text_blend_mask(mut pixels, g, ink, image.mask, 0, 0, text_frame(g))
+    }
+}
+
+/// Draws the events shown at `t` seconds.
+fn SubLayer.draw(mut l: SubLayer, mut pixels: Vec<u8>, g: Geometry, t: f64) fails { Problem } {
+    if t < 0.0 { return }
+    let now = (t * 1000000.0 + 0.5).to_u64() / 1000
+    l.update(g, now)?
+    for s in l.shown {
+        let start = l.events[s.event].start
+        let fade = sub_fade(s.fade_in, s.fade_out, (now - start).to_f64(), (l.events[s.event].end - start).to_f64())
+        sub_paint(mut pixels, g, s.drawn.shadows, fade)
+        sub_paint(mut pixels, g, s.drawn.edges, fade)
+        sub_paint(mut pixels, g, s.drawn.fills, fade)
+    }
+}
