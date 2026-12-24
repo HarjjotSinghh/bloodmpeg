@@ -297,6 +297,7 @@ def refusals():
         ("atrim=start=1.5:end=1.4", "no audio samples"), ("atrim=start=5,volume=2", "no audio samples"),
         ("atrim=nonsense=1", "atrim"), ("adelay=abc", "adelay"),
         ("adelay=-3", "adelay"), ("adelay=", "adelay"), ("adelay", "adelay"), ("adelay=5:all=2", "adelay"),
+        ("adelay=1.5S", "adelay"),
         ("asetpts=PTS+1", "asetpts"), ("asetpts", "asetpts"), ("aresample=0", "aresample"),
         ("aresample=fast", "aresample"), ("aresample=resampler=soxr", "aresample"),
         ("pan", "pan"), ("pan=stereo|c0=c7", "pan"), ("pan=5.1|c0=c0", "pan"), ("pan=mono|c0=c0*", "pan"),
