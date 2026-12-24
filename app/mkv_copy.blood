@@ -1,0 +1,138 @@
+/// Stream copy from Matroska to Matroska, one packet at a time: any number of video, audio and
+/// subtitle tracks with their languages, names and flags, and the chapters and tags of the file.
+///
+/// Limits: block additions, attachments and the settings that a WebVTT track keeps outside its text
+/// are not carried. A cut starts at a keyframe of every video track.
+namespace app
+
+/// Where a frame of a copied track comes from.
+@derive(Copy)
+priv struct MkvSource { track: u64, frame: u64 }
+
+/// Whether a tag counts what is in a track. Such tags are wrong once a cut removes some of it.
+priv fn mkv_counts(name: str) -> bool {
+    name.starts_with("_STATISTICS_") || name == "DURATION" || name == "BPS" || name == "NUMBER_OF_FRAMES" || name == "NUMBER_OF_BYTES"
+}
+
+/// Copies the tracks that `maps` names out of the file at `path` into `o.output`, a new file. Without
+/// maps those are the largest video, the sound with the most channels and the first subtitles.
+fn mkv_copy_tracks(path: str, maps: [CarryMap], no_subs: bool, o: Options) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let m = mkv_open(path)?
+    let picks = mkv_choose(m, maps, no_subs, o)?
+    if picks.is_empty() { fail Problem { message: "no video or audio track" } }
+    if o.start_ns > LONGEST_NS || o.duration_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
+    let from = cut_ms(o.start_ns)
+    let until = if o.duration_ns == 0 { 0xFFFFFFFFFFFFFFFFu64 } else { cut_ms(o.start_ns + o.duration_ns) }
+    let origin = mkv_origin(m)
+    let tracks: Vec<mkvwrite.TrackInfo> = []
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    let sources: Vec<MkvSource> = []
+    let end_ms: u64 = 0
+    let sorts: Vec<u64> = [m.tracks[i].kind for i in picks]
+    let flags: Vec<bool> = [m.tracks[i].main for i in picks]
+    let main = carry_main(sorts, flags)
+    for slot in 0..picks.len() {
+        let i = picks[slot]
+        let t = m.tracks[i]
+        tracks.push(mkv_track_info(t, main[slot]))
+        for k in mkv_kept(t, origin, from, until, o)? {
+            let f = t.frames[k]
+            let time = mkv_ms(f.time_ns) - origin - from
+            let length = if f.duration_ns != 0 { f.duration_ns } else { t.default_ns }
+            if f.discard_ns != 0 && length == 0 { fail Problem { message: "padded audio packet without a duration" } }
+            // Only a block that says so itself lasts longer or shorter than the track's frames.
+            let said = t.kind == 17 || (t.kind == 2 && f.discard_ns != 0)
+            frames.push(mkvwrite.FrameInfo {
+                track: slot, time_ms: time, len: m.packet_len(i, k), key: f.key || t.kind != 1, discard_ns: f.discard_ns,
+                duration_ms: if said && length != 0 { std.num.max(1, mkv_ms(length)) } else { 0 }
+            })
+            sources.push(MkvSource { track: i, frame: k })
+            end_ms = std.num.max(end_ms, time + mkv_ms(length))
+        }
+    }
+    let extras = mkv_extras(m, picks, origin, from, until, o.trim())
+    try {
+        mkvwrite.stream_tracks_with(o.output, tracks, frames, end_ms.to_f64(), extras, { i => mkv_read(m, sources[i]) })?
+    } catch {
+        mkvwrite.TrackError { reason } => fail Problem { message: "Matroska muxer: $reason" },
+        mkvwrite.InputError { reason } => fail Problem { message: reason },
+        std.sys.IoError { path: file, kind } => fail std.sys.IoError { path: file, kind },
+        e => fail Problem { message: "Matroska muxer: $e" }
+    }
+}
+
+/// Positions in `Mkv.tracks` of the tracks to copy.
+priv fn mkv_choose(m: mkvread.Mkv, maps: [CarryMap], no_subs: bool, o: Options) -> Vec<u64> fails { Problem } {
+    let found: Vec<CarryTrack> = []
+    for i in 0..m.tracks.len() { found.push(carry_mkv_track(m, i)) }
+    carry_pick(found, maps, o.no_audio, no_subs)?
+}
+
+/// The time of the first block of the file in milliseconds: the zero of FFmpeg's clock. The codec
+/// delay of sound leaves the clock alone.
+priv fn mkv_origin(m: mkvread.Mkv) -> u64 {
+    let origin: u64 = 0xFFFFFFFFFFFFFFFF
+    for t in m.tracks { for f in t.frames { origin = std.num.min(origin, mkv_ms(f.time_ns)) } }
+    if origin == 0xFFFFFFFFFFFFFFFF { 0 } else { origin }
+}
+
+/// The frames of a track that stay after `-ss` and `-t`.
+priv fn mkv_kept(t: mkvread.MkvTrack, origin: u64, from: u64, until: u64, o: Options) -> Vec<u64> fails { Problem } {
+    let times = [mkv_ms(f.time_ns) - origin for f in t.frames]
+    if t.kind == 1 {
+        if !o.trim() { return [i for i in 0..times.len()] }
+        if t.codec == MKV_HEVC {
+            let keys: Vec<bool> = [f.key for f in t.frames]
+            return carry_window_hevc(times, keys, o)?
+        }
+        let w = cut_window(times, o, BIG_LOOK, { k => .Ok(t.frames[k].key) })?
+        return [i for i in w.first..w.end]
+    }
+    let kept = [i for i in 0..times.len() if times[i] >= from && times[i] < until]
+    if t.kind == 2 && o.trim() && kept.is_empty() { fail Problem { message: "no audio packets in the requested range" } }
+    kept
+}
+
+/// The title, the chapters that the cut touches and the tags that still have something to describe.
+priv fn mkv_extras(m: mkvread.Mkv, picks: [u64], origin: u64, from: u64, until: u64, cut: bool) -> mkvwrite.Extras {
+    let extras = mkvwrite.Extras.none()
+    extras.title = m.title.clone()
+    let zero = (origin + from) * 1000000
+    let stop: u64 = if until == 0xFFFFFFFFFFFFFFFF { until } else { (until - from) * 1000000 }
+    let kept: Vec<u64> = []
+    for c in m.chapters {
+        if cut && (c.end_ns < zero || (c.start_ns > zero && c.start_ns - zero > stop)) { continue }
+        let start_ns = if c.start_ns > zero { c.start_ns - zero } else { 0 }
+        let end_ns = std.num.min(stop, if c.end_ns > zero { c.end_ns - zero } else { 0 })
+        extras.chapters.push(mkvwrite.Chapter { uid: c.uid, start_ns, end_ns: std.num.max(start_ns, end_ns), title: c.title.clone(), language: c.language.clone() })
+        kept.push(c.uid)
+    }
+    for t in m.tags {
+        if t.chapter_uid != 0 && !kept.contains(t.chapter_uid) { continue }
+        if cut && mkv_counts(t.name) { continue }
+        let track: Option<u64> = .None
+        if t.track_uid != 0 {
+            for slot in 0..picks.len() { if m.tracks[picks[slot]].uid == t.track_uid { track = .Some(slot) } }
+            if track.is_none() { continue }
+        }
+        extras.tags.push(mkvwrite.Tag { level: t.level, track, chapter_uid: t.chapter_uid, name: t.name.clone(), value: t.value.clone(), language: t.language.clone() })
+    }
+    extras
+}
+
+priv fn mkv_track_info(t: mkvread.MkvTrack, main: bool) -> mkvwrite.TrackInfo {
+    mkvwrite.TrackInfo {
+        kind: t.kind, codec: t.codec.clone(), private: t.private.clone(), width: t.width, height: t.height,
+        rate: t.rate, channels: t.channels, bit_depth: t.bit_depth, default_ns: t.default_ns,
+        delay_ns: t.delay_ns, preroll_ns: t.preroll_ns, language: t.language.clone(), name: t.name.clone(),
+        main, forced: t.forced, projection: t.projection.clone()
+    }
+}
+
+priv fn mkv_read(m: mkvread.Mkv, s: MkvSource) -> Result<Vec<u8>, mkvwrite.ReadFailure> needs { std.sys.Fs } {
+    try { .Ok(m.packet(s.track, s.frame)?) }
+    catch {
+        mkvread.Error { at, reason } => .Err(.Input(mkvwrite.InputError { reason: "Matroska byte $at: $reason" })),
+        std.sys.IoError { path, kind } => .Err(.Disk(std.sys.IoError { path, kind }))
+    }
+}

@@ -95,6 +95,8 @@ priv fn mkv_audio(m: mkvread.Mkv, t: u64) -> mp4read.Audio needs { std.sys.Fs } 
     // The AudioSpecificConfig starts with a 5-bit object type, which is 2 for AAC-LC.
     if track.private.len() < 2 || track.private[0] >> 3 != 2 { fail Problem { message: "expected AAC-LC audio" } }
     if track.frames.is_empty() { fail Problem { message: "empty audio track" } }
+    if track.rate == 0 { fail Problem { message: "audio without a usable sampling frequency" } }
+    mkv_sound_fits(m, t)?
     let n = track.frames.len()
     let times: Vec<u64> = []
     for i in 0..n {
@@ -128,6 +130,7 @@ priv fn mkv_movie(m: mkvread.Mkv, v: u64, a: Option<u64>) -> mp4read.Movie needs
     let t = m.tracks[v]
     if t.codec != MKV_AVC { fail Problem { message: "Matroska video codec ${t.codec} is not supported" } }
     if t.frames.is_empty() { fail Problem { message: "no video frames" } }
+    if !t.projection.is_empty() { fail Problem { message: "rotated or transformed video" } }
     if t.private.len() < 7 { fail Problem { message: "H.264 track without a decoder configuration" } }
     let bytes = mkv_bytes(m, v)
     if a is .Some(i) { bytes += mkv_bytes(m, i) }
@@ -251,7 +254,7 @@ fn mkv_write_file(o: Options, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } f
 /// `-c copy` from MP4 to Matroska: the H.264 and AAC packets go across unchanged.
 priv fn mp4_to_mkv(o: Options, move extra: Option<mp4read.Audio>) -> ()
     needs { std.sys.Fs, std.sys.Stdio, netinput.Native } fails { Problem, std.sys.IoError } {
-    let data = input_data(o.input)?
+    let data = mov_plain(o.input, input_data(o.input)?)?
     if mkv_hevc_from_mp4(data, o, mut extra)? is .Some(bytes) {
         mkv_write_file(o, bytes)?
         return
@@ -265,93 +268,16 @@ priv fn mp4_to_mkv(o: Options, move extra: Option<mp4read.Audio>) -> ()
     mkv_write_file(o, bytes)?
 }
 
-/// Where each frame of a copied track comes from.
-@derive(Copy)
-priv struct MkvSource { track: u64, frame: u64 }
-
-/// The frames that stay after `-ss` and `-t` and the time that becomes zero.
-priv struct MkvCut { video: Vec<u64>, from: u64, until: u64 }
-
-/// Frames of video track `v` in the cut. Needs a keyframe to start and no frame that depends on a
-/// dropped one, by the rules of `cut_window`.
-priv fn mkv_cut_video(t: mkvread.MkvTrack, o: Options) -> MkvCut fails { Problem } {
-    let times = [mkv_ms(f.time_ns) for f in t.frames]
-    if !o.trim() { return MkvCut { video: [i for i in 0..times.len()], from: 0, until: 0xFFFFFFFFFFFFFFFF } }
-    let w = cut_window(times, o, BIG_LOOK, { k => .Ok(t.frames[k].key) })?
-    let until = if o.duration_ns == 0 { 0xFFFFFFFFFFFFFFFFu64 } else { mkv_ms(o.start_ns + o.duration_ns) }
-    MkvCut { video: [i for i in w.first..w.end], from: w.from, until }
-}
-
-/// `-c copy` from Matroska to Matroska: any codec of the first video track and the audio tracks that
-/// `-map` picks (the first, or the one with most channels) goes across unchanged, one packet at a time.
+/// `-c copy` from Matroska to Matroska: the first video track and the audio tracks that `-map` picks,
+/// or without `-map` the tracks that FFmpeg takes, each in any codec.
 priv fn mkv_to_mkv(o: Options, move extra: Option<mp4read.Audio>) -> () needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     if extra.is_some() { fail Problem { message: "a second input cannot replace audio in Matroska copy" } }
-    let m = mkv_open(o.input)?
-    let v = mkv_nth(m, 1, 0)
-    let audios = mkv_pick(m, o)?
-    if v.is_none() && audios.is_empty() { fail Problem { message: "no video or audio track" } }
-    let tracks: Vec<mkvwrite.TrackInfo> = []
-    let frames: Vec<mkvwrite.FrameInfo> = []
-    let from_file: Vec<MkvSource> = []
-    let end_ms: u64 = 0
-    let cut = MkvCut { video: [], from: cut_ms(o.start_ns), until: if o.duration_ns == 0 { 0xFFFFFFFFFFFFFFFF } else { cut_ms(o.start_ns + o.duration_ns) } }
-    if v is .Some(i) {
-        let t = m.tracks[i]
-        cut = mkv_cut_video(t, o)?
-        tracks.push(mkv_track_info(t))
-        for k in cut.video {
-            let f = t.frames[k]
-            let time = mkv_ms(f.time_ns) - cut.from
-            frames.push(mkvwrite.FrameInfo { track: 0, time_ms: time, len: m.packet_len(i, k), key: f.key, discard_ns: 0, duration_ms: 0 })
-            from_file.push(MkvSource { track: i, frame: k })
-            end_ms = std.num.max(end_ms, time + mkv_ms(if f.duration_ns != 0 { f.duration_ns } else { t.default_ns }))
-        }
+    let maps: Vec<CarryMap> = []
+    if !o.audio_map.is_empty() { maps.push(CarryMap { sort: 1, number: .Some(0), optional: true }) }
+    for n in o.audio_map {
+        maps.push(CarryMap { sort: 2, number: if n == MKV_ALL_AUDIO { .None } else { .Some(n) }, optional: false })
     }
-    for i in audios {
-        let t = m.tracks[i]
-        let slot = tracks.len()
-        tracks.push(mkv_track_info(t))
-        let kept: u64 = 0
-        for k in 0..t.frames.len() {
-            let f = t.frames[k]
-            let time = mkv_ms(f.time_ns)
-            if time < cut.from || time >= cut.until { continue }
-            let duration_ns = if f.duration_ns != 0 { f.duration_ns } else { t.default_ns }
-            if f.discard_ns != 0 && duration_ns == 0 { fail Problem { message: "padded audio packet without a duration" } }
-            frames.push(mkvwrite.FrameInfo {
-                track: slot, time_ms: time - cut.from, len: m.packet_len(i, k), key: true,
-                discard_ns: f.discard_ns, duration_ms: if f.discard_ns == 0 { 0 } else { std.num.max(1, mkv_ms(duration_ns)) }
-            })
-            from_file.push(MkvSource { track: i, frame: k })
-            kept += 1
-            end_ms = std.num.max(end_ms, time - cut.from + mkv_ms(duration_ns))
-        }
-        if kept == 0 { fail Problem { message: "no audio packets in the requested range" } }
-    }
-    try {
-        mkvwrite.stream_tracks(o.output, tracks, frames, end_ms.to_f64(), { i => mkv_read(m, from_file[i]) })?
-    } catch {
-        mkvwrite.TrackError { reason } => fail Problem { message: "Matroska muxer: $reason" },
-        mkvwrite.InputError { reason } => fail Problem { message: reason },
-        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
-        e => fail Problem { message: "Matroska muxer: $e" }
-    }
-}
-
-priv fn mkv_track_info(t: mkvread.MkvTrack) -> mkvwrite.TrackInfo {
-    mkvwrite.TrackInfo {
-        kind: t.kind, codec: t.codec.clone(), private: t.private.clone(), width: t.width, height: t.height,
-        rate: t.rate, channels: t.channels, bit_depth: t.bit_depth, default_ns: t.default_ns,
-        delay_ns: t.delay_ns, preroll_ns: t.preroll_ns
-    }
-}
-
-priv fn mkv_read(m: mkvread.Mkv, s: MkvSource) -> Result<Vec<u8>, mkvwrite.ReadFailure> needs { std.sys.Fs } {
-    try { .Ok(m.packet(s.track, s.frame)?) }
-    catch {
-        mkvread.Error { at, reason } => .Err(.Input(mkvwrite.InputError { reason: "Matroska byte $at: $reason" })),
-        std.sys.IoError { path, kind } => .Err(.Disk(std.sys.IoError { path, kind }))
-    }
+    mkv_copy_tracks(o.input, maps, false, o)?
 }
 
 /// `-c copy` into Matroska: from MKV files that hold FFV1 (the old code), from other MKV files, and
