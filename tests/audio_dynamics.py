@@ -159,7 +159,7 @@ def edits():
             f"{quiet}:stop_threshold=0.02:stop_mode=any", "stop_periods=2:stop_duration=0.2:stop_threshold=0.01",
             f"{quiet}:stop_threshold=-40dB:detection=peak", f"{quiet}:stop_threshold=-40dB:detection=avg",
             f"{quiet}:stop_threshold=-40dB:detection=dev", f"{quiet}:stop_threshold=0.01:window=0"], 0)
-        + all_of("aecho", ["d.wav", "m.wav"], ["", "0.6:0.3:1000:0.3", "0.8:0.9:40|75.5:0.4|0.3"])
+        + all_of("aecho", ["d.wav", "m.wav"], ["", "0.6:0.3:1000:0.3", "0.6:0.3:3050:0.3", "0.8:0.9:40|75.5:0.4|0.3"])
         + all_of("anull", ["d.wav", "m.wav"], [""], 0)
         + all_of("channelmap", ["d.wav"], ["1|0", "map=FR-FL|FL-FR:channel_layout=stereo"], 0)
         + all_of("channelmap", ["m.wav"], ["0", "0|0"], 0))
