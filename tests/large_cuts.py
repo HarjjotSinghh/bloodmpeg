@@ -233,11 +233,10 @@ MATCHING = [
 ]
 
 # -ss, -t, text of the error. All of them make FFmpeg write a file, which has either more frames than
-# were asked for or frames that cannot be shown.
+# were asked for or frames that cannot be shown. A start between keyframes is no longer one of them: bmpeg
+# starts at the keyframe before it and hides the frames before the start with an edit list, as FFmpeg does.
 REFUSED = [
-    ("0.5", "0.4", "video copy cannot start at 500 ms, start at the keyframe at 0 ms"),
-    ("0.48", None, "video copy cannot start at 480 ms, start at the keyframe at 0 ms"),
-    ("1.5", None, "video copy cannot start at 1500 ms, start at the keyframe at 960 ms"),
+    ("0.5", "0.4", "video copy cannot end at 900 ms because kept frames depend on later ones"),
     (None, "0.1", "video copy cannot end at 100 ms because kept frames depend on later ones"),
     ("0.96", "0.1", "video copy cannot end at 1060 ms because kept frames depend on later ones"),
     ("0.96", "0.4", "video copy cannot end at 1360 ms because kept frames depend on later ones"),
@@ -245,6 +244,16 @@ REFUSED = [
     (None, "1.2", "video copy cannot end at 1200 ms because kept frames depend on later ones"),
     ("5", None, ""),
     (None, "0", ""),
+]
+
+# -ss, -t, packets written. The frames shown from -ss are kept, with the ones from the keyframe before
+# it that come earlier, which an edit list hides. 24 frames per keyframe.
+EDITED = [
+    ("0.5", None, 60),
+    ("0.48", None, 60),
+    ("1.5", None, 36),
+    ("0.5", "0.46", 24),
+    ("1.0", "0.92", 48 - 24),
 ]
 
 
@@ -326,6 +335,26 @@ def cuts_match_ffmpeg(inputs):
     print(f"PASS {len(MATCHING)} cuts of the plain file and both sparse files: same packets, times and flags as FFmpeg's, same bytes")
 
 
+def edited_cuts(inputs):
+    """-ss between keyframes: the copy starts at the keyframe before, the edit list hides what comes first."""
+    for number, (start, length, count) in enumerate(EDITED):
+        outputs = {}
+        for name, path in inputs.items():
+            target = f"edited-{number}-{name}.mp4"
+            accept(*cut_args(path, start, length, target, before=name != "small"))
+            assert len(packets(target, "v")) == count, (start, length, name, len(packets(target, "v")), count)
+            outputs[name] = Path(target).read_bytes()
+            ours, theirs = pixels(target), pixels(reference(start, length))
+            assert theirs[:len(ours)] == ours and len(theirs) - len(ours) <= 3 * WIDTH * HEIGHT * 3 // 2, \
+                (start, length, name, "pictures differ from FFmpeg's")
+            if length is None:
+                assert ours == theirs, (start, length, name)
+        assert len(set(outputs.values())) == 1, (start, length, "outputs differ between the inputs")
+    note("edit list: bmpeg keeps the keyframe before -ss and hides what shows before it, as FFmpeg does; "
+         "the video starts up to one frame after zero where FFmpeg shows zero")
+    print(f"PASS {len(EDITED)} cuts between keyframes: same pictures as FFmpeg's, same bytes on every input")
+
+
 def cuts_with_tags(inputs):
     tags = ["-metadata", "title=Big file", "-metadata", "comment=Cut at a keyframe"]
     for start, length, count in [(None, None, 60), ("0.96", "0.96", 24), ("1.92", None, 12)]:
@@ -353,8 +382,8 @@ def refused_cuts(inputs):
         if start != "5" and length != "0":
             # FFmpeg writes something for every one of these, so these are differences on purpose.
             assert packets(reference(start, length), "v"), (start, length)
-    note("refused: bmpeg refuses -ss between keyframes and -t that ends between frames the end depends on; "
-         "FFmpeg snaps -ss back with an edit list, or keeps the frames the end depends on")
+    note("refused: bmpeg refuses -t that ends between frames the end depends on; "
+         "FFmpeg keeps the frames the end depends on")
     print(f"PASS {len(REFUSED)} cuts that need a re-encode are refused with the same message on every input, and leave nothing")
 
 
@@ -416,11 +445,14 @@ def damaged_inputs():
 
 def damaged_cuts(_):
     bad = damaged_inputs()
-    # A keyframe that is not a keyframe in the bitstream cannot start a cut, wherever the file lies.
+    # A keyframe that is not a keyframe in the bitstream cannot start a cut, so the copy starts at the
+    # real one before it and the edit list hides the frames up to 0.96 s, wherever the file lies.
     outcomes = {n: outcome(p, "0.96", "0.96", n) for n, p in bad["keyframe"].items()}
-    assert len({(code, err) for code, err, _ in outcomes.values()}) == 1, outcomes
+    assert len({(code, data) for code, _, data in outcomes.values()}) == 1, outcomes
     code, err, data = outcomes["4GiB"]
-    assert code == 1 and data is None and b"cannot start at 960 ms" in err, outcomes
+    assert code == 0 and data is not None, outcomes
+    Path("damaged-start.mp4").write_bytes(data)
+    assert len(packets("damaged-start.mp4", "v")) == 48, "the copy should start at the keyframe at 0 s"
     # The next keyframe still works, and so does the whole file.
     for start, length in [("1.92", None), (None, "0.96")]:
         found = {n: outcome(p, start, length, n) for n, p in bad["keyframe"].items()}
@@ -433,7 +465,7 @@ def damaged_cuts(_):
     assert (code == 0) == (data is not None), found
     if code != 0:
         assert all(b"NAL unit runs past its frame" in e for _, e, _ in found.values()), found
-    print("PASS damaged files: a damaged keyframe is refused, and a damaged packet gives the same result "
+    print("PASS damaged files: a damaged keyframe starts the copy at the real one before it, and a damaged packet gives the same result "
           f"on every input ({'copied as it is' if code == 0 else 'refused with no output'})")
     if code == 0:
         note("a broken packet inside the cut is copied as it is, as FFmpeg does: bmpeg checks keyframes, not every packet")
@@ -633,7 +665,7 @@ with tempfile.TemporaryDirectory(prefix="bmpeg-large-cuts-") as tmp:
         files = make_inputs()
         print("PASS fixtures: FFmpeg reads the sparse files as the same clip", flush=True)
         # Tests that damage nothing come first.
-        for test in (cuts_match_ffmpeg, cuts_with_tags, refused_cuts, failed_cuts, damaged_cuts,
+        for test in (cuts_match_ffmpeg, edited_cuts, cuts_with_tags, refused_cuts, failed_cuts, damaged_cuts,
                      broken_indexes, memory, matroska, *([real_large] if large else [])):
             try:
                 test(files)
