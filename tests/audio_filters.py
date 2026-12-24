@@ -213,8 +213,17 @@ def chain_with_filters():
     for spec, tolerance in [("highpass=f=200,adelay=50", 1), ("lowpass=f=5000,pan=mono|c0=c0+c1", 1),
                             ("afade=t=in:d=0.5,atrim=end=1.5", 1), ("adelay=50,afade=t=out:st=1.5:d=0.5", 1)]:
         compare("chain", stereo, spec, tolerance)
-    print("ok 4 chained cases")
-    return 4
+    # Samples keep their original times after atrim, and later filters read them, until asetpts resets them.
+    timed = ["atrim=start=1,afade=d=2", "atrim=start=1,afade=t=out:st=1.5:d=0.5", "atrim=start=0.5,atrim=start=1",
+             "atrim=start=0.5,atrim=end=1", "atrim=start=1,asetpts=PTS,afade=d=2",
+             "atrim=start=1,asetpts=PTS-STARTPTS,afade=d=1", "atrim=start=1,afade=ss=0:ns=60000",
+             "atrim=start=1,atrim=start=0.8:duration=0.5", "atrim=start=1,areverse,afade=d=2",
+             "atrim=start=1,atempo=1.5,afade=d=2", "atrim=start=1,adelay=500,afade=d=2",
+             "atrim=start=1,aecho,afade=d=2", "atrim=start=0.3,atrim=start=0.6,atrim=end=1.1"]
+    for spec in timed:
+        compare("chain", stereo, spec)
+    print(f"ok {4 + len(timed)} chained cases")
+    return 4 + len(timed)
 
 
 def silence_lines(stderr):
