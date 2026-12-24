@@ -1,0 +1,408 @@
+/// A Vorbis encoder after the Vorbis I specification of the Xiph.Org Foundation.
+///
+/// The codebooks are made for each stream: the caller first shows typical passages with `learn`, then
+/// `settle` builds the books, and only then the sound itself is coded. The noise follows a model of
+/// hearing, so the bitrate varies with the sound. With a bitrate as the goal the encoder first looks for
+/// the noise level that fits the passages and then corrects it slowly.
+///
+/// Limits: 1 to 8 channels, two sizes of blocks, no lossy coupling of channels.
+namespace vorbisenc
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+@derive(Copy, Show, Eq)
+pub struct Settings {
+    pub rate: u64
+    pub channels: u64
+    /// -1 to 10. Used when `bitrate` is 0.
+    pub quality: f64
+    /// Bits per second of all channels, or 0.
+    pub bitrate: u64
+}
+
+/// A packet, and how many samples of each channel are complete with it.
+pub struct Packet { pub data: Vec<u8>, pub samples: u64 }
+
+/// A block before its noise level is known.
+struct Block {
+    long: bool
+    before: bool
+    after: bool
+    /// The lines of each channel, and the noise in decibels that is allowed at each point of the floor.
+    lines: Vec<Vec<f64>>
+    noise: Vec<Vec<f64>>
+}
+
+pub struct Encoder {
+    set: Settings
+    /// For each channel in the order of a WAV file its number in the stream.
+    order: Vec<u64>
+    /// Channels that share a vector: coupled pairs and single ones.
+    groups: Vec<Vec<u64>>
+    shapes: Vec<Shape>
+    gains: Vec<f64>
+    books: Books
+    splitter: Splitter
+    learned: Vec<Block>
+    /// How much more noise than the model allows, in decibels.
+    offset: f64
+    /// What the offset was before any correction.
+    middle: f64
+    /// Bits that were used beyond the goal.
+    debt: f64
+    /// Samples of each channel that went in and that packets cover.
+    fed: u64
+    done: u64
+}
+
+/// Samples in a short and in a long block.
+pub fn block_sizes(rate: u64) -> (u64, u64) {
+    if rate < 26000 { (512, 1024) } else { (256, 2048) }
+}
+
+/// The offsets in decibels for the qualities from -1 to 10.
+const OFFSETS: [f64; 12] = [-3.0, -5.0, -7.8, -9.6, -11.6, -13.3, -17.0, -24.0, -29.0, -33.0, -41.0, -60.0]
+
+/// The longest learning, in blocks: about ten seconds. More of them do not make much better books.
+const LESSONS: u64 = 500
+/// How many of them the search for a noise level uses.
+const TRIALS: u64 = 160
+
+pub fn Encoder.new(set: Settings) -> Encoder fails { Error } {
+    if set.channels < 1 || set.channels > 8 { fail Error { reason: "${set.channels} channels are not supported" } }
+    if set.rate < 4000 || set.rate > 192000 { fail Error { reason: "a sample rate of ${set.rate} Hz is not supported" } }
+    if !(set.quality >= -1.0 && set.quality <= 10.0) { fail Error { reason: "the quality must be -1 to 10" } }
+    let each = set.bitrate / set.channels
+    if set.bitrate != 0 && (each < 8000 || each > 500000) { fail Error { reason: "a bitrate of ${set.bitrate} is not possible" } }
+    let (short, long) = block_sizes(set.rate)
+    let books = Books.new()
+    books.settle(100.0)?
+    let place = std.f64.clamp(set.quality + 1.0, 0.0, 10.999)
+    let low = place.to_u64()
+    let offset = OFFSETS[low] + (OFFSETS[low + 1] - OFFSETS[low]) * (place - low.to_f64())
+    Encoder {
+        order: vorbis.channel_order(set.channels), groups: channel_groups(set.channels)
+        shapes: [Shape.new(short, set.rate, 12), Shape.new(long, set.rate, 28)], gains: vorbis.floor_gains(), books
+        splitter: Splitter.new(short, long, set.rate, set.channels), learned: [], offset, middle: offset, debt: 0.0, fed: 0, done: 0, set
+    }
+}
+
+/// Left and right are coupled, in front and behind. The others are on their own.
+priv fn channel_groups(channels: u64) -> Vec<Vec<u64>> {
+    match channels {
+        1 => [[0]],
+        2 => [[0, 1]],
+        3 => [[0, 2], [1]],
+        4 => [[0, 1], [2, 3]],
+        5 => [[0, 2], [3, 4], [1]],
+        6 => [[0, 2], [3, 4], [1], [5]],
+        7 => [[0, 2], [3, 4], [1], [5], [6]],
+        _ => [[0, 2], [3, 4], [5, 6], [1], [7]],
+    }
+}
+
+/// Channels in which sudden sounds count: all but the one for bass.
+priv fn full_channels(channels: u64) -> u64 { if channels >= 6 { channels - 1 } else { channels } }
+
+/// Turns one block of the sound that `s` holds into lines.
+priv fn look(mut shapes: Vec<Shape>, groups: [Vec<u64>], s: Splitter, cut: Cut) -> Block {
+    let channels = s.held.len()
+    let n = if cut.long { 1u64 } else { 0u64 }
+    let up = shapes[if cut.long && cut.before { 1u64 } else { 0u64 }].rise.clone()
+    let down = shapes[if cut.long && cut.after { 1u64 } else { 0u64 }].rise.clone()
+    let size = 2 * shapes[n].lines
+    let lines: Vec<Vec<f64>> = Vec.with_capacity(channels)
+    let noise: Vec<Vec<f64>> = Vec.with_capacity(channels)
+    for c in 0..channels {
+        lines.push(shapes[n].turn(s.held[c][cut.from..cut.from + size], up, down))
+        noise.push(shapes[n].posts.allowed(shapes[n].hearing))
+    }
+    for g in groups {
+        if g.len() < 2 { continue }
+        // With the same floor the difference of two channels is small where they are alike.
+        for i in 0..noise[g[0]].len() {
+            let l = noise[g[0]][i]
+            let r = noise[g[1]][i]
+            if std.f64.abs(l - r) < 3.0 { noise[g[0]][i] = (l + r) / 2.0; noise[g[1]][i] = (l + r) / 2.0 }
+        }
+    }
+    Block { long: cut.long, before: cut.before, after: cut.after, lines, noise }
+}
+
+/// Rounds the lines of a block to the steps that make the allowed noise and `offset` more.
+priv fn Encoder.fit(e: Encoder, b: Block, offset: f64) -> Coded {
+    let shape: view Shape = e.shapes[if b.long { 1u64 } else { 0u64 }]
+    let more = decibels(offset)
+    // Quality above the usual is also for those who hear more than the usual.
+    let quiet = if offset > 0.0 { more } else { decibels(offset / 2.0) }
+    let floors: Vec<Vec<u64>> = Vec.with_capacity(b.lines.len())
+    let whole: Vec<Vec<i64>> = Vec.with_capacity(b.lines.len())
+    for c in 0..b.lines.len() {
+        let top: f64 = 0.0
+        for x in b.lines[c] { top = std.f64.max(top, std.f64.abs(x)) }
+        // The books end at 25312.
+        let least = height_of(top * top / 1.0e9)
+        let goals = [std.num.max(height_of(decibels(b.noise[c][i]) * more + shape.posts.quiet[i] * quiet), least) for i in 0..b.noise[c].len()]
+        let curve: Vec<f64> = Vec.filled(shape.lines, 1.0)
+        let codes = shape.posts.code(goals, e.gains, mut curve)
+        let values: Vec<i64> = Vec.with_capacity(shape.lines)
+        let silent = true
+        for k in 0..shape.lines {
+            let v = b.lines[c][k] / curve[k]
+            let n = (std.f64.abs(v) + 0.4).to_i64()
+            if n != 0 { silent = false }
+            values.push(if v < 0.0 { -n } else { n })
+        }
+        floors.push(if silent { [] } else { codes })
+        whole.push(values)
+    }
+    let vectors: Vec<Vec<i64>> = Vec.with_capacity(e.groups.len())
+    for g in e.groups { vectors.push(if g.len() == 2 { coupled(whole[g[0]], whole[g[1]]) } else { whole[g[0]].clone() }) }
+    Coded { long: b.long, before: b.before, after: b.after, floors, vectors }
+}
+
+/// Two channels as magnitudes and angles that take turns.
+priv fn coupled(left: [i64], right: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(2 * left.len())
+    for k in 0..left.len() {
+        let (size, angle) = couple(left[k], right[k])
+        out.push(std.num.clamp(size, -GREATEST, GREATEST))
+        out.push(std.num.clamp(angle, -GREATEST, GREATEST))
+    }
+    out
+}
+
+/// The inverse of `vorbis.uncouple`: the louder one, and how far the other one is from it.
+fn couple(l: i64, r: i64) -> (i64, i64) {
+    if (if l < 0 { -l } else { l }) > (if r < 0 { -r } else { r }) { return (l, if l > 0 { l - r } else { r - l }) }
+    (r, if r > 0 { l - r } else { r - l })
+}
+
+/// Shows a passage of interleaved samples. `start` says that it is the start of the sound.
+pub fn Encoder.learn(mut e: Encoder, samples: [f32], start: bool) {
+    let s = Splitter.new(e.splitter.short, e.splitter.long, e.set.rate, e.set.channels)
+    s.push(samples, e.order, full_channels(e.set.channels))
+    // The first blocks of a passage from the middle hear a sudden start that is not there.
+    let skip: u64 = if start { 0 } else { 3 }
+    while s.next() is .Some(cut) {
+        if skip > 0 { skip -= 1; continue }
+        if e.learned.len() >= LESSONS { return }
+        e.learned.push(look(mut e.shapes, e.groups, s, cut))
+    }
+}
+
+/// Fits the books to every `step`th block of the passages at a noise level and says how many bits these take.
+priv fn Encoder.train(mut e: Encoder, offset: f64, step: u64) -> u64 fails { Error } {
+    let all = [e.fit(e.learned[i * step], offset) for i in 0..(e.learned.len() + step - 1) / step]
+    let bits: u64 = 0
+    for _ in 0..2 {
+        bits = 0
+        for c in 0..CLASSES { e.books.picked[c] = 0 }
+        for c in all { bits += e.books.count(c, e.groups) }
+        e.books.settle(20.0)?
+    }
+    bits
+}
+
+/// Looks for the noise level at which the passages take as many bits as the goal allows.
+priv fn Encoder.aim(mut e: Encoder) fails { Error } {
+    let step = (e.learned.len() + TRIALS - 1) / TRIALS
+    let samples: u64 = 0
+    let i: u64 = 0
+    while i < e.learned.len() { samples += e.dur(e.learned[i].long, e.learned[i].before); i += step }
+    let goal = e.set.bitrate.to_f64() * samples.to_f64() / e.set.rate.to_f64()
+    let low = -80.0
+    let high = 40.0
+    for _ in 0u64..10 {
+        let middle = (low + high) / 2.0
+        if e.train(middle, step)?.to_f64() > goal { low = middle } else { high = middle }
+    }
+    e.offset = high
+    e.middle = high
+}
+
+/// Makes the codebooks. Without passages they are for any sound.
+pub fn Encoder.settle(mut e: Encoder) fails { Error } {
+    if e.learned.is_empty() { return }
+    if e.set.bitrate != 0 { e.aim()? }
+    let _ = e.train(e.offset, 1)?
+    // A book whose class is rare costs more in the header than it saves. The first has 6561 entries.
+    e.books.dead[1] = e.books.picked[1] < 1200
+    for c in [9u64, 10, 11] { e.books.dead[c] = e.books.picked[c] < 300 }
+    let _ = e.train(e.offset, 1)?
+    e.learned = []
+}
+
+/// Samples of each channel between the middles of two blocks.
+priv fn Encoder.dur(e: Encoder, long: bool, before: bool) -> u64 {
+    let this = if long { e.splitter.long } else { e.splitter.short }
+    let last = if before { e.splitter.long } else { e.splitter.short }
+    (this + last) / 4
+}
+
+/// Takes interleaved samples in the order of a WAV file and gives the packets that are complete.
+pub fn Encoder.push(mut e: Encoder, samples: [f32]) -> Vec<Packet> {
+    e.fed += samples.len() / e.set.channels
+    e.splitter.push(samples, e.order, full_channels(e.set.channels))
+    e.drain(false)
+}
+
+/// Gives the last packets. The sound ends somewhere in the last one.
+pub fn Encoder.finish(mut e: Encoder) -> Vec<Packet> {
+    if e.fed == 0 { return [] }
+    let rest: Vec<f64> = Vec.filled(2 * e.splitter.long, 0.0)
+    for c in 0..e.set.channels { for x in rest { e.splitter.held[c].push(x) } }
+    e.drain(true)
+}
+
+priv fn Encoder.drain(mut e: Encoder, over: bool) -> Vec<Packet> {
+    let out: Vec<Packet> = []
+    let start = e.splitter.long / 2
+    while !over || e.done < e.fed {
+        let .Some(cut) = e.splitter.next() else { break }
+        let block = look(mut e.shapes, e.groups, e.splitter, cut)
+        let coded = e.fit(block, e.offset)
+        let data = e.books.packet(coded, e.groups)
+        // The first block is only one half of what its samples need.
+        let first = cut.from + e.splitter.base + e.splitter.short / 2 == start && !cut.long
+        let samples = if first { e.splitter.short / 2 } else { e.dur(cut.long, cut.before) }
+        if !first { e.done += samples }
+        e.steer(data.len() * 8, samples)
+        out.push(Packet { data, samples })
+        e.splitter.trim()
+    }
+    out
+}
+
+/// Corrects the noise level when the packets are larger or smaller than the goal.
+priv fn Encoder.steer(mut e: Encoder, bits: u64, samples: u64) {
+    if e.set.bitrate == 0 { return }
+    let rate = e.set.bitrate.to_f64()
+    e.debt += bits.to_f64() - rate * samples.to_f64() / e.set.rate.to_f64()
+    // A debt of a second is worth 20 decibels, which is about half of the bits.
+    e.offset = e.middle + std.f64.clamp(20.0 * e.debt / rate, -20.0, 20.0)
+}
+
+/// The three headers of the stream. `comments` are in the form `NAME=value`.
+pub fn Encoder.headers(e: Encoder, vendor: str, comments: [str]) -> Vec<Vec<u8>> { [e.first_header(), comment_header(vendor, comments), e.setup_header()] }
+
+priv fn named(kind: u64) -> Pack {
+    let p = Pack.new()
+    p.put(kind, 8)
+    for i in 0u64..6 { p.put("vorbis".byte(i).to_u64(), 8) }
+    p
+}
+
+priv fn Encoder.first_header(e: Encoder) -> Vec<u8> {
+    let p = named(1)
+    p.put(0, 32)
+    p.put(e.set.channels, 8)
+    p.put(e.set.rate, 32)
+    p.put(0, 32)
+    p.put(if e.set.bitrate != 0 { e.set.bitrate } else { usual_bitrate(e.set) }, 32)
+    p.put(0, 32)
+    p.put(vorbis.width(e.splitter.short) - 1, 4)
+    p.put(vorbis.width(e.splitter.long) - 1, 4)
+    p.put(1, 1)
+    p.done()
+}
+
+/// The header with the comments.
+pub fn comment_header(vendor: str, comments: [str]) -> Vec<u8> {
+    let p = named(3)
+    let out = p.done()
+    put_text(mut out, vendor)
+    out.push_u32_le(comments.len().to_u32())
+    for c in comments { put_text(mut out, c) }
+    out.push(1u8)
+    out
+}
+
+/// A length and as many bytes.
+priv fn put_text(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+priv fn Encoder.setup_header(e: Encoder) -> Vec<u8> {
+    let p = named(5)
+    let pairs = false
+    let singles = false
+    for g in e.groups { if g.len() == 2 { pairs = true } else { singles = true } }
+    p.put(BOOKS - 1, 8)
+    for i in 0..BOOKS {
+        let word = i >= FIRST_WORD && i < FIRST_LINES
+        let class = if i < FIRST_LINES { 0 } else { match i - FIRST_LINES { 0 => 1u64, 9 => 9, 10 => 10, 11 => 11, _ => 0 } }
+        let used = if word { if i >= FIRST_WORD + 2 { pairs } else { singles } } else { !e.books.dead[class] }
+        if used { e.books.all[i].write(mut p) } else { write_empty_book(mut p) }
+    }
+    p.put(0, 6 + 16)
+    p.put(1, 6)
+    for n in 0u64..2 { e.shapes[n].posts.write(mut p, n == 1) }
+    // Pairs come first if there are any.
+    let kinds: Vec<bool> = []
+    if pairs { kinds.push(true) }
+    if singles { kinds.push(false) }
+    p.put(2 * kinds.len() - 1, 6)
+    for n in 0u64..2 { for pair in kinds { e.books.write_residue(mut p, e.shapes[n].lines, n == 1, pair) } }
+    p.put(1, 6)
+    for n in 0u64..2 { e.write_mapping(mut p, n, kinds.len()) }
+    p.put(1, 6)
+    for n in 0u64..2 {
+        p.put(n, 1)
+        p.put(0, 32)
+        p.put(n, 8)
+    }
+    p.put(1, 1)
+    p.done()
+}
+
+/// Writes which channels are coupled and which floor and residue they have, for blocks of size `n`.
+priv fn Encoder.write_mapping(e: Encoder, mut p: Pack, n: u64, kinds: u64) {
+    let count = e.groups.len()
+    p.put(0, 16)
+    p.put(if count > 1 { 1 } else { 0 }, 1)
+    if count > 1 { p.put(count - 1, 4) }
+    let pairs: u64 = 0
+    for g in e.groups { if g.len() == 2 { pairs += 1 } }
+    p.put(if pairs > 0 { 1 } else { 0 }, 1)
+    if pairs > 0 {
+        let bits = vorbis.width(e.set.channels - 1)
+        p.put(pairs - 1, 8)
+        for g in e.groups[..pairs] { p.put(g[0], bits); p.put(g[1], bits) }
+    }
+    p.put(0, 2)
+    if count > 1 {
+        for c in 0..e.set.channels {
+            for g in 0..count { for member in e.groups[g] { if member == c { p.put(g, 4) } } }
+        }
+    }
+    for g in 0..count {
+        p.put(0, 8)
+        p.put(n, 8)
+        let kind = if e.groups[g].len() == 2 { 0 } else { kinds - 1 }
+        p.put(n * kinds + kind, 8)
+    }
+}
+
+/// Bits per second of each channel that quality -1 to 10 is said to give: coupled ones, single ones and
+/// those of surround sound from 40 kHz on, then coupled and single ones below.
+const USUAL: [[f64; 12]; 5] = [
+    [22500.0, 32000.0, 40000.0, 48000.0, 56000.0, 64000.0, 80000.0, 96000.0, 112000.0, 128000.0, 160000.0, 250001.0],
+    [32000.0, 48000.0, 60000.0, 70000.0, 80000.0, 86000.0, 96000.0, 110000.0, 120000.0, 140000.0, 160000.0, 240001.0],
+    [14000.0, 20000.0, 28000.0, 38000.0, 46000.0, 54000.0, 75000.0, 96000.0, 120000.0, 140000.0, 180000.0, 240001.0],
+    [18000.0, 28000.0, 35000.0, 45000.0, 56000.0, 60000.0, 75000.0, 90000.0, 100000.0, 115000.0, 150000.0, 190000.0],
+    [30000.0, 42000.0, 52000.0, 64000.0, 72000.0, 78000.0, 86000.0, 92000.0, 110000.0, 120000.0, 140000.0, 190000.0],
+]
+
+/// The bitrate that the first header names for a quality. It is a hint for players and nothing else.
+pub fn usual_bitrate(set: Settings) -> u64 {
+    let row: u64 = if set.rate < 40000 { if set.channels == 2 { 3 } else { 4 } } else if set.channels == 2 { 0 } else if set.channels == 6 { 2 } else { 1 }
+    let place = std.f64.clamp(set.quality + 1.0, 0.0, 10.999)
+    let low = place.to_u64()
+    let each = USUAL[row][low] + (USUAL[row][low + 1] - USUAL[row][low]) * (place - low.to_f64())
+    // Low rates need less, about in proportion.
+    let part = if set.rate < 26000 { std.f64.max(set.rate.to_f64() / 32000.0, 0.25) } else { 1.0 }
+    std.f64.round(each * part * set.channels.to_f64()).to_u64()
+}

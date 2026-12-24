@@ -1,0 +1,179 @@
+/// Cuts sound into blocks: long ones, and short ones around sudden sounds, whose noise would be heard
+/// before them otherwise.
+namespace vorbisenc
+
+/// Samples in a step of the search for sudden sounds.
+const STRIDE: u64 = 64
+/// How many times louder than before a sudden sound is.
+const JUMP: f64 = 10.0
+/// The energy of a step below which nothing is worth protecting, about -78 dB.
+const FAINT: f64 = 1.0e-6
+
+/// Looks for sudden sounds in one channel.
+@derive(Copy)
+priv struct Hunter {
+    /// A high-pass filter of one pole at 4 kHz: bass alone does not make an attack.
+    pole: f64
+    last: f64
+    high: f64
+    /// The energy of the samples just before, smoothed.
+    recent: f64
+}
+
+/// Whether a sudden sound starts in these samples, one step of them.
+priv fn Hunter.sudden(mut h: Hunter, samples: [f64]) -> bool {
+    let energy: f64 = 0.0
+    for x in samples {
+        h.high = h.pole * (h.high + x - h.last)
+        h.last = x
+        energy += h.high * h.high
+    }
+    let found = energy > JUMP * h.recent && energy > FAINT
+    h.recent = 0.6 * h.recent + 0.4 * energy
+    found
+}
+
+/// A block and its neighbours. Its samples start at `from` in what the splitter holds.
+@derive(Copy, Show, Eq)
+struct Cut { from: u64, long: bool, before: bool, after: bool }
+
+/// Holds the samples of all channels until their block is known. Places count from half a long block
+/// before the first sample, where the sound is silent.
+struct Splitter {
+    /// Samples in a short and in a long block.
+    short: u64
+    long: u64
+    held: Vec<Vec<f64>>
+    /// The place of the first sample that is held.
+    base: u64
+    priv hunters: Vec<Hunter>
+    /// How far the search for sudden sounds is, and the steps where one was found.
+    priv hunted: u64
+    priv attacks: Vec<u64>
+    /// The middle of the next block.
+    centre: u64
+    priv now: bool
+    priv before: bool
+}
+
+/// The sound starts in the middle of the first block, which is a short one.
+fn Splitter.new(short: u64, long: u64, rate: u64, channels: u64) -> Splitter {
+    let hunter = Hunter { pole: std.f64.exp(-std.f64.TAU * 4000.0 / rate.to_f64()), last: 0.0, high: 0.0, recent: 0.0 }
+    Splitter {
+        short, long, held: [Vec.filled(long / 2, 0.0) for _ in 0..channels], base: 0
+        hunters: Vec.filled(channels, hunter), hunted: long / 2, attacks: [], centre: long / 2, now: false, before: false
+    }
+}
+
+/// The place after the last sample.
+fn Splitter.end(s: Splitter) -> u64 { s.base + s.held[0].len() }
+
+/// Numbers that are no sound become silence, and far too loud ones are cut off, so that lines fit in the books.
+priv fn tame(x: f64) -> f64 { if x > -100.0 && x < 100.0 { x } else if x >= 100.0 { 100.0 } else if x <= -100.0 { -100.0 } else { 0.0 } }
+
+/// Adds samples: `order` says for each channel of the interleaved sound which one it is here. Sudden sounds
+/// are looked for in the first `heard` channels.
+fn Splitter.push(mut s: Splitter, samples: [f32], order: [u64], heard: u64) {
+    let channels = order.len()
+    for c in 0..channels {
+        let to = order[c]
+        s.held[to].reserve(samples.len() / channels)
+        let i = c
+        while i < samples.len() { s.held[to].push(tame(samples[i].to_f64())); i += channels }
+    }
+    while s.hunted + STRIDE <= s.end() {
+        let at = s.hunted - s.base
+        let found = false
+        for c in 0..heard { if s.hunters[c].sudden(s.held[c][at..at + STRIDE]) { found = true } }
+        if found { s.attacks.push(s.hunted) }
+        s.hunted += STRIDE
+    }
+}
+
+/// The next block, if all samples are there that its size and the size of the one after it depend on.
+fn Splitter.next(mut s: Splitter) -> Option<Cut> {
+    let size = if s.now { s.long } else { s.short }
+    let half = size / 2
+    let after = s.centre + half / 2 + s.long / 4
+    // The window of a long block before a short one ends here, and an attack later than that is not in it.
+    let far = after + (s.long + s.short) / 4
+    if s.end() < std.num.max(far, s.centre + half) { return .None }
+    let back = if s.now { s.long / 2 } else { (s.long + s.short) / 4 }
+    let near = after - back + s.short * 3 / 8
+    let calm = true
+    for a in s.attacks { if a >= near && a < far { calm = false } }
+    let cut = Cut { from: s.centre - half - s.base, long: s.now, before: s.before, after: calm }
+    s.before = s.now
+    s.now = calm
+    let following = if calm { s.long } else { s.short }
+    s.centre += half / 2 + following / 4
+    .Some(cut)
+}
+
+/// Forgets samples that no later block needs. Cuts from before are no longer valid.
+fn Splitter.trim(mut s: Splitter) {
+    let first = s.centre - s.long / 2
+    if first < s.base + 8 * s.long { return }
+    let gone = first - s.base
+    for c in 0..s.held.len() { s.held[c] = s.held[c][gone..].to_vec() }
+    s.base = first
+    let kept: Vec<u64> = []
+    for a in s.attacks { if a >= first { kept.push(a) } }
+    s.attacks = kept
+}
+
+/// Everything about one size of block.
+struct Shape {
+    lines: u64
+    /// The rising half of its window.
+    rise: Vec<f64>
+    hearing: Hearing
+    posts: Posts
+    priv cosine: aacfilter.Cosine
+    priv wide: Vec<f64>
+    priv folded: Vec<f64>
+    priv turned: Vec<f64>
+}
+
+fn Shape.new(size: u64, rate: u64, points: u64) -> Shape {
+    let lines = size / 2
+    let hertz = rate.to_f64() / size.to_f64()
+    let hearing = Hearing.new(lines, hertz)
+    let posts = Posts.new(lines, hertz, points, hearing)
+    Shape {
+        lines, rise: vorbis.rise(lines), hearing, posts, cosine: aacfilter.Cosine.new(lines)
+        wide: Vec.filled(size, 0.0), folded: Vec.filled(lines, 0.0), turned: Vec.filled(lines, 0.0)
+    }
+}
+
+/// Turns the samples `x` of a block into its lines, and their powers into what the ear can not hear.
+/// `up` and `down` are the slopes that the block shares with its neighbours.
+fn Shape.turn(mut s: Shape, x: [f64], up: [f64], down: [f64]) -> Vec<f64> {
+    let m = s.lines
+    let rises = (m - up.len()) / 2
+    let falls = (m - down.len()) / 2
+    for i in 0..m {
+        s.wide[i] = if i < rises { 0.0 } else if i < rises + up.len() { x[i] * up[i - rises] } else { x[i] }
+        let j = 2 * m - 1 - i
+        s.wide[j] = if i < falls { 0.0 } else if i < falls + down.len() { x[j] * down[i - falls] } else { x[j] }
+    }
+    s.fold()
+    s.cosine.run(s.folded, mut s.turned[..])
+    let lines = [2.0 * v for v in s.turned]
+    // The same backwards gives the sines, so that the power of a line does not depend on its phase.
+    s.wide.reverse()
+    s.fold()
+    s.cosine.run(s.folded, mut s.turned[..])
+    for k in 0..m { s.turned[k] = 0.5 * lines[k] * lines[k] + 2.0 * s.turned[k] * s.turned[k] }
+    s.hearing.listen(s.turned)
+    lines
+}
+
+priv fn Shape.fold(mut s: Shape) {
+    let m = s.lines
+    let half = m / 2
+    for n in 0..half {
+        s.folded[n] = -s.wide[m + half - 1 - n] - s.wide[m + half + n]
+        s.folded[half + n] = s.wide[n] - s.wide[m - 1 - n]
+    }
+}
