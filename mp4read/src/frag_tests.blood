@@ -1,0 +1,255 @@
+namespace mp4read_tests
+
+// Fragmented MP4 files. FFmpeg makes the fixtures with its mov muxer and decides what is right.
+
+/// Two seconds of the test pattern with a key frame every ten frames and a tone, as a fragmented file
+/// made with the movie flags `flags` and the options `options`.
+fn fragments(dir: str, options: str, flags: str) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
+{
+    ffmpeg(dir, "$SOURCE $TONE -t 2.048 -frames:v 50 $X264 -g 10 -c:a aac $options -movflags $flags frag.mp4")?
+    std.sys.Fs.read("$dir/frag.mp4")?
+}
+
+/// Where the `n`th top-level box called `name` starts, or the length of the file.
+fn top_box(d: [u8], name: str, n: u64) -> u64 {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at + 8 <= d.len() {
+        let size = be32(d, at)
+        if std.bytes.eq(d[at + 4..at + 8], std.bytes.of_str(name)) {
+            if seen == n { return at }
+            seen += 1
+        }
+        if size < 8 { break }
+        at += size
+    }
+    d.len()
+}
+
+/// The payload of the first `name` box between `from` and `to`, found by looking at box headers only.
+fn inner_box(d: [u8], from: u64, to: u64, names: [str]) -> u64 {
+    let start = from + 8
+    let end = to
+    for name in names {
+        let at = start
+        let found = d.len()
+        while at + 8 <= end {
+            let size = be32(d, at)
+            if std.bytes.eq(d[at + 4..at + 8], std.bytes.of_str(name)) { found = at; break }
+            if size < 8 { break }
+            at += size
+        }
+        if found == d.len() { return d.len() }
+        start = found + 8
+        end = found + be32(d, found)
+    }
+    start
+}
+
+/// The file `d` is a fragmented file that becomes a plain one holding what FFmpeg reads from `d`:
+/// the same packets of both streams, at the same times.
+fn frag_matches(dir: str, d: Vec<u8>)
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, mp4read.Error }
+{
+    std.sys.Fs.write("$dir/frag.mp4", d)?
+    assert mp4read.is_fragmented(d)
+    assert reason(d) == "fragmented file"
+    let plain = mp4read.defragment(d)?
+    assert !mp4read.is_fragmented(plain)
+    let m = movie(plain)?
+    assert m.width == 64
+    assert m.height == 48
+    assert m.frame_ns == 40000000
+    assert m.packets.len() == 50
+
+    // The packets are what FFmpeg finds in the fragments.
+    ffmpeg(dir, "-i frag.mp4 -map 0:v -c copy -f data packets")?
+    let all: Vec<u8> = []
+    for p in m.packets { all.push_bytes(p) }
+    assert std.bytes.eq(all, std.sys.Fs.read("$dir/packets")?)
+    let dump = std.text.from_utf8(tool(dir, "ffprobe", "-select_streams v -show_data -show_streams frag.mp4")?)?
+    assert m.config == extradata(dump)
+
+    // The times are the ones FFmpeg shows for the fragments, counted from the first frame.
+    let probe = "-select_streams v -of csv=p=0 frag.mp4 -show_entries"
+    let base = std.text.from_utf8(tool(dir, "ffprobe", "$probe stream=time_base")?)?
+    let scale = std.num.parse_u64(base.trim().split("/")[1])?
+    let index = std.text.from_utf8(tool(dir, "ffprobe", "$probe packet=pts,size")?)?
+    let rows = index.trim().lines()
+    assert rows.len() == m.packets.len()
+    let want: Vec<u64> = []
+    let first = std.num.parse_u64(rows[0].split(",")[0])?
+    for i in 0..rows.len() {
+        let cells = rows[i].split(",")
+        assert cells[1] == "${m.packets[i].len()}"
+        want.push(scaled(std.num.parse_u64(cells[0])? - first, 1000, scale))
+    }
+    assert "${m.times_ms}" == "$want"
+
+    // So is the sound.
+    assert m.audio.is_some()
+    if m.audio is .Some(a) {
+        ffmpeg(dir, "-i frag.mp4 -map 0:a -c copy -f data sounds")?
+        let heard: Vec<u8> = []
+        for p in a.packets { heard.push_bytes(p) }
+        assert std.bytes.eq(heard, std.sys.Fs.read("$dir/sounds")?)
+    }
+    // And the plain file says to FFmpeg what the fragments said.
+    matches_ffmpeg(dir, plain, 64, 48, 40000000, 50)?
+}
+
+test "fragmented files become plain files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let flags = ["frag_keyframe+empty_moov", "frag_keyframe+empty_moov+default_base_moof", "frag_keyframe+empty_moov+separate_moof"]
+        for f in flags {
+            frag_matches(dir, fragments(dir, "-bf 0", f)?)?
+            frag_matches(dir, fragments(dir, "-bf 2", f)?)?
+        }
+        frag_matches(dir, fragments(dir, "-bf 2", "frag_keyframe+empty_moov+global_sidx+default_base_moof")?)?
+        frag_matches(dir, fragments(dir, "-bf 2", "dash+negative_cts_offsets")?)?
+        frag_matches(dir, fragments(dir, "-bf 2", "frag_keyframe+empty_moov+negative_cts_offsets+default_base_moof")?)?
+        frag_matches(dir, fragments(dir, "-bf 2 -ac 1 -frag_duration 500000", "empty_moov")?)?
+    }
+}
+
+test "fragmented files without sound" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        ffmpeg(dir, "$SOURCE -frames:v 30 $BASELINE -g 7 -movflags frag_keyframe+empty_moov frag.mp4")?
+        let d = std.sys.Fs.read("$dir/frag.mp4")?
+        let m = movie(mp4read.defragment(d)?)?
+        assert m.packets.len() == 30
+        assert m.audio.is_none()
+        ffmpeg(dir, "-i frag.mp4 -map 0:v -c copy -f data packets")?
+        let all: Vec<u8> = []
+        for p in m.packets { all.push_bytes(p) }
+        assert std.bytes.eq(all, std.sys.Fs.read("$dir/packets")?)
+        // Without fragments of its own, a file that was never fragmented is no use here.
+        let plain = encode(dir, 10, "$BASELINE")?
+        assert !mp4read.is_fragmented(plain)
+    }
+}
+
+test "an index of a fragmented file says what parse says of the plain file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for flags in ["frag_keyframe+empty_moov", "frag_keyframe+empty_moov+default_base_moof+global_sidx"] {
+            let d = fragments(dir, "-bf 2", flags)?
+            let plain = mp4read.defragment(d)?
+            same_movie("$dir/frag.mp4", plain)?
+            assert indexed("$dir/frag.mp4") == ("accepted", 0)
+        }
+    }
+}
+
+test "damaged fragments are refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let d = fragments(dir, "-bf 2", "frag_keyframe+empty_moov")?
+        let refused = [
+            ("not an mp4", std.slice.to_vec(d[8..d.len()])),
+            ("cut short", std.slice.to_vec(d[0..d.len() - 100])),
+            ("no fragments", std.slice.to_vec(d[0..top_box(d, "moof", 0)])),
+        ]
+        for (label, bad) in refused {
+            let why = try { let _ = mp4read.defragment(bad)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }
+            assert "$label $why" != "$label accepted"
+        }
+
+        // The second fragment starts where the first one ended in time. Moving it breaks that.
+        let second = top_box(d, "moof", 1)
+        let end = second + be32(d, second)
+        let tfdt = inner_box(d, second, end, ["traf", "tfdt"])
+        assert tfdt < end
+        // Version 1: flags, then a 64-bit time.
+        assert d[tfdt] == 1
+        let moved = std.slice.to_vec(d)
+        put32(mut moved, tfdt + 8, be32(d, tfdt + 8) + 1)
+        let gap = try { let _ = mp4read.defragment(moved)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }
+        assert gap == "fragments are not back to back"
+
+        // A fragment for a track that the moov box does not have.
+        let tfhd = inner_box(d, second, end, ["traf", "tfhd"])
+        let stranger = std.slice.to_vec(d)
+        put32(mut stranger, tfhd + 4, 77)
+        let lost = try { let _ = mp4read.defragment(stranger)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }
+        assert lost != "accepted"
+
+        // A data offset that points outside every mdat box.
+        let trun = inner_box(d, second, end, ["traf", "trun"])
+        let far = std.slice.to_vec(d)
+        put32(mut far, trun + 8, 0x7FFFFFF0)
+        let outside = try { let _ = mp4read.defragment(far)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }
+        assert outside != "accepted"
+    }
+}
+
+/// What `defragment` says, with `parse` of its result, as text.
+fn defrag_reason(d: [u8]) -> str {
+    try { let plain = mp4read.defragment(d)?; reason(plain) } catch { mp4read.Error { at, reason } => "$reason at $at" }
+}
+
+/// The packets of a video-only fragmented file `frag.mp4` in `dir`, which `defragment` has to find as FFmpeg does.
+fn video_matches(dir: str, d: Vec<u8>, frames: u64)
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, mp4read.Error }
+{
+    std.sys.Fs.write("$dir/frag.mp4", d)?
+    assert defrag_reason(d) == "accepted"
+    let m = movie(mp4read.defragment(d)?)?
+    assert m.packets.len() == frames
+    assert m.audio.is_none()
+    ffmpeg(dir, "-i frag.mp4 -map 0:v -c copy -f data packets")?
+    let all: Vec<u8> = []
+    for p in m.packets { all.push_bytes(p) }
+    assert std.bytes.eq(all, std.sys.Fs.read("$dir/packets")?)
+    let probe = "-select_streams v -of csv=p=0 frag.mp4 -show_entries"
+    let base = std.text.from_utf8(tool(dir, "ffprobe", "$probe stream=time_base")?)?
+    let scale = std.num.parse_u64(base.trim().split("/")[1])?
+    let index = std.text.from_utf8(tool(dir, "ffprobe", "$probe packet=pts,size")?)?
+    let rows = index.trim().lines()
+    assert rows.len() == frames
+    let first = std.num.parse_u64(rows[0].split(",")[0])?
+    for i in 0..rows.len() {
+        let cells = rows[i].split(",")
+        assert m.times_ms[i] == scaled(std.num.parse_u64(cells[0])? - first, 1000, scale)
+        assert cells[1] == "${m.packets[i].len()}"
+    }
+}
+
+test "dash segments with their init segment make one file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let made = "-an -frames:v 30 -c:v libx264 -pix_fmt yuv420p -g 10 -bf 2"
+        ffmpeg(dir, "$SOURCE $made -f dash -seg_duration 0.4 -use_template 0 -use_timeline 0 manifest.mpd")?
+        let all: Vec<u8> = []
+        let parts: u64 = 0
+        let init = std.sys.Fs.read("$dir/init-stream0.m4s")?
+        assert mp4read.is_fragmented(init)
+        // The init segment has no samples.
+        assert (try { let _ = mp4read.defragment(init)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }) == "no fragments"
+        all.push_bytes(init)
+        for n in 1..20 {
+            let name = if n < 10 { "chunk-stream0-0000$n.m4s" } else { "chunk-stream0-000$n.m4s" }
+            let there = try { std.sys.Fs.read("$dir/$name")? } catch { std.sys.IoError { .. } => [] }
+            if there.len() == 0 { break }
+            all.push_bytes(there)
+            parts += 1
+        }
+        assert parts > 1
+        video_matches(dir, all, 30)?
+    }
+}
