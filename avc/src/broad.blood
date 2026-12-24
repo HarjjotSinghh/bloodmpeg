@@ -1,0 +1,181 @@
+namespace avc
+
+// The general decoder, for what the fast one leaves out: field pictures, frames that mix frame and
+// field macroblocks (MBAFF), 9 to 14 bits per sample, and 4:2:2 or 4:4:4 chroma. It decodes one
+// macroblock at a time, in the order of the stream, on 16-bit samples.
+//
+// Macroblocks are stored by row and column of the frame. In a field picture, and in a field pair of
+// an MBAFF frame, the even rows hold the macroblocks of the top field and the odd rows those of the
+// bottom field. So row 2 * k + parity always means the same thing in both.
+
+/// One decoded frame, or the fields of it decoded so far.
+struct BroadFrame {
+    /// Y, Cb and Cr samples of the whole coded size.
+    planes: Vec<Vec<u16>>
+    /// Vectors x0, y0, x1, y1 of each 4x4 block, 16 to a macroblock in raster order.
+    mv: Vec<[i16; 4]>
+    /// Reference indices of each 8x8 block in both lists, 4 to a macroblock. -1 when not used.
+    refs: Vec<[i8; 2]>
+    /// What those indices meant: `BroadRef.key`, or -1.
+    keys: Vec<[i32; 2]>
+    /// Whether each macroblock is field coded.
+    fields: Vec<bool>
+    /// The frame was coded as field pictures.
+    split: bool = false
+}
+
+/// What later macroblocks and the deblocking filter need to know about one macroblock.
+@derive(Copy)
+struct BroadMb {
+    /// The number of its slice in this picture, from 1. Zero when it is not decoded yet.
+    slice: u64 = 0
+    kind: u8 = 0
+    field: bool = false
+    skipped: bool = false
+    /// B_Skip or B_Direct_16x16.
+    direct: bool = false
+    /// The type is neither skipped nor I_NxN, which is what the context of an I type asks.
+    large: bool = false
+    /// The luma transform is 8x8.
+    eight: bool = false
+    /// Luma QP, without the offset for deep samples.
+    qp: i64 = 0
+    /// coded_block_pattern: luma in bits 0 to 3, chroma above.
+    cbp: u64 = 0
+    chroma_mode: u64 = 0
+    /// Bit c is set when the DC block of component c has levels.
+    dc: u64 = 0
+    /// Levels in each 4x4 block, 16 to a component in raster order.
+    counts: [u8; 48] = [0; 48]
+    /// Intra 4x4 prediction modes in raster order.
+    modes: [u8; 16] = [2; 16]
+    /// Sizes of the vector differences: x0, y0, x1, y1 of each 4x4 block.
+    mvd: [[u8; 4]; 16] = [[0; 4]; 16]
+    /// The 8x8 blocks with direct prediction, one bit each.
+    straight: u8 = 0
+}
+
+/// One entry of a reference list.
+@derive(Copy)
+struct BroadRef {
+    slot: u64 = 0
+    /// 3 for a frame, 1 for its top field, 2 for its bottom field.
+    parity: u8 = 3
+    /// The frame's id times 4, plus the parity.
+    key: i32 = -1
+    /// Picture order counts of the top and the bottom field.
+    pocs: [i64; 2] = [0; 2]
+    long: bool = false
+}
+
+/// The picture order count of the entry: of its field, or the lower one of a frame.
+fn BroadRef.poc(r: BroadRef) -> i64 {
+    if r.parity == 1 { r.pocs[0] } else if r.parity == 2 { r.pocs[1] } else { std.num.min(r.pocs[0], r.pocs[1]) }
+}
+
+/// The entry for one field of the frame `r`.
+fn BroadRef.half(r: BroadRef, parity: u8) -> BroadRef {
+    let out = r
+    out.parity = parity
+    out.key = (r.key | 3) - 3 + parity.to_i32()
+    out
+}
+
+/// What the deblocking filter needs from a slice.
+@derive(Copy)
+struct BroadEdges { on: bool = false, alpha: i64 = 0, beta: i64 = 0, across: bool = true }
+
+/// A picture in the works: a frame or one field.
+struct BroadWork {
+    c: avchead.Config
+    /// Size of the frame in macroblocks.
+    cols: u64
+    rows: u64
+    /// Width and height of a chroma macroblock.
+    chroma_w: u64
+    chroma_h: u64
+    /// Extra QP range of deep samples.
+    luma_off: i64
+    chroma_off: i64
+    /// Factors of the 4x4 lists by list, QP % 6 and raster position, and of the 8x8 lists.
+    four: Vec<i32>
+    eight: Vec<i32>
+    frames: Vec<BroadFrame>
+    mbs: Vec<BroadMb>
+    /// The frame being decoded: where it is, its id, and the order counts of its fields.
+    slot: u64 = 0
+    id: i32 = 0
+    pocs: [i64; 2] = [0; 2]
+    /// 3 for a frame, 1 for a top field, 2 for a bottom field.
+    parity: u8 = 3
+    /// This frame has pairs of macroblocks.
+    paired: bool = false
+    edges: Vec<BroadEdges> = []
+
+    // The current slice.
+    number: u64 = 0
+    b: bool = false
+    /// Reference lists for frame macroblocks, or for a field picture.
+    lists: Vec<Vec<BroadRef>> = []
+    /// Lists for the field macroblocks of a pair, top then bottom, each with both lists.
+    half_lists: Vec<Vec<BroadRef>> = []
+    wide: cabac.Wide
+    pos: u64 = 0
+    /// Luma QP without the offset for deep samples.
+    qp: i64 = 0
+    prev_delta: bool = false
+
+    // The current macroblock.
+    at: u64 = 0
+    col: u64 = 0
+    row: u64 = 0
+    field: bool = false
+    near: BroadNear = BroadNear {}
+    /// QP plus offset of Y, Cb and Cr.
+    qps: [i64; 3] = [0; 3]
+    lossless: bool = false
+    /// Scaled coefficients, 256 to a component. A block of 16 or 64 is in raster order.
+    coef: Vec<i32>
+    dcs: [[i32; 16]; 3] = [[0; 16]; 3]
+    /// Vectors and references around and in the macroblock, see broad_motion.
+    cache_mv: Vec<[i32; 2]>
+    cache_ref: Vec<i32>
+    /// The macroblock may use the 8x8 transform.
+    can_eight: bool = false
+    /// Direct prediction for each 4x4 block and each 8x8 block, by list.
+    direct_mv: [[[i32; 2]; 16]; 2] = [[[0; 2]; 16]; 2]
+    direct_ref: [[i32; 4]; 2] = [[-1; 4]; 2]
+    levels: [i32; 64] = [0; 64]
+    places: [u8; 64] = [0; 64]
+    // Room for motion compensation.
+    patch: Vec<i32>
+    mid: Vec<i32>
+    pred0: Vec<i32>
+    pred1: Vec<i32>
+}
+
+fn broad_frame(c: avchead.Config) -> BroadFrame {
+    let count = c.coded_w / 16 * (c.coded_h / 16)
+    let small = match c.chroma { 1 => count * 64, 2 => count * 128, _ => count * 256 }
+    let grey = 1u16 << (c.depth_luma - 1).to_u16()
+    BroadFrame {
+        planes: [Vec.filled<u16>(count * 256, grey), Vec.filled<u16>(small, grey), Vec.filled<u16>(small, grey)]
+        mv: Vec.filled<[i16; 4]>(count * 16, [0; 4]), refs: Vec.filled<[i8; 2]>(count * 4, [-1; 2])
+        keys: Vec.filled<[i32; 2]>(count * 4, [-1; 2]), fields: Vec.filled<bool>(count, false)
+    }
+}
+
+/// The macroblock `addr` of the picture, in the order of slices, as a row and a column of the frame.
+fn broad_place(w: BroadWork, addr: u64) -> (u64, u64) {
+    if w.paired { return (addr / 2 / w.cols * 2 + addr % 2, addr / 2 % w.cols) }
+    if w.parity != 3 { return (addr / w.cols * 2 + (w.parity - 1).to_u64(), addr % w.cols) }
+    (addr / w.cols, addr % w.cols)
+}
+
+/// Where the samples of the macroblock start in plane `p`, and the distance from line to line.
+fn broad_base(w: BroadWork, row: u64, col: u64, field: bool, p: u64) -> (u64, u64) {
+    let mw = if p == 0 { 16u64 } else { w.chroma_w }
+    let mh = if p == 0 { 16u64 } else { w.chroma_h }
+    let stride = w.cols * mw
+    if field { ((row / 2 * 2 * mh + row % 2) * stride + col * mw, 2 * stride) } else { (row * mh * stride + col * mw, stride) }
+}
