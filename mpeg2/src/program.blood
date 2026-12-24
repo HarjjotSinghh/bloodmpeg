@@ -1,0 +1,159 @@
+namespace mpeg2
+
+// Program streams (.mpg, .mpeg, .vob): the packets of ISO/IEC 11172-1 and 13818-1 that carry the
+// first MPEG video stream and the first MPEG audio stream. Other streams are skipped, and the
+// caller learns whether there was sound among them. Data between packets that is no packet is
+// skipped to the next start code, as after a cut on a tape or disc.
+
+/// Tells where a time stamp from a packet belongs in the joined data of its stream.
+@derive(Copy)
+pub struct Mark {
+    /// Position of the first byte of the packet's data.
+    pub at: u64
+    /// Presentation time in units of 1/90000 s, without the jumps back to 0 every 26.5 hours.
+    pub time: i64
+}
+
+/// The streams of a program stream, joined.
+pub struct Program {
+    pub video: Vec<u8>
+    pub video_marks: Vec<Mark>
+    /// MPEG audio, layer I, II or III.
+    pub audio: Vec<u8>
+    pub audio_marks: Vec<Mark>
+    /// AC-3, DTS or LPCM sound is present; it is not in `audio`.
+    pub other_audio: bool
+}
+
+/// What a packet header says: where its data begins and its presentation time.
+@derive(Copy)
+struct Packet {
+    data: u64
+    time: Option<i64>
+}
+
+/// True when `d` begins like a program stream.
+pub fn is_program(d: [u8]) -> bool {
+    d.len() >= 12 && d[0] == 0 && d[1] == 0 && d[2] == 1 && d[3] == 0xBA
+}
+
+/// Reads the 33-bit time in the 5 bytes at `at`, which the caller has checked.
+fn read_time(d: [u8], at: u64) -> Option<i64> fails { Error } {
+    refuse((d[at] & 1) == 0 || (d[at + 2] & 1) == 0 || (d[at + 4] & 1) == 0, "a packet has a damaged time stamp")?
+    let high = (d[at].to_i64() >> 1) & 7
+    let middle = (d[at + 1].to_i64() << 7) | (d[at + 2].to_i64() >> 1)
+    let low = (d[at + 3].to_i64() << 7) | (d[at + 4].to_i64() >> 1)
+    .Some((high << 30) | (middle << 15) | low)
+}
+
+/// Reads the MPEG-2 form of a packet header, whose first byte is at `at`.
+fn read_packet_two(d: [u8], at: u64, end: u64) -> Packet fails { Error } {
+    refuse(at + 3 > end, "a packet header is cut short")?
+    let data = at + 3 + d[at + 2].to_u64()
+    refuse(data > end, "a packet header is longer than its packet")?
+    let scrambled = d[at] & 0x30 != 0
+    refuse(scrambled, "the program stream is encrypted")?
+    if d[at + 1] & 0x80 == 0 { return Packet { data, time: .None } }
+    refuse(data < at + 8, "a packet header is cut short")?
+    Packet { data, time: read_time(d, at + 3)? }
+}
+
+/// Reads the MPEG-1 form of a packet header, whose first byte is at `at`.
+fn read_packet_one(d: [u8], at: u64, end: u64) -> Packet fails { Error } {
+    let i = at
+    while i < end && d[i] == 0xFF { i += 1 }
+    if i + 1 < end && d[i] & 0xC0 == 0x40 { i += 2 }
+    refuse(i >= end, "a packet header is cut short")?
+    let form = d[i] >> 4
+    if form == 2 || form == 3 {
+        let size: u64 = if form == 2 { 5 } else { 10 }
+        refuse(i + size > end, "a packet header is cut short")?
+        return Packet { data: i + size, time: read_time(d, i)? }
+    }
+    refuse(d[i] != 0x0F, "a packet header is damaged")?
+    Packet { data: i + 1, time: .None }
+}
+
+/// Moves `time` by whole turns of the 33-bit clock so that it lies nearest to the one before.
+fn unwrap_time(marks: [Mark], time: i64) -> i64 {
+    if marks.is_empty() { return time }
+    let turn = 1i64 << 33
+    let before = marks[marks.len() - 1].time
+    let ahead = (time - before) & (turn - 1)
+    before + if ahead >= turn / 2 { ahead - turn } else { ahead }
+}
+
+/// Appends a packet's data to its stream.
+fn take(mut data: Vec<u8>, mut marks: Vec<Mark>, d: [u8], p: Packet, end: u64) {
+    if p.time is .Some(t) {
+        let time = unwrap_time(marks, t)
+        marks.push(Mark { at: data.len(), time })
+    }
+    data.push_bytes(d[p.data..end])
+}
+
+/// Position after the pack header at `at`.
+fn after_pack(d: [u8], at: u64) -> u64 {
+    if at + 14 <= d.len() && d[at + 4] & 0xC0 == 0x40 { return at + 14 + (d[at + 13] & 7).to_u64() }
+    if at + 12 <= d.len() && d[at + 4] & 0xF0 == 0x20 { return at + 12 }
+    at + 4
+}
+
+/// True for the private stream numbers of AC-3, DTS and LPCM on DVD and in FFmpeg's files.
+fn is_other_sound(id: u8) -> bool {
+    (id >= 0x80 && id <= 0x8F) || (id >= 0xA0 && id <= 0xAF) || (id >= 0xB0 && id <= 0xBF) || (id >= 0xC0 && id <= 0xCF)
+}
+
+/// Takes a program stream apart.
+pub fn split_program(d: [u8]) -> Program fails { Error } {
+    refuse(!is_program(d), "the file is not an MPEG program stream")?
+    let p = Program { video: [], video_marks: [], audio: [], audio_marks: [], other_audio: false }
+    let video_id: u8 = 0
+    let audio_id: u8 = 0
+    let at = next_start(d, 0)
+    while at < d.len() {
+        let id = d[at + 3]
+        if id < 0xBB {
+            // Pack headers and the end code; lower codes are video data outside of any packet.
+            let past = if id == 0xBA { after_pack(d, at) } else { at + 4 }
+            at = next_start(d, past)
+            continue
+        }
+        refuse(at + 6 > d.len(), "the last packet is cut short")?
+        let from = at + 6
+        let end = from + (d[at + 4].to_u64() << 8) + d[at + 5].to_u64()
+        refuse(end > d.len(), "the last packet is cut short")?
+        let video = id >= 0xE0 && id <= 0xEF
+        let audio = id >= 0xC0 && id <= 0xDF
+        if (video || audio || id == 0xBD) && end > from {
+            let packet = if d[from] & 0xC0 == 0x80 { read_packet_two(d, from, end)? } else { read_packet_one(d, from, end)? }
+            if video && (video_id == 0 || video_id == id) {
+                video_id = id
+                take(mut p.video, mut p.video_marks, d, packet, end)
+            } else if audio && (audio_id == 0 || audio_id == id) {
+                audio_id = id
+                take(mut p.audio, mut p.audio_marks, d, packet, end)
+            } else if id == 0xBD && packet.data < end && is_other_sound(d[packet.data]) {
+                p.other_audio = true
+            }
+        }
+        at = next_start(d, end)
+    }
+    p
+}
+
+/// The time of each coded picture: a time stamp belongs to the first picture whose start code
+/// begins in its packet. Pictures without one get none.
+pub fn unit_times(units: [Unit], marks: [Mark]) -> Vec<Option<i64>> {
+    let out: Vec<Option<i64>> = Vec.with_capacity(units.len())
+    let m: u64 = 0
+    for u in units {
+        let time: Option<i64> = .None
+        while m < marks.len() && marks[m].at <= u.picture {
+            time = .Some(marks[m].time)
+            m += 1
+        }
+        out.push(time)
+    }
+    out
+}
