@@ -1,0 +1,543 @@
+namespace app
+
+// Sound files for ffprobe's output: MP3, ADTS, Ogg Opus, FLAC and WAV.
+
+/// The clocks FFmpeg gives MP3 and ADTS, which every sample rate divides.
+priv const FFP_MP3_CLOCK: u64 = 14112000
+priv const FFP_ADTS_CLOCK: u64 = 28224000
+/// Samples an MP3 decoder adds before the first one it was given.
+priv const FFP_MP3_DELAY: u64 = 529
+
+priv fn ffp_sound_file(name: str, long: str, score: u64, move s: FfpStream, move tags: Vec<FfpField>) -> FfpFile {
+    FfpFile { name: name.clone(), long: long.clone(), score, streams: [s], tags }
+}
+
+// ---- Tags
+
+/// Adds one code point as UTF-8. Surrogates that are not in pairs become a question mark.
+priv fn ffp_push_point(mut out: Vec<u8>, c: u64) {
+    if c >= 0xD800 && c < 0xE000 { out.push(63) }
+    else if c < 0x80 { out.push(c.to_u8()) }
+    else if c < 0x800 { out.push((0xC0 | (c >> 6)).to_u8()); out.push((0x80 | (c & 63)).to_u8()) }
+    else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// Reads ID3 text from `at`, up to its zero or the end: the text, and where the next one starts.
+priv fn ffp_id3_text(d: [u8], coding: u8, at: u64) -> (str, u64) {
+    let out: Vec<u8> = []
+    let i = at
+    if coding == 0 || coding == 3 {
+        while i < d.len() && d[i] != 0 {
+            if coding == 3 { out.push(d[i]) } else { ffp_push_point(mut out, d[i].to_u64()) }
+            i += 1
+        }
+        return (ffp_text(out), std.num.min(i + 1, d.len()))
+    }
+    let little = coding == 1 && i + 2 <= d.len() && d[i] == 0xFF && d[i + 1] == 0xFE
+    if coding == 1 && i + 2 <= d.len() && (little || (d[i] == 0xFE && d[i + 1] == 0xFF)) { i += 2 }
+    let high: u64 = 0
+    while i + 2 <= d.len() {
+        let c = if little { d[i].to_u64() | (d[i + 1].to_u64() << 8) } else { ffp_be(d, i, 2) }
+        i += 2
+        if c == 0 { return (ffp_text(out), i) }
+        if c >= 0xD800 && c < 0xDC00 { high = c; continue }
+        if high > 0 && c >= 0xDC00 && c < 0xE000 { ffp_push_point(mut out, 0x10000 + ((high - 0xD800) << 10) + (c - 0xDC00)) }
+        else { ffp_push_point(mut out, c) }
+        high = 0
+    }
+    (ffp_text(out), d.len())
+}
+
+/// The name FFmpeg gives an ID3 frame, or the frame's own.
+priv fn ffp_id3_name(id: str) -> str {
+    match id {
+        "TIT2" => "title", "TPE1" => "artist", "TALB" => "album", "TPE2" => "album_artist", "TCON" => "genre",
+        "TRCK" => "track", "TPOS" => "disc", "TSSE" => "encoder", "TCOM" => "composer", "TENC" => "encoded_by",
+        "TCOP" => "copyright", "TLAN" => "language", "TPE3" => "performer", "TPUB" => "publisher", "TDRC" => "date",
+        "TDEN" => "creation_time", "TSOA" => "album-sort", "TSOP" => "artist-sort", "TSOT" => "title-sort", "TIT1" => "grouping",
+        _ => id.clone(),
+    }
+}
+
+/// A size of four bytes with seven bits each.
+priv fn ffp_id3_size(d: [u8], at: u64) -> u64 {
+    ((d[at] & 127).to_u64() << 21) | ((d[at + 1] & 127).to_u64() << 14) | ((d[at + 2] & 127).to_u64() << 7) | (d[at + 3] & 127).to_u64()
+}
+
+/// Reads the text frames of the ID3v2 tag a file starts with, and returns the tag's size, zero when
+/// there is none. Pictures and version 2.2 tags are stepped over.
+fn ffp_id3(data: [u8], mut tags: Vec<FfpField>) -> u64 {
+    if data.len() < 10 || !ffp_named(data, 0, "ID3") { return 0 }
+    let whole = 10 + ffp_id3_size(data, 6)
+    if whole > data.len() { return data.len() }
+    let version = data[3]
+    if version == 3 || version == 4 { ffp_id3_frames(data[10..whole], version == 4, data[5], mut tags) }
+    whole + (if version == 4 && data[5] & 0x10 != 0 { 10u64 } else { 0 })
+}
+
+/// Undoes the zero that unsynchronised tags have after every 255.
+priv fn ffp_id3_frames(body: [u8], newer: bool, flags: u8, mut tags: Vec<FfpField>) {
+    if flags & 0x80 == 0 { ffp_id3_walk(body, newer, flags, mut tags); return }
+    let clean: Vec<u8> = []
+    for i in 0..body.len() { if body[i] != 0 || i == 0 || body[i - 1] != 255 { clean.push(body[i]) } }
+    ffp_id3_walk(clean, newer, flags, mut tags)
+}
+
+priv fn ffp_id3_walk(d: [u8], newer: bool, flags: u8, mut tags: Vec<FfpField>) {
+    let at: u64 = 0
+    if flags & 0x40 != 0 && d.len() >= 4 { at = if newer { ffp_id3_size(d, 0) } else { ffp_be(d, 0, 4) + 4 } }
+    while at + 10 <= d.len() && d[at] != 0 {
+        let size = if newer { ffp_id3_size(d, at + 4) } else { ffp_be(d, at + 4, 4) }
+        let from = at + 10
+        if size > d.len() - from { return }
+        at = from + size
+        if size < 2 { continue }
+        let id = ffp_text(d[from - 10..from - 6])
+        let part = d[from..from + size]
+        if part[0] > 3 { continue }
+        if id == "TXXX" {
+            let (key, next) = ffp_id3_text(part, part[0], 1)
+            let (value, _) = ffp_id3_text(part, part[0], next)
+            if !key.is_empty() { ffp_put_tag(mut tags, key, value) }
+        } else if id == "COMM" && size > 4 {
+            let (key, next) = ffp_id3_text(part, part[0], 4)
+            let (value, _) = ffp_id3_text(part, part[0], next)
+            ffp_put_tag(mut tags, if key.is_empty() { "comment" } else { key }, value)
+        } else if id.starts_with("T") {
+            let (value, _) = ffp_id3_text(part, part[0], 1)
+            ffp_put_tag(mut tags, ffp_id3_name(id), value)
+        }
+    }
+}
+
+priv fn ffp_le32(d: [u8], at: u64) -> u64 {
+    if at + 4 > d.len() { return 0 }
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+/// Reads Vorbis comments, with FFmpeg's names for the ones it knows. Damaged ones end the list.
+fn ffp_comments(d: [u8], mut tags: Vec<FfpField>) {
+    let at = 4 + ffp_le32(d, 0)
+    let count = ffp_le32(d, at)
+    at += 4
+    for _ in 0..count {
+        if at + 4 > d.len() { return }
+        let size = ffp_le32(d, at)
+        at += 4
+        if size > d.len() - at { return }
+        let line = d[at..at + size]
+        at += size
+        let cut: u64 = 0
+        while cut < line.len() && line[cut] != 61 { cut += 1 }
+        if cut == 0 || cut >= line.len() { continue }
+        let key = ffp_text(line[0..cut])
+        let name = match key {
+            "ALBUMARTIST" => "album_artist", "TRACKNUMBER" => "track", "DISCNUMBER" => "disc", "DESCRIPTION" => "comment",
+            _ => key.clone(),
+        }
+        if name == "METADATA_BLOCK_PICTURE" || name == "WAVEFORMATEXTENSIBLE_CHANNEL_MASK" { continue }
+        ffp_put_tag(mut tags, name, ffp_text(line[cut + 1..line.len()]))
+    }
+}
+
+// ---- MP3
+
+/// What the Xing or Info frame at the start of a file says.
+priv struct FfpXing { frames: u64 = 0, constant: bool = false, encoder: str = "", front: u64 = 0, back: u64 = 0 }
+
+priv fn ffp_xing(data: [u8], at: u64, h: FfpMp3) -> Option<FfpXing> {
+    let from = at + 4 + h.side
+    if from + 8 > data.len() || at + h.size > data.len() { return .None }
+    let info = ffp_named(data, from, "Info")
+    if !info && !ffp_named(data, from, "Xing") { return .None }
+    let flags = ffp_be(data, from + 4, 4)
+    let q = from + 8
+    let x = FfpXing { constant: info }
+    if flags & 1 != 0 { x.frames = ffp_be(data, q, 4); q += 4 }
+    if flags & 2 != 0 { q += 4 }
+    if flags & 4 != 0 { q += 100 }
+    if flags & 8 != 0 { q += 4 }
+    if q + 24 > data.len() { return .Some(x) }
+    let end = q
+    while end < q + 9 && data[end] >= 32 && data[end] < 127 { end += 1 }
+    x.encoder = ffp_text(data[q..end])
+    if ffp_named(data, q, "LAME") || ffp_named(data, q, "Lavf") || ffp_named(data, q, "Lavc") {
+        let delays = ffp_be(data, q + 21, 3)
+        x.front = delays >> 12
+        x.back = delays & 4095
+    }
+    .Some(x)
+}
+
+/// The first layer 3 frame at or after `at` that another one follows.
+priv fn ffp_mp3_sync(data: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i + 4 <= data.len() {
+        if ffp_mp3(data, i) is .Some(h) {
+            let next = i + h.size
+            if next >= data.len() || ffp_named(data, next, "TAG") { return .Some(i) }
+            if ffp_mp3(data, next) is .Some(n) && n.rate == h.rate { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Shows an MP3 file. A cover picture is not listed as a stream.
+fn ffp_mp3_file(data: [u8]) -> FfpFile fails { Problem } {
+    let tags: Vec<FfpField> = []
+    let first = ffp_id3(data, mut tags)
+    let .Some(at) = ffp_mp3_sync(data, first) else { fail Problem { message: "MP3: no frames found" } }
+    let .Some(h) = ffp_mp3(data, at) else { fail Problem { message: "MP3: no frames found" } }
+    let end = if data.len() >= at + 128 && ffp_named(data, data.len() - 128, "TAG") { data.len() - 128 } else { data.len() }
+    let s = ffp_stream("audio", "mp3")
+    s.mp3(h)
+    s.tick = ProbeRatio { num: 1, den: FFP_MP3_CLOCK }
+    s.start = .Some(0)
+    let unit = FFP_MP3_CLOCK / h.rate
+    let xing = ffp_xing(data, at, h)
+    let skip: u64 = 0
+    let discard: u64 = 0xFFFF_FFFF_FFFF
+    let total: u64 = 0
+    if xing is .Some(x) {
+        at += h.size
+        // FFmpeg shows the encoder only where the frame has the longest side information.
+        if !x.encoder.is_empty() && h.side == 32 { s.tag_text("encoder", x.encoder) }
+        // The frame that holds these numbers can have a rate of its own.
+        if ffp_mp3(data[0..end], at) is .Some(sounding) { s.bit_rate = sounding.kbps * 1000 }
+        if x.front > 0 || x.back > 0 { skip = x.front + FFP_MP3_DELAY }
+        total = x.frames * h.samples
+        if x.back > 0 { discard = total - std.num.min(total, x.back) + FFP_MP3_DELAY }
+        s.start = .Some((skip * unit).to_i64())
+        if total > x.front + x.back { s.length = .Some((total - x.front - x.back) * unit) }
+        if !x.constant && total > 0 { s.bit_rate = (data.len() - first) * 8 * h.rate / total }
+    }
+    let rates: u64 = 0
+    let now: u64 = 0
+    while at + 4 <= end {
+        let .Some(f) = ffp_mp3(data[0..end], at) else {
+            let .Some(next) = ffp_mp3_sync(data[0..end], at + 1) else { break }
+            at = next
+            continue
+        }
+        let size = std.num.min(f.size, end - at)
+        let stop = now + f.samples
+        let drop = if stop > discard { std.num.min(f.samples, std.num.min(stop, std.num.max(total, discard)) - std.num.min(discard, stop)) } else { 0 }
+        let p = FfpPacket { pts: .Some((now * unit).to_i64()), dts: .Some((now * unit).to_i64()), duration: f.samples * unit, size, at: .Some(at), drop }
+        if s.packets.is_empty() { p.skip = skip }
+        s.packet(p)?
+        rates += f.kbps
+        now = stop
+        at += size
+    }
+    if xing is .None && !s.packets.is_empty() {
+        s.bit_rate = rates * 1000 / s.packets.len()
+        s.length = .Some(ffp_near(data.len() - first, FFP_MP3_CLOCK, s.bit_rate))
+    }
+    ffp_sound_file("mp3", "MP2/3 (MPEG audio layer 2/3)", 52, s, tags)
+}
+
+// ---- ADTS
+
+/// Shows raw AAC frames, each with its ADTS header.
+fn ffp_adts_file(data: [u8]) -> FfpFile fails { Problem } {
+    let tags: Vec<FfpField> = []
+    let at = ffp_id3(data, mut tags)
+    let first = at
+    let s = ffp_stream("audio", "aac")
+    let average: i64 = 0
+    let early: i64 = 0
+    let now: u64 = 0
+    while at < data.len() {
+        let .Some(h) = ffp_adts(data, at) else {
+            if s.packets.is_empty() { fail Problem { message: "AAC: invalid ADTS header" } }
+            at += 1
+            continue
+        }
+        if h.size > data.len() - at { break }
+        if s.packets.is_empty() { ffp_adts_stream(mut s, h)? }
+        let one = 1024 * (FFP_ADTS_CLOCK / h.rate)
+        s.packet(FfpPacket { pts: .Some(now.to_i64()), dts: .Some(now.to_i64()), duration: one, size: h.size, at: .Some(at) })?
+        average = ffp_adts_average(average, s.packets.len(), h)
+        if s.packets.len() <= 50 { early = average }
+        now += one
+        at += h.size
+    }
+    if s.packets.is_empty() { fail Problem { message: "AAC: no frames found" } }
+    s.tick = ProbeRatio { num: 1, den: FFP_ADTS_CLOCK }
+    s.bit_rate = average.to_u64()
+    // FFmpeg guesses the length from the rate of the first frames.
+    if early > 0 { s.length = .Some(ffp_near(data.len() - first, FFP_ADTS_CLOCK, early.to_u64())) }
+    ffp_sound_file("aac", "raw ADTS AAC (Advanced Audio Coding)", 51, s, tags)
+}
+
+// ---- Ogg Opus
+
+/// Shows an Ogg file with one Opus stream.
+fn ffp_ogg_file(data: [u8]) -> FfpFile fails { Problem } {
+    let bad = Problem { message: "Ogg: damaged page" }
+    let s = ffp_stream("audio", "opus")
+    let skip: u64 = 0
+    let serial: u64 = 0
+    let packets: u64 = 0
+    let open: Vec<u8> = []
+    let begun: u64 = 0
+    let going = false
+    let now: u64 = 0
+    let base: Option<u64> = .None
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        if at + 27 > data.len() || !ffp_named(data, at, "OggS") { fail bad }
+        let count = data[at + 26].to_u64()
+        if at + 27 + count > data.len() { fail bad }
+        let granule = ffp_le32(data, at + 6) | (ffp_le32(data, at + 10) << 32)
+        if at == 0 { serial = ffp_le32(data, 14) }
+        else if ffp_le32(data, at + 14) != serial { fail Problem { message: "Ogg: only files with one Opus stream are supported" } }
+        let from = at + 27 + count
+        let before = s.packets.len()
+        for i in 0..count {
+            let size = data[at + 27 + i].to_u64()
+            if size > data.len() - from { fail bad }
+            if !going { going = true; begun = at; open = [] }
+            open.push_bytes(data[from..from + size])
+            from += size
+            if size == 255 { continue }
+            going = false
+            packets += 1
+            if packets == 1 {
+                if !ffp_named(open, 0, "OpusHead") { fail Problem { message: "Ogg: only Opus is supported" } }
+                skip = ffp_opus(mut s, open)
+            } else if packets == 2 {
+                if !ffp_named(open, 0, "OpusTags") { fail Problem { message: "Ogg: the Opus tags are missing" } }
+                ffp_comments(open[8..open.len()], mut s.tags)
+            } else {
+                let one = ffp_opus_samples(open)
+                s.packet(FfpPacket { pts: .Some(now.to_i64() - skip.to_i64()), duration: one, size: open.len(), at: .Some(begun) })?
+                now += one
+            }
+        }
+        if s.packets.len() > before && granule < 0x1000_0000_0000 {
+            // A file cut from a longer one starts later than zero.
+            if base is .None {
+                let start = granule - std.num.min(granule, now)
+                base = .Some(start)
+                if start > 0 { for k in 0..s.packets.len() { if s.packets[k].pts is .Some(t) { s.packets[k].pts = .Some(t + start.to_i64()) } } }
+                now += start
+            }
+            last = granule
+            if data[at + 5] & 4 != 0 && now > granule {
+                let k = s.packets.len() - 1
+                let cut = std.num.min(now - granule, s.packets[k].duration)
+                s.packets[k].drop = cut
+                s.packets[k].duration -= cut
+            }
+        }
+        at = from
+    }
+    if s.packets.is_empty() { fail Problem { message: "Ogg: the file has no sound" } }
+    for k in 0..s.packets.len() { s.packets[k].dts = s.packets[k].pts }
+    s.packets[0].skip = skip
+    s.tick = ProbeRatio { num: 1, den: 48000 }
+    let start = base ?? 0
+    s.start = .Some(start.to_i64())
+    if last > start { s.length = .Some(last - start) }
+    ffp_sound_file("ogg", "Ogg", 100, s, [])
+}
+
+// ---- FLAC
+
+/// The CRC-16 table of FLAC frames.
+priv fn ffp_crc16_table() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..256u64 {
+        let c = i << 8
+        for _ in 0..8 { c = if c & 0x8000 != 0 { ((c << 1) ^ 0x8005) & 0xFFFF } else { c << 1 } }
+        out.push(c)
+    }
+    out
+}
+
+/// The samples in the FLAC frame whose header is at `at`, when that is a sound header with frame or
+/// sample number `number` or `sample`.
+priv fn ffp_flac_frame(d: [u8], at: u64, number: u64, sample: u64) -> Option<u64> {
+    if at + 6 > d.len() || d[at] != 255 || d[at + 1] & 0xFE != 0xF8 { return .None }
+    let code = (d[at + 2] >> 4).to_u64()
+    let rate = d[at + 2] & 15
+    if code == 0 || rate == 15 || d[at + 3] >> 4 > 10 || d[at + 3] & 1 != 0 { return .None }
+    let q = at + 4
+    let lead = d[q].to_u64()
+    q += 1
+    let more: u64 = 0
+    let bit: u64 = 0x80
+    while bit > 1 && lead & bit != 0 { more += 1; bit = bit >> 1 }
+    if more == 1 || lead == 255 { return .None }
+    let value = lead & (bit - 1)
+    if more > 0 { more -= 1 }
+    if q + more + 5 > d.len() { return .None }
+    for _ in 0..more {
+        if d[q] & 0xC0 != 0x80 { return .None }
+        value = (value << 6) | (d[q] & 63).to_u64()
+        q += 1
+    }
+    if value != (if d[at + 1] & 1 != 0 { sample } else { number }) { return .None }
+    let size: u64 = 0
+    if code == 1 { size = 192 } else if code <= 5 { size = 576 << (code - 2) } else if code >= 8 { size = 256 << (code - 8) }
+    else if code == 6 { size = d[q].to_u64() + 1; q += 1 } else { size = ffp_be(d, q, 2) + 1; q += 2 }
+    if rate == 12 { q += 1 } else if rate > 12 { q += 2 }
+    if q >= d.len() { return .None }
+    let crc: u64 = 0
+    for i in at..q {
+        crc = crc ^ d[i].to_u64()
+        for _ in 0..8 { crc = if crc & 0x80 != 0 { ((crc << 1) ^ 7) & 255 } else { crc << 1 } }
+    }
+    if crc != d[q].to_u64() { return .None }
+    .Some(size)
+}
+
+/// Shows a FLAC file. Frames have no size of their own, so one ends where the next header is and
+/// the checksum over the frame fits.
+fn ffp_flac_file(data: [u8]) -> FfpFile fails { Problem } {
+    let tags: Vec<FfpField> = []
+    let at = ffp_id3(data, mut tags)
+    if !ffp_named(data, at, "fLaC") { fail Problem { message: "FLAC: the marker is missing" } }
+    at += 4
+    let s = ffp_stream("audio", "flac")
+    let total: u64 = 0
+    let last = false
+    while !last {
+        if at + 4 > data.len() { fail Problem { message: "FLAC: the headers are cut short" } }
+        last = data[at] & 0x80 != 0
+        let kind = data[at] & 127
+        let size = ffp_be(data, at + 1, 3)
+        at += 4
+        if size > data.len() - at { fail Problem { message: "FLAC: the headers are cut short" } }
+        if kind == 0 { let (count, _) = ffp_flac(mut s, data[at..at + size])?; total = count }
+        if kind == 4 { ffp_comments(data[at..at + size], mut tags) }
+        at += size
+    }
+    if s.rate == 0 { fail Problem { message: "FLAC: the stream information is missing" } }
+    s.tick = ProbeRatio { num: 1, den: s.rate }
+    s.start = .Some(0)
+    if total > 0 { s.length = .Some(total) }
+    let table = ffp_crc16_table()
+    let sample: u64 = 0
+    let .Some(first) = ffp_flac_frame(data, at, 0, 0) else { fail Problem { message: "FLAC: no frames found" } }
+    let block = first
+    let begun = at
+    let crc: u64 = 0
+    let i = at
+    while i < data.len() {
+        if i > begun && crc == 0 && data[i] == 255 {
+            let next = ffp_flac_frame(data, i, s.packets.len() + 1, sample + block)
+            if next is .Some(size) {
+                s.packet(FfpPacket { pts: .Some(sample.to_i64()), dts: .Some(sample.to_i64()), duration: block, size: i - begun, at: .Some(begun) })?
+                sample += block
+                block = size
+                begun = i
+            }
+        }
+        crc = ((crc << 8) & 0xFFFF) ^ table[(crc >> 8) ^ data[i].to_u64()]
+        i += 1
+    }
+    s.packet(FfpPacket { pts: .Some(sample.to_i64()), dts: .Some(sample.to_i64()), duration: block, size: i - begun, at: .Some(begun) })?
+    ffp_sound_file("flac", "raw FLAC", 100, s, tags)
+}
+
+// ---- WAV
+
+/// The name of a speaker mask, or the plain count for one without a name.
+fn ffp_mask_layout(mask: u64, channels: u64) -> str {
+    match mask {
+        0x4 => "mono", 0x3 => "stereo", 0xB => "2.1", 0x7 => "3.0", 0x103 => "3.0(back)", 0x107 => "4.0", 0x33 => "quad",
+        0x603 => "quad(side)", 0xF => "3.1", 0x37 => "5.0", 0x607 => "5.0(side)", 0x10F => "4.1", 0x3F => "5.1",
+        0x60F => "5.1(side)", 0x707 => "6.0", 0x70F => "6.1", 0x13F => "6.1(back)", 0x637 => "7.0", 0x63F => "7.1", 0xFF => "7.1(wide)",
+        _ => "",
+    }
+}
+
+priv fn ffp_wav_info(d: [u8], mut tags: Vec<FfpField>) {
+    if !ffp_named(d, 0, "INFO") { return }
+    let at: u64 = 4
+    while at + 8 <= d.len() {
+        let id = ffp_text(d[at..at + 4])
+        let size = ffp_le32(d, at + 4)
+        at += 8
+        if size > d.len() - at { return }
+        let name = match id {
+            "IART" => "artist", "ICMT" => "comment", "ICOP" => "copyright", "ICRD" => "date", "IGNR" => "genre", "ILNG" => "language",
+            "INAM" => "title", "IPRD" => "album", "IPRT" | "ITRK" => "track", "ISFT" => "encoder", "ISMP" => "timecode", "ITCH" => "encoded_by",
+            _ => id.clone(),
+        }
+        let (value, _) = ffp_id3_text(d[at..at + size], 3, 0)
+        ffp_put_tag(mut tags, name, value)
+        at += size + size % 2
+    }
+}
+
+/// Shows a WAV file with samples of 8, 16, 24 or 32-bit integers or 32 or 64-bit floats.
+fn ffp_wav_file(data: [u8]) -> FfpFile fails { Problem } {
+    let tags: Vec<FfpField> = []
+    let shape: Option<FfpStream> = .None
+    let sound: Option<(u64, u64)> = .None
+    let at: u64 = 12
+    while at + 8 <= data.len() {
+        let id = ffp_text(data[at..at + 4])
+        let size = ffp_le32(data, at + 4)
+        at += 8
+        let left = data.len() - at
+        if id == "data" && sound is .None { sound = .Some((at, std.num.min(size, left))) }
+        if size > left { break }
+        if id == "fmt " { shape = .Some(ffp_wav_shape(data[at..at + size])?) }
+        if id == "LIST" { ffp_wav_info(data[at..at + size], mut tags) }
+        at += size + size % 2
+    }
+    let .Some(s) = shape else { fail Problem { message: "WAV: the format is missing" } }
+    let .Some((from, size)) = sound else { fail Problem { message: "WAV: the samples are missing" } }
+    let frame = s.channels * s.bits / 8
+    s.length = .Some(size / frame)
+    let most: u64 = 1
+    while most * 2 <= s.rate / 10 { most *= 2 }
+    let done: u64 = 0
+    while done < size / frame {
+        let n = std.num.min(most, size / frame - done)
+        s.packet(FfpPacket { pts: .Some(done.to_i64()), dts: .Some(done.to_i64()), duration: n, size: n * frame, at: .Some(from + done * frame) })?
+        done += n
+    }
+    ffp_sound_file("wav", "WAV / WAVE (Waveform Audio)", 99, s, tags)
+}
+
+priv fn ffp_wav_shape(f: [u8]) -> FfpStream fails { Problem } {
+    if f.len() < 16 { fail Problem { message: "WAV: the format is cut short" } }
+    let tag = ffp_le32(f, 0) & 0xFFFF
+    let channels = ffp_le32(f, 0) >> 16
+    let rate = ffp_le32(f, 4)
+    let bits = ffp_le32(f, 12) >> 16
+    let coding = tag
+    let layout = ""
+    if tag == 0xFFFE {
+        if f.len() < 40 { fail Problem { message: "WAV: the format is cut short" } }
+        coding = ffp_le32(f, 24) & 0xFFFF
+        layout = ffp_mask_layout(ffp_le32(f, 20), channels)
+    }
+    let format = match (coding, bits) {
+        (1, 8) => "u8", (1, 16) => "s16le", (1, 24) => "s24le", (1, 32) => "s32le", (3, 32) => "f32le", (3, 64) => "f64le",
+        _ => fail Problem { message: "WAV: samples of format $coding with $bits bits are not supported" },
+    }
+    if channels == 0 || rate == 0 || channels > 64 { fail Problem { message: "WAV: invalid format" } }
+    let s = ffp_stream("audio", "pcm_$format")
+    s.pcm(format, rate, channels)
+    s.layout = layout.clone()
+    s.tag = coding
+    s.tick = ProbeRatio { num: 1, den: rate }
+    s
+}
