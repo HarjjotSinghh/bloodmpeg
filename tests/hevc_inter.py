@@ -183,6 +183,29 @@ def open_gop_start():
     return compare(from_second_irap(path, "cra_start"))
 
 
+def drops_waiting(name, x265, change, left):
+    """A new sequence can drop the pictures that still wait for their turn. `change` edits one unit of
+    the stream into a list of units, and `left` pictures of the 24 remain."""
+    def body():
+        path = make(f"{name}_source", "96x64", 24, f"keyint=8:min-keyint=8:scenecut=0:bframes=4:b-adapt=0:{x265}")
+        out = work / f"{name}.hevc"
+        units = nal_units(path.read_bytes())
+        out.write_bytes(join([v for i, u in enumerate(units) for v in change(i, u)]))
+        shown = compare(out)
+        assert shown == left, f"{shown} pictures"
+        return shown
+    case(name, body)
+
+
+def dropped_pictures():
+    # no_output_of_prior_pics_flag is the second bit behind the unit header of a random access picture.
+    drops_waiting("idr_drops_waiting", "open-gop=0",
+                  lambda i, u: [u[:2] + bytes([u[2] | 0x40]) + u[3:] if kind(u) in (19, 20) else u], 20)
+    # A CRA picture behind an end of sequence drops them without a flag, and loses its leading pictures.
+    drops_waiting("eos_drops_waiting", "open-gop=1",
+                  lambda i, u: [b"\x48\x01", u] if kind(u) == 32 and i else [u], 16)
+
+
 def to_mp4(path, name):
     out = work / f"{name}.mp4"
     result = ffmpeg("-i", str(path), "-c:v", "copy", "-use_editlist", "0", "-f", "mp4", str(out))
@@ -217,6 +240,7 @@ def matrix():
     check("repeat_headers", "96x64", 16, "keyint=8:min-keyint=8:scenecut=0:repeat-headers=1:qp=28")
     check("temporal_layers", "96x64", 16, "temporal-layers=3:bframes=3:qp=28")
     case("cra_start", open_gop_start)
+    dropped_pictures()
     # Coding tools.
     check("rect_amp", "96x64", 8, "rect=1:amp=1:rd=4:qp=26")
     check("no_rect", "96x64", 8, "no-rect=1:no-amp=1:qp=26")
