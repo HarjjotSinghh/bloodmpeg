@@ -8,8 +8,13 @@ namespace mp4read
 const MAX_FRAG_SAMPLES: u64 = 2000000
 /// Boxes at the top level of a fragmented file held in memory.
 const MAX_FRAG_BOXES: u64 = 2000000
+/// Tracks in a fragmented file. Every fragment looks for its track among them.
+const MAX_FRAG_TRACKS: u64 = 256
 /// Where the data of a sample may start in the file. It keeps sums of sizes from overflowing.
 const MAX_FRAG_OFFSET: u64 = 0x1000000000000
+/// The flags of a sample that a decoder cannot start at: it depends on others, or it is not a sync
+/// sample. FFmpeg looks at both too.
+const FRAG_NOT_KEY: u64 = 0x1010000
 
 /// The sample tables of one track, collected from its fragments.
 priv struct FragTrack {
@@ -18,6 +23,9 @@ priv struct FragTrack {
     description0: u64
     duration0: u64
     size0: u64
+    flags0: u64
+    /// The samples that a decoder can start at, counted from one.
+    keys: Vec<u64>
     sizes: Vec<u64>
     durations: Vec<u64>
     /// How far each sample is shown after it is decoded, as 32-bit two's complement.
@@ -60,6 +68,7 @@ priv struct Frag {
 priv struct FragDefaults {
     duration: u64
     size: u64
+    flags: u64
 }
 
 priv fn frag_open(mut o: Vec<u8>, kind: u64) -> u64 {
@@ -98,6 +107,7 @@ priv fn frag_new(d: [u8], moov: Atom) -> Frag fails { Error } {
         let a = atom(d, at, moov)?
         at = a.end
         if a.kind != tag("trak") { continue }
+        if tracks.len() == MAX_FRAG_TRACKS { fail Error { at: a.at, reason: "too many tracks" } }
         let id = frag_track_id(d, a)?
         for i in 0..tracks.len() {
             if tracks[i].id == id { fail Error { at: a.at, reason: "two tracks with the same ID" } }
@@ -107,6 +117,8 @@ priv fn frag_new(d: [u8], moov: Atom) -> Frag fails { Error } {
             description0: 1,
             duration0: 0,
             size0: 0,
+            flags0: 0,
+            keys: [],
             sizes: [],
             durations: [],
             offsets: [],
@@ -133,10 +145,72 @@ priv fn frag_new(d: [u8], moov: Atom) -> Frag fails { Error } {
                 tracks[i].description0 = field(d, a, 8, 4)?
                 tracks[i].duration0 = field(d, a, 12, 4)?
                 tracks[i].size0 = field(d, a, 16, 4)?
+                tracks[i].flags0 = field(d, a, 20, 4)?
             }
         }
     }
-    Frag { tracks, order: [], mdats: [], samples: 0, place: 0 }
+    let st = Frag { tracks, order: [], mdats: [], samples: 0, place: 0 }
+    frag_held(mut st, d, moov)?
+    st
+}
+
+/// Takes in the samples that the moov box lists itself. FFmpeg writes the first fragment there unless
+/// the flag `empty_moov` tells it not to.
+priv fn frag_held(mut st: Frag, d: [u8], moov: Atom) fails { Error } {
+    let runs: Vec<(u64, u64, u64)> = []
+    let at = moov.start
+    let t: u64 = 0
+    while at < moov.end {
+        let a = atom(d, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") { continue }
+        frag_listed(mut st, t, d, a)?
+        for c in 0..st.tracks[t].chunk_at.len() { runs.push((st.tracks[t].chunk_at[c], t, c)) }
+        t += 1
+    }
+    runs.sort()
+    for (_, track, chunk) in runs { st.order.push(FragRun { track, chunk }) }
+}
+
+/// Fills the tables of track `t` with those of its trak box. Samples that lie next to each other make
+/// one chunk. A track without tables has no samples yet.
+priv fn frag_listed(mut st: Frag, t: u64, d: [u8], trak: Atom) fails { Error } {
+    let .Some(mdia) = find(d, trak, 0, "mdia")? else { return }
+    let .Some(minf) = find(d, mdia, 0, "minf")? else { return }
+    let .Some(stbl) = find(d, minf, 0, "stbl")? else { return }
+    let .Some(stsz) = find(d, stbl, 0, "stsz")? else { return }
+    let count = field(d, stsz, 8, 4)?
+    if count == 0 { return }
+    if count > MAX_FRAG_SAMPLES - st.samples { fail Error { at: stsz.at, reason: "too many frames" } }
+    if field(d, stsz, 4, 4)? > MAX_UNIT { fail Error { at: stsz.at, reason: "frame is too large" } }
+    // Sound without compression is read one moment at a time here, as the fragments have it.
+    let held = track_blank()
+    let left = MAX_FRAG_OFFSET
+    track_spans(d, stbl, MAX_FRAG_OFFSET, mut held, mut left)?
+    track_times(d, stbl, mut held)?
+    for i in 0..held.spans.len() {
+        let s = held.spans[i]
+        if s.size > MAX_UNIT { fail Error { at: stsz.at, reason: "frame is too large" } }
+        let c = st.tracks[t].chunk_at.len()
+        if c > 0 && st.tracks[t].chunk_at[c - 1] + st.tracks[t].chunk_size[c - 1] == s.at {
+            st.tracks[t].chunk_size[c - 1] += s.size
+            st.tracks[t].chunk_count[c - 1] += 1
+        } else {
+            st.tracks[t].chunk_at.push(s.at)
+            st.tracks[t].chunk_size.push(s.size)
+            st.tracks[t].chunk_count.push(1)
+        }
+        st.tracks[t].sizes.push(s.size)
+        st.tracks[t].durations.push(held.deltas[i])
+        st.tracks[t].end += held.deltas[i]
+        if held.is_key(i) { st.tracks[t].keys.push(i + 1) }
+        let shift: i64 = if held.shifts.len() > 0 { held.shifts[i] } else { 0 }
+        if shift != 0 { st.tracks[t].shifted = true }
+        if shift < 0 { st.tracks[t].signed = true }
+        st.tracks[t].offsets.push(if shift < 0 { (shift + 0x100000000).to_u64() } else { shift.to_u64() })
+    }
+    st.tracks[t].started = true
+    st.samples += count
 }
 
 /// The track with this ID.
@@ -171,7 +245,8 @@ priv fn frag_trun(mut st: Frag, t: u64, d: [u8], trun: Atom, base: u64, cursor: 
             start = base + offset
         }
     }
-    if (f & 4) != 0 { q += 4 }
+    let first_flags = def.flags
+    if (f & 4) != 0 { first_flags = field(d, trun, q, 4)?; q += 4 }
     let width: u64 = 0
     if (f & 0x100) != 0 { width += 4 }
     if (f & 0x200) != 0 { width += 4 }
@@ -187,15 +262,20 @@ priv fn frag_trun(mut st: Frag, t: u64, d: [u8], trun: Atom, base: u64, cursor: 
         let duration = def.duration
         let size = def.size
         let shown: u64 = 0
+        let flags = if i == 0 { first_flags } else { def.flags }
         if (f & 0x100) != 0 { duration = field(d, trun, p, 4)?; p += 4 }
         if (f & 0x200) != 0 { size = field(d, trun, p, 4)?; p += 4 }
-        if (f & 0x400) != 0 { p += 4 }
+        if (f & 0x400) != 0 { flags = field(d, trun, p, 4)?; p += 4 }
         if (f & 0x800) != 0 { shown = field(d, trun, p, 4)? }
         if duration > MAX_DELTA { fail Error { at: trun.at, reason: "bad frame duration" } }
         if size > MAX_UNIT { fail Error { at: trun.at, reason: "frame is too large" } }
         if version == 0 && shown > MAX_DELTA { fail Error { at: trun.at, reason: "bad frame offset" } }
         if shown != 0 { st.tracks[t].shifted = true }
         st.tracks[t].sizes.push(size)
+        if (flags & FRAG_NOT_KEY) == 0 {
+            let number = st.tracks[t].sizes.len()
+            st.tracks[t].keys.push(number)
+        }
         st.tracks[t].durations.push(duration)
         st.tracks[t].offsets.push(shown)
         st.tracks[t].end += duration
@@ -209,6 +289,23 @@ priv fn frag_trun(mut st: Frag, t: u64, d: [u8], trun: Atom, base: u64, cursor: 
     st.tracks[t].chunk_size.push(total)
     st.tracks[t].chunk_count.push(count)
     start + total
+}
+
+/// Lets the next fragment of a track start at `time`. That is where the last sample so far ends, whatever
+/// its own duration says: a muxer that writes one sample per fragment has to guess the duration. Time
+/// cannot go back to before that sample.
+priv fn frag_follow(mut t: FragTrack, time: u64, at: u64) fails { Error } {
+    if time == t.end { return }
+    let n = t.durations.len()
+    if n == 0 {
+        t.first = time
+        t.end = time
+        return
+    }
+    let last = t.end - t.durations[n - 1]
+    if time < last || time - last > MAX_DELTA { fail Error { at, reason: "fragments are not back to back" } }
+    t.durations[n - 1] = time - last
+    t.end = time
 }
 
 /// Takes in one traf box of the moof box that starts at `moof_at` in the file.
@@ -229,10 +326,10 @@ priv fn frag_traf(mut st: Frag, d: [u8], traf: Atom, moof_at: u64) fails { Error
     }
     let description = st.tracks[t].description0
     if (f & 2) != 0 { description = field(d, tfhd, q, 4)?; q += 4 }
-    let def = FragDefaults { duration: st.tracks[t].duration0, size: st.tracks[t].size0 }
+    let def = FragDefaults { duration: st.tracks[t].duration0, size: st.tracks[t].size0, flags: st.tracks[t].flags0 }
     if (f & 8) != 0 { def.duration = field(d, tfhd, q, 4)?; q += 4 }
     if (f & 0x10) != 0 { def.size = field(d, tfhd, q, 4)?; q += 4 }
-    if (f & 0x20) != 0 { q += 4 }
+    if (f & 0x20) != 0 { def.flags = field(d, tfhd, q, 4)?; q += 4 }
     if tfhd.end - tfhd.start != q { fail Error { at: tfhd.at, reason: "bad table size" } }
     if description != 1 { fail Error { at: tfhd.at, reason: "unsupported sample description" } }
     if base > MAX_FRAG_OFFSET { fail Error { at: tfhd.at, reason: "bad data offset" } }
@@ -245,7 +342,7 @@ priv fn frag_traf(mut st: Frag, d: [u8], traf: Atom, moof_at: u64) fails { Error
         if time > MAX_TICKS { fail Error { at: tfdt.at, reason: "bad decode time" } }
     }
     if st.tracks[t].started {
-        if timed && time != st.tracks[t].end { fail Error { at: traf.at, reason: "fragments are not back to back" } }
+        if timed { frag_follow(mut st.tracks[t], time, traf.at)? }
     } else {
         st.tracks[t].started = true
         if timed {
@@ -368,6 +465,12 @@ priv fn frag_runs(mut o: Vec<u8>, kind: u64, version: u64, values: [u64]) {
 priv fn frag_tables(mut o: Vec<u8>, t: FragTrack) {
     frag_runs(mut o, tag("stts"), 0, t.durations)
     if t.shifted { frag_runs(mut o, tag("ctts"), if t.signed { 1 } else { 0 }, t.offsets) }
+    if t.keys.len() != t.sizes.len() {
+        let stss = frag_full(mut o, tag("stss"), 0)
+        frag_put(mut o, t.keys.len())
+        for k in t.keys { frag_put(mut o, k) }
+        frag_close(mut o, stss)
+    }
 
     let stsc = frag_full(mut o, tag("stsc"), 0)
     let count_at = o.len()
@@ -399,33 +502,31 @@ priv fn frag_tables(mut o: Vec<u8>, t: FragTrack) {
     frag_close(mut o, offsets)
 }
 
-/// Copies the boxes of `parent` and replaces the sample tables inside it.
+/// Copies the boxes of `parent`, an mdia or minf box, and replaces the sample tables inside it. Only a
+/// minf box in the mdia box and an stbl box in that one are followed, each of them once, so neither
+/// the depth nor the size of the result is up to the file.
 priv fn frag_tree(mut o: Vec<u8>, d: [u8], parent: Atom, t: FragTrack) fails { Error } {
-    let at = parent.start
-    while at < parent.end {
-        let a = atom(d, at, parent)?
-        at = a.end
-        if a.kind == tag("mdia") || a.kind == tag("minf") {
-            let outer = frag_open(mut o, a.kind)
-            frag_tree(mut o, d, a, t)?
-            frag_close(mut o, outer)
-        } else if a.kind == tag("stbl") {
-            let outer = frag_open(mut o, a.kind)
-            let stsd = need(d, a, "stsd")?
-            o.push_bytes(d[stsd.at..stsd.end])
-            frag_tables(mut o, t)
-            frag_close(mut o, outer)
-        } else {
-            o.push_bytes(d[a.at..a.end])
-        }
+    let inside = if parent.kind == tag("mdia") { "minf" } else { "stbl" }
+    let next = need(d, parent, inside)?
+    o.push_bytes(d[parent.start..next.at])
+    let outer = frag_open(mut o, next.kind)
+    if parent.kind == tag("mdia") {
+        frag_tree(mut o, d, next, t)?
+    } else {
+        let stsd = need(d, next, "stsd")?
+        o.push_bytes(d[stsd.at..stsd.end])
+        frag_tables(mut o, t)
     }
+    frag_close(mut o, outer)
+    o.push_bytes(d[next.end..parent.end])
 }
 
-/// A track with its sample tables filled in, and an edit list if its first sample is not at time zero.
-priv fn frag_trak(mut o: Vec<u8>, d: [u8], trak: Atom, t: FragTrack, movie_scale: u64) fails { Error } {
+/// A track with its sample tables filled in, and an edit list if it starts late or plays from the tick
+/// `from` on, which is not zero.
+priv fn frag_trak(mut o: Vec<u8>, d: [u8], trak: Atom, t: FragTrack, movie_scale: u64, from: u64) fails { Error } {
     let scale = timescale(d, need(d, need(d, trak, "mdia")?, "mdhd")?)?
     let wait: u64 = 0
-    let start = frag_start(t, trak.at)?
+    let start = from
     let length: u64 = 0
     // An edit list of the moov box, as DASH init segments have, says where the track starts.
     let listed = find(d, trak, 0, "edts")?.is_some()
@@ -439,6 +540,7 @@ priv fn frag_trak(mut o: Vec<u8>, d: [u8], trak: Atom, t: FragTrack, movie_scale
     if t.first != 0 {
         if t.first > MAX_DELTA { fail Error { at: trak.at, reason: "edit starts too late" } }
         wait = (t.first * movie_scale + scale / 2) / scale
+        if wait > MAX_DELTA { fail Error { at: trak.at, reason: "edit starts too late" } }
         // The edit list is in ticks of the movie clock and has to give the start back exactly.
         if (wait * scale + movie_scale / 2) / movie_scale != t.first {
             fail Error { at: trak.at, reason: "first frame is not at a tick of the movie clock" }
@@ -471,17 +573,101 @@ priv fn frag_trak(mut o: Vec<u8>, d: [u8], trak: Atom, t: FragTrack, movie_scale
     frag_close(mut o, outer)
 }
 
-/// FFmpeg stretches the first sound packet of a fragmented file with B-frames to the start of the
-/// picture, because the pictures are shifted by their delay. The pictures are shifted back here, so the
-/// packet gets the length of the ones after it. Without that the sound would have a gap that the
-/// decoder refuses.
-priv fn frag_settle(mut t: FragTrack) {
-    if t.durations.len() >= 2 && t.durations[0] > t.durations[1] && t.first == 0 { t.durations[0] = t.durations[1] }
+/// How many packets of sound take part in a stretched start, and how long a packet is after them.
+///
+/// FFmpeg writes no edit list in most fragmented files. It gives the first packets of sound the time
+/// that the encoder's delay and the shift of the pictures by their B-frames take, so the first packet
+/// lasts longer than the 1024 samples in it, or a few of them have odd lengths. The usual length is the
+/// first one that comes twice in a row after the first packet, and has to come soon. A file of two or
+/// three packets may have none, because the last one may be cut short. There the second packet says it
+/// if it holds the 1024 samples of an AAC packet. None when the start is not longer than usual by at
+/// least an eighth of a packet, which leaves out clocks that a packet does not fit evenly.
+priv fn frag_lead(durations: [u64]) -> Option<(u64, u64)> {
+    let n = durations.len()
+    let count: u64 = 0
+    let i: u64 = 1
+    while count == 0 && i + 1 < n && i < 8 {
+        if durations[i] == durations[i + 1] { count = i }
+        i += 1
+    }
+    if count == 0 && (n == 2 || n == 3) && durations[1] >= 1024 { count = 1 }
+    if count == 0 { return .None }
+    let usual = durations[count]
+    let spent: u64 = 0
+    for k in 0..count { spent += durations[k] }
+    if spent <= usual * count || (spent - usual * count) * 8 < usual { return .None }
+    .Some((count, usual))
+}
+
+/// Gives the packets of a stretched start the usual length, and returns by how many ticks they were
+/// too long. The packets after them come earlier by that.
+priv fn frag_settle(mut durations: Vec<u64>) -> u64 {
+    let .Some((count, usual)) = frag_lead(durations) else { return 0 }
+    let lead: u64 = 0
+    for i in 0..count {
+        lead += durations[i]
+        durations[i] = usual
+    }
+    lead - usual * count
+}
+
+/// How far the pictures of the first video track are shifted, and the ticks per second of that. Zero
+/// when an edit list or a late start says something else about them.
+priv fn frag_shift(d: [u8], moov: Atom, st: Frag) -> (u64, u64) fails { Error } {
+    let at = moov.start
+    while at < moov.end {
+        let a = atom(d, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") || handler(d, a)? != tag("vide") { continue }
+        let .Some(t) = frag_find(st, frag_track_id(d, a)?) else { continue }
+        if st.tracks[t].sizes.len() == 0 { continue }
+        if st.tracks[t].first != 0 || find(d, a, 0, "edts")?.is_some() { return (0, 1) }
+        let scale = timescale(d, need(d, need(d, a, "mdia")?, "mdhd")?)?
+        return (frag_start(st.tracks[t], a.at)?, scale)
+    }
+    (0, 1)
+}
+
+/// Settles the sound of a track without an edit list, and returns where its edit has to start. The
+/// pictures start at zero in the new file, so what comes before them has to go from the sound. That is
+/// less than three packets in a file from FFmpeg. More is not taken away, because the readers of the new
+/// file would not skip it.
+priv fn frag_sound(mut t: FragTrack, scale: u64, shift: u64, clock: u64) -> u64 {
+    if t.first != 0 { return 0 }
+    let lead = frag_settle(mut t.durations)
+    if shift > MAX_DELTA { return 0 }
+    let late = (shift * scale + clock / 2) / clock
+    if late >= lead && late - lead < 3072 { late - lead } else { 0 }
+}
+
+/// Moves samples that start at the same time one tick apart, as FFmpeg does on a copy, because no player
+/// can tell their order otherwise. The samples after them make up for it as soon as they are long enough.
+/// Only the last sample may have no duration. Returns by how many ticks the track got longer.
+priv fn frag_apart(mut durations: Vec<u64>) -> u64 {
+    let owed: u64 = 0
+    for i in 0..durations.len() {
+        if durations[i] == 0 {
+            if i + 1 == durations.len() { break }
+            durations[i] = 1
+            owed += 1
+        } else {
+            let paid = std.num.min(owed, durations[i] - 1)
+            durations[i] -= paid
+            owed -= paid
+        }
+    }
+    owed
 }
 
 /// A moov box without the mvex box and with the sample tables of the fragments.
-priv fn frag_moov(d: [u8], moov: Atom, mut st: Frag) -> Vec<u8> fails { Error } {
+///
+/// With `exact` the times are those of the file, as FFmpeg shows them: without an edit list, pictures
+/// with B-frames start later than zero. Without it, tracks that have no edit list get one that starts
+/// with the first picture, and the sound is moved along with the pictures.
+priv fn frag_moov(d: [u8], moov: Atom, mut st: Frag, exact: bool) -> Vec<u8> fails { Error } {
     let movie_scale = timescale(d, need(d, moov, "mvhd")?)?
+    for i in 0..st.tracks.len() { st.tracks[i].end += frag_apart(mut st.tracks[i].durations) }
+    let (shift, clock) = frag_shift(d, moov, st)?
     let o: Vec<u8> = []
     let outer = frag_open(mut o, tag("moov"))
     let at = moov.start
@@ -492,8 +678,19 @@ priv fn frag_moov(d: [u8], moov: Atom, mut st: Frag) -> Vec<u8> fails { Error } 
         if a.kind == tag("trak") {
             if frag_find(st, frag_track_id(d, a)?) is .Some(t) {
                 if st.tracks[t].sizes.len() > 0 {
-                    if handler(d, a)? == tag("soun") { frag_settle(mut st.tracks[t]) }
-                    frag_trak(mut o, d, a, st.tracks[t], movie_scale)?
+                    let start = frag_start(st.tracks[t], a.at)?
+                    if exact { start = 0 }
+                    if handler(d, a)? == tag("soun") {
+                        if !exact {
+                            let scale = timescale(d, need(d, need(d, a, "mdia")?, "mdhd")?)?
+                            let skip = frag_sound(mut st.tracks[t], scale, shift, clock)
+                            if !st.tracks[t].shifted { start = skip }
+                        }
+                        // Every packet of sound can be decoded, whatever its flags say.
+                        let n = st.tracks[t].sizes.len()
+                        st.tracks[t].keys = [i + 1 for i in 0..n]
+                    }
+                    frag_trak(mut o, d, a, st.tracks[t], movie_scale, start)?
                     continue
                 }
             }
@@ -522,7 +719,7 @@ priv fn has_mvex(data: [u8]) -> bool fails { Error } {
 ///
 /// The fragments may come from `frag_keyframe` or DASH muxing, with or without `empty_moov`, `sidx`,
 /// `styp` and `mfra` boxes, with data offsets of any kind, and with positive or negative composition
-/// offsets. Each track needs one sample description, fragments that follow each other in time, and a
+/// offsets. Each track needs one sample description, fragments that do not go back in time, and a
 /// first fragment that starts at a tick the movie clock can show. Samples stay in decode order and
 /// nothing is recoded. Memory use is the file and its copy; the result is as large as the
 /// samples. A file with more than 2,000,000 boxes or samples is refused.
@@ -575,7 +772,7 @@ pub fn defragment(data: [u8]) -> Vec<u8> fails { Error } {
         tables.tracks[run.track].chunk_at[run.chunk] = out.len()
         out.push_bytes(data[at..at + size])
     }
-    out.push_bytes(frag_moov(data, moov_box, mut tables)?)
+    out.push_bytes(frag_moov(data, moov_box, mut tables, false)?)
     out
 }
 
@@ -590,8 +787,9 @@ priv fn frag_box(fd: std.os.Fd, at: u64, len: u64) -> Atom needs { std.sys.Fs } 
 /// What `open_index` reads of a fragmented file: a moov box that describes the whole file, with the
 /// offsets of samples counted in the file itself, and the media data as the whole file. `moov` is the
 /// moov box of the file, already read into `d` where it fills the buffer, and `place` is where it is.
-/// Only the moof boxes are read, each of them up to the size limit of the moov box.
-priv fn frag_index(fd: std.os.Fd, len: u64, d: [u8], moov: Atom, place: Atom) -> (Vec<u8>, Atom, Atom)
+/// Only the moof boxes are read, each of them up to the size limit of the moov box. `exact` is for
+/// `frag_moov`.
+priv fn frag_index(fd: std.os.Fd, len: u64, d: [u8], moov: Atom, place: Atom, exact: bool) -> (Vec<u8>, Atom, Atom)
     needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
     let st = try { frag_new(d, moov)? } catch { e => fail in_file(e, place.at) }
@@ -599,7 +797,7 @@ priv fn frag_index(fd: std.os.Fd, len: u64, d: [u8], moov: Atom, place: Atom) ->
     let count: u64 = 0
     // Boxes before the moov box are not looked at.
     while at < len {
-        if count == MAX_BOXES { fail Error { at, reason: "too many boxes" } }
+        if count == MAX_FRAG_BOXES { fail Error { at, reason: "too many boxes" } }
         let a = frag_box(fd, at, len)?
         at = a.end
         count += 1
@@ -614,7 +812,7 @@ priv fn frag_index(fd: std.os.Fd, len: u64, d: [u8], moov: Atom, place: Atom) ->
     }
     frag_check(st)?
     if st.samples == 0 { fail Error { at: place.at, reason: "no fragments" } }
-    let made = try { frag_moov(d, moov, mut st)? } catch { e => fail in_file(e, place.at) }
+    let made = try { frag_moov(d, moov, mut st, exact)? } catch { e => fail in_file(e, place.at) }
     let table = Atom { kind: tag("moov"), at: 0, start: 8, end: made.len() }
     (made, table, Atom { kind: tag("mdat"), at: 0, start: 0, end: len })
 }

@@ -148,15 +148,17 @@ def mp4_errors():
     for name in ["constrained", "slices"]:
         convert("-i", name + ".mp4", name + ".mkv")
         assert pixels(name + ".mkv") == pixels(name + ".mp4"), name
-    for name in ["tracks", "alac", "broken"]:
-        convert("-i", name + ".mp4", "bad.mkv", reject=True)
-        assert not Path("bad.mkv").exists()
+    convert("-i", "alac.mp4", "alac.mkv")
+    assert pixels("alac.mkv") == pixels("alac.mp4")
+    assert [s["codec_name"] for s in probe("alac.mkv")[0]] == ["ffv1", "aac"]
+    convert("-i", "broken.mp4", "bad.mkv", reject=True)
+    assert not Path("bad.mkv").exists()
     for source in ["alac.mp4", "tracks.mp4"]:
         target = "video-" + source
         convert("-i", source, "-an", "-c:v", "copy", target)
         verify_copy(source, target, "v")
         assert not packets(target, "a")
-    print("PASS several slices, constrained intra, unwanted audio tracks and damaged video")
+    print("PASS several slices, constrained intra, ALAC sound, unwanted audio tracks and damaged video")
 
 
 def audio():
@@ -585,12 +587,32 @@ def hevc_mp4():
     subprocess.run([sys.executable, suites / "hevc_mp4.py", binary], check=True)
 
 
+def mp4_edits():
+    subprocess.run([sys.executable, suites / "mp4_edits.py", binary], check=True)
+
+
+def mp4_tracks():
+    subprocess.run([sys.executable, suites / "mp4_tracks.py", binary], check=True)
+
+
 def hevc_decode():
     subprocess.run([sys.executable, suites / "hevc_decode.py", binary], check=True)
 
 
 def filters():
     subprocess.run([sys.executable, suites / "filters.py", binary], check=True)
+
+
+def graphs():
+    subprocess.run([sys.executable, suites / "graphs.py", binary], check=True)
+
+
+def xfade():
+    subprocess.run([sys.executable, suites / "xfade.py", binary], check=True)
+
+
+def more_filters():
+    subprocess.run([sys.executable, suites / "more_filters.py", binary], check=True)
 
 
 def hevc_inter():
@@ -745,8 +767,13 @@ with tempfile.TemporaryDirectory() as tmp:
     long_audio()
     large_cuts()
     hevc_mp4()
+    mp4_edits()
+    mp4_tracks()
     hevc_decode()
     filters()
+    graphs()
+    xfade()
+    more_filters()
     hevc_inter()
     hevc_main10()
     h264_streams()

@@ -1,0 +1,164 @@
+namespace app
+
+/// The message of a refusal, or "ok".
+priv fn craw_why(name: str, d: [u8]) -> str {
+    try { let _ = raw_track(name, std.slice.to_vec(d))?; "ok" } catch { Problem { message } => message }
+}
+
+/// MPEG-1 Layer III frames of 128 kbit/s at 48 kHz in stereo, 384 bytes each, all zero after the header.
+priv fn craw_mp3(count: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for _ in 0..count {
+        d.push_bytes([0xFF, 0xFB, 0x94, 0x00])
+        for _ in 4..384 { d.push(0) }
+    }
+    d
+}
+
+/// Puts an Info frame with a LAME tag for these two numbers over the first frame.
+priv fn craw_lame(mut d: Vec<u8>, front: u64, back: u64) {
+    let info = b"Info\x00\x00\x00\x00LAME"
+    for i in 0..info.len() { d[36 + i] = info[i] }
+    let both = front << 12 | back
+    for i in 0..3 { d[36 + 8 + 21 + i] = (both >> (16 - 8 * i) & 255).to_u8() }
+}
+
+/// AC-3 frames of 32 kbit/s at 48 kHz in stereo, 128 bytes each.
+priv fn craw_ac3(count: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for _ in 0..count {
+        d.push_bytes([0x0B, 0x77, 0, 0, 0x00, 0x40, 0x40])
+        for _ in 7..128 { d.push(0) }
+    }
+    d
+}
+
+/// A FLAC file with frames of 192 samples whose bodies hold `body`. The checksums are right.
+priv fn craw_flac(bodies: [[u8]]) -> Vec<u8> {
+    let crc8 = [raw_crc_entry(i, 8, 0x07) for i in 0..256]
+    let crc16 = [raw_crc_entry(i, 16, 0x8005) for i in 0..256]
+    let d: Vec<u8> = [0x66, 0x4C, 0x61, 0x43, 0x80, 0, 0, 34, 0, 192, 0, 192, 0, 0, 0, 0, 0, 0, 0x0B, 0xB8, 0x00, 0xF0]
+    while d.len() < 42 { d.push(0) }
+    for i in 0..bodies.len() {
+        let at = d.len()
+        d.push_bytes([0xFF, 0xF8, 0x1A, 0x08, i.to_u8()])
+        let head: u64 = 0
+        for p in at..d.len() { head = crc8[head ^ d[p].to_u64()] }
+        d.push(head.to_u8())
+        d.push_bytes(bodies[i])
+        let crc: u64 = 0
+        for p in at..d.len() { crc = (crc << 8 & 0xFFFF) ^ crc16[crc >> 8 ^ d[p].to_u64()] }
+        d.push_u16_be(crc.to_u16())
+    }
+    d
+}
+
+test "MP3 is taken apart into frames" {
+    let f = raw_track("a.mp3", craw_mp3(4))?
+    let t = f.tracks[0]
+    assert t.spans.len() == 4 && t.spans[1].at == 384 && t.spans[1].size == 384 && t.deltas[3] == 1152
+    assert t.rate == 48000 && t.channels == 2 && t.start == 0 && t.length == 0
+    // The tag of the encoder is not sound. What it hides goes into the edit, with the delay of decoders.
+    let tagged = craw_mp3(5)
+    craw_lame(mut tagged, 576, 1000)
+    let g = raw_track("a.mp3", move tagged)?
+    assert g.tracks[0].spans.len() == 4 && g.tracks[0].spans[0].at == 384
+    assert g.tracks[0].start == 1105 && g.tracks[0].length == 4 * 1152 - 1105 - 471
+    // Numbers that hide everything are not followed.
+    let silly = craw_mp3(2)
+    craw_lame(mut silly, 4095, 4095)
+    assert raw_track("a.mp3", move silly)?.tracks[0].length == 0
+}
+
+test "MP3 with tags around it or damage in it" {
+    let d: Vec<u8> = []
+    d.push_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x05hello")
+    d.push_bytes(craw_mp3(2))
+    let end = d.len()
+    d.push_bytes(b"TAGname")
+    let f = raw_track("a.mp3", d.clone())?
+    assert f.tracks[0].spans.len() == 2 && f.tracks[0].spans[0].at == 15
+    // A part of a frame at the end is left out.
+    assert raw_track("a.mp3", std.slice.to_vec(d[0..end - 1]))?.tracks[0].spans.len() == 1
+    d[end] = 0
+    assert craw_why("a.mp3", d) == "MP3: no frame at byte $end"
+    // The second frame has another rate.
+    let mixed = craw_mp3(2)
+    mixed[384 + 2] = 0x90
+    assert craw_why("a.mp3", mixed) == "MP3: the sample rate changes"
+    assert craw_why("a.mp3", b"") == "MP3: no Layer III frame at the start"
+    // An ID3 tag that says it is longer than the file.
+    assert craw_why("a.mp3", b"ID3\x04\x00\x00\x7F\x7F\x7F\x7F\xFF\xFB\x94\x00") == "MP3: no Layer III frame at the start"
+    assert craw_why("a.mp3", craw_mp3(1)[0..200]) == "no audio frames in the input"
+}
+
+test "AC-3 is taken apart into frames" {
+    let f = raw_track("a.ac3", craw_ac3(3))?
+    let t = f.tracks[0]
+    assert t.spans.len() == 3 && t.spans[2].at == 256 && t.spans[2].size == 128 && t.deltas[0] == 1536
+    assert t.rate == 48000 && t.channels == 2 && t.setup.len() == 3
+    // The box repeats the header: clock 0, stream 8, layout 2, no low channel, the first bit rate.
+    assert raw_be(t.setup, 0, 3) == 8 << 17 | 2 << 11
+    let d = craw_ac3(3)
+    d[128 + 6] = 0x20
+    assert craw_why("a.ac3", d) == "AC-3: the format changes at byte 128"
+    d[128] = 0
+    assert craw_why("a.ac3", d) == "AC-3: no frame at byte 128"
+    assert craw_why("a.ac3", b"") == "AC-3: no frame at the start"
+    assert craw_why("a.ac3", craw_ac3(1)[0..100]) == "no audio frames in the input"
+}
+
+test "AC-3 frame sizes follow the table of the standard" {
+    // At 44.1 kHz the two codes of a bit rate differ by one word.
+    let h = RawAc3 { clock: 1, code: 28, stream: 8, mode: 0, layout: 2, low: 0 }
+    assert raw_ac3_size(h) == 1670
+    assert raw_ac3_size(RawAc3 { code: 29, ..h }) == 1672
+    assert raw_ac3_size(RawAc3 { clock: 0, ..h }) == 1536
+    assert raw_ac3_size(RawAc3 { clock: 2, code: 37, ..h }) == 3840
+}
+
+test "FLAC frames end where their checksums say" {
+    // The second body looks like the start of a frame, but its checksum is wrong.
+    let d = craw_flac([[1, 2, 3], [0xFF, 0xF8, 0x1A, 0x08, 0, 0, 0, 0], [4]])
+    let f = raw_track("a.flac", d.clone())?
+    let t = f.tracks[0]
+    assert t.rate == 48000 && t.channels == 1 && t.setup.len() == 42 && t.setup[4] == 0x80
+    assert t.spans.len() == 3
+    assert t.spans[0].at == 42 && t.spans[0].size == 11 && t.spans[1].size == 16 && t.spans[2].size == 9
+    assert t.deltas[0] == 192
+    for i in 42..d.len() {
+        let bad = d.clone()
+        bad[i] ^= 0x10
+        assert craw_why("a.flac", bad).contains("FLAC")
+    }
+    for end in 0..d.len() {
+        // A file that ends right after a frame cannot be told from a whole one.
+        if end != 53 && end != 69 { assert craw_why("a.flac", d[0..end]).contains("FLAC") }
+    }
+}
+
+test "damaged Opus headers are refused" {
+    let head: Vec<u8> = []
+    head.push_bytes(b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x01\x00")
+    assert std.bytes.eq(raw_dops(head)?, b"\x00\x02\x01\x38\x00\x00\xBB\x80\x01\x00\x00")
+    for end in 0..head.len() {
+        assert (try { let _ = raw_dops(head[0..end])?; false } catch { Problem { .. } => true })
+    }
+    // A mapping of channels has to be there in full.
+    head[18] = 1
+    head.push_bytes([1, 1, 0])
+    assert (try { let _ = raw_dops(head)?; false } catch { Problem { .. } => true })
+    head.push(1)
+    assert raw_dops(head)?.len() == 15
+    assert craw_why("a.opus", b"OggS").contains("Opus")
+}
+
+test "WAV is split into pieces of 1024 moments" {
+    let bytes: Vec<u8> = []
+    for i in 0..1500 { bytes.push_u16_le(i.to_u16()); bytes.push_u16_le(0) }
+    let wav = sound.wide_to_wav(sound.Wide { rate: 44100, channels: 2, mask: 3, coding: .Int16, bytes })?
+    let t = raw_track("a.wav", wav.clone())?.tracks[0].clone()
+    assert t.spans.len() == 2 && t.spans[0].size == 4096 && t.spans[1].size == 476 * 4 && t.deltas[1] == 476
+    assert t.rate == 44100 && t.pcm.is_some()
+    assert craw_why("a.wav", wav[0..20]).contains("WAV")
+}

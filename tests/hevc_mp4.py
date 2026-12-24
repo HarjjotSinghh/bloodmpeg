@@ -406,7 +406,6 @@ def check_refusals(work, mp4, hvc1, stream):
     for fraction in (3, 2):
         refuse(work, f"cut_{fraction}", good[:len(good) // fraction])
     # Cuts would need a re-encode between key frames, so a copy refuses them.
-    refuse(work, "cuts", good, "-ss", "0.2")
 
     data = stream.read_bytes()
     units = nal_units(data)

@@ -8,14 +8,15 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 |---|---|---|---|
 | MP4 stream copy (H.264, AAC) | done | `e2e.py` mp4, `timeline.py` | |
 | MP4 stream copy over 256 MiB | done | `timeline.py` | |
-| MP4 cuts between keyframes | done | `edit_cuts.py`, `large_cuts.py` | Written with an edit list like FFmpeg. bmpeg cannot read back a file whose edit list hides leading frames |
+| MP4 cuts between keyframes | done | `edit_cuts.py`, `large_cuts.py`, `mp4_edits.py` | Written with an edit list like FFmpeg, and read back with the hidden pictures left out |
 | HEVC in MP4, from MP4 or Annex B | done | `hevc_mp4.py` | Annex B with B-frames gets real display times, FFmpeg writes pts equal to dts |
 | Fragmented MP4 output | done | `e2e.py` streaming | |
-| Fragmented MP4 input | done | `fragmented_input.py`, `workflows.py` | Local or from a URL. Read into memory, up to 256 MiB |
+| Fragmented MP4 input | done | `fragmented_input.py`, `mp4_tracks.py`, `workflows.py` | Files of any size. From a URL up to 256 MiB |
 | MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |
-| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | Opus, MP3 and FLAC do not go to MP4. Attachments are lost |
+| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | Attachments are lost |
 | MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only |
-| MOV input and output | partial | `mov.py`, `mov_output.py`, `mjpeg.py`, `prores.py` | Up to 256 MiB, no tags, no float PCM. H.264 or MJPEG output |
+| MOV input and output | partial | `mov.py`, `mov_output.py`, `mp4_tracks.py`, `mjpeg.py`, `prores.py` | Files of any size, with tags, covers, chapters and rotation. H.264 or MJPEG output. The comment tag is not written |
+| MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out. 5.1 Opus files are not read |
 | MPEG-TS output | done | `e2e.py` streaming | |
 | MPEG-TS input | done | `ts_input.py`, `large_ts.py` | Files of any size and stdin. Time stamps that go back are refused |
 | HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 do not go to MP4 |
@@ -78,12 +79,16 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | crop, pad, transpose, drawbox, format, eq, boxblur | done | `filters.py` | Exact on yuv420p |
 | scale | partial | `filters.py` | `neighbor` is exact, other kernels differ by up to 4 levels |
 | overlay, hstack, vstack, split on one input | done | `workflows.py` | |
-| overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py` | MP4 inputs, even offsets |
-| concat with audio | done | `multi_input.py` | MP4 inputs |
-| amix | partial | `mixing.py` | Not in the same graph as several video inputs |
+| overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py`, `graphs.py` | MP4, MOV, MKV, TS, PNG and JPEG inputs. Odd and moving overlay positions, `enable` |
+| concat with audio | done | `multi_input.py`, `graphs.py` | |
+| amix | done | `mixing.py`, `graphs.py` | Also next to pictures in one graph |
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |
-| fps, setpts, fade, trim | partial | `timing_filters.py` | In `-vf` only, fades to black only |
-| xfade | missing | | |
+| fps, setpts, fade, trim | partial | `timing_filters.py`, `graphs.py` | In `-vf` and in graphs. Fades to black, or in alpha |
+| xfade and acrossfade | partial | `xfade.py` | 12 of the transitions. Chroma within 2 levels |
+| reverse, loop, tpad, select, tile, zoompan | done | `xfade.py` | A graph holds up to 1 GiB of pictures |
+| curves, colorchannelmixer, vignette, hqdn3d | done | `more_filters.py`, `xfade.py` | Within a few levels, as they work on RGB in FFmpeg |
+| rotate | partial | `more_filters.py`, `graphs.py` | No transparent `fillcolor` |
+| yadif | partial | `more_filters.py` | Progressive pictures pass through. Interlaced pictures are not supported |
 | hue, gblur, unsharp, lutyuv | done | `timing_filters.py` | Exact on yuv420p |
 | drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Not in `-filter_complex`. Clips, blur, rotation, karaoke and drawings in ASS are left out with a warning |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |

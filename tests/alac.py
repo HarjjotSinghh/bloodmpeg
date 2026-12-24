@@ -175,6 +175,10 @@ def encode_cases(tmp):
     bmpeg("-i", tmp / "in.m4a", tmp / "in.wav")
     bmpeg("-i", tmp / "in.m4a", "-c:a", "alac", tmp / "out.m4a")
     assert samples(tmp / "out.m4a", 16) == samples(tmp / "in.wav", 16)
+    # A copy keeps the packets, in M4A and MP4.
+    for name in ("copy.m4a", "copy.mp4"):
+        bmpeg("-i", tmp / "t.m4a", "-c:a", "copy", tmp / name)
+        assert samples(tmp / name, 16) == data, name
     # Lossless sound goes on to AAC like any other.
     bmpeg("-i", tmp / "t.m4a", "-c:a", "aac", tmp / "lossy.m4a")
     bmpeg("-i", source, "-c:a", "aac", tmp / "direct.m4a")
@@ -183,7 +187,7 @@ def encode_cases(tmp):
     data = wav(tmp / "side.wav", signal(5000, 6, 16, 3), 6, 0x60F, 48000, 16)
     bmpeg("-i", tmp / "side.wav", "-c:a", "alac", tmp / "side.m4a")
     assert samples(tmp / "side.m4a", 16) == data
-    return count + 7
+    return count + 9
 
 
 def refusals(tmp):
@@ -195,7 +199,6 @@ def refusals(tmp):
     ffmpeg("-i", source, "-c:a", "alac", made)
     whole = made.read_bytes()
     bad, out = tmp / "bad.m4a", tmp / "bad.wav"
-    bmpeg("-i", made, "-c:a", "copy", tmp / "copy.m4a", reject="not copied")
     bmpeg("-i", source, "-c:a", "alac", tmp / "x.aac", reject="expected -c:a")
     # A file that ends early, and one whose packet table points outside.
     bad.write_bytes(whole[:len(whole) // 2])
