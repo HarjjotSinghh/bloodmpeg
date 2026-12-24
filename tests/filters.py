@@ -213,6 +213,7 @@ REFUSALS = [
     "boxblur=-1", "boxblur=500", "boxblur=2:1:2:1:2", "boxblur=bogus=1",
     "boxblur=15:1:2:1", "boxblur=2:1:8:1",
     "crop=w=clip(32\\,40\\,20):h=16",
+    "crop=w=clip(100\\,50\\,20):h=16",
     "eq=contrast=-1", "eq=gamma_r=2", "eq=saturation=4", "eq=brightness=2", "eq=eval=frame", "eq=bogus=1",
     "setsar=2", "setdar=16/9", "setsar=1:2:3", "setsar=bogus=1", "hflip=1", "scale=64:32,", "scale='iw/2",
     "hue=h=30:H=1", "hue=bogus=1", "hue=h=n",
