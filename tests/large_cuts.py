@@ -401,8 +401,14 @@ def failed_cuts(inputs):
             refusal(*cut_args(path, "0.96", "0.96", "tags.mp4", before=name != "small", tags=["-metadata", tag]))
         # So are outputs that this copy cannot make.
         if name != "small":
-            for target in ("out.ts", "out.avi"):
-                refusal(*cut_args(path, "0.96", "0.96", target))
+            refusal(*cut_args(path, "0.96", "0.96", "out.avi"))
+            # MPEG-TS can be made from a file of any size, with the pictures of the small file. The two
+            # may start one AAC packet apart, so the files themselves are not compared.
+            accept(*cut_args(path, "0.96", "0.96", "large.ts"))
+            accept(*cut_args(SOURCE, "0.96", "0.96", "small.ts"))
+            shown = pixels("large.ts")
+            assert shown and shown == pixels("small.ts"), name
+            for k in ("large.ts", "small.ts"): Path(k).unlink()
         assert path in set(os.listdir()), (path, "the input has gone")
     print("PASS failed cuts: existing outputs are kept, bad tags and unsupported outputs write nothing")
 

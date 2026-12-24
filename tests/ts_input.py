@@ -271,9 +271,18 @@ def test_hevc_decode_of_intra_pictures(tmp):
     assert pixels(tmp / "i.mkv") == pixels(ts)
 
 
-def test_hevc_cut_is_refused(tmp):
-    ts = hevc_fixture(tmp, "c.ts", "bframes=2:keyint=25")
-    bmpeg("-i", str(ts), "-ss", "1", "-c", "copy", str(tmp / "c.mp4"), reject=True)
+def test_hevc_cut_at_a_key_frame(tmp):
+    ts = hevc_fixture(tmp, "c.ts", "bframes=2:keyint=25:min-keyint=25:scenecut=0:open-gop=0")
+    ours, theirs = tmp / "c_ours.mp4", tmp / "c_ref.mp4"
+    bmpeg("-i", str(ts), "-ss", "1", "-c", "copy", str(ours))
+    # FFmpeg compares decode times, which are before the second here. A tenth of a second earlier it
+    # starts with the same picture, and its times are that much later.
+    ffmpeg("-i", str(ts), "-ss", "0.9", "-c", "copy", str(theirs))
+    a, b = packets(ours)[0], [(p - 9000, d - 9000, *rest) for p, d, *rest in packets(theirs)[0]]
+    assert a == b and len(a) == 50, diff({0: a}, {0: b})
+    assert pixels(ours) == pixels(theirs) == pixels(ts)[25:]
+    # A start between key frames is refused, as for H.264.
+    bmpeg("-i", str(ts), "-ss", "1.5", "-c", "copy", str(tmp / "mid.mp4"), reject=True)
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
