@@ -1,0 +1,192 @@
+namespace png
+
+// Inflate (RFC 1951) in a zlib wrapper (RFC 1950). Every table is checked, and the output may not
+// grow past the limit the caller states, so a small stream cannot ask for much memory.
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+/// Reads bits from the lowest up.
+@derive(Copy)
+struct BitIn {
+    at: u64
+    hold: u64
+    count: u64
+}
+
+fn BitIn.bits(mut b: BitIn, d: [u8], n: u64) -> u64 fails { Error } {
+    while b.count < n {
+        refuse(b.at >= d.len(), "the compressed data ends early")?
+        b.hold = b.hold | (d[b.at].to_u64() << b.count)
+        b.at += 1
+        b.count += 8
+    }
+    let v = b.hold & ((1u64 << n) - 1)
+    b.hold = b.hold >> n
+    b.count -= n
+    v
+}
+
+/// A canonical Huffman code: how many codes each length has, and the symbols in code order.
+struct Code {
+    count: Vec<u64>
+    symbol: Vec<u64>
+}
+
+/// Builds the decoding table for `lengths`. A code with spare room is refused unless it is a
+/// lone code of length 1, as zlib does.
+fn code_table(lengths: [u8]) -> Code fails { Error } {
+    let count: Vec<u64> = Vec.with_capacity(16)
+    for _ in 0..16 { count.push(0) }
+    for l in lengths { count[l.to_u64()] += 1 }
+    let used = lengths.len() - count[0]
+    let left: i64 = 1
+    for len in 1u64..16 {
+        left = left * 2 - count[len].to_i64()
+        refuse(left < 0, "oversubscribed Huffman code")?
+    }
+    refuse(left > 0 && !(used == 1 && count[1] == 1) && used > 0, "incomplete Huffman code")?
+    let offset: Vec<u64> = Vec.with_capacity(16)
+    offset.push(0)
+    offset.push(0)
+    for len in 1u64..15 { offset.push(offset[len] + count[len]) }
+    let symbol: Vec<u64> = Vec.with_capacity(lengths.len())
+    for _ in 0..lengths.len() { symbol.push(0) }
+    for s in 0..lengths.len() {
+        let l = lengths[s].to_u64()
+        if l != 0 {
+            symbol[offset[l]] = s
+            offset[l] += 1
+        }
+    }
+    Code { count, symbol }
+}
+
+fn Code.decode(c: Code, mut b: BitIn, d: [u8]) -> u64 fails { Error } {
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for len in 1u64..16 {
+        code = code | b.bits(d, 1)?
+        let n = c.count[len]
+        if code < first + n { return c.symbol[index + code - first] }
+        index += n
+        first = (first + n) << 1
+        code = code << 1
+    }
+    fail Error { reason: "invalid Huffman code" }
+}
+
+fn fixed_codes() -> (Code, Code) fails { Error } {
+    let lit: Vec<u8> = []
+    for s in 0..288 { lit.push(if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 }) }
+    let dist: Vec<u8> = []
+    for _ in 0..32 { dist.push(5) }
+    (code_table(lit)?, code_table(dist)?)
+}
+
+/// Reads the code length tables of a dynamic block.
+fn dynamic_codes(mut b: BitIn, d: [u8]) -> (Code, Code) fails { Error } {
+    let hlit = b.bits(d, 5)? + 257
+    let hdist = b.bits(d, 5)? + 1
+    let hclen = b.bits(d, 4)? + 4
+    refuse(hlit > 286 || hdist > 30, "too many Huffman codes")?
+    let cl: Vec<u8> = []
+    for _ in 0..19 { cl.push(0) }
+    for i in 0..hclen { cl[CL_ORDER[i]] = b.bits(d, 3)?.to_u8() }
+    let cl_code = code_table(cl)?
+    let lengths: Vec<u8> = Vec.with_capacity(hlit + hdist)
+    while lengths.len() < hlit + hdist {
+        let s = cl_code.decode(mut b, d)?
+        if s < 16 {
+            lengths.push(s.to_u8())
+        } else {
+            let prev: u8 = 0
+            let times: u64 = 0
+            if s == 16 {
+                refuse(lengths.len() == 0, "a repeat with nothing to repeat")?
+                prev = lengths[lengths.len() - 1]
+                times = 3 + b.bits(d, 2)?
+            } else if s == 17 {
+                times = 3 + b.bits(d, 3)?
+            } else {
+                times = 11 + b.bits(d, 7)?
+            }
+            refuse(lengths.len() + times > hlit + hdist, "the code lengths run past their count")?
+            for _ in 0..times { lengths.push(prev) }
+        }
+    }
+    refuse(lengths[256] == 0, "no end of block code")?
+    (code_table(lengths[0..hlit])?, code_table(lengths[hlit..hlit + hdist])?)
+}
+
+/// Decompresses a raw deflate stream. Fails when the output would pass `limit` bytes.
+fn inflate_raw(d: [u8], start: u64, limit: u64) -> (Vec<u8>, u64) fails { Error } {
+    let b = BitIn { at: start, hold: 0, count: 0 }
+    let out: Vec<u8> = []
+    loop {
+        let last = b.bits(d, 1)?
+        let kind = b.bits(d, 2)?
+        if kind == 0 {
+            // Stored: drop the rest of the byte, then LEN and NLEN.
+            b.hold = 0
+            b.count = 0
+            refuse(b.at + 4 > d.len(), "the compressed data ends early")?
+            let len = d[b.at].to_u64() | (d[b.at + 1].to_u64() << 8)
+            let nlen = d[b.at + 2].to_u64() | (d[b.at + 3].to_u64() << 8)
+            refuse(len != (nlen ^ 0xFFFF), "damaged stored block")?
+            b.at += 4
+            refuse(b.at + len > d.len(), "the compressed data ends early")?
+            refuse(out.len() + len > limit, "the picture holds more data than its header says")?
+            out.push_bytes(d[b.at..b.at + len])
+            b.at += len
+        } else {
+            refuse(kind == 3, "unknown block type")?
+            let codes = if kind == 1 { fixed_codes()? } else { dynamic_codes(mut b, d)? }
+            let lit = codes.0
+            let dist = codes.1
+            loop {
+                let s = lit.decode(mut b, d)?
+                if s < 256 {
+                    refuse(out.len() >= limit, "the picture holds more data than its header says")?
+                    out.push(s.to_u8())
+                } else if s == 256 {
+                    break
+                } else {
+                    refuse(s > 285, "invalid length code")?
+                    let lc = s - 257
+                    let len = LEN_BASE[lc] + b.bits(d, LEN_EXTRA[lc])?
+                    let dc = dist.decode(mut b, d)?
+                    refuse(dc > 29, "invalid distance code")?
+                    let dd = DIST_BASE[dc] + b.bits(d, DIST_EXTRA[dc])?
+                    refuse(dd > out.len(), "a copy reaches before the start")?
+                    refuse(out.len() + len > limit, "the picture holds more data than its header says")?
+                    let from = out.len() - dd
+                    for k in 0..len {
+                        let v = out[from + k]
+                        out.push(v)
+                    }
+                }
+            }
+        }
+        if last == 1 { break }
+    }
+    (out, b.at)
+}
+
+/// Decompresses a zlib stream, up to `limit` bytes.
+fn zlib_decompress(d: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    refuse(d.len() < 6, "the compressed data ends early")?
+    let cmf = d[0].to_u64()
+    let flg = d[1].to_u64()
+    refuse((cmf & 15) != 8 || (cmf >> 4) > 7, "not a zlib stream")?
+    refuse((cmf * 256 + flg) % 31 != 0, "damaged zlib header")?
+    refuse((flg & 32) != 0, "zlib dictionaries are not supported")?
+    let done = inflate_raw(d, 2, limit)?
+    refuse(done.1 + 4 > d.len(), "the compressed data ends early")?
+    let at = done.1
+    let sum = (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64()
+    refuse(sum != adler32(done.0.view_of()).to_u64(), "damaged zlib checksum")?
+    done.0
+}

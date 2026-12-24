@@ -1,0 +1,628 @@
+namespace jpeg
+
+// JPEG reader: baseline, extended sequential and progressive Huffman coding, 8-bit samples, one
+// or three components, any sampling factors from 1 to 4, restart intervals. Refused: arithmetic
+// coding, lossless, hierarchical, 12-bit and four-component (CMYK) pictures. Memory is bounded by
+// the pixel limit the caller gives: the coefficients take at most 8 bytes per pixel and the
+// planes 3, both checked before anything is allocated.
+
+/// A decoded picture: `width * height` pixels of red, green, blue.
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    pub rgb: Vec<u8>
+}
+
+/// A Huffman table: the number of codes of each length (index 1 to 16) and the symbols in code order.
+struct Huff {
+    counts: Vec<u64>
+    symbols: Vec<u8>
+}
+
+fn huff_none() -> Huff {
+    Huff { counts: [], symbols: [] }
+}
+
+/// One colour component of the frame. `off` is where its blocks start in the coefficient array.
+@derive(Copy)
+struct Comp {
+    id: u64
+    h: u64
+    v: u64
+    tq: u64
+    off: u64
+    bw: u64
+    bh: u64
+}
+
+struct Frame {
+    width: u64
+    height: u64
+    progressive: bool
+    comps: Vec<Comp>
+    hmax: u64
+    vmax: u64
+    mcux: u64
+    mcuy: u64
+}
+
+/// Tables and settings that markers change as the file goes on.
+struct Tables {
+    quant: Vec<u64>
+    have_q: Vec<bool>
+    dc: Vec<Huff>
+    ac: Vec<Huff>
+    ri: u64 = 0
+    adobe: i64 = -1
+}
+
+/// The coefficients (zigzag order, 64 per block) and the decoding state that follows a scan.
+struct Pic {
+    coefs: Vec<i16>
+    pred: Vec<i64>
+    eobrun: u64 = 0
+}
+
+/// Reads bits from the highest down, undoing the 0xFF00 byte stuffing.
+@derive(Copy)
+struct Bits {
+    at: u64
+    hold: u64
+    count: u64
+}
+
+fn div_up(a: u64, b: u64) -> u64 {
+    (a + b - 1) / b
+}
+
+fn be16(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() * 256 + d[at + 1].to_u64()
+}
+
+fn Bits.get(mut b: Bits, d: [u8], n: u64) -> u64 fails { Error } {
+    while b.count < n {
+        refuse(b.at >= d.len(), "the scan data ends early")?
+        let byte = d[b.at].to_u64()
+        if byte == 255 {
+            refuse(b.at + 1 >= d.len() || d[b.at + 1] != 0, "the scan data ends early")?
+            b.at += 2
+        } else {
+            b.at += 1
+        }
+        b.hold = (b.hold << 8) | byte
+        b.count += 8
+    }
+    let v = (b.hold >> (b.count - n)) & ((1u64 << n) - 1)
+    b.count -= n
+    b.hold = b.hold & ((1u64 << b.count) - 1)
+    v
+}
+
+/// Reads one Huffman symbol, a bit at a time.
+fn Bits.symbol(mut b: Bits, d: [u8], t: Huff) -> u64 fails { Error } {
+    let code: i64 = 0
+    let first: i64 = 0
+    let index: i64 = 0
+    for len in 1u64..17 {
+        code = code | b.get(d, 1)?.to_i64()
+        let count = t.counts[len].to_i64()
+        if code - count < first { return t.symbols[(index + code - first).to_u64()].to_u64() }
+        index += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    fail Error { reason: "invalid Huffman code" }
+}
+
+/// Reads `n` bits as a signed value the way JPEG codes them: a leading 0 bit means negative.
+fn Bits.signed(mut b: Bits, d: [u8], n: u64) -> i64 fails { Error } {
+    if n == 0 { return 0 }
+    let v = b.get(d, n)?.to_i64()
+    if v < (1i64 << (n - 1).to_i64()) { v - (1i64 << n.to_i64()) + 1 } else { v }
+}
+
+fn fit(v: i64) -> i16 fails { Error } {
+    refuse(v < -32768 || v > 32767, "coefficient out of range")?
+    v.to_i16()
+}
+
+/// Reads a DQT segment: any number of 8-bit or 16-bit tables, stored in zigzag order.
+fn Tables.read_dqt(mut t: Tables, seg: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < seg.len() {
+        let pq = seg[at].to_u64() >> 4
+        let id = seg[at].to_u64() & 15
+        refuse(pq > 1 || id > 3, "bad quantization table")?
+        let size = 64 * (pq + 1)
+        refuse(at + 1 + size > seg.len(), "quantization table cut short")?
+        for k in 0u64..64 {
+            let v = if pq == 0 { seg[at + 1 + k].to_u64() } else { be16(seg, at + 1 + 2 * k) }
+            refuse(v == 0, "quantization value 0")?
+            t.quant[id * 64 + k] = v
+        }
+        t.have_q[id] = true
+        at += 1 + size
+    }
+}
+
+/// Reads a DHT segment. A code that uses more than its share of the code space is refused.
+fn Tables.read_dht(mut t: Tables, seg: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < seg.len() {
+        refuse(at + 17 > seg.len(), "Huffman table cut short")?
+        let class = seg[at].to_u64() >> 4
+        let id = seg[at].to_u64() & 15
+        refuse(class > 1 || id > 3, "bad Huffman table")?
+        let counts: Vec<u64> = [0]
+        let total: u64 = 0
+        let left: i64 = 1
+        for len in 1u64..17 {
+            let n = seg[at + len].to_u64()
+            counts.push(n)
+            total += n
+            left = left * 2 - n.to_i64()
+            refuse(left < 0, "oversubscribed Huffman table")?
+        }
+        refuse(total > 256 || at + 17 + total > seg.len(), "Huffman table cut short")?
+        let symbols: Vec<u8> = Vec.with_capacity(total)
+        for i in 0..total {
+            let s = seg[at + 17 + i]
+            refuse(class == 0 && s > 15, "bad DC Huffman symbol")?
+            symbols.push(s)
+        }
+        if class == 0 { t.dc[id] = Huff { counts, symbols } } else { t.ac[id] = Huff { counts, symbols } }
+        at += 17 + total
+    }
+}
+
+/// Reads an SOF segment and checks the sizes before anything big is allocated.
+fn read_sof(seg: [u8], progressive: bool, max_pixels: u64) -> Frame fails { Error } {
+    refuse(seg.len() < 6, "frame header cut short")?
+    refuse(seg[0] != 8, "only 8-bit samples are supported")?
+    let height = be16(seg, 1)
+    let width = be16(seg, 3)
+    let n = seg[5].to_u64()
+    refuse(width == 0 || height == 0, "picture has no size")?
+    refuse(width * height > max_pixels, "picture has too many pixels")?
+    refuse(n != 1 && n != 3, "only grey and three-component pictures are supported")?
+    refuse(seg.len() != 6 + 3 * n, "frame header has the wrong length")?
+    let comps: Vec<Comp> = Vec.with_capacity(n)
+    let hmax: u64 = 1
+    let vmax: u64 = 1
+    for i in 0..n {
+        let id = seg[6 + 3 * i].to_u64()
+        let h = seg[7 + 3 * i].to_u64() >> 4
+        let v = seg[7 + 3 * i].to_u64() & 15
+        let tq = seg[8 + 3 * i].to_u64()
+        refuse(h < 1 || h > 4 || v < 1 || v > 4 || tq > 3, "bad component in the frame header")?
+        for c in comps { refuse(c.id == id, "repeated component")? }
+        hmax = std.num.max(hmax, h)
+        vmax = std.num.max(vmax, v)
+        comps.push(Comp { id, h, v, tq, off: 0, bw: 0, bh: 0 })
+    }
+    let mcux = div_up(width, 8 * hmax)
+    let mcuy = div_up(height, 8 * vmax)
+    let blocks: u64 = 0
+    for i in 0..n {
+        let c = comps[i]
+        refuse(hmax % c.h != 0 || vmax % c.v != 0, "unsupported sampling factors")?
+        comps[i] = Comp { id: c.id, h: c.h, v: c.v, tq: c.tq, off: blocks * 64, bw: mcux * c.h, bh: mcuy * c.v }
+        blocks += mcux * c.h * mcuy * c.v
+    }
+    refuse(blocks * 64 > 4 * max_pixels + 65536, "picture has too many blocks")?
+    Frame { width, height, progressive, comps, hmax, vmax, mcux, mcuy }
+}
+
+/// What one scan covers and how it codes it.
+struct ScanInfo {
+    comp: Vec<u64>
+    td: Vec<u64>
+    ta: Vec<u64>
+    ss: u64
+    se: u64
+    ah: u64
+    al: u64
+    mode: u64
+}
+
+/// Scan modes: 0 sequential, 1 DC first, 2 DC refine, 3 AC first, 4 AC refine.
+fn read_sos(seg: [u8], f: Frame, t: Tables) -> ScanInfo fails { Error } {
+    refuse(seg.len() < 1, "scan header cut short")?
+    let ns = seg[0].to_u64()
+    refuse(ns < 1 || ns > f.comps.len() || seg.len() != 4 + 2 * ns, "bad scan header")?
+    let comp: Vec<u64> = []
+    let td: Vec<u64> = []
+    let ta: Vec<u64> = []
+    for j in 0..ns {
+        let id = seg[1 + 2 * j].to_u64()
+        let found = f.comps.len()
+        for i in 0..f.comps.len() { if f.comps[i].id == id { found = i } }
+        refuse(found == f.comps.len(), "scan uses an unknown component")?
+        for c in comp { refuse(c == found, "scan repeats a component")? }
+        comp.push(found)
+        td.push(seg[2 + 2 * j].to_u64() >> 4)
+        ta.push(seg[2 + 2 * j].to_u64() & 15)
+    }
+    let ss = seg[1 + 2 * ns].to_u64()
+    let se = seg[2 + 2 * ns].to_u64()
+    let ah = seg[3 + 2 * ns].to_u64() >> 4
+    let al = seg[3 + 2 * ns].to_u64() & 15
+    let mode: u64 = 0
+    if f.progressive {
+        refuse(ss > se || se > 63 || ah > 13 || al > 13, "bad progressive scan parameters")?
+        if ss == 0 {
+            refuse(se != 0, "a progressive scan mixes DC and AC")?
+            mode = if ah == 0 { 1 } else { 2 }
+        } else {
+            refuse(ns != 1, "a progressive AC scan has several components")?
+            mode = if ah == 0 { 3 } else { 4 }
+        }
+        refuse((mode == 2 || mode == 4) && ah != al + 1, "bad refinement scan")?
+    } else {
+        refuse(ss != 0 || se != 63 || ah != 0 || al != 0, "bad sequential scan parameters")?
+    }
+    for j in 0..ns {
+        refuse(td[j] > 3 || ta[j] > 3, "scan uses a bad table")?
+        if mode == 0 || mode == 1 { refuse(t.dc[td[j]].counts.is_empty(), "missing Huffman table")? }
+        if mode == 0 || mode == 3 || mode == 4 { refuse(t.ac[ta[j]].counts.is_empty(), "missing Huffman table")? }
+    }
+    ScanInfo { comp, td, ta, ss, se, ah, al, mode }
+}
+
+fn dc_diff(mut b: Bits, d: [u8], t: Huff) -> i64 fails { Error } {
+    let s = b.symbol(d, t)?
+    b.signed(d, s)?
+}
+
+/// Decodes one block of a sequential (baseline) scan.
+fn seq_block(mut b: Bits, mut pic: Pic, t: Tables, d: [u8], sc: ScanInfo, k: u64, base: u64) fails { Error } {
+    let ci = sc.comp[k]
+    pic.pred[ci] = pic.pred[ci] + dc_diff(mut b, d, t.dc[sc.td[k]])?
+    pic.coefs[base] = fit(pic.pred[ci])?
+    let i: u64 = 1
+    while i < 64 {
+        let rs = b.symbol(d, t.ac[sc.ta[k]])?
+        let r = rs >> 4
+        let s = rs & 15
+        if s == 0 {
+            if r != 15 { break }
+            i += 16
+        } else {
+            i += r
+            refuse(i > 63, "coefficient index past the block")?
+            pic.coefs[base + i] = fit(b.signed(d, s)?)?
+            i += 1
+        }
+    }
+}
+
+/// Decodes one block of a progressive scan.
+fn prog_block(mut b: Bits, mut pic: Pic, t: Tables, d: [u8], sc: ScanInfo, k: u64, base: u64) fails { Error } {
+    let ci = sc.comp[k]
+    if sc.mode == 1 {
+        pic.pred[ci] = pic.pred[ci] + dc_diff(mut b, d, t.dc[sc.td[k]])?
+        pic.coefs[base] = fit(pic.pred[ci] * (1i64 << sc.al.to_i64()))?
+        return
+    }
+    if sc.mode == 2 {
+        if b.get(d, 1)? == 1 { pic.coefs[base] = fit(pic.coefs[base].to_i64() | (1i64 << sc.al.to_i64()))? }
+        return
+    }
+    let i = sc.ss
+    if sc.mode == 3 {
+        if pic.eobrun > 0 {
+            pic.eobrun -= 1
+            return
+        }
+        while i <= sc.se {
+            let rs = b.symbol(d, t.ac[sc.ta[k]])?
+            let r = rs >> 4
+            let s = rs & 15
+            if s == 0 {
+                if r != 15 {
+                    pic.eobrun = (1u64 << r) - 1
+                    if r > 0 { pic.eobrun += b.get(d, r)? }
+                    break
+                }
+                i += 16
+            } else {
+                i += r
+                refuse(i > sc.se, "coefficient index past the band")?
+                pic.coefs[base + i] = fit(b.signed(d, s)? * (1i64 << sc.al.to_i64()))?
+                i += 1
+            }
+        }
+        return
+    }
+    refine_block(mut b, mut pic, t, d, sc, k, base)?
+}
+
+/// Adds one more bit of precision to a coefficient that already has a value.
+fn refine_one(mut b: Bits, mut pic: Pic, d: [u8], at: u64, p1: i64) fails { Error } {
+    let c = pic.coefs[at].to_i64()
+    if b.get(d, 1)? == 1 && (c & p1) == 0 {
+        pic.coefs[at] = fit(if c >= 0 { c + p1 } else { c - p1 })?
+    }
+}
+
+/// Decodes one block of a progressive AC refinement scan: new coefficients that are plus or minus
+/// one at this precision, and refinement bits for the ones found earlier.
+fn refine_block(mut b: Bits, mut pic: Pic, t: Tables, d: [u8], sc: ScanInfo, k: u64, base: u64) fails { Error } {
+    let p1 = 1i64 << sc.al.to_i64()
+    let i = sc.ss
+    if pic.eobrun == 0 {
+        while i <= sc.se {
+            let rs = b.symbol(d, t.ac[sc.ta[k]])?
+            let r = (rs >> 4).to_i64()
+            let s = rs & 15
+            let value: i64 = 0
+            if s != 0 {
+                refuse(s != 1, "bad refinement magnitude")?
+                value = if b.get(d, 1)? == 1 { p1 } else { -p1 }
+            } else if r != 15 {
+                pic.eobrun = 1u64 << r.to_u64()
+                if r > 0 { pic.eobrun += b.get(d, r.to_u64())? }
+                break
+            }
+            while i <= sc.se {
+                if pic.coefs[base + i] != 0 {
+                    refine_one(mut b, mut pic, d, base + i, p1)?
+                } else {
+                    r -= 1
+                    if r < 0 { break }
+                }
+                i += 1
+            }
+            if value != 0 {
+                refuse(i > sc.se, "coefficient index past the band")?
+                pic.coefs[base + i] = fit(value)?
+            }
+            i += 1
+        }
+    }
+    if pic.eobrun > 0 {
+        while i <= sc.se {
+            if pic.coefs[base + i] != 0 { refine_one(mut b, mut pic, d, base + i, p1)? }
+            i += 1
+        }
+        pic.eobrun -= 1
+    }
+}
+
+/// Decodes one block of the scan, whatever its mode.
+fn scan_block(mut b: Bits, mut pic: Pic, t: Tables, d: [u8], sc: ScanInfo, k: u64, base: u64) fails { Error } {
+    if sc.mode == 0 {
+        seq_block(mut b, mut pic, t, d, sc, k, base)?
+    } else {
+        prog_block(mut b, mut pic, t, d, sc, k, base)?
+    }
+}
+
+/// Skips the RSTn marker at a restart point and resets the predictors.
+fn restart(mut b: Bits, mut pic: Pic, d: [u8]) fails { Error } {
+    b.count = 0
+    b.hold = 0
+    refuse(b.at + 1 >= d.len() || d[b.at] != 255 || d[b.at + 1] < 0xD0 || d[b.at + 1] > 0xD7, "missing restart marker")?
+    b.at += 2
+    pic.eobrun = 0
+    for p in mut pic.pred { p = 0 }
+}
+
+/// Decodes the entropy-coded data that starts at `at` and returns where it ends.
+fn run_scan(mut pic: Pic, t: Tables, f: Frame, d: [u8], sc: ScanInfo, at: u64) -> u64 fails { Error } {
+    let b = Bits { at, hold: 0, count: 0 }
+    pic.eobrun = 0
+    for p in mut pic.pred { p = 0 }
+    let ns = sc.comp.len()
+    if ns == 1 {
+        let c = f.comps[sc.comp[0]]
+        let cbw = div_up(div_up(f.width * c.h, f.hmax), 8)
+        let cbh = div_up(div_up(f.height * c.v, f.vmax), 8)
+        for u in 0..cbw * cbh {
+            if t.ri > 0 && u > 0 && u % t.ri == 0 { restart(mut b, mut pic, d)? }
+            let base = c.off + ((u / cbw) * c.bw + u % cbw) * 64
+            scan_block(mut b, mut pic, t, d, sc, 0, base)?
+        }
+    } else {
+        for u in 0..f.mcux * f.mcuy {
+            if t.ri > 0 && u > 0 && u % t.ri == 0 { restart(mut b, mut pic, d)? }
+            for k in 0..ns {
+                let c = f.comps[sc.comp[k]]
+                for vy in 0..c.v {
+                    for hx in 0..c.h {
+                        let bx = (u % f.mcux) * c.h + hx
+                        let by = (u / f.mcux) * c.v + vy
+                        scan_block(mut b, mut pic, t, d, sc, k, c.off + (by * c.bw + bx) * 64)?
+                    }
+                }
+            }
+        }
+    }
+    b.at
+}
+
+fn clamp_u8(v: f64) -> u8 {
+    std.num.min(255i64, std.num.max(0i64, std.f64.round(v).to_i64())).to_u8()
+}
+
+/// Dequantizes and transforms the block at `base` into the plane at `at`.
+fn idct_block(mut plane: Vec<u8>, mut freq: Vec<f64>, mut tmp: Vec<f64>, coefs: [i16], base: u64, q: [u64], qb: u64, m: [f64], stride: u64, at: u64) {
+    let ac = false
+    for k in 0u64..64 {
+        let v = coefs[base + k].to_i64() * q[qb + k].to_i64()
+        freq[ZIGZAG[k]] = v.to_f64()
+        if k > 0 && v != 0 { ac = true }
+    }
+    if !ac {
+        let px = clamp_u8(freq[0] / 8.0 + 128.0)
+        for y in 0u64..8 {
+            for x in 0u64..8 { plane[at + y * stride + x] = px }
+        }
+        return
+    }
+    for v in 0u64..8 {
+        for x in 0u64..8 {
+            let sum: f64 = 0.0
+            for u in 0u64..8 { sum += m[u * 8 + x] * freq[v * 8 + u] }
+            tmp[v * 8 + x] = sum
+        }
+    }
+    for y in 0u64..8 {
+        for x in 0u64..8 {
+            let sum: f64 = 0.0
+            for v in 0u64..8 { sum += m[v * 8 + y] * tmp[v * 8 + x] }
+            plane[at + y * stride + x] = clamp_u8(sum + 128.0)
+        }
+    }
+}
+
+/// The samples of one component as a plane of the picture's own size: copied when the component
+/// is not subsampled, otherwise interpolated linearly between sample centres.
+fn full_plane(t: Tables, f: Frame, c: Comp, pic: Pic, m: [f64]) -> Vec<u8> fails { Error } {
+    refuse(!t.have_q[c.tq], "missing quantization table")?
+    let stride = c.bw * 8
+    let plane: Vec<u8> = Vec.with_capacity(stride * c.bh * 8)
+    for _ in 0..stride * c.bh * 8 { plane.push(0) }
+    let freq: Vec<f64> = [0.0 for _ in 0..64]
+    let tmp: Vec<f64> = [0.0 for _ in 0..64]
+    for by in 0..c.bh {
+        for bx in 0..c.bw {
+            idct_block(mut plane, mut freq, mut tmp, pic.coefs, c.off + (by * c.bw + bx) * 64, t.quant, c.tq * 64, m, stride, by * 8 * stride + bx * 8)
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(f.width * f.height)
+    if c.h == f.hmax && c.v == f.vmax {
+        for y in 0..f.height { out.push_bytes(plane[y * stride..y * stride + f.width]) }
+        return out
+    }
+    let cw = div_up(f.width * c.h, f.hmax)
+    let ch = div_up(f.height * c.v, f.vmax)
+    let x0: Vec<u64> = []
+    let x1: Vec<u64> = []
+    let wx: Vec<f64> = []
+    for x in 0..f.width {
+        let pos = std.f64.max(0.0, (x.to_f64() + 0.5) * c.h.to_f64() / f.hmax.to_f64() - 0.5)
+        let lo = std.num.min(std.f64.floor(pos).to_u64(), cw - 1)
+        x0.push(lo)
+        x1.push(std.num.min(lo + 1, cw - 1))
+        wx.push(pos - lo.to_f64())
+    }
+    for y in 0..f.height {
+        let pos = std.f64.max(0.0, (y.to_f64() + 0.5) * c.v.to_f64() / f.vmax.to_f64() - 0.5)
+        let ylo = std.num.min(std.f64.floor(pos).to_u64(), ch - 1)
+        let yhi = std.num.min(ylo + 1, ch - 1)
+        let wy = pos - ylo.to_f64()
+        for x in 0..f.width {
+            let a = plane[ylo * stride + x0[x]].to_f64() * (1.0 - wx[x]) + plane[ylo * stride + x1[x]].to_f64() * wx[x]
+            let b = plane[yhi * stride + x0[x]].to_f64() * (1.0 - wx[x]) + plane[yhi * stride + x1[x]].to_f64() * wx[x]
+            out.push(clamp_u8(a * (1.0 - wy) + b * wy))
+        }
+    }
+    out
+}
+
+/// Turns the coefficients into red, green, blue. Three components are YCbCr (full range, as JFIF
+/// has it) unless an Adobe marker says RGB or the component ids are the letters R, G and B.
+fn render(t: Tables, f: Frame, pic: Pic) -> Vec<u8> fails { Error } {
+    let m = dct_matrix()
+    let planes: Vec<Vec<u8>> = []
+    for c in f.comps { planes.push(full_plane(t, f, c, pic, m)?) }
+    let n = f.width * f.height
+    let rgb: Vec<u8> = Vec.with_capacity(n * 3)
+    if planes.len() == 1 {
+        for i in 0..n {
+            let y = planes[0][i]
+            rgb.push(y)
+            rgb.push(y)
+            rgb.push(y)
+        }
+        return rgb
+    }
+    let letters = f.comps[0].id == 82 && f.comps[1].id == 71 && f.comps[2].id == 66
+    let ycc = if t.adobe >= 0 { t.adobe != 0 } else { !letters }
+    for i in 0..n {
+        let a = planes[0][i].to_f64()
+        let b = planes[1][i].to_f64()
+        let c = planes[2][i].to_f64()
+        if ycc {
+            rgb.push(clamp_u8(a + 1.402 * (c - 128.0)))
+            rgb.push(clamp_u8(a - 0.344136 * (b - 128.0) - 0.714136 * (c - 128.0)))
+            rgb.push(clamp_u8(a + 1.772 * (b - 128.0)))
+        } else {
+            rgb.push(a.to_u8())
+            rgb.push(b.to_u8())
+            rgb.push(c.to_u8())
+        }
+    }
+    rgb
+}
+
+/// Finds the next marker at or after `at`: the position of its 0xFF byte.
+fn next_marker(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i + 1 < d.len() {
+        if d[i] == 255 && d[i + 1] != 0 && d[i + 1] != 255 && (d[i + 1] < 0xD0 || d[i + 1] > 0xD7) { return i }
+        i += 1
+    }
+    d.len()
+}
+
+fn tables_new() -> Tables {
+    Tables {
+        quant: [1 for _ in 0..256]
+        have_q: [false for _ in 0..4]
+        dc: [huff_none() for _ in 0..4]
+        ac: [huff_none() for _ in 0..4]
+    }
+}
+
+/// Reads a JPEG picture into RGB. `max_pixels` caps width times height and so the memory used.
+pub fn decode(d: [u8], max_pixels: u64) -> Image fails { Error } {
+    refuse(d.len() < 4 || d[0] != 255 || d[1] != 0xD8, "not a JPEG picture")?
+    let t = tables_new()
+    let f = Frame { width: 0, height: 0, progressive: false, comps: [], hmax: 1, vmax: 1, mcux: 0, mcuy: 0 }
+    let pic = Pic { coefs: [], pred: [] }
+    let ready = false
+    let scans: u64 = 0
+    let at: u64 = 2
+    while true {
+        at = next_marker(d, at)
+        refuse(at + 1 >= d.len(), "the picture has no end marker")?
+        let m = d[at + 1].to_u64()
+        at += 2
+        if m == 0xD9 { break }
+        if m == 0x01 || m == 0xD8 { continue }
+        refuse(at + 2 > d.len(), "segment cut short")?
+        let len = be16(d, at)
+        refuse(len < 2 || at + len > d.len(), "segment cut short")?
+        let seg = d[at + 2..at + len]
+        at += len
+        if m == 0xDB {
+            t.read_dqt(seg)?
+        } else if m == 0xC4 {
+            t.read_dht(seg)?
+        } else if m == 0xDD {
+            refuse(seg.len() != 2, "bad restart interval")?
+            t.ri = be16(seg, 0)
+        } else if m == 0xEE && seg.len() >= 12 && seg[0] == 65 && seg[1] == 100 && seg[2] == 111 && seg[3] == 98 && seg[4] == 101 {
+            t.adobe = seg[11].to_i64()
+        } else if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+            refuse(ready, "the picture has two frame headers")?
+            f = read_sof(seg, m == 0xC2, max_pixels)?
+            let total: u64 = 0
+            for c in f.comps { total += c.bw * c.bh * 64 }
+            for _ in 0..total { pic.coefs.push(0) }
+            for _ in 0..f.comps.len() { pic.pred.push(0) }
+            ready = true
+        } else if (m >= 0xC3 && m <= 0xCF) && m != 0xC4 && m != 0xC8 && m != 0xCC {
+            fail Error { reason: "unsupported JPEG coding process" }
+        } else if m == 0xDA {
+            refuse(!ready, "scan before the frame header")?
+            let sc = read_sos(seg, f, t)?
+            at = run_scan(mut pic, t, f, d, sc, at)?
+            scans += 1
+        }
+    }
+    refuse(!ready || scans == 0, "the picture has no scan")?
+    Image { width: f.width, height: f.height, rgb: render(t, f, pic)? }
+}
