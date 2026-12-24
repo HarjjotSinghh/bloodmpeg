@@ -142,7 +142,7 @@ Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and exp
 
 Live capture starts with the last three listed segments and writes each segment as it arrives. Use `-f mpegts -` to pipe it. With `-t` capture stops after the segment that reaches the requested duration. Otherwise it follows updates until the playlist ends. A missing sequence number or stalled stream stops capture with an error and leaves complete segments on disk.
 
-Captions convert between standalone SRT and WebVTT files. Tags such as `title`, `artist`, `album` and `comment` are written to regular MP4 or M4A output. Set the tags you want to keep explicitly. Video graphs can split one input, filter the branches and combine them with `hstack`, `vstack` or `overlay`. Use one output and map it as `[out]`.
+Captions convert between standalone SRT, WebVTT and ASS files. Tags such as `title`, `artist`, `album` and `comment` are written to regular MP4 or M4A output. Set the tags you want to keep explicitly. Video graphs can split one input, filter the branches and combine them with `hstack`, `vstack` or `overlay`. Use one output and map it as `[out]`.
 
 ```sh
 bmpeg -i main.mp4 -i logo.mp4 -filter_complex "[0:v][1:v]overlay=10:10" marked.mp4
@@ -219,7 +219,16 @@ bmpeg -i out/archive.mkv -vf gray out/gray.mkv
 
 Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska supports FFV1 v3 video with an optional AAC-LC track, including files written by `bmpeg`. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
 
-Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim` and `fade` (black only). `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
+Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (black only), `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
+
+Draw text or burn in a subtitle file with `-vf`:
+
+```sh
+bmpeg -i out/source.mp4 -vf "drawtext=fontfile=DejaVuSans.ttf:text=Hello:x=20:y=20:fontsize=32:fontcolor=white" out/text.mp4
+bmpeg -i out/source.mp4 -vf "subtitles=captions.srt:fontsdir=fonts" out/captions.mp4
+```
+
+Text needs a TrueType font. Fonts with CFF outlines are refused. Glyphs are drawn without hinting, ligatures or right-to-left layout. ASS clips, blur, rotation, karaoke and vector drawings are left out, and a warning names them.
 
 ## Compatibility and limits
 
