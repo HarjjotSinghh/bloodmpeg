@@ -173,6 +173,8 @@ def stills():
         ("png_logo_corner", a + i("logo.png"), "[0:v][1:v]overlay=W-w-10:H-h-10", {"floor": 40}),
         ("png_logo_enable", a + i("logo.png"), "[0:v][1:v]overlay=8:8:enable='between(t,0.3,0.9)'", {"floor": 40}),
         ("png_logo_scaled", a + i("logo.png"), "[1:v]scale=96:64[l];[0:v][l]overlay=20:12", {"floor": 36}),
+        ("png_logo_turned", a + i("logo.png"), "[1:v]rotate=PI/6:ow=64:oh=64[l];[0:v][l]overlay=20:12", {"floor": 34}),
+        ("png_logo_turning", a + ["-loop", "1", "-t", "0.8", "-i", "logo.png"], "[1:v]rotate=t:ow=64:oh=64[l];[0:v][l]overlay=20:12", {"floor": 34}),
         ("png_logo_faint", a + i("logo.png"), "[1:v]format=rgba,colorchannelmixer=aa=0.5[l];[0:v][l]overlay=20:12", {"floor": 38}),
         ("png_edge", a + i("logo.png"), "[0:v][1:v]overlay=-10:80", {"floor": 40}),
         ("jpeg", a + i("photo.jpg"), "[0:v][1:v]overlay=10:10", {"floor": 38}),
