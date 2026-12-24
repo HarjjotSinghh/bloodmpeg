@@ -1,0 +1,415 @@
+/// HLS input that has to be put together before anything can be written: fragmented MP4 segments,
+/// audio that comes in a playlist of its own, and stream copy into MP4, Matroska or another playlist.
+///
+/// Each playlist becomes one file. Transport streams go into a temporary file next to the output, and
+/// fragmented MP4 is held in memory. The copy engine then puts both on one clock, by the time stamps
+/// that they carry, and writes them.
+///
+/// Limits: 256 MiB per playlist, one initialization section per playlist, fragments that follow each
+/// other without a gap, H.264 or HEVC video, and AAC in fragmented MP4. Audio segments that are plain
+/// AAC or MP3 files are refused. Times of H.264 in fragmented MP4 are rounded to milliseconds.
+namespace app
+
+/// How much longer than a cut the playlists are read, as they do not all start at the same time.
+const HLS_CUT_EXTRA: u64 = 1000000000
+/// Later than any date on a clock that counts seconds from 1970.
+const HLS_MP4_SECONDS: u64 = 0xFFFFFFFF
+/// The latest time in ticks of any clock, so that two of them can be added.
+const HLS_MP4_TICKS: u64 = 0x3FFFFFFFFFFFFFFF
+/// Tracks in one initialization section.
+const HLS_MP4_TRACKS: u64 = 64
+/// Where the stamps of a transport stream start again.
+const HLS_TS_TURN: i64 = 1 << 33
+
+/// One playlist, and what has come of it.
+struct HlsSide {
+    walk: HlsWalk
+    join: TsJoin
+    /// Whether the segments are fragmented MP4, which `data` collects.
+    mp4: bool = false
+    data: Vec<u8> = []
+    /// The temporary file of a transport stream, once there is one, and how long it is.
+    temp: str = ""
+    size: u64 = 0
+    /// Segments read.
+    count: u64 = 0
+    done: bool = false
+}
+
+/// Runs a job of the copy engine that reads a playlist.
+fn hls_carry_call(job: CarryJob) needs { netinput.Native, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    carry_free(job.o)?
+    if netinput.is_url(job.o.input) { let _ = playlist_folder(job.o.input)? }
+    provide { HlsSource.Net } {
+        let first = hls_first_playlist(job.o.input)?
+        hls_carry(job, HlsWalk.new(first.file, hls_carry_limit(job.o)?)?, first)?
+    }
+}
+
+/// How much of the playlists a job needs, 0 for all.
+priv fn hls_carry_limit(o: Options) -> u64 fails { Problem } {
+    if o.duration_ns == 0 { return 0 }
+    if o.start_ns > LONGEST_NS || o.duration_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
+    o.start_ns + o.duration_ns + HLS_CUT_EXTRA
+}
+
+/// Whether a command line with a playlist as its input is for `hls_carry_call`. A plain copy into a
+/// transport stream is for `capture`, which can write while a live stream goes on.
+fn hls_carry_takes(job: CarryJob) -> bool {
+    let o = job.o
+    if !job.copy || !o.input.ends_with(".m3u8") || netinput.is_url(o.output) { return false }
+    if o.format == "mpegts" { return !job.maps.is_empty() || o.start_ns > 0 || o.no_audio }
+    !o.to_pipe() && (o.format == "mp4" || o.format == "mkv" || o.format == "hls")
+}
+
+/// Reads the media playlist of `walk` and the audio playlist that `first` names, and writes the output.
+fn hls_carry(job: CarryJob, move walk: HlsWalk, first: HlsFirst) needs { HlsSource, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let limit = walk.limit
+    let sides: Vec<HlsSide> = [HlsSide { walk: move walk, join: TsJoin.new() }]
+    if !first.sound.is_empty() && !job.o.no_audio {
+        let list = hls_get(first.sound, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
+        hls_need(!hls_is_master(list.data), "HLS audio playlist is multivariant")?
+        sides.push(HlsSide { walk: HlsWalk.new(list, limit)?, join: TsJoin.new() })
+    }
+    defer hls_sides_remove(sides)
+    // The one that is behind goes next, so that no segment of a live stream has to wait until it is gone.
+    loop {
+        let next: Option<u64> = .None
+        for i in 0..sides.len() {
+            if !sides[i].done && (next.is_none() || sides[i].walk.held < sides[next ?? 0].walk.held) { next = .Some(i) }
+        }
+        let .Some(i) = next else { break }
+        hls_side_step(mut sides[i], job.o)?
+    }
+    let input = hls_side_input(mut sides[0], false)?
+    if sides.len() == 2 {
+        let sound = hls_side_input(mut sides[1], true)?
+        let turns = !sides[0].mp4 || !sides[1].mp4
+        input = hls_add_sound(move input, sound, first.language, turns)?
+    }
+    carry_write(job, move input)?
+}
+
+priv fn hls_sides_remove(sides: [HlsSide]) needs { std.sys.Fs } {
+    for s in sides { if !s.temp.is_empty() { carry_remove(s.temp) } }
+}
+
+/// Reads the next segment of a playlist.
+priv fn hls_side_step(mut s: HlsSide, o: Options) needs { HlsSource, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    hls_need(s.data.len() < LIMIT, "HLS input exceeds 256 MiB")?
+    let room = if s.mp4 { std.num.min(LIMIT - s.data.len(), HLS_MAX_SEGMENT) } else { s.join.room()? }
+    let .Some(piece) = s.walk.next(room)? else { s.done = true; return }
+    s.count += 1
+    if piece.init is .Some(init) {
+        hls_need(s.count == 1, "HLS stream changes its initialization section")?
+        hls_need(init.len() >= 8 && std.bytes.cmp(init[4..8], "ftyp"[..]) == .Equal, "HLS initialization section is not MP4")?
+        s.mp4 = true
+        s.data = init.clone()
+    }
+    if s.mp4 { s.data.push_bytes(piece.data); return }
+    hls_need(s.count > 1 || !hls_is_packed(piece.data), "HLS audio segments without a container are not supported")?
+    try { s.join.add_segment(piece.data, piece.breaks)? } catch {
+        Problem { message } => fail Problem { message: "HLS segment ${piece.name}: $message" }
+    }
+    let bytes = s.join.take()
+    if !bytes.is_empty() { hls_side_save(mut s, bytes, o)? }
+}
+
+/// Whether a segment is an audio file: an ID3 tag, or an ADTS or MPEG audio header.
+priv fn hls_is_packed(data: [u8]) -> bool {
+    if data.len() < 3 { return false }
+    (data[0] == 73 && data[1] == 68 && data[2] == 51) || (data[0] == 0xFF && data[1] >= 0xE0)
+}
+
+/// Adds transport packets to the temporary file.
+priv fn hls_side_save(mut s: HlsSide, data: [u8], o: Options) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fresh = s.temp.is_empty()
+    let path = if fresh { carry_temp(o, "ts")? } else { s.temp.clone() }
+    let fd = std.sys.Fs.open(path, if fresh { .CreateNew } else { .ReadWrite })?
+    defer std.sys.Fs.close_quiet(move fd)
+    s.temp = path
+    let done: u64 = 0
+    while done < data.len() {
+        let n = std.sys.Fs.write_at(fd, s.size, data[done..data.len()])?
+        if n == 0 { fail Problem { message: "cannot write ${s.temp}" } }
+        done += n
+        s.size += n
+    }
+}
+
+/// What came of a playlist, as tracks to copy. The data is given up.
+priv fn hls_side_input(mut s: HlsSide, sound: bool) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if s.mp4 { return hls_mp4_input(std.mem.replace(mut s.data, []), sound)? }
+    hls_need(s.size > 0, "HLS playlist has no segments")?
+    carry_from_ts(s.temp)?
+}
+
+/// Puts the sound of a second input in place of the sound of the first. Stamps of a transport stream
+/// start again after 26.5 hours, so with `turns` only their place on that clock counts.
+fn hls_add_sound(move input: CarryInput, sound: CarryInput, language: str, turns: bool) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let best: Option<u64> = .None
+    for i in 0..sound.tracks.len() { if best.is_none() && sound.tracks[i].sort == 2 && !sound.tracks[i].units.is_empty() { best = .Some(i) } }
+    let .Some(i) = best else { fail Problem { message: "HLS audio playlist has no sound" } }
+    let track = carry_copy_track(sound.tracks[i])
+    let packets: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    let r = CarryReader.new(sound.from)?
+    for u in track.units {
+        total += u.len
+        hls_need(total <= LIMIT, "HLS input exceeds 256 MiB")?
+        packets.push(r.read(sound.from, track, u)?)
+    }
+    for k in 0..track.units.len() { track.units[k] = CarryUnit { slot: k, ..track.units[k] } }
+    let kept: Vec<CarryTrack> = []
+    for t in mut input.tracks { if t.sort == 1 { kept.push(carry_take(mut t)) } }
+    hls_need(!kept.is_empty() && !kept[0].units.is_empty(), "HLS playlist has no video to go with its audio playlist")?
+    if turns { carry_move(mut track, hls_turn(track.units[0].pts - kept[0].units[0].pts)) }
+    let apart = track.units[0].pts - kept[0].units[0].pts
+    hls_need(apart < HLS_TS_TURN && -apart < HLS_TS_TURN, "HLS audio and video are more than a day apart")?
+    let name = carry_language(language)
+    if !name.is_empty() { track.language = name }
+    let CarryInput { from, .. } = move input
+    let from = match move from {
+        .Memory(tracks) => {
+            track.source = tracks.len()
+            tracks.push(move packets)
+            CarryFrom.Memory(move tracks)
+        },
+        .Ts(x) => {
+            track.source = x.tracks.len()
+            CarryFrom.TsWith(move x, move packets)
+        },
+        _ => { fail Problem { message: "HLS audio cannot be added to this input" } }
+    }
+    kept.push(move track)
+    CarryInput { from, tracks: kept }
+}
+
+/// The multiple of 2^33 that is nearest to `apart`.
+priv fn hls_turn(apart: i64) -> i64 {
+    let half = HLS_TS_TURN / 2
+    if apart >= 0 { (apart + half) / HLS_TS_TURN * HLS_TS_TURN } else { -((half - apart) / HLS_TS_TURN * HLS_TS_TURN) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fragmented MP4
+
+/// A track of a fragmented file.
+@derive(Copy)
+struct HlsMp4Track {
+    id: u64
+    /// Ticks per second.
+    scale: u64
+    /// 1 is video and 2 is sound, 0 anything else.
+    sort: u64
+    /// Decode time of the first fragment, once there was one, and of the last.
+    first: Option<u64>
+    last: u64
+    /// What its edit list said: how long nothing is played, on the 90 kHz clock, and the media time
+    /// that is played after that.
+    wait: u64 = 0
+    start: u64 = 0
+}
+
+/// Reads an initialization section with the segments behind it. For `mp4read` the first picture or
+/// sound of each track shows at zero, and the time that the stream says is added afterwards.
+fn hls_mp4_input(move data: Vec<u8>, sound: bool) -> CarryInput fails { Problem } {
+    let found = hls_mp4_rebase(mut data)?
+    let plain = try { mp4read.defragment(data)? } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "HLS fragmented MP4 byte $at: $reason" }
+    }
+    let input = if sound { hls_mp4_sound(plain)? } else { carry_from_mp4_data(plain)? }
+    for i in 0..input.tracks.len() {
+        let sort = input.tracks[i].sort
+        for t in found {
+            if t.sort != sort { continue }
+            carry_move(mut input.tracks[i], -hls_mp4_ticks(t, hls_mp4_shown(plain, t.id)?)?)
+            // Sound in front of the place where the edit list starts is the priming of the encoder.
+            let first: u64 = t.first ?? 0
+            if sort == 2 && t.start > first { input.tracks[i].lead = ts_in_rescale(t.start - first, t.scale, TS_IN_SCALE, false).to_i64() }
+            break
+        }
+    }
+    input
+}
+
+priv fn hls_mp4_sound(plain: [u8]) -> CarryInput fails { Problem } {
+    let a = try { mp4read.extract_audio(plain)? } catch { mp4read.Error { reason, .. } => fail Problem { message: "HLS audio: $reason" } }
+    let track = carry_mp4_sound(a)?
+    track.source = 0
+    CarryInput { from: .Memory([a.packets.clone()]), tracks: [track] }
+}
+
+/// When a track starts, on the 90 kHz clock. Its first sample to show does so `shown` ticks of the
+/// track after the first one is decoded.
+priv fn hls_mp4_ticks(t: HlsMp4Track, shown: u64) -> i64 fails { Problem } {
+    let first: u64 = t.first ?? 0
+    for time in [first, shown, t.start] {
+        hls_need(time <= HLS_MP4_TICKS && time / t.scale <= HLS_MP4_SECONDS, "HLS fragmented MP4 starts too late")?
+    }
+    let at = first + shown
+    let wait = t.wait.to_i64()
+    if at >= t.start { wait + ts_in_rescale(at - t.start, t.scale, TS_IN_SCALE, false).to_i64() }
+    else { wait - ts_in_rescale(t.start - at, t.scale, TS_IN_SCALE, false).to_i64() }
+}
+
+/// The media time at which `mp4read.defragment` lets a track start: that of its first picture.
+priv fn hls_mp4_shown(plain: [u8], id: u64) -> u64 fails { Problem } {
+    let .Some(moov) = hls_mp4_find(plain, 0, plain.len(), "moov")? else { fail hls_mp4_missing("moov") }
+    let at = moov.body
+    while at < moov.end {
+        let trak = hls_mp4_box(plain, at, moov.end)?
+        at = trak.end
+        if !tag_is(plain, trak, "trak") { continue }
+        let .Some(tkhd) = hls_mp4_find(plain, trak.body, trak.end, "tkhd")? else { fail hls_mp4_missing("tkhd") }
+        if hls_mp4_after_times(plain, tkhd)? == id { return hls_mp4_edit(plain, trak)?.start }
+    }
+    0
+}
+
+/// What an edit list says: how long nothing is played, in ticks of the movie, and the media time that
+/// is played after that.
+@derive(Copy)
+priv struct HlsMp4Edit { wait: u64, start: u64 }
+
+/// The edit list of a track. A stream has no use for more than one edit after an empty one.
+priv fn hls_mp4_edit(d: [u8], trak: TagBox) -> HlsMp4Edit fails { Problem } {
+    let none = HlsMp4Edit { wait: 0, start: 0 }
+    let .Some(edts) = hls_mp4_find(d, trak.body, trak.end, "edts")? else { return none }
+    let .Some(elst) = hls_mp4_find(d, edts.body, edts.end, "elst")? else { return none }
+    let bad = "HLS fragmented MP4 has an edit list that is not supported"
+    hls_need(elst.end - elst.body >= 8 && d[elst.body] <= 1, bad)?
+    let size: u64 = if d[elst.body] == 1 { 8 } else { 4 }
+    let count = tag_u32(d, elst.body + 4)
+    if count == 0 { return none }
+    let row = size * 2 + 4
+    hls_need(count <= 2 && elst.end - elst.body >= 8 + count * row, bad)?
+    let empty: u64 = if size == 8 { 0xFFFFFFFFFFFFFFFF } else { 0xFFFFFFFF }
+    let at = elst.body + 8
+    let wait: u64 = 0
+    if count == 2 {
+        hls_need(hls_mp4_time(d, at + size, size) == empty, bad)?
+        wait = hls_mp4_time(d, at, size)
+        at += row
+    }
+    let start = hls_mp4_time(d, at + size, size)
+    hls_need(start != empty && tag_u32(d, at + size * 2) == 0x10000, bad)?
+    HlsMp4Edit { wait, start }
+}
+
+/// A number of four or eight bytes.
+priv fn hls_mp4_time(d: [u8], at: u64, size: u64) -> u64 {
+    if size == 8 { tag_u32(d, at) << 32 | tag_u32(d, at + 4) } else { tag_u32(d, at) }
+}
+
+priv fn hls_mp4_box(d: [u8], at: u64, limit: u64) -> TagBox fails { Problem } {
+    try { tag_box(d, at, limit)? } catch { Problem { .. } => fail Problem { message: "HLS fragmented MP4 byte $at: invalid box" } }
+}
+
+/// The first box of a kind between two places.
+priv fn hls_mp4_find(d: [u8], from: u64, end: u64, kind: str) -> Option<TagBox> fails { Problem } {
+    let at = from
+    while at < end {
+        let b = hls_mp4_box(d, at, end)?
+        if tag_is(d, b, kind) { return .Some(b) }
+        at = b.end
+    }
+    .None
+}
+
+/// Subtracts the first decode time of each track from all of its fragments, takes out the edit lists,
+/// and answers the tracks.
+fn hls_mp4_rebase(mut d: Vec<u8>) -> Vec<HlsMp4Track> fails { Problem } {
+    let tracks: Vec<HlsMp4Track> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let b = hls_mp4_box(d, at, d.len())?
+        if tag_is(d, b, "moov") && tracks.is_empty() {
+            tracks = hls_mp4_tracks(d, b)?
+            hls_mp4_no_edits(mut d, b)?
+        }
+        if tag_is(d, b, "moof") {
+            let inner = b.body
+            while inner < b.end {
+                let f = hls_mp4_box(d, inner, b.end)?
+                if tag_is(d, f, "traf") { hls_mp4_fragment(mut d, f, mut tracks)? }
+                inner = f.end
+            }
+        }
+        at = b.end
+    }
+    tracks
+}
+
+/// Turns the edit lists of the tracks into free space.
+priv fn hls_mp4_no_edits(mut d: Vec<u8>, moov: TagBox) fails { Problem } {
+    let at = moov.body
+    while at < moov.end {
+        let trak = hls_mp4_box(d, at, moov.end)?
+        at = trak.end
+        if !tag_is(d, trak, "trak") { continue }
+        while hls_mp4_find(d, trak.body, trak.end, "edts")? is .Some(edts) { d.put_u32_be(edts.at + 4, 0x66726565) }
+    }
+}
+
+priv fn hls_mp4_tracks(d: [u8], moov: TagBox) -> Vec<HlsMp4Track> fails { Problem } {
+    let tracks: Vec<HlsMp4Track> = []
+    let movie: u64 = 0
+    if hls_mp4_find(d, moov.body, moov.end, "mvhd")? is .Some(mvhd) { movie = hls_mp4_after_times(d, mvhd)? }
+    let at = moov.body
+    while at < moov.end {
+        let trak = hls_mp4_box(d, at, moov.end)?
+        at = trak.end
+        if !tag_is(d, trak, "trak") { continue }
+        hls_need(tracks.len() < HLS_MP4_TRACKS, "HLS fragmented MP4 has too many tracks")?
+        let .Some(tkhd) = hls_mp4_find(d, trak.body, trak.end, "tkhd")? else { fail hls_mp4_missing("tkhd") }
+        let .Some(mdia) = hls_mp4_find(d, trak.body, trak.end, "mdia")? else { fail hls_mp4_missing("mdia") }
+        let .Some(mdhd) = hls_mp4_find(d, mdia.body, mdia.end, "mdhd")? else { fail hls_mp4_missing("mdhd") }
+        let .Some(hdlr) = hls_mp4_find(d, mdia.body, mdia.end, "hdlr")? else { fail hls_mp4_missing("hdlr") }
+        let id = hls_mp4_after_times(d, tkhd)?
+        let scale = hls_mp4_after_times(d, mdhd)?
+        hls_need(scale > 0, "HLS fragmented MP4 has a track without a clock")?
+        hls_need(hdlr.end - hdlr.body >= 12, "HLS fragmented MP4 has a short hdlr box")?
+        let kind = d[hdlr.body + 8..hdlr.body + 12]
+        let sort: u64 = if std.bytes.cmp(kind, "vide"[..]) == .Equal { 1 } else if std.bytes.cmp(kind, "soun"[..]) == .Equal { 2 } else { 0 }
+        let edit = hls_mp4_edit(d, trak)?
+        let wait: u64 = 0
+        if edit.wait > 0 {
+            hls_need(movie > 0 && edit.wait / movie <= HLS_MP4_SECONDS, "HLS fragmented MP4 starts too late")?
+            wait = ts_in_rescale(edit.wait, movie, TS_IN_SCALE, false)
+        }
+        tracks.push(HlsMp4Track { id, scale, sort, first: .None, last: 0, wait, start: edit.start })
+    }
+    tracks
+}
+
+priv fn hls_mp4_missing(kind: str) -> Problem { Problem { message: "HLS fragmented MP4 has a track without a $kind box" } }
+
+/// The number behind the creation and modification times of a tkhd or mdhd box.
+priv fn hls_mp4_after_times(d: [u8], b: TagBox) -> u64 fails { Problem } {
+    hls_need(b.end - b.body >= 24, "HLS fragmented MP4 has a short track header")?
+    tag_u32(d, b.body + if d[b.body] == 1 { 20 } else { 12 })
+}
+
+/// Moves one track fragment.
+priv fn hls_mp4_fragment(mut d: Vec<u8>, traf: TagBox, mut tracks: Vec<HlsMp4Track>) fails { Problem } {
+    let .Some(tfhd) = hls_mp4_find(d, traf.body, traf.end, "tfhd")? else { fail hls_mp4_missing("tfhd") }
+    let .Some(tfdt) = hls_mp4_find(d, traf.body, traf.end, "tfdt")? else { return }
+    hls_need(tfhd.end - tfhd.body >= 8 && tfdt.end - tfdt.body >= 8, "HLS fragmented MP4 has a short fragment header")?
+    let wide = d[tfdt.body] == 1
+    hls_need(!wide || tfdt.end - tfdt.body >= 12, "HLS fragmented MP4 has a short fragment header")?
+    let id = tag_u32(d, tfhd.body + 4)
+    let at = tfdt.body + 4
+    let time = if wide { tag_u32(d, at) << 32 | tag_u32(d, at + 4) } else { tag_u32(d, at) }
+    for i in 0..tracks.len() {
+        if tracks[i].id != id { continue }
+        let first = tracks[i].first ?? time
+        hls_need(time >= tracks[i].last, "HLS fragmented MP4 goes back in time")?
+        tracks[i].first = .Some(first)
+        tracks[i].last = time
+        let moved = time - first
+        if wide { d.put_u32_be(at, (moved >> 32).to_u32()); at += 4 }
+        d.put_u32_be(at, (moved & 0xFFFFFFFF).to_u32())
+        return
+    }
+}

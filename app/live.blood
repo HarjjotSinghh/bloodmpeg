@@ -14,6 +14,8 @@ const HLS_LIVE_START: u64 = 3
 
 /// Longest key file that is read. A key has 16 bytes.
 const HLS_MAX_KEY: u64 = 64
+/// Longest initialization section, which describes tracks and holds no media.
+const HLS_MAX_INIT: u64 = 1024 * 1024
 
 /// A file that was fetched, and the URL that it came from after any redirects.
 struct HlsFile {
@@ -69,7 +71,8 @@ priv fn hls_read_local(path: str, from: u64, length: u64, limit: u64) -> HlsFile
 }
 
 /// Copies an HLS stream to a new transport stream file, or to standard output for `-`, writing each
-/// segment as it arrives. A live playlist is read again until it ends.
+/// segment as it arrives. A live playlist is read again until it ends. Fragmented MP4 segments, and
+/// audio from a playlist of its own, go through `hls_carry`, which writes at the end.
 ///
 /// A positive `duration_ns` stops after the segment that reaches it. If the stream fails, the
 /// segments already written stay.
@@ -85,88 +88,168 @@ fn capture_from(url: str, output: str, duration_ns: u64)
     if !pipe && std.sys.Fs.exists(output)? { fail Problem { message: "output already exists: $output" } }
     let stream = Stream { fd: .None, path: output.clone(), stdout: pipe, format: "mpegts", segment: 0 }
     defer Stream.close(move stream)
+    let first = hls_first_playlist(url)?
+    let walk = HlsWalk.new(first.file, duration_ns)?
+    if walk.is_mp4() || !first.sound.is_empty() {
+        let job = CarryJob { o: Options { input: url.clone(), output: output.clone(), format: "mpegts", video: "copy", duration_ns } }
+        hls_carry(job, move walk, first)?
+        return
+    }
     let join = TsJoin.new()
-    let seen = HlsSeen { first: 0, names: [] }
-    let keys = Map.new<str, Vec<u8>>()
     let written: u64 = 0
-    let held: u64 = 0
-    let idle: u64 = 0
-    // The playlist that has been read and not used yet, and where it is.
-    let current = url.clone()
-    let pending = hls_first_playlist(url)?
-    current = pending.url.clone()
-    let waiting: Option<Vec<u8>> = .Some(pending.data.clone())
-    loop {
-        let body: Vec<u8> = []
-        if waiting is .Some(first) {
-            body = first.clone()
-            waiting = .None
-        } else {
-            let again = hls_get(current, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
-            current = again.url.clone()
-            body = again.data.clone()
+    while walk.next(join.room()?)? is .Some(piece) {
+        hls_need(piece.init is .None, "HLS stream changes from MPEG-TS to fragmented MP4")?
+        try { join.add_segment(piece.data, piece.breaks)? } catch {
+            Problem { message } => fail Problem { message: "HLS segment ${piece.name}: $message" }
         }
-        let window = playlist_window(body)?
-        hls_need(window.ended || !window.vod, "HLS VOD playlist has no end")?
-        hls_need(window.ended || window.target <= HLS_MAX_TARGET, "HLS target duration is longer than an hour")?
-        let start = seen.advance(window)?
-        let count = window.names.len()
-        for i in start..count {
-            let name = window.names[i].clone()
-            let place = hls_resolve(current, name)?
-            let timeout = if window.ended { netinput.MAX_MS } else { HLS_LIVE_MS }
-            let data = hls_get(place, window.starts[i], window.sizes[i], join.room()?, timeout)?.data.clone()
-            if window.keys[i] > 0 {
-                let key = window.key_list[window.keys[i] - 1]
-                let key_place = hls_resolve(current, key.uri)?
-                if !keys.contains(key_place) {
-                    keys.insert(key_place.clone(), hls_get(key_place, 0, 0, HLS_MAX_KEY, timeout)?.data.clone())
-                }
-                let iv = if key.iv.is_empty() { hls_sequence_iv(window.first + i) } else { key.iv.clone() }
-                let secret: Vec<u8> = keys.lookup(key_place) ?? []
-                data = try { hls_decrypt(data, secret, iv)? } catch {
-                    Problem { message } => fail Problem { message: "HLS segment $name: $message" }
-                }
-            }
-            try { join.add_segment(data, window.breaks[i])? } catch {
-                Problem { message } => fail Problem { message: "HLS segment $name: $message" }
-            }
-            let bytes = join.take()
-            save_segment(mut stream, bytes, written)?
-            written += bytes.len()
-            if duration_ns > 0 {
-                held += std.num.min(window.lengths[i], duration_ns - held)
-                if held == duration_ns {
-                    report_capture(output, pipe, written)
-                    return
-                }
-            }
-        }
-        if window.ended { break }
-        // RFC 8216 section 6.3.4: wait a target duration after a change and half of one otherwise.
-        if start < count {
-            idle = 0
-            HlsSource.wait(window.target * 1000)
-        } else {
-            let half = window.target * 500
-            idle += half
-            hls_need(idle <= std.num.max(HLS_STALL_MS, window.target * 5000), "live HLS stopped without an end, no new segments arrive")?
-            HlsSource.wait(half)
-        }
+        let bytes = join.take()
+        save_segment(mut stream, bytes, written)?
+        written += bytes.len()
     }
     hls_need(written > 0, "HLS playlist has no segments")?
     report_capture(output, pipe, written)
 }
 
+/// One segment of a playlist, decrypted.
+struct HlsPiece {
+    data: Vec<u8>
+    /// The initialization section, with the first segment that uses it.
+    init: Option<Vec<u8>>
+    /// A new timeline starts here.
+    breaks: bool
+    name: str
+}
+
+/// Goes through the segments of a media playlist in order. A live one is read again until it ends.
+struct HlsWalk {
+    /// Where the playlist is, after redirects.
+    url: str
+    window: HlsWindow
+    /// The next segment in `window`.
+    at: u64
+    /// The window had segments that the one before did not have.
+    fresh: bool
+    seen: HlsSeen
+    /// Keys by URL.
+    keys: Map<str, Vec<u8>>
+    /// The initialization section that the last segment used.
+    map: str
+    /// How long nothing new has come, in milliseconds.
+    idle: u64
+    /// How long the segments handed out last, and where to stop (0 for the end), in nanoseconds.
+    held: u64
+    limit: u64
+}
+
+fn HlsWalk.new(file: HlsFile, limit: u64) -> HlsWalk fails { Problem } {
+    let window = hls_window(file.data)?
+    let seen = HlsSeen { first: 0, names: [] }
+    let at = seen.advance(window)?
+    let fresh = at < window.names.len()
+    HlsWalk { url: file.url.clone(), window, at, fresh, seen, keys: Map.new<str, Vec<u8>>(), map: "", idle: 0, held: 0, limit }
+}
+
+/// A media playlist whose length and pace can be worked with.
+priv fn hls_window(data: [u8]) -> HlsWindow fails { Problem } {
+    let window = playlist_window(data)?
+    hls_need(window.ended || !window.vod, "HLS VOD playlist has no end")?
+    hls_need(window.ended || window.target <= HLS_MAX_TARGET, "HLS target duration is longer than an hour")?
+    window
+}
+
+/// Whether the segments need an initialization section, as fragmented MP4 does.
+fn HlsWalk.is_mp4(w: HlsWalk) -> bool { !w.window.map_list.is_empty() }
+
+/// The next segment, of at most `room` bytes. `.None` after the last one, or when the segments have
+/// reached the limit.
+fn HlsWalk.next(mut w: HlsWalk, room: u64) -> Option<HlsPiece> needs { HlsSource } fails { Problem } {
+    if w.limit > 0 && w.held == w.limit { return .None }
+    while w.at == w.window.names.len() {
+        if w.window.ended { return .None }
+        // RFC 8216 section 6.3.4: wait a target duration after a change and half of one otherwise.
+        if w.fresh {
+            w.idle = 0
+            HlsSource.wait(w.window.target * 1000)
+        } else {
+            let half = w.window.target * 500
+            w.idle += half
+            hls_need(w.idle <= std.num.max(HLS_STALL_MS, w.window.target * 5000), "live HLS stopped without an end, no new segments arrive")?
+            HlsSource.wait(half)
+        }
+        let again = hls_get(w.url, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
+        let window = hls_window(again.data)?
+        w.url = again.url.clone()
+        w.at = w.seen.advance(window)?
+        w.fresh = w.at < window.names.len()
+        w.window = window
+    }
+    let i = w.at
+    w.at += 1
+    let name = w.window.names[i].clone()
+    let init = w.section(i)?
+    let start = w.window.starts[i]
+    let size = w.window.sizes[i]
+    let key = w.window.keys[i]
+    let number = w.window.first + i
+    let data = w.fetch(name, start, size, key, hls_sequence_iv(number), room, "segment")?
+    if w.limit > 0 { w.held += std.num.min(w.window.lengths[i], w.limit - w.held) } else { w.held += w.window.lengths[i] }
+    .Some(HlsPiece { data, init, breaks: w.window.breaks[i], name })
+}
+
+/// The initialization section of segment `i`, if the last segment did not use the same one.
+priv fn HlsWalk.section(mut w: HlsWalk, i: u64) -> Option<Vec<u8>> needs { HlsSource } fails { Problem } {
+    if w.window.maps[i] == 0 {
+        hls_need(w.map.is_empty(), "HLS stream changes from fragmented MP4 to MPEG-TS")?
+        return .None
+    }
+    let m = w.window.map_list[w.window.maps[i] - 1]
+    let uri = m.uri.clone()
+    let start = m.start
+    let size = m.size
+    let key = m.key
+    let id = "$uri@$start+$size"
+    if id == w.map { return .None }
+    let data = w.fetch(uri, start, size, key, [], HLS_MAX_INIT, "initialization section")?
+    w.map = id
+    .Some(data)
+}
+
+/// Fetches a part of a file and decrypts it. `counted` is the vector for a key that has none.
+priv fn HlsWalk.fetch(mut w: HlsWalk, name: str, start: u64, size: u64, key: u64, counted: [u8], room: u64, what: str) -> Vec<u8>
+    needs { HlsSource } fails { Problem } {
+    let timeout = if w.window.ended { netinput.MAX_MS } else { HLS_LIVE_MS }
+    let data = hls_get(hls_resolve(w.url, name)?, start, size, room, timeout)?.data.clone()
+    if key == 0 { return data }
+    let place = hls_resolve(w.url, w.window.key_list[key - 1].uri)?
+    let iv = w.window.key_list[key - 1].iv.clone()
+    if iv.is_empty() { iv = counted.to_vec() }
+    if !w.keys.contains(place) {
+        w.keys.insert(place.clone(), hls_get(place, 0, 0, HLS_MAX_KEY, timeout)?.data.clone())
+    }
+    let secret: Vec<u8> = w.keys.lookup(place) ?? []
+    try { hls_decrypt(data, secret, iv)? } catch {
+        Problem { message } => fail Problem { message: "HLS $what $name: $message" }
+    }
+}
+
+/// What a playlist URL leads to.
+struct HlsFirst {
+    /// The media playlist.
+    file: HlsFile
+    /// URL of the media playlist with its audio, or empty, and the language of that.
+    sound: str = ""
+    language: str = ""
+}
+
 /// Reads the playlist that was asked for. A multivariant one is followed once to the variant that
 /// `hls_choose_variant` picks, and what that variant says is answered.
-priv fn hls_first_playlist(url: str) -> HlsFile needs { HlsSource } fails { Problem } {
+fn hls_first_playlist(url: str) -> HlsFirst needs { HlsSource } fails { Problem } {
     let top = hls_get(url, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
-    if !hls_is_master(top.data) { return top }
-    let variant = hls_choose_variant(top.data, top.url)?
-    let chosen = hls_get(variant, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
+    if !hls_is_master(top.data) { return HlsFirst { file: top } }
+    let choice = hls_choose_variant(top.data, top.url)?
+    let chosen = hls_get(choice.url, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
     hls_need(!hls_is_master(chosen.data), "HLS variant is another multivariant playlist, which is not followed")?
-    chosen
+    HlsFirst { file: chosen, sound: choice.sound.clone(), language: choice.language.clone() }
 }
 
 priv fn report_capture(output: str, pipe: bool, written: u64) needs { std.sys.Stdio } {
