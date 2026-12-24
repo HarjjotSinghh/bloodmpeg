@@ -3,8 +3,10 @@ namespace aac
 @derive(Show, Eq)
 pub struct Error { pub reason: str }
 
-/// Decodes AAC-LC packets of one mono or stereo track. Each channel's filter bank overlaps
+/// Decodes AAC-LC packets of one track of 1, 2, 3, 4, 5, 6 or 8 channels, which are the layouts
+/// that MPEG-4 channel configurations 1 to 6 and 7 name. Each channel's filter bank overlaps
 /// consecutive packets, so decode every packet in order. The first packet's output is priming.
+/// Coupling channels, seven channels and layouts that the file spells out are refused.
 pub struct Decoder {
     priv layout: Layout
     priv banks: Vec<aacfilter.Bank>
@@ -32,9 +34,55 @@ fn layout_for(rate: u64) -> Layout fails { Error } {
     fail unsupported("sample rate $rate")
 }
 
-/// `rate` is the AAC-LC core sample rate in Hz and `channels` is 1 or 2.
+/// The elements of a raw data block for a channel count, in the order they come: 0 is a single
+/// channel element, 1 a channel pair and 3 the low frequency element. Empty when there is no such layout.
+fn elements(channels: u64) -> Vec<u64> {
+    match channels {
+        1 => [0],
+        2 => [1],
+        3 => [0, 1],
+        4 => [0, 1, 0],
+        5 => [0, 1, 1],
+        6 => [0, 1, 1, 3],
+        8 => [0, 1, 1, 1, 3],
+        _ => [],
+    }
+}
+
+/// Where each output channel comes from in decoding order. Decoding order is the order of the
+/// elements: center, then each pair left before right, then the back center or low frequency
+/// channel. The output order is WAV's: front left, front right, front center, low frequency, back
+/// left, back right, side left, side right.
+fn order(channels: u64) -> Vec<u64> {
+    match channels {
+        3 => [1, 2, 0],
+        4 => [1, 2, 0, 3],
+        5 => [1, 2, 0, 3, 4],
+        6 => [1, 2, 0, 5, 3, 4],
+        8 => [1, 2, 0, 7, 5, 6, 3, 4],
+        _ => [0, 1],
+    }
+}
+
+/// The speakers `Decoder.decode` writes for a channel count as a WAV channel mask, lowest bit
+/// first: 0x4 for one, 0x3 for two, 0x7, 0x107, 0x37, 0x3F and 0x63F for 3, 4, 5, 6 and 8.
+/// Zero for a count that cannot be decoded.
+pub fn channel_mask(channels: u64) -> u64 {
+    match channels {
+        1 => 0x4,
+        2 => 0x3,
+        3 => 0x7,
+        4 => 0x107,
+        5 => 0x37,
+        6 => 0x3F,
+        8 => 0x63F,
+        _ => 0,
+    }
+}
+
+/// `rate` is the AAC-LC core sample rate in Hz and `channels` is 1 to 6 or 8.
 pub fn Decoder.new(rate: u64, channels: u64) -> Decoder fails { Error } {
-    if channels != 1 && channels != 2 { fail unsupported("$channels channels") }
+    if elements(channels).len() == 0 { fail unsupported("$channels channels") }
     let layout = layout_for(rate)?
     let banks: Vec<aacfilter.Bank> = []
     for _ in 0..channels { banks.push(aacfilter.Bank.new()) }
@@ -108,12 +156,17 @@ fn skip_fill(data: [u8], mut pos: u64) fails { Error } {
     skip(data, mut pos, count * 8 - 4)?
 }
 
-struct Block { channels: Vec<Channel>, mask: Vec<bool>, mode: u64 }
+/// A channel pair of a block: the index of its left channel, and its mid/side mask and mode.
+struct Joint { first: u64, mask: Vec<bool>, mode: u64 }
 
-/// raw_data_block: exactly one element with the expected channels, among any number of skipped ones.
+struct Block { channels: Vec<Channel>, joints: Vec<Joint> }
+
+/// raw_data_block: the elements of the channel layout in order, among any number of skipped ones.
 fn read_block(data: [u8], layout: Layout, channels: u64) -> Block fails { Error } {
     let pos: u64 = 0
-    let block = Block { channels: [], mask: [], mode: 0 }
+    let expected = elements(channels)
+    let block = Block { channels: [], joints: [] }
+    let slot: u64 = 0
     loop {
         let id = read(data, mut pos, 3)?
         if id == 7 { break }
@@ -128,23 +181,25 @@ fn read_block(data: [u8], layout: Layout, channels: u64) -> Block fails { Error 
             skip_program(data, mut pos)?
         } else if id == 2 {
             fail unsupported("coupling channel")
-        } else if id == 3 {
-            fail unsupported("low frequency channel")
         } else {
-            if id + 1 != channels || block.channels.len() != 0 { fail bad("channel elements do not match the track") }
-            if id == 0 {
+            if slot >= expected.len() || expected[slot] != id { fail bad("channel elements do not match the track") }
+            slot += 1
+            if id == 1 {
+                let pair = read_pair(data, mut pos, layout)?
+                block.joints.push(Joint { first: block.channels.len(), mask: pair.mask, mode: pair.mode })
+                block.channels.push(pair.left)
+                block.channels.push(pair.right)
+            } else {
                 let only = read_channel(data, mut pos, layout, .None)?
                 for book in only.books {
                     if book >= INTENSITY_OUT { fail bad("intensity coding in a mono channel") }
                 }
                 block.channels.push(only)
-            } else {
-                let pair = read_pair(data, mut pos, layout)?
-                block = Block { channels: [pair.left, pair.right], mask: pair.mask, mode: pair.mode }
             }
         }
     }
     if block.channels.len() == 0 { fail bad("packet without audio") }
+    if slot != expected.len() { fail bad("packet without all of its channels") }
     for i in (pos + 7) / 8..data.len() {
         if data[i] != 0 { fail bad("data after the end element") }
     }
@@ -155,9 +210,9 @@ fn sample(x: f64) -> i16 {
     std.f64.clamp(std.f64.round_ties_even(x), -32768.0, 32767.0).to_i16()
 }
 
-/// Decodes one raw_data_block, without an ADTS header, into 1024 interleaved PCM16 samples per channel.
-/// A malformed packet leaves the decoder unchanged.
-pub fn Decoder.decode(mut decoder: Decoder, data: [u8]) -> Vec<i16> fails { Error } {
+/// Decodes one raw_data_block into the sound of each channel before rounding, in the order of
+/// `channel_mask`, 1024 samples each, where 32768.0 is full scale. Does what `decode` says of errors.
+fn Decoder.render(mut decoder: Decoder, data: [u8]) -> Vec<Vec<f64>> fails { Error } {
     let count = decoder.banks.len()
     let block = read_block(data, decoder.layout, count)?
     let spectra: Vec<Vec<f64>> = []
@@ -165,11 +220,13 @@ pub fn Decoder.decode(mut decoder: Decoder, data: [u8]) -> Vec<i16> fails { Erro
         let offsets = if c.info.short() { decoder.layout.short.clone() } else { decoder.layout.long.clone() }
         spectra.push(dequantize(c, offsets, decoder.power, mut decoder.random))
     }
-    if count == 2 && block.channels[0].info.same(block.channels[1].info) {
-        let offsets = if block.channels[0].info.short() { decoder.layout.short.clone() } else { decoder.layout.long.clone() }
-        let right = spectra[1].clone()
-        stereo(mut spectra[0], mut right, block.channels[0], block.channels[1], offsets, block.mask, block.mode)
-        spectra[1] = right
+    for joint in block.joints {
+        let l = joint.first
+        if !block.channels[l].info.same(block.channels[l + 1].info) { continue }
+        let offsets = if block.channels[l].info.short() { decoder.layout.short.clone() } else { decoder.layout.long.clone() }
+        let right = spectra[l + 1].clone()
+        stereo(mut spectra[l], mut right, block.channels[l], block.channels[l + 1], offsets, joint.mask, joint.mode)
+        spectra[l + 1] = right
     }
     let outputs: Vec<Vec<f64>> = []
     for i in 0..count {
@@ -178,9 +235,32 @@ pub fn Decoder.decode(mut decoder: Decoder, data: [u8]) -> Vec<i16> fails { Erro
         outputs.push(try { decoder.banks[i].process(spectra[i], info.sequence, info.shape)? }
             catch { aacfilter.Error { reason } => fail Error { reason } })
     }
+    if count <= 2 { return outputs }
+    let sources = order(count)
+    let ordered: Vec<Vec<f64>> = []
+    for i in 0..count { ordered.push(outputs[sources[i]].clone()) }
+    ordered
+}
+
+/// Decodes one raw_data_block, without an ADTS header, into 1024 interleaved PCM16 samples per channel,
+/// with the channels in the order of `channel_mask`. A malformed packet leaves the decoder unchanged.
+pub fn Decoder.decode(mut decoder: Decoder, data: [u8]) -> Vec<i16> fails { Error } {
+    let outputs = decoder.render(data)?
+    let count = outputs.len()
     let pcm = Vec.with_capacity<i16>(1024 * count)
     for n in 0..1024 {
         for i in 0..count { pcm.push(sample(outputs[i][n])) }
     }
     pcm
+}
+
+/// Like `decode`, but the samples are not rounded or clipped: 1.0 is full scale.
+pub fn Decoder.decode_float(mut decoder: Decoder, data: [u8]) -> Vec<f64> fails { Error } {
+    let outputs = decoder.render(data)?
+    let count = outputs.len()
+    let out = Vec.with_capacity<f64>(1024 * count)
+    for n in 0..1024 {
+        for i in 0..count { out.push(outputs[i][n] / 32768.0) }
+    }
+    out
 }
