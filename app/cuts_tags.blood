@@ -1,0 +1,176 @@
+namespace app
+
+// Tags, cover pictures and chapters that a stream copy takes from its MP4 or MOV input.
+
+const CARRY_MOV_KEYS: str = "title, artist, author, album, date, comment, genre, copyright, make, model, location, keywords or encoder"
+/// The keys of `CARRY_MOV_KEYS` and their atoms, which start with the byte 0xA9.
+const CARRY_MOV: [(str, str); 13] = [
+    ("artist", "ART"), ("title", "nam"), ("author", "aut"), ("album", "alb"), ("date", "day"), ("encoder", "swr"),
+    ("comment", "cmt"), ("genre", "gen"), ("copyright", "cpy"), ("make", "mak"), ("model", "mod"),
+    ("location", "xyz"), ("keywords", "key"),
+]
+/// The atoms of `tag_atom` that hold plain text.
+const CARRY_TEXT: [str; 17] = [
+    "title", "artist", "album", "composer", "genre", "date", "comment", "lyrics", "grouping",
+    "album_artist", "copyright", "description", "synopsis", "show", "episode_id", "network", "encoder",
+]
+/// Items that go from MP4 to MP4 as they are: they have no key of their own here.
+const CARRY_RAW: [str; 8] = ["tmpo", "keyw", "tvsn", "tves", "hdvd", "pgap", "stik", "rtng"]
+/// One text of a MOV file has a size of 16 bits. The chapter list counts with one byte.
+const CARRY_LONGEST: u64 = 65535
+const CARRY_CHAPTERS: u64 = 255
+
+/// What of the input's extras goes along.
+struct CarryPlan {
+    quicktime: bool
+    cover: bool
+    /// The part of the chapters that is kept, in nanoseconds of the input. No end is zero.
+    from_ns: u64
+    until_ns: u64
+}
+
+/// The key that FFmpeg gives to an atom, or nothing when the atom is not known. The atom that names the
+/// encoder is left out, as the encoder of the input did not write the new file.
+priv fn carry_key(kind: [u8], quicktime: bool) -> str {
+    if kind.len() != 4 { return "" }
+    if quicktime {
+        if kind[0] != 0xA9 { return "" }
+        for (key, atom) in CARRY_MOV {
+            if key != "encoder" && std.bytes.eq(kind[1..4], std.bytes.of_str(atom)) { return key.clone() }
+        }
+        return ""
+    }
+    for key in CARRY_TEXT {
+        let atom = tag_atom(key)
+        let same = if atom.len() == 3 { kind[0] == 0xA9 && std.bytes.eq(kind[1..4], std.bytes.of_str(atom)) }
+            else { std.bytes.eq(kind, std.bytes.of_str(atom)) }
+        if same { return if key == "encoder" { "" } else { key.clone() } }
+    }
+    ""
+}
+
+/// The value of a track number, a disc number or the compilation mark as `tag_item` takes it.
+priv fn carry_number(kind: [u8], value: [u8]) -> Option<(str, str)> {
+    if std.bytes.eq(kind, std.bytes.of_str("cpil")) {
+        if value.len() != 1 || value[0] > 1 { return .None }
+        return .Some(("compilation", "${value[0]}"))
+    }
+    let track = std.bytes.eq(kind, std.bytes.of_str("trkn"))
+    if !track && !std.bytes.eq(kind, std.bytes.of_str("disk")) || value.len() < 6 { return .None }
+    let n = value[2].to_u64() << 8 | value[3].to_u64()
+    let all = value[4].to_u64() << 8 | value[5].to_u64()
+    .Some((if track { "track" } else { "disc" }, if all == 0 { "$n" } else { "$n/$all" }))
+}
+
+/// Builds the udta box of a copy: the tags of `file`, changed by the ones of the command line, then the
+/// chapters. Returns nothing when there is nothing to say. Input tags that the output has no place for
+/// are left out, as FFmpeg does, and tags of the command line that it has no place for are refused.
+fn carry_extras(file: mp4read.TrackFile, user: [str], plan: CarryPlan) -> Vec<u8> fails { Problem } {
+    let set = TagSet { keys: [], values: [] }
+    let more: Vec<u8> = []
+    for t in file.tags {
+        let key = carry_key(t.kind, file.quicktime)
+        if t.text && !key.is_empty() {
+            let text = std.text.from_utf8_lossy(t.value)
+            // The first of two tags counts.
+            if !text.contains("\0") && !set.keys.contains(key) { set.put(key, text) }
+        } else if carry_number(t.kind, t.value) is .Some((name, value)) {
+            set.put(name, value)
+        } else if !plan.quicktime && !file.quicktime {
+            carry_item(mut more, t, plan.cover)
+        }
+    }
+    let o: Vec<u8> = []
+    let udta = tag_open(mut o, "udta")
+    let start = o.len()
+    if plan.quicktime {
+        carry_strings(mut o, set, user)?
+    } else {
+        let known = TagSet { keys: [], values: [] }
+        for i in 0..set.keys.len() { if !tag_atom(set.keys[i]).is_empty() { known.put(set.keys[i], set.values[i]) } }
+        tag_user(mut known, user)?
+        if !tag_items(mut o, known, more)? { o.truncate(start) }
+    }
+    carry_chapters(mut o, file.chapters, plan)
+    if o.len() == start { return [] }
+    tag_close(mut o, udta)
+    o
+}
+
+/// One item that is written as it was read: a picture, or one of `CARRY_RAW`.
+priv fn carry_item(mut o: Vec<u8>, t: mp4read.TrackTag, cover: bool) {
+    let name = std.text.from_utf8_lossy(t.kind)
+    let known = name == "covr" && cover
+    for raw in CARRY_RAW { if raw == name { known = true } }
+    if !known { return }
+    let item = tag_open(mut o, name)
+    let data = tag_open(mut o, "data")
+    o.push_u32_be(if t.text { 1 } else { t.form.to_u32() })
+    o.push_u32_be(0)
+    o.push_bytes(t.value)
+    tag_close(mut o, data)
+    tag_close(mut o, item)
+}
+
+/// The udta box of a MOV file with only the tags of the command line, or nothing without a value.
+fn carry_mov_list(user: [str]) -> Vec<u8> fails { Problem } {
+    let o: Vec<u8> = []
+    let udta = tag_open(mut o, "udta")
+    let start = o.len()
+    carry_strings(mut o, TagSet { keys: [], values: [] }, user)?
+    if o.len() == start { return [] }
+    tag_close(mut o, udta)
+    o
+}
+
+/// The tags of a MOV file: a size, a language, and the text.
+priv fn carry_strings(mut o: Vec<u8>, set: TagSet, user: [str]) fails { Problem } {
+    let all = TagSet { keys: [], values: [] }
+    for i in 0..set.keys.len() { all.put(set.keys[i], set.values[i]) }
+    for tag in user {
+        let (key, value) = tag_split(tag)?
+        let known = false
+        for (name, _) in CARRY_MOV { if name == key { known = true } }
+        if !known { fail Problem { message: "metadata: unsupported key $key for MOV, expected $CARRY_MOV_KEYS" } }
+        if value.len() > CARRY_LONGEST { fail Problem { message: "metadata: $key is too long for MOV" } }
+        all.put(key, value)
+    }
+    for (name, atom) in CARRY_MOV {
+        for i in 0..all.keys.len() {
+            let text = all.values[i]
+            if all.keys[i] != name || text.is_empty() || text.len() > CARRY_LONGEST { continue }
+            let at = tag_open(mut o, atom)
+            o.push_u16_be(text.len().to_u16())
+            // The code for a language that is not known.
+            o.push_u16_be(0x55C4)
+            o.push_bytes(std.bytes.of_str(text))
+            tag_close(mut o, at)
+        }
+    }
+}
+
+/// The chapters that are in the kept part, with times from its start, in a chpl box as FFmpeg and Nero
+/// write it.
+priv fn carry_chapters(mut o: Vec<u8>, chapters: [mp4read.TrackChapter], plan: CarryPlan) {
+    let from = plan.from_ns / 100
+    let until = plan.until_ns / 100
+    let kept: Vec<u64> = []
+    for i in 0..chapters.len() {
+        let over = i + 1 < chapters.len() && chapters[i + 1].at <= from
+        if over || until != 0 && chapters[i].at >= until || kept.len() == CARRY_CHAPTERS { continue }
+        kept.push(i)
+    }
+    if kept.is_empty() { return }
+    let box = tag_open(mut o, "chpl")
+    o.push_u32_be(0x01000000)
+    o.push_u32_be(0)
+    o.push(kept.len().to_u8())
+    for i in kept {
+        let c = chapters[i]
+        o.push_u64_be(if c.at > from { c.at - from } else { 0 })
+        let size = std.num.min(c.title.len(), 255)
+        o.push(size.to_u8())
+        o.push_bytes(c.title[0..size])
+    }
+    tag_close(mut o, box)
+}
