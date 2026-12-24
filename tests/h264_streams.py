@@ -28,9 +28,8 @@ WIDTH, HEIGHT, FRAMES = 192, 112, 30
 REFUSED = {
     "cqm jvt": "scaling matrices are not supported",
     "lossless": "profile is not Baseline, Main or High",
-    "interlaced paff": "interlaced video is not supported",
-    "interlaced mbaff": "interlaced video is not supported",
-    "interlaced fake": "interlaced video is not supported",
+    "interlaced ildct": "macroblock-adaptive frame and field coding is not supported",
+    "interlaced mbaff": "macroblock-adaptive frame and field coding is not supported",
     "high 10": "profile is not Baseline, Main or High",
     "high 422": "profile is not Baseline, Main or High",
     "high 444": "profile is not Baseline, Main or High",
@@ -172,7 +171,7 @@ def cases():
     yield "slice per row", dict(size=(176, 144), x264="slice-max-mbs=11:threads=1")
     yield "sps change at idr", dict(kind="spschange")
     yield "pps change at idr", dict(kind="ppschange")
-    yield "interlaced paff", dict(extra=["-flags", "+ildct+ilme", "-x264-params", "tff=1:threads=1"], interlaced="paff")
+    yield "interlaced ildct", dict(extra=["-flags", "+ildct+ilme", "-x264-params", "tff=1:threads=1"], interlaced="paff")
     yield "interlaced mbaff", dict(x264="tff=1:interlaced=1:threads=1")
     yield "interlaced fake", dict(x264="fake-interlaced=1:threads=1")
     yield "high 10", dict(extra=["-pix_fmt", "yuv420p10le", "-profile:v", "high10", "-x264-params", "threads=1"])
