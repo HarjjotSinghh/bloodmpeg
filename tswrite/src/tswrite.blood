@@ -1,4 +1,5 @@
-/// Writes an MPEG transport stream with one H.264 track and at most one AAC-LC track.
+/// Writes an MPEG transport stream with one H.264 or HEVC track and up to eight audio tracks with
+/// AAC-LC, MPEG audio (layers I to III), AC-3 or E-AC-3.
 ///
 /// Every call returns whole 188-byte packets that can go straight to a file, pipe or socket. Nothing
 /// is held back, so there is nothing to finish at the end.
@@ -18,7 +19,12 @@ const ROOM: u64 = 184
 const TABLE_PID: u64 = 0x1000
 /// The video track also carries the clock.
 const VIDEO_PID: u64 = 0x100
+/// The first audio track. The others follow it.
 const AUDIO_PID: u64 = 0x101
+/// More tracks would not leave the program map in one packet.
+const MAX_SOUNDS: u64 = 8
+/// Largest audio frame that is written as it is. No codec here comes near it.
+const MAX_RAW_FRAME: u64 = 60000
 
 /// All times are in ticks of 1/90000 second. Input time 0 plays at 1.4 seconds.
 const START: u64 = 126000
@@ -30,27 +36,55 @@ const CLOCK_GAP: u64 = 8100
 const MAX_JUMP: u64 = 3600 * 90000
 const MAX_TIME: u64 = 1 << 62
 
-/// Bytes in an ADTS header without a checksum.
-const ADTS_HEAD: u64 = 7
+/// What an audio track holds.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    /// Raw AAC-LC frames, which get an ADTS header.
+    Aac
+    /// Whole MPEG audio frames with their headers, of any layer.
+    Mpeg
+    /// Whole AC-3 sync frames.
+    Ac3
+    /// Whole E-AC-3 sync frames.
+    Eac3
+}
+
+/// An audio track. `config` is the AudioSpecificConfig of AAC and empty for the others.
+/// `language` has three lower case letters, or is empty when it is not known.
+pub struct Sound {
+    pub codec: Codec
+    pub config: Vec<u8> = []
+    pub rate: u64
+    pub channels: u64
+    pub language: str = ""
+}
+
+priv struct SoundTrack {
+    /// The ADTS header of a packet of one byte. Empty for frames that have their own header.
+    adts: Vec<u8>
+    /// The stream number in the packet headers.
+    stream: u8
+    /// Time of the last packet, and packets with a payload so far.
+    time: Option<u64> = .None
+    count: u64 = 0
+}
 
 pub struct Muxer {
     /// Bytes in the length in front of each NAL unit.
     priv prefix: u64
-    /// Sequence and picture parameter sets with start codes.
+    priv hevc: bool
+    /// Parameter sets with start codes.
     priv params: Vec<u8>
     /// A packet each for the program association and program map tables.
     priv tables: Vec<u8>
-    /// The ADTS header of a packet of one byte. Empty without an audio track.
-    priv adts: Vec<u8>
+    priv sounds: Vec<SoundTrack>
     /// The input time of the last clock sample. None before the first packet.
     priv clock: Option<u64> = .None
-    /// Decoding time of the last packet of each track.
+    /// Decoding time of the last picture.
     priv video_time: Option<u64> = .None
-    priv audio_time: Option<u64> = .None
     /// Packets with a payload so far.
     priv table_count: u64 = 0
     priv video_count: u64 = 0
-    priv audio_count: u64 = 0
 }
 
 /// What an access unit starts with and whether it can be decoded on its own.
@@ -58,6 +92,8 @@ pub struct Muxer {
 priv struct Unit {
     key: bool
     delimited: bool
+    /// The unit brings its own parameter sets.
+    described: bool
 }
 
 priv fn check(ok: bool, reason: str) -> () fails { Error } {
@@ -122,37 +158,112 @@ priv fn parameter_sets(d: [u8]) -> Vec<u8> fails { Error } {
     out
 }
 
+/// The video, sequence and picture parameter sets of an hvcC record with start codes.
+priv fn hevc_parameter_sets(d: [u8]) -> Vec<u8> fails { Error } {
+    check(d.len() >= 23 && d[0] == 1, "bad hvcC record")?
+    check(d[21] & 3 != 2, "bad NAL length size")?
+    let out: Vec<u8> = []
+    let found: u64 = 0
+    let p: u64 = 23
+    for _ in 0..d[22] {
+        check(d.len() - p >= 3, "bad hvcC record")?
+        let kind = d[p] & 63
+        let n = number(d, p + 1, 2)
+        p += 3
+        for _ in 0..n {
+            check(d.len() - p > 2, "bad hvcC record")?
+            let size = number(d, p, 2)
+            p += 2
+            check(size <= d.len() - p, "bad hvcC record")?
+            check(size > 2 && (d[p] >> 1) & 63 == kind, "bad parameter set")?
+            if kind >= 32 && kind <= 34 {
+                found |= 1u64 << (kind - 32)
+                out.push_u32_be(1)
+                out.push_bytes(d[p..p + size])
+            }
+            p += size
+        }
+    }
+    check(found == 7, "no parameter sets")?
+    out
+}
+
 /// `config` is the avcC record. Of `audio` only the format matters. Its packets are not used.
 pub fn Muxer.new(config: [u8], audio: Option<mp4read.Audio>) -> Muxer fails { Error } {
-    let params = parameter_sets(config)?
-    let adts: Vec<u8> = []
+    let sounds: Vec<Sound> = []
     if audio is .Some(a) {
-        // `write_adts` checks the format, and a packet of its own gives the header.
-        let sample = mp4read.Audio {
-            config: a.config.clone(),
-            rate: a.rate,
-            channels: a.channels,
-            packets: [[0]],
-            times_ms: [0],
-            delay_ns: 0,
-            padding_ns: 0,
-        }
-        adts = try { mp4read.write_adts(sample)? } catch { mp4read.Error { reason, .. } => fail Error { reason } }
-        let _ = adts.pop() ?? 0
+        sounds.push(Sound { codec: .Aac, config: a.config.clone(), rate: a.rate, channels: a.channels })
     }
+    Muxer.with(config, false, sounds)?
+}
+
+/// The ADTS header of a frame of one byte.
+priv fn adts_head(a: Sound) -> Vec<u8> fails { Error } {
+    // `write_adts` checks the format, and a packet of its own gives the header.
+    let sample = mp4read.Audio {
+        config: a.config.clone(), rate: a.rate, channels: a.channels, packets: [[0]], times_ms: [0],
+        delay_ns: 0, padding_ns: 0,
+    }
+    let out = try { mp4read.write_adts(sample)? } catch { mp4read.Error { reason, .. } => fail Error { reason } }
+    let _ = out.pop() ?? 0
+    out
+}
+
+/// The entry of an audio track in the program map: a type, a PID and the descriptors.
+priv fn sound_entry(a: Sound, pid: u64) -> Vec<u8> {
+    // MPEG audio below 32 kHz is from the second version of the standard.
+    let kind: u8 = match a.codec {
+        .Aac => 0x0F,
+        .Mpeg => if a.rate < 32000 { 4 } else { 3 },
+        .Ac3 => 0x81,
+        .Eac3 => 0x87,
+    }
+    let more: Vec<u8> = []
+    if a.codec == .Ac3 { more.push_bytes(b"\x05\x04AC-3") }
+    if a.codec == .Eac3 { more.push_bytes(b"\x05\x04EAC3") }
+    if is_language(a.language) {
+        more.push_bytes([0x0A, 4])
+        more.push_bytes(std.bytes.of_str(a.language))
+        more.push(0)
+    }
+    let out: Vec<u8> = [kind, (0xE0 | (pid >> 8)).to_u8(), (pid & 255).to_u8(), 0xF0, more.len().to_u8()]
+    out.push_bytes(more)
+    out
+}
+
+priv fn is_language(s: str) -> bool {
+    if s.len() != 3 || s == "und" { return false }
+    for i in 0..3u64 { if s.byte(i) < 'a' || s.byte(i) > 'z' { return false } }
+    true
+}
+
+/// `config` is the avcC record, or the hvcC record when `hevc` is set.
+pub fn Muxer.with(config: [u8], hevc: bool, sounds: [Sound]) -> Muxer fails { Error } {
+    let params = if hevc { hevc_parameter_sets(config)? } else { parameter_sets(config)? }
+    check(sounds.len() <= MAX_SOUNDS, "more than 8 audio tracks")?
     // Stream 1, version 0, in force, section 0 of 0. Then program 1 and the PID of its map.
     let tables = table_packet(0, 0, [0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0])
-    // Program 1, whose clock is on the video PID. Then a type, PID and no descriptors per track.
-    let map: Vec<u8> = [0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0, 0x1B, 0xE1, 0, 0xF0, 0]
-    if !adts.is_empty() { map.push_bytes([0x0F, 0xE1, 1, 0xF0, 0]) }
+    // Program 1, whose clock is on the video PID. Then a type, PID and descriptors per track.
+    let map: Vec<u8> = [0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0, if hevc { 0x24 } else { 0x1B }, 0xE1, 0, 0xF0, 0]
+    let tracks: Vec<SoundTrack> = []
+    for i in 0..sounds.len() {
+        let a = sounds[i]
+        map.push_bytes(sound_entry(a, AUDIO_PID + i))
+        let private = a.codec == .Ac3 || a.codec == .Eac3
+        tracks.push(SoundTrack {
+            adts: if a.codec == .Aac { adts_head(a)? } else { [] },
+            stream: if private { 0xBD } else { 0xC0 + i.to_u8() },
+        })
+    }
     tables.push_bytes(table_packet(TABLE_PID, 2, map))
-    Muxer { prefix: (config[4] & 3).to_u64() + 1, params, tables, adts }
+    let size = if hevc { config[21] & 3 } else { config[4] & 3 }
+    Muxer { prefix: size.to_u64() + 1, hevc, params, tables, sounds: tracks }
 }
 
 /// Checks the NAL unit lengths of an access unit.
-priv fn inspect(packet: [u8], prefix: u64) -> Unit fails { Error } {
+priv fn inspect(packet: [u8], prefix: u64, hevc: bool) -> Unit fails { Error } {
     check(!packet.is_empty(), "empty frame")?
-    let unit = Unit { key: false, delimited: false }
+    let unit = Unit { key: false, delimited: false, described: false }
     let picture = false
     let p: u64 = 0
     while p < packet.len() {
@@ -162,10 +273,18 @@ priv fn inspect(packet: [u8], prefix: u64) -> Unit fails { Error } {
         p += prefix
         check(size > 0, "empty NAL unit")?
         check(size <= packet.len() - p, "NAL unit runs past its frame")?
-        let kind = packet[p] & 31
-        if first && kind == 9 { unit.delimited = true }
-        if kind >= 1 && kind <= 5 { picture = true }
-        if kind == 5 { unit.key = true }
+        if hevc {
+            let kind = (packet[p] >> 1) & 63
+            if first && kind == 35 { unit.delimited = true }
+            if kind < 32 { picture = true }
+            if kind >= 16 && kind <= 23 { unit.key = true }
+            if kind == 33 { unit.described = true }
+        } else {
+            let kind = packet[p] & 31
+            if first && kind == 9 { unit.delimited = true }
+            if kind >= 1 && kind <= 5 { picture = true }
+            if kind == 5 { unit.key = true }
+        }
         p += size
     }
     check(picture, "frame without a picture")?
@@ -290,21 +409,24 @@ priv fn split(mut out: Vec<u8>, pid: u64, start: u64, data: [u8], field: [u8]) -
 ///
 /// After an error the muxer is as it was before the call.
 pub fn Muxer.video(mut m: Muxer, packet: [u8], pts90: u64, dts90: u64) -> Vec<u8> fails { Error } {
-    let unit = inspect(packet, m.prefix)?
+    let unit = inspect(packet, m.prefix, m.hevc)?
     check(pts90 >= dts90, "frame is shown before it is decoded")?
     check(pts90 - dts90 <= MAX_JUMP, "frame is shown more than an hour after it is decoded")?
     check_time(m, m.video_time, dts90)?
 
     // Transport streams need a delimiter in front of every access unit.
     let data: Vec<u8> = Vec.with_capacity(packet.len() + m.params.len() + 64)
-    if !unit.delimited { data.push_bytes(b"\x00\x00\x00\x01\x09\xF0") }
+    if !unit.delimited {
+        if m.hevc { data.push_bytes(b"\x00\x00\x00\x01\x46\x01\x50") } else { data.push_bytes(b"\x00\x00\x00\x01\x09\xF0") }
+    }
     let join = unit.key || m.video_time.is_none()
-    let params_left = join
+    let params_left = join && !unit.described
     let p: u64 = 0
     while p < packet.len() {
         let size = number(packet, p, m.prefix)
         p += m.prefix
-        if params_left && packet[p] & 31 != 9 {
+        let delimiter = if m.hevc { (packet[p] >> 1) & 63 == 35 } else { packet[p] & 31 == 9 }
+        if params_left && !delimiter {
             data.push_bytes(m.params)
             params_left = false
         }
@@ -326,15 +448,22 @@ pub fn Muxer.video(mut m: Muxer, packet: [u8], pts90: u64, dts90: u64) -> Vec<u8
     out
 }
 
-/// The transport packets of one raw AAC frame, which gets an ADTS header. See `Muxer.video` for the
-/// order of calls.
+/// The transport packets of one frame of the first audio track. See `Muxer.sound`.
 pub fn Muxer.audio(mut m: Muxer, packet: [u8], pts90: u64) -> Vec<u8> fails { Error } {
-    check(!m.adts.is_empty(), "no audio track")?
+    m.sound(0, packet, pts90)?
+}
+
+/// The transport packets of one frame of the audio track `i`. A raw AAC frame gets an ADTS header.
+/// See `Muxer.video` for the order of calls.
+pub fn Muxer.sound(mut m: Muxer, i: u64, packet: [u8], pts90: u64) -> Vec<u8> fails { Error } {
+    check(i < m.sounds.len(), "no audio track")?
     check(!packet.is_empty(), "empty frame")?
-    let size = packet.len() + ADTS_HEAD
+    let adts = m.sounds[i].adts.clone()
+    let size = packet.len() + adts.len()
     // An ADTS frame counts its own bytes in 13 bits.
-    check(size < 1 << 13, "frame is too large for ADTS")?
-    check_time(m, m.audio_time, pts90)?
+    if adts.is_empty() { check(size <= MAX_RAW_FRAME, "audio frame is too large")? }
+    else { check(size < 1 << 13, "frame is too large for ADTS")? }
+    check_time(m, m.sounds[i].time, pts90)?
 
     let out: Vec<u8> = []
     if m.clock.is_none() {
@@ -344,14 +473,16 @@ pub fn Muxer.audio(mut m: Muxer, packet: [u8], pts90: u64) -> Vec<u8> fails { Er
         m.clock = .Some(pts90)
     }
     run_clock(mut m, mut out, pts90)
-    let frame = frame_header(0xC0, size, pts90, pts90)
+    let frame = frame_header(m.sounds[i].stream, size, pts90, pts90)
     let head = frame.len()
-    frame.push_bytes(m.adts)
-    frame[head + 3] = (frame[head + 3] & 0xFC) | (size >> 11).to_u8()
-    frame[head + 4] = ((size >> 3) & 255).to_u8()
-    frame[head + 5] = ((size & 7) << 5).to_u8() | 31
+    if !adts.is_empty() {
+        frame.push_bytes(adts)
+        frame[head + 3] = (frame[head + 3] & 0xFC) | (size >> 11).to_u8()
+        frame[head + 4] = ((size >> 3) & 255).to_u8()
+        frame[head + 5] = ((size & 7) << 5).to_u8() | 31
+    }
     frame.push_bytes(packet)
-    m.audio_count = split(mut out, AUDIO_PID, m.audio_count, frame, [])
-    m.audio_time = .Some(pts90)
+    m.sounds[i].count = split(mut out, AUDIO_PID + i, m.sounds[i].count, frame, [])
+    m.sounds[i].time = .Some(pts90)
     out
 }
