@@ -1,0 +1,264 @@
+namespace vorbis
+
+/// The most codewords and values the codebooks of a stream may hold together. libvorbis writes
+/// well under a tenth of that.
+const BOOK_LIMIT: u64 = 4194304
+
+/// Codewords up to this long are found with one look.
+const QUICK: u64 = 10
+
+/// Reads bits, the lowest one of each byte first. Reading past the end gives zeros and sets `over`:
+/// Vorbis lets a packet end early and gives that a meaning.
+struct Bits {
+    /// The packet and eight zero bytes.
+    priv data: Vec<u8>
+    priv pos: u64
+    priv size: u64
+    over: bool
+}
+
+fn Bits.new(packet: [u8]) -> Bits {
+    let data = Vec.with_capacity<u8>(packet.len() + 8)
+    data.push_bytes(packet)
+    data.push_bytes([0u8; 8])
+    Bits { data, pos: 0, size: packet.len() * 8, over: false }
+}
+
+/// The next 32 bits, the first one lowest.
+@inline
+priv fn Bits.look(b: Bits) -> u64 {
+    let at = b.pos / 8
+    let low = std.bytes.load_u32_le(b.data, at).to_u64()
+    (low | std.bytes.load_u32_le(b.data, at + 4).to_u64() << 32) >> (b.pos % 8) & 0xFFFF_FFFF
+}
+
+@inline
+priv fn Bits.pass(mut b: Bits, count: u64) {
+    b.pos += count
+    if b.pos > b.size {
+        b.pos = b.size
+        b.over = true
+    }
+}
+
+/// The next `count` bits, up to 32.
+@inline
+fn Bits.get(mut b: Bits, count: u64) -> u64 {
+    if count > b.size - b.pos {
+        b.pos = b.size
+        b.over = true
+        return 0
+    }
+    let value = b.look() & ((1u64 << count) - 1)
+    b.pos += count
+    value
+}
+
+@inline
+fn Bits.flag(mut b: Bits) -> bool { b.get(1) == 1 }
+
+/// How many bits hold `value`.
+fn width(value: u64) -> u64 {
+    let bits: u64 = 0
+    while bits < 64 && value >> bits != 0 { bits += 1 }
+    bits
+}
+
+/// A set of codewords, each of which stands for a number and possibly for `dims` values.
+struct Book {
+    dims: u64
+    entries: u64
+    /// For each entry its values, or nothing when the book only holds numbers.
+    values: Vec<f64>
+    /// By the next bits: the entry times 64 plus the length of its codeword, or 0.
+    priv quick: Vec<u32>
+    /// All codewords, the first bit highest in 32 bits, above their entries; in order.
+    priv codes: Vec<u64>
+    priv lengths: Vec<u8>
+}
+
+/// Reads the number of the next codeword. At the end of the packet it sets `b.over`.
+@inline
+fn Book.read(k: Book, mut b: Bits) -> u64 {
+    let next = b.look()
+    let found = k.quick[next & ((1u64 << QUICK) - 1)].to_u64()
+    if found != 0 {
+        b.pass(found & 63)
+        return found >> 6
+    }
+    k.search(mut b, next)
+}
+
+priv fn Book.search(k: Book, mut b: Bits, next: u64) -> u64 {
+    if k.codes.is_empty() {
+        // A book without codewords is only an error where the stream uses it.
+        b.over = true
+        return 0
+    }
+    let key = turned(next, 32) << 32 | 0xFFFF_FFFF
+    // The codewords cover every sequence of bits, so the last one that is not above the next
+    // bits is the one they start with.
+    let low: u64 = 0
+    let high = k.codes.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if k.codes[middle] <= key { low = middle } else { high = middle }
+    }
+    let entry = k.codes[low] & 0xFFFF_FFFF
+    b.pass(k.lengths[entry].to_u64())
+    entry
+}
+
+/// The lowest `count` bits of `value` in reverse order.
+priv fn turned(value: u64, count: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..count { out = out << 1 | value >> i & 1 }
+    out
+}
+
+/// Gives each entry the lowest codeword that is still free at its length, where a length of 0
+/// means that the entry has none. Fails unless the codewords use up all sequences of bits. A book
+/// with a single codeword may leave the other half free.
+priv fn codewords(lengths: [u8]) -> Vec<u64> fails { Error } {
+    // The next free codeword of each length.
+    let free = [0u64; 34]
+    let codes: Vec<u64> = []
+    for entry in 0..lengths.len() {
+        let length = lengths[entry].to_u64()
+        if length == 0 { continue }
+        let code = free[length]
+        if code >> length != 0 { fail Error { reason: "too many codewords in a codebook" } }
+        codes.push(code << (32 - length) << 32 | entry)
+        for j in 1..=length {
+            let k = length + 1 - j
+            if free[k] & 1 == 1 {
+                free[k] = if k == 1 { free[1] + 1 } else { free[k - 1] << 1 }
+                break
+            }
+            free[k] += 1
+        }
+        let taken = code
+        for k in length + 1..33 {
+            if free[k] >> 1 != taken { break }
+            taken = free[k]
+            free[k] = free[k - 1] << 1
+        }
+    }
+    if codes.len() == 1 && lengths[codes[0] & 0xFFFF_FFFF] == 1 { return codes }
+    for k in 1..33u64 {
+        if free[k] & ((1u64 << k) - 1) != 0 { fail Error { reason: "missing codewords in a codebook" } }
+    }
+    codes.sort()
+    codes
+}
+
+/// Builds a book from the length of each entry's codeword and its values.
+fn Book.new(dims: u64, move lengths: Vec<u8>, move values: Vec<f64>) -> Book fails { Error } {
+    let codes = codewords(lengths)?
+    let quick = [0u32; 1024].to_vec()
+    for key in codes {
+        let entry = key & 0xFFFF_FFFF
+        let length = lengths[entry].to_u64()
+        // Without a second codeword either bit means the first one.
+        let used = if codes.len() == 1 { 0 } else { length }
+        if length > QUICK { continue }
+        let at = turned(key >> (64 - length), length) & ((1u64 << used) - 1)
+        while at < 1024 {
+            quick[at] = (entry << 6 | length).to_u32()
+            at += 1u64 << used
+        }
+    }
+    Book { dims, entries: lengths.len(), values, quick, codes, lengths }
+}
+
+/// Reads one codebook of the setup header. `room` is how much the books may still hold.
+fn read_book(mut b: Bits, mut room: u64) -> Book fails { Error } {
+    if b.get(24) != 0x564342 { fail Error { reason: "broken codebook" } }
+    let dims = b.get(16)
+    let entries = b.get(24)
+    if b.over || dims == 0 || entries == 0 { fail Error { reason: "broken codebook" } }
+    if entries > room { fail Error { reason: "the codebooks are too large" } }
+    room -= entries
+    let lengths = read_lengths(mut b, entries)?
+    let kind = b.get(4)
+    if kind > 2 { fail Error { reason: "unknown kind of codebook" } }
+    let values: Vec<f64> = []
+    if kind > 0 {
+        if entries * dims > room { fail Error { reason: "the codebooks are too large" } }
+        room -= entries * dims
+        values = read_values(mut b, entries, dims, kind == 1)?
+    }
+    if b.over { fail Error { reason: "the setup header ends too early" } }
+    Book.new(dims, move lengths, move values)?
+}
+
+priv fn read_lengths(mut b: Bits, entries: u64) -> Vec<u8> fails { Error } {
+    let lengths = Vec.with_capacity<u8>(entries)
+    if b.flag() {
+        let length = b.get(5) + 1
+        while lengths.len() < entries {
+            let left = entries - lengths.len()
+            let count = b.get(width(left))
+            if b.over || count > left || length > 32 { fail Error { reason: "broken codebook" } }
+            for _ in 0..count { lengths.push(length.to_u8()) }
+            length += 1
+        }
+        return lengths
+    }
+    let sparse = b.flag()
+    for _ in 0..entries {
+        let used = !sparse || b.flag()
+        lengths.push(if used { (b.get(5) + 1).to_u8() } else { 0 })
+        if b.over { fail Error { reason: "the setup header ends too early" } }
+    }
+    lengths
+}
+
+/// Reads the values of all entries: either each on its own, or, with `grid`, every combination of
+/// a few numbers.
+priv fn read_values(mut b: Bits, entries: u64, dims: u64, grid: bool) -> Vec<f64> fails { Error } {
+    let least = real(b.get(32))
+    let step = real(b.get(32))
+    let bits = b.get(4) + 1
+    let sums = b.flag()
+    let count = if grid { root(entries, dims) } else { entries * dims }
+    if count * bits > b.size - b.pos { fail Error { reason: "the setup header ends too early" } }
+    let numbers = [b.get(bits).to_f64() * step + least for _ in 0..count]
+    let values = Vec.with_capacity<f64>(entries * dims)
+    for entry in 0..entries {
+        let last: f64 = 0.0
+        let rest = entry
+        for i in 0..dims {
+            let at = entry * dims + i
+            if grid {
+                at = rest % count
+                rest = rest / count
+            }
+            let value = numbers[at] + last
+            if sums { last = value }
+            values.push(value)
+        }
+    }
+    values
+}
+
+/// The largest number whose power `dims` is at most `entries`.
+fn root(entries: u64, dims: u64) -> u64 {
+    let r: u64 = 1
+    loop {
+        let power: u64 = 1
+        for _ in 0..dims {
+            power *= r + 1
+            if power > entries { return r }
+        }
+        r += 1
+    }
+}
+
+/// A number with 21 bits of mantissa, 10 of exponent and a sign.
+fn real(bits: u64) -> f64 {
+    let size = (bits & 0x1F_FFFF).to_f64()
+    let power = (bits >> 21 & 0x3FF).to_i64() - 788
+    let value = size * std.f64.pow(2.0, power.to_f64())
+    if bits >> 31 & 1 == 1 { -value } else { value }
+}
