@@ -858,6 +858,8 @@ def check_bmp_ppm_refusals(work):
         "depth.bmp": poke(good, 28, 7, 2),
         "header.bmp": poke(good, 14, 8),
         "offset.bmp": poke(good, 10, len(good) + 1),
+        "nooffset.bmp": poke(good, 10, 0),
+        "inheader.bmp": poke(good, 10, 53),
         "badindex.bmp": poke(make_bmp(34, 18, 4)[0], 46, 2),
         "truncated.ppm": pnm[:len(pnm) // 2],
         "huge.ppm": b"P6\n65535 65535\n255\n" + bytes(100),
