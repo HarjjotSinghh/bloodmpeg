@@ -1,6 +1,6 @@
-# BloodMPEG
+# bloodmpeg
 
-BloodMPEG (BMPEG) is an independent project to reimplement FFmpeg workflows in [Blood](https://github.com/anomalyco/blood). Its command is `bmpeg`.
+bloodmpeg is an independent project to reimplement FFmpeg workflows in [Blood](https://github.com/anomalyco/blood). Its command is `bmpeg`.
 
 This early prototype converts lossless video and audio. The executable reads and writes local files. It uses the Blood project's FFV1 and FLAC codecs. The Matroska reader and writer, Y4M reader, WAV handling, filter chain and command line live here.
 
