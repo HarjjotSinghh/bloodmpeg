@@ -633,6 +633,16 @@ def rejects(name, data, reason=None):
         print(f"FAIL {name}: {error}")
 
 
+def without_first_picture(data):
+    """The stream with every VCL unit up to the second picture removed, parameter sets kept in front."""
+    starts = [m.start() for m in re.finditer(b"\x00\x00\x01", data)]
+    units = [data[s + 3:(starts[i + 1] if i + 1 < len(starts) else len(data))] for i, s in enumerate(starts)]
+    kinds = [(u[0] >> 1) & 63 for u in units]
+    heads = [u for u, k in zip(units, kinds) if k in (32, 33, 34)]
+    vcl = [i for i, k in enumerate(kinds) if k < 32]
+    return b"".join(b"\x00\x00\x01" + u for u in heads + [units[i] for i in vcl[1:]])
+
+
 def damaged():
     if not wanted("damaged") and not wanted("refuse"):
         return
@@ -645,7 +655,18 @@ def damaged():
                     "-c:v", "libx265", "-x265-params", "keyint=30:bframes=2:pools=none:log-level=error",
                     "-f", "hevc", str(inter))
     assert result.returncode == 0, result.stderr
-    rejects("refuse_inter", inter.read_bytes(), "not supported")
+    # P and B pictures decode now (tests/hevc_inter.py covers them at length); a stream that begins
+    # after its random access point has nothing to predict from and must be refused.
+    if wanted("inter_decodes"):
+        try:
+            assert decode(inter) == reference(inter), "inter stream differs from FFmpeg"
+            counts["pass"] += 1
+            print("ok   inter_decodes")
+        except Exception as error:
+            counts["fail"] += 1
+            failures.append("inter_decodes")
+            print(f"FAIL inter_decodes: {error}")
+    rejects("refuse_inter_without_start", without_first_picture(inter.read_bytes()), "no visible pictures")
     for i, cut in enumerate([len(good) // 4, len(good) // 2]):
         rejects(f"damaged_cut{i}", good[:cut])
     # A cut of a few bytes may fall in padding the decoder never needs, so it may decode or fail.

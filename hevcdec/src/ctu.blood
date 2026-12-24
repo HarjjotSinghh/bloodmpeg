@@ -1,7 +1,8 @@
 namespace hevcdec
 
-// Coding tree syntax of clause 7.3.8 for intra pictures: slice segment data, SAO parameters, coding
-// quadtree, coding units, transform tree and transform units.
+// Coding tree syntax of clause 7.3.8: slice segment data, SAO parameters, coding quadtree, coding
+// units, transform tree and transform units. The prediction unit syntax of inter coding units is in
+// `inter_cu.blood`.
 
 /// Index of the 4x4 cell holding luma sample (x, y).
 @inline
@@ -48,7 +49,7 @@ fn Dec.end_cu(mut d: Dec, x0: u64, y0: u64, n: u64, flag: u8) {
     let cy = y0 >> 2
     let k = n >> 2
     let q = d.qp_y.to_u8()
-    if flag != 0 { d.nofilter = true }
+    if (flag & F_NOFILTER) != 0 { d.nofilter = true }
     for j in 0..k {
         let row = (cy + j) * d.cells_w + cx
         for i in 0..k {
@@ -84,6 +85,17 @@ fn Dec.mark_tu(mut d: Dec, x0: u64, y0: u64, n: u64) {
             d.done[row + i] = d.cur_tag
             d.flags[row + i] = d.flags[row + i] | e
         }
+    }
+}
+
+/// Marks the cells of a transform block with coded luma coefficients, for the deblocking filter.
+fn Dec.mark_cbf(mut d: Dec, x0: u64, y0: u64, n: u64) {
+    let cx = x0 >> 2
+    let cy = y0 >> 2
+    let k = n >> 2
+    for j in 0..k {
+        let row = (cy + j) * d.cells_w + cx
+        for i in 0..k { d.flags[row + i] = d.flags[row + i] | F_CBF }
     }
 }
 
@@ -260,7 +272,7 @@ fn Dec.qp_delta(mut d: Dec) fails { Error } {
 priv fn Dec.chroma_block(mut d: Dec, x0: u64, y0: u64, log2: u64, cb: bool, cr: bool) fails { Error } {
     let mode = d.chroma_mode
     for c in 1..3 {
-        d.predict(c, x0, y0, log2, mode)
+        if !d.inter_cu { d.predict(c, x0, y0, log2, mode) }
         if if c == 1 { cb } else { cr } {
             let off = if c == 1 { d.pps.cb_offset + d.sl.cb_offset } else { d.pps.cr_offset + d.sl.cr_offset }
             let qp = chroma_qp(std.num.clamp(d.qp_y + off, 0, 57))
@@ -273,10 +285,11 @@ priv fn Dec.chroma_block(mut d: Dec, x0: u64, y0: u64, log2: u64, cb: bool, cr: 
 priv fn Dec.unit(mut d: Dec, x0: u64, y0: u64, xb: u64, yb: u64, log2: u64, blk: u64, cl: bool, cb: bool, cr: bool) fails { Error } {
     if (cl || cb || cr) && d.pps.cu_qp_delta && !d.delta_coded { d.qp_delta()? }
     let mode = d.mode[d.cell(x0, y0)].to_u64()
-    d.predict(0, x0, y0, log2, mode)
+    if !d.inter_cu { d.predict(0, x0, y0, log2, mode) }
     if cl {
         let qp = d.qp_y
         d.residual(0, x0, y0, log2, mode, qp)?
+        if d.inter_cu { d.mark_cbf(x0, y0, 1u64 << log2) }
     }
     d.mark_tu(x0, y0, 1u64 << log2)
     if log2 > 2 {
@@ -289,8 +302,9 @@ priv fn Dec.unit(mut d: Dec, x0: u64, y0: u64, xb: u64, yb: u64, log2: u64, blk:
 /// The transform tree of clause 7.3.8.8. `xb`, `yb` is the parent's origin; `pcb` and `pcr` are the
 /// parent's chroma coded flags.
 priv fn Dec.tree(mut d: Dec, x0: u64, y0: u64, xb: u64, yb: u64, log2: u64, depth: u64, blk: u64, pcb: bool, pcr: bool) fails { Error } {
-    let max_depth = d.sps.depth_intra + (if d.intra_nxn { 1 } else { 0 })
-    let split = log2 > d.sps.log2_max_tb || (d.intra_nxn && depth == 0)
+    let max_depth = if d.inter_cu { d.sps.depth_inter } else { d.sps.depth_intra + (if d.intra_nxn { 1 } else { 0 }) }
+    let inter_split = d.inter_cu && d.sps.depth_inter == 0 && d.part != 0 && depth == 0
+    let split = log2 > d.sps.log2_max_tb || (d.intra_nxn && depth == 0) || inter_split
     if log2 <= d.sps.log2_max_tb && log2 > d.sps.log2_min_tb && depth < max_depth && !(d.intra_nxn && depth == 0) {
         split = d.c.bin(C_SPLIT_TU + 5 - log2) == 1
     }
@@ -310,7 +324,8 @@ priv fn Dec.tree(mut d: Dec, x0: u64, y0: u64, xb: u64, yb: u64, log2: u64, dept
         d.tree(x0 + h, y0 + h, x0, y0, log2 - 1, depth + 1, 3, cb, cr)?
     } else {
         let inc: u64 = if depth == 0 { 1 } else { 0 }
-        let cl = d.c.bin(C_CBF_LUMA + inc) == 1
+        let cl = true
+        if !d.inter_cu || depth != 0 || cb || cr { cl = d.c.bin(C_CBF_LUMA + inc) == 1 }
         d.unit(x0, y0, xb, yb, log2, blk, cl, cb, cr)?
     }
 }
@@ -341,14 +356,35 @@ fn Dec.pcm(mut d: Dec, x0: u64, y0: u64, log2: u64) fails { Error } {
     d.mark_tu(x0, y0, n)
 }
 
-/// A coding unit (clause 7.3.8.5). Pictures here are all intra.
+/// Parses the transform tree of an inter coding unit of `1 << log2` samples at (x0, y0).
+fn Dec.inter_tree(mut d: Dec, x0: u64, y0: u64, log2: u64) fails { Error } {
+    d.tree(x0, y0, x0, y0, log2, 0, 0, false, false)?
+}
+
+/// A coding unit (clause 7.3.8.5): skipped, inter predicted (see `Dec.inter_body`) or intra
+/// predicted, the latter with its PCM or transform tree form.
 fn Dec.cu(mut d: Dec, x0: u64, y0: u64, log2: u64, depth: u64) fails { Error } {
     let n = 1u64 << log2
     d.begin_cu(x0, y0, n, depth)
     d.bypass = d.pps.transquant_bypass && d.c.bin(C_BYPASS) == 1
+    d.inter_cu = false
     d.intra_nxn = false
-    if log2 == d.sps.log2_min_cb { d.intra_nxn = d.c.bin(C_PART_MODE) == 0 }
     let flag: u8 = if d.bypass { F_NOFILTER } else { 0 }
+    let inter = false
+    if d.sl.kind != SLICE_I {
+        if d.skip_flag(x0, y0) {
+            d.inter_body(x0, y0, log2, true)?
+            d.end_cu(x0, y0, n, flag | F_SKIP)
+            return
+        }
+        inter = d.c.bin(C_PRED_MODE) == 0
+    }
+    if inter {
+        d.inter_body(x0, y0, log2, false)?
+        d.end_cu(x0, y0, n, flag)
+        return
+    }
+    if log2 == d.sps.log2_min_cb { d.intra_nxn = d.c.bin(C_PART_MODE) == 0 }
     let pcm = false
     if !d.intra_nxn && d.sps.pcm && log2 >= d.sps.log2_min_pcm && log2 <= d.sps.log2_max_pcm {
         pcm = d.c.terminate()
@@ -398,11 +434,12 @@ fn Dec.segment(mut d: Dec, move payload: Vec<u8>) fails { Error } {
         d.qp_last = d.sl.qp
         d.qp_y = d.sl.qp
     }
+    if !d.sl.dependent && d.sl.kind != SLICE_I { d.build_lists()? }
     d.slices.push(d.sl.clone())
     let seg = d.slices.len()
     d.c.data = payload
     d.c.start(d.sl.data)
-    d.c.reset(d.sl.qp)
+    d.c.reset(d.sl.qp, d.sl.init_type())
     let first_rs = d.sl.address
     let t0 = d.tile_of[first_rs]
     let t0x = d.col_bd[t0 % d.cols]
@@ -429,10 +466,10 @@ fn Dec.segment(mut d: Dec, move payload: Vec<u8>) fails { Error } {
         d.cur_tag = ((d.slice_addr + 1) << 12 | (tile + 1)).to_u32()
         if rx == tx && ry == ty {
             d.qp_last = d.sl.qp
-            if !first { d.c.reset(d.sl.qp) }
+            if !first { d.c.reset(d.sl.qp, d.sl.init_type()) }
         } else if d.pps.wpp && rx == tx {
             d.qp_last = d.sl.qp
-            if !first { d.c.reset(d.sl.qp) }
+            if !first { d.c.reset(d.sl.qp, d.sl.init_type()) }
             if ry > 0 && rx + 1 < d.ctbs_w {
                 let tr = rs - d.ctbs_w + 1
                 if d.ctb_slice[tr] != 0 && d.ctb_addr[tr] == d.slice_addr && d.tile_of[tr] == tile && d.wpp_ctx.len() == C_COUNT {

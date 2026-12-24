@@ -1,0 +1,228 @@
+namespace hevcdec
+
+// The decoded picture buffer, reference picture sets (clause 8.3.2), reference picture lists
+// (8.3.4) and the stored motion that later pictures use as temporal predictors.
+
+/// One slot of the decoded picture buffer. `mark` is 0 for a free slot, 1 for a short-term reference
+/// and 2 for a long-term reference. Motion is kept per 16x16 block, as the temporal predictor reads
+/// it: `cmv` holds four vector components, `cpoc` the order count of the picture each list pointed
+/// at, and `cflag` has bit 0 and 1 for "list 0 and 1 used" and bit 2 and 3 for "that reference was
+/// long-term".
+struct Pic {
+    planes: Vec<u8> = []
+    poc: i64 = 0
+    mark: u64 = 0
+    cmv: Vec<i16> = []
+    cpoc: Vec<i64> = []
+    cflag: Vec<u8> = []
+}
+
+/// An empty decoded picture buffer.
+fn new_dpb() -> Vec<Pic> {
+    let v: Vec<Pic> = []
+    for _ in 0..DPB_SLOTS { v.push(Pic {}) }
+    v
+}
+
+/// The first free slot, or -1 when the buffer is full.
+fn Dec.free_slot(d: Dec) -> i64 {
+    for k in 0..d.dpb.len() {
+        if d.dpb[k].mark == 0 { return k.to_i64() }
+    }
+    -1
+}
+
+/// The slot of a reference picture with this order count, or -1. With `lsb_only` only the bits of
+/// `mask` are compared. With `st_only` long-term pictures are skipped.
+priv fn Dec.find_pic(d: Dec, poc: i64, lsb_only: bool, mask: i64, st_only: bool) -> i64 {
+    for k in 0..d.dpb.len() {
+        let m = d.dpb[k].mark
+        if m == 0 { continue }
+        if st_only && m != 1 { continue }
+        let p = d.dpb[k].poc
+        let hit = if lsb_only { (p & mask) == poc } else { p == poc }
+        if hit { return k.to_i64() }
+    }
+    -1
+}
+
+/// Number of 16x16 blocks of a picture.
+fn Dec.motion_blocks(d: Dec) -> u64 { ((d.w + 15) / 16) * ((d.h + 15) / 16) }
+
+/// Makes up a grey picture for a reference that the stream does not contain (clause 8.3.3). Returns
+/// its slot.
+fn Dec.gen_missing(mut d: Dec, poc: i64, lt: bool) -> i64 fails { Error } {
+    let k = d.free_slot()
+    refuse(k < 0, "decoded picture buffer is full")?
+    let at = k.to_u64()
+    let need = d.w * d.h + 2 * d.cw * d.ch
+    let blocks = d.motion_blocks()
+    d.dpb[at].planes = Vec.filled<u8>(need, 128)
+    d.dpb[at].cmv = Vec.filled<i16>(blocks * 4, 0)
+    d.dpb[at].cpoc = Vec.filled<i64>(blocks * 2, 0)
+    d.dpb[at].cflag = Vec.filled<u8>(blocks, 0)
+    d.dpb[at].poc = poc
+    d.dpb[at].mark = if lt { 2 } else { 1 }
+    k
+}
+
+/// Applies the reference picture set of the slice header `sl` to the buffer for the picture whose
+/// order count is `cur_poc`, and lists the pictures the current picture may use in `rps_slot`,
+/// `rps_poc` and `rps_cnt`: first those before it, then those after it, then long-term ones. After
+/// `restart` (a random access point that starts a sequence) nothing is kept.
+fn Dec.rps(mut d: Dec, sl: Slice, restart: bool) fails { Error } {
+    let maxlsb = (1u64 << d.sps.log2_poc_lsb).to_i64()
+    let cur = d.cur_poc
+    if restart {
+        for e in mut d.dpb { e.mark = 0 }
+    }
+    let es: Vec<i64> = []
+    let ep: Vec<i64> = []
+    let eu: Vec<bool> = []
+    let ek: Vec<u64> = []
+    for i in 0..sl.rps.delta0.len() {
+        let p = cur + sl.rps.delta0[i]
+        es.push(d.find_pic(p, false, 0, true))
+        ep.push(p)
+        eu.push(sl.rps.used0[i])
+        ek.push(0)
+    }
+    for i in 0..sl.rps.delta1.len() {
+        let p = cur + sl.rps.delta1[i]
+        es.push(d.find_pic(p, false, 0, true))
+        ep.push(p)
+        eu.push(sl.rps.used1[i])
+        ek.push(1)
+    }
+    for i in 0..sl.lt_lsb.len() {
+        let lsb = sl.lt_lsb[i].to_i64()
+        if sl.lt_msb_present[i] {
+            let p = lsb + cur - sl.lt_msb[i].to_i64() * maxlsb - (cur & (maxlsb - 1))
+            es.push(d.find_pic(p, false, 0, false))
+            ep.push(p)
+        } else {
+            es.push(d.find_pic(lsb, true, maxlsb - 1, false))
+            ep.push(lsb)
+        }
+        eu.push(sl.lt_used[i])
+        ek.push(2)
+    }
+    for e in mut d.dpb { e.mark = 0 }
+    for i in 0..es.len() {
+        if es[i] >= 0 { d.dpb[es[i].to_u64()].mark = if ek[i] == 2 { 2 } else { 1 } }
+    }
+    for i in 0..es.len() {
+        if es[i] < 0 && eu[i] { es[i] = d.gen_missing(ep[i], ek[i] == 2)? }
+    }
+    d.rps_slot = []
+    d.rps_poc = []
+    for kind in 0..3 {
+        d.rps_cnt[kind] = 0
+        for i in 0..es.len() {
+            if ek[i] == kind && eu[i] && es[i] >= 0 {
+                d.rps_slot.push(es[i])
+                d.rps_poc.push(d.dpb[es[i].to_u64()].poc)
+                d.rps_cnt[kind] += 1
+            }
+        }
+    }
+}
+
+/// Fills one reference picture list (clause 8.3.4) of the current slice with `nref` entries.
+/// `md` is the list modification, empty when there is none.
+fn Dec.fill_list(mut d: Dec, list: u64, nref: u64, md: [u64]) fails { Error } {
+    let total = d.rps_slot.len()
+    let nb = d.rps_cnt[0]
+    let na = d.rps_cnt[1]
+    refuse(nref > 16, "too many reference pictures")?
+    let ord: Vec<u64> = []
+    if list == 0 {
+        for i in 0..total { ord.push(i) }
+    } else {
+        for i in nb..nb + na { ord.push(i) }
+        for i in 0..nb { ord.push(i) }
+        for i in nb + na..total { ord.push(i) }
+    }
+    let n = if nref > total { nref } else { total }
+    refuse(md.len() > 0 && md.len() < nref, "bad reference list modification")?
+    for i in 0..nref {
+        let t = if md.len() > 0 { md[i] } else { i }
+        refuse(t >= n, "bad reference list modification")?
+        let r = ord[t % total]
+        let at = list * 16 + i
+        d.rl_slot[at] = d.rps_slot[r]
+        d.rl_poc[at] = d.rps_poc[r]
+        d.rl_lt[at] = if r >= nb + na { 1 } else { 0 }
+        if d.rl_poc[at] > d.cur_poc { d.no_back = false }
+    }
+}
+
+/// Builds both reference picture lists for the independent slice in `Dec.sl` and picks its
+/// collocated picture.
+fn Dec.build_lists(mut d: Dec) fails { Error } {
+    refuse(d.rps_slot.len() == 0, "inter slice without reference pictures")?
+    d.no_back = true
+    for j in 0..32 {
+        d.rl_slot[j] = -1
+        d.rl_poc[j] = 0
+        d.rl_lt[j] = 0
+    }
+    let m0 = d.sl.mod0.clone()
+    let n0 = d.sl.nref0
+    d.fill_list(0, n0, m0)?
+    if d.sl.kind == SLICE_B {
+        let m1 = d.sl.mod1.clone()
+        let n1 = d.sl.nref1
+        d.fill_list(1, n1, m1)?
+    }
+    d.col_slot = -1
+    if d.sl.temporal_mvp {
+        let cl: u64 = if d.sl.kind == SLICE_B && !d.sl.col_l0 { 1 } else { 0 }
+        let n = if cl == 1 { d.sl.nref1 } else { d.sl.nref0 }
+        refuse(d.sl.col_ref >= n, "bad collocated reference index")?
+        d.col_slot = d.rl_slot[cl * 16 + d.sl.col_ref]
+    }
+}
+
+/// Keeps the decoded picture in the buffer, together with its compressed motion.
+fn Dec.store(mut d: Dec) fails { Error } {
+    let k = d.free_slot()
+    refuse(k < 0, "decoded picture buffer is full")?
+    let at = k.to_u64()
+    let mine = std.mem.replace(mut d.planes, [])
+    d.planes = std.mem.replace(mut d.dpb[at].planes, [])
+    d.dpb[at].planes = mine
+    d.dpb[at].poc = d.cur_poc
+    d.dpb[at].mark = 1
+    d.compress_motion(at)
+}
+
+/// Stores the motion of the top-left cell of every 16x16 block of the finished picture in slot `at`.
+fn Dec.compress_motion(mut d: Dec, at: u64) {
+    let bw = (d.w + 15) / 16
+    let bh = (d.h + 15) / 16
+    let cmv = Vec.filled<i16>(bw * bh * 4, 0)
+    let cpoc = Vec.filled<i64>(bw * bh * 2, 0)
+    let cflag = Vec.filled<u8>(bw * bh, 0)
+    for by in 0..bh {
+        for bx in 0..bw {
+            let cell = (by * 4) * d.cells_w + bx * 4
+            if (d.flags[cell] & F_INTER) == 0 { continue }
+            let b = by * bw + bx
+            for l in 0..2 {
+                if d.rref[cell * 2 + l] < 0 { continue }
+                let s = d.rpic[cell * 2 + l].to_i64().to_u64()
+                let bit: u8 = if l == 0 { 1 } else { 2 }
+                let lt: u8 = if l == 0 { 4 } else { 8 }
+                cflag[b] = cflag[b] | bit
+                if d.dpb[s].mark == 2 { cflag[b] = cflag[b] | lt }
+                cpoc[b * 2 + l] = d.dpb[s].poc
+                cmv[b * 4 + l * 2] = d.mv[cell * 4 + l * 2]
+                cmv[b * 4 + l * 2 + 1] = d.mv[cell * 4 + l * 2 + 1]
+            }
+        }
+    }
+    d.dpb[at].cmv = cmv
+    d.dpb[at].cpoc = cpoc
+    d.dpb[at].cflag = cflag
+}
