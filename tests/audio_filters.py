@@ -152,7 +152,8 @@ def exact_cases():
         (stereo, "asetpts=PTS-STARTPTS"), (stereo, "asetpts=N/SR/TB"), (stereo, "asetpts=PTS"),
         # pan: routing, mixing and normalising gains with the resampler's Q15 rounding.
         (stereo, "pan=mono|c0=0.5*c0+0.5*c1"), (stereo, "pan=stereo|c0=c1|c1=c0"),
-        (stereo, "pan=stereo|c0<c0+c1|c1<c1"), (stereo, "pan=1c|c0=c0"), (stereo, "pan=mono|c0=c0"),
+        (stereo, "pan=stereo|c0<c0+c1|c1<c1"),
+        (stereo, "pan=mono|c0<c0-c1"), (stereo, "pan=stereo|c0<0.9*c0-0.3*c1|c1<-2*c1"), (stereo, "pan=1c|c0=c0"), (stereo, "pan=mono|c0=c0"),
         (stereo, "pan=mono|c0=c1"), (stereo, "pan=mono|c0=2*c0+2*c1"), (stereo, "pan=stereo|c0=c0"),
         (stereo, "pan=stereo|c0=c0|c1=0*c0"), (stereo, "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1"),
         (mono, "pan=stereo|c0=c0|c1=c0"), (mono, "pan=stereo|c0=0.7*c0|c1=0.3*c0"),
