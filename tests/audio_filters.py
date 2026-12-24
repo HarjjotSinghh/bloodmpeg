@@ -200,7 +200,9 @@ def resample_cases():
     write_wav(wide, 2, 44100, smooth(2, 44100, 2.0))
     cases = [(wide, "aresample=22050"), (wide, "aresample=osr=48000"), (wide, "aresample=16000"),
              (wide, "aresample=96000"), (wide, "atrim=start=0.1,aresample=32000"),
-             (work / "m22.wav", "aresample=8000")]
+             (work / "m22.wav", "aresample=8000"),
+             # Samples above full scale and between two 16-bit steps survive a change of rate in a float chain.
+             (wide, "volume=4,aresample=48000,volume=0.25"), (wide, "volume=0.002,aresample=48000,volume=300")]
     for source, spec in cases:
         # The mono fixture has noise up to its Nyquist frequency; only its frame count is checked.
         compare("resample", source, spec, minimum_snr=50 if source == wide else -200)
