@@ -7,6 +7,8 @@ on its PATH. A filter keeps the cases whose name contains it. Set HEVC_SPEED=1 t
 next to FFmpeg's. HEVC_SEED=n picks the noise that fills the pictures (default 7).
 """
 import os
+import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -128,6 +130,452 @@ def check(name, size, frames, x265, **kw):
         print(f"FAIL {name}: {error}")
 
 
+# ---- Synthetic PCM streams -------------------------------------------------------------------------------
+# x265 writes neither PCM nor tiles nor dependent slice segments, so these streams are written here: every
+# 16x16 coding block is one PCM unit of random but smooth samples. The point is the layout of the stream
+# (tile scan order, entry points, slice and context handling, filters across slice and tile borders), not
+# the picture. FFmpeg decodes them to make the reference.
+
+
+RANGE_LPS = None
+NEXT_LPS = None
+
+
+def cabac_tables():
+    global RANGE_LPS, NEXT_LPS
+    if RANGE_LPS is None:
+        text = (Path(__file__).resolve().parent.parent / "hevcdec/src/tables.blood").read_text()
+        body = re.search(r"RANGE_LPS: \[\[u8; 4\]; 64\] = \[(.*?)\n\]", text, re.S).group(1)
+        RANGE_LPS = [[int(v) for v in row.split(",")] for row in re.findall(r"\[([^\]]*)\]", body)]
+        body = re.search(r"NEXT_LPS: \[u8; 64\] = \[(.*?)\n\]", text, re.S).group(1)
+        NEXT_LPS = [int(v) for v in body.replace("\n", " ").split(",") if v.strip()]
+        assert len(RANGE_LPS) == 64 and len(NEXT_LPS) == 64
+    return RANGE_LPS, NEXT_LPS
+
+
+class Bits:
+    def __init__(self):
+        self.bits = []
+
+    def put(self, value, count):
+        for i in range(count - 1, -1, -1):
+            self.bits.append((value >> i) & 1)
+
+    def ue(self, value):
+        value += 1
+        n = value.bit_length()
+        self.put(0, n - 1)
+        self.put(value, n)
+
+    def se(self, value):
+        self.ue(2 * value - 1 if value > 0 else -2 * value)
+
+    def align_zero(self):
+        while len(self.bits) % 8:
+            self.bits.append(0)
+
+    def trailing(self):
+        self.bits.append(1)
+        self.align_zero()
+
+    def to_bytes(self):
+        assert len(self.bits) % 8 == 0
+        return bytes(int("".join(map(str, self.bits[i:i + 8])), 2) for i in range(0, len(self.bits), 8))
+
+
+class Encoder:
+    """The arithmetic encoder of the standard, with the one context that these streams use (part_mode)."""
+
+    def __init__(self, out):
+        self.out = out
+        self.state, self.mps = 0, 0
+        self.restart()
+
+    def restart(self):
+        self.low, self.range, self.first, self.outstanding = 0, 510, True, 0
+
+    def init_context(self, qp=26, init_value=184):
+        m = (init_value >> 4) * 5 - 45
+        n = ((init_value & 15) << 3) - 16
+        pre = min(126, max(1, ((m * qp) >> 4) + n))
+        self.mps = 1 if pre > 63 else 0
+        self.state = pre - 64 if pre > 63 else 63 - pre
+
+    def put_bit(self, bit):
+        if self.first:
+            self.first = False
+        else:
+            self.out.bits.append(bit)
+        while self.outstanding:
+            self.out.bits.append(1 - bit)
+            self.outstanding -= 1
+
+    def renorm(self):
+        while self.range < 256:
+            if self.low < 256:
+                self.put_bit(0)
+            elif self.low >= 512:
+                self.low -= 512
+                self.put_bit(1)
+            else:
+                self.low -= 256
+                self.outstanding += 1
+            self.range <<= 1
+            self.low <<= 1
+
+    def decision(self, value):
+        lps_table, next_lps = cabac_tables()
+        lps = lps_table[self.state][(self.range >> 6) & 3]
+        self.range -= lps
+        if value != self.mps:
+            self.low += self.range
+            self.range = lps
+            if self.state == 0:
+                self.mps = 1 - self.mps
+            self.state = next_lps[self.state]
+        else:
+            self.state = min(self.state + 1, 62)
+        self.renorm()
+
+    def terminate(self, value):
+        self.range -= 2
+        if value:
+            self.low += self.range
+            self.range = 2
+            self.renorm()
+            self.put_bit((self.low >> 9) & 1)
+            self.out.put(((self.low >> 7) & 3) | 1, 2)
+        else:
+            self.renorm()
+
+
+def nal(kind, payload):
+    return b"\x00\x00\x00\x01" + bytes([kind << 1, 1]) + payload
+
+
+def ceil_log2(n):
+    return (n - 1).bit_length() if n > 1 else 0
+
+
+def synth_sps(w, h, luma_bits, chroma_bits, pcm_lf_disabled):
+    b = Bits()
+    b.put(0, 4)  # vps id
+    b.put(0, 3)  # max sub layers - 1
+    b.put(1, 1)  # temporal id nesting
+    b.put(0, 2)
+    b.put(0, 1)
+    b.put(1, 5)  # profile: Main
+    b.put(0x60000000, 32)
+    b.put(0b1001, 4)  # progressive source, not interlaced, not non packed, frame only
+    b.put(0, 44)
+    b.put(30, 8)  # level 1
+    b.ue(0)  # sps id
+    b.ue(1)  # 4:2:0
+    b.ue(w)
+    b.ue(h)
+    b.put(0, 1)  # conformance window
+    b.ue(0)
+    b.ue(0)  # 8 bit
+    b.ue(4)  # log2 max poc lsb - 4
+    b.put(1, 1)
+    b.ue(0)
+    b.ue(0)
+    b.ue(0)  # dpb sizes
+    b.ue(1)  # min coding block 16
+    b.ue(0)  # coding tree block 16
+    b.ue(0)  # min transform block 4
+    b.ue(2)  # max transform block 16
+    b.ue(0)
+    b.ue(0)  # hierarchy depths
+    b.put(0, 1)  # scaling lists
+    b.put(0, 1)  # amp
+    b.put(0, 1)  # sao
+    b.put(1, 1)  # pcm
+    b.put(luma_bits - 1, 4)
+    b.put(chroma_bits - 1, 4)
+    b.ue(1)  # min pcm 16
+    b.ue(0)
+    b.put(pcm_lf_disabled, 1)
+    b.ue(0)  # short term sets
+    b.put(0, 1)  # long term
+    b.put(0, 1)  # temporal mvp
+    b.put(0, 1)  # strong intra smoothing
+    b.put(0, 1)  # vui
+    b.put(0, 1)  # extension
+    b.trailing()
+    return nal(33, b.to_bytes())
+
+
+def synth_pps(dependent, tiles, wpp, across_tiles, across_slices, deblock, uniform):
+    b = Bits()
+    b.ue(0)
+    b.ue(0)
+    b.put(dependent, 1)
+    b.put(0, 1)  # output flag
+    b.put(0, 3)  # extra slice header bits
+    b.put(0, 1)  # sign hiding
+    b.put(0, 1)  # cabac init present
+    b.ue(0)
+    b.ue(0)
+    b.se(0)  # init qp 26
+    b.put(0, 1)  # constrained intra
+    b.put(0, 1)  # transform skip
+    b.put(0, 1)  # cu qp delta
+    b.se(0)
+    b.se(0)
+    b.put(0, 1)  # slice chroma qp offsets
+    b.put(0, 1)
+    b.put(0, 1)  # weighted
+    b.put(0, 1)  # transquant bypass
+    b.put(1 if tiles else 0, 1)
+    b.put(wpp, 1)
+    if tiles:
+        cols, rows = tiles
+        b.ue(len(cols) - 1)
+        b.ue(len(rows) - 1)
+        b.put(1 if uniform else 0, 1)
+        if not uniform:
+            for c in cols[:-1]:
+                b.ue(c - 1)
+            for r in rows[:-1]:
+                b.ue(r - 1)
+        b.put(across_tiles, 1)
+    b.put(across_slices, 1)
+    b.put(1, 1)  # deblocking control present
+    b.put(0, 1)  # override
+    b.put(0 if deblock else 1, 1)  # disabled
+    if deblock:
+        b.se(0)
+        b.se(0)
+    b.put(0, 1)  # scaling list data
+    b.put(0, 1)  # lists modification
+    b.ue(0)
+    b.put(0, 1)  # header extension
+    b.put(0, 1)  # extension
+    b.trailing()
+    return nal(34, b.to_bytes())
+
+
+def scan_order(wc, hc, tiles):
+    """The raster scan address of each coding tree block in tile scan order."""
+    cols, rows = tiles if tiles else ([wc], [hc])
+    order = []
+    y0 = 0
+    for rh in rows:
+        x0 = 0
+        for cw in cols:
+            for y in range(y0, y0 + rh):
+                for x in range(x0, x0 + cw):
+                    order.append(y * wc + x)
+            x0 += cw
+        y0 += rh
+    return order
+
+
+def picture(w, h, rng):
+    """Smooth luma and chroma with a different level in each 16x16 block, so that block edges filter."""
+    y = [[0] * w for _ in range(h)]
+    u = [[0] * (w // 2) for _ in range(h // 2)]
+    v = [[0] * (w // 2) for _ in range(h // 2)]
+    for by in range(h // 16):
+        for bx in range(w // 16):
+            lev = rng.randint(70, 170)
+            lu, lv = rng.randint(100, 150), rng.randint(100, 150)
+            for j in range(16):
+                for i in range(16):
+                    y[by * 16 + j][bx * 16 + i] = lev + (i + j) // 4 + rng.randint(-2, 2)
+            for j in range(8):
+                for i in range(8):
+                    u[by * 8 + j][bx * 8 + i] = lu + (i + j) // 4 + rng.randint(-1, 1)
+                    v[by * 8 + j][bx * 8 + i] = lv + (i - j) // 4 + rng.randint(-1, 1)
+    return y, u, v
+
+
+def synth_stream(w, h, seed, tiles=None, wpp=0, segments=((0, False),), across_tiles=1, across_slices=1,
+                 deblock=False, luma_bits=8, chroma_bits=8, pcm_lf_disabled=0, uniform=False):
+    """An intra picture of PCM blocks. `segments` lists (first block in tile scan, dependent) for each
+    slice segment. Returns the stream and the picture the PCM data stands for."""
+    wc, hc = w // 16, h // 16
+    rng = random.Random(seed)
+    py, pu, pv = picture(w, h, rng)
+    order = scan_order(wc, hc, tiles)
+    tile_of = {}
+    if tiles:
+        cols, rows = tiles
+        t = 0
+        y0 = 0
+        for rh in rows:
+            x0 = 0
+            for cw in cols:
+                for y in range(y0, y0 + rh):
+                    for x in range(x0, x0 + cw):
+                        tile_of[y * wc + x] = t
+                t += 1
+                x0 += cw
+            y0 += rh
+    else:
+        tile_of = {rs: 0 for rs in range(wc * hc)}
+    starts = {ts: dep for ts, dep in segments}
+    assert 0 in starts and not starts[0]
+    out = synth_sps(w, h, luma_bits, chroma_bits, pcm_lf_disabled) + synth_pps(
+        1 if any(d for _, d in segments) else 0, tiles, wpp, across_tiles, across_slices, deblock, uniform)
+    expected_y = [row[:] for row in py]
+    expected_u = [row[:] for row in pu]
+    expected_v = [row[:] for row in pv]
+    ts_list = sorted(starts)
+    saved = {}  # context states: "wpp" after the second block of a row, "ds" at the end of a segment
+    slice_addr = {}  # raster address of the first block of the slice that holds each block
+    current_slice = 0
+    for n, first in enumerate(ts_list):
+        last = (ts_list[n + 1] if n + 1 < len(ts_list) else len(order)) - 1
+        data = Bits()
+        enc = Encoder(data)
+        entry = []
+        dependent = starts[first]
+        if not dependent:
+            current_slice = order[first]
+        for ts in range(first, last + 1):
+            rs = order[ts]
+            x, y = rs % wc, rs // wc
+            slice_addr[rs] = current_slice
+            tile_start = ts == 0 or tile_of[order[ts - 1]] != tile_of[rs]
+            row_start = wpp and (x == 0 or tile_of[rs - 1] != tile_of[rs])
+            if ts == first or tile_start or row_start:
+                if ts != first:
+                    # end_of_subset_one_bit, then the next substream starts on a byte boundary.
+                    enc.terminate(1)
+                    data.align_zero()
+                    enc.restart()
+                    entry.append(len(data.bits) // 8)
+                if tile_start:
+                    enc.init_context()
+                elif row_start:
+                    top_right = rs - wc + 1
+                    ok = y > 0 and x + 1 < wc and slice_addr.get(top_right) == current_slice and \
+                        tile_of[top_right] == tile_of[rs]
+                    if ok:
+                        enc.state, enc.mps = saved["wpp"]
+                    else:
+                        enc.init_context()
+                elif dependent:
+                    enc.state, enc.mps = saved["ds"]
+                else:
+                    enc.init_context()
+            # The coding block: part_mode 2Nx2N, pcm_flag, then the samples.
+            enc.decision(1)
+            enc.terminate(1)
+            data.align_zero()
+            for j in range(16):
+                for i in range(16):
+                    s = min(255, max(0, py[y * 16 + j][x * 16 + i])) >> (8 - luma_bits)
+                    data.put(s, luma_bits)
+                    expected_y[y * 16 + j][x * 16 + i] = s << (8 - luma_bits)
+            for plane, ex in ((pu, expected_u), (pv, expected_v)):
+                for j in range(8):
+                    for i in range(8):
+                        s = min(255, max(0, plane[y * 8 + j][x * 8 + i])) >> (8 - chroma_bits)
+                        data.put(s, chroma_bits)
+                        ex[y * 8 + j][x * 8 + i] = s << (8 - chroma_bits)
+            enc.restart()
+            # The second block of a row in a tile gives the contexts for the row below.
+            if wpp and x >= 1 and tile_of[rs - 1] == tile_of[rs] and (x == 1 or tile_of[rs - 2] != tile_of[rs]):
+                saved["wpp"] = (enc.state, enc.mps)
+            enc.terminate(1 if ts == last else 0)
+            if ts == last:
+                data.align_zero()
+        saved["ds"] = (enc.state, enc.mps)
+        body = data.to_bytes()
+        # The slice segment header.
+        hdr = Bits()
+        hdr.put(1 if first == 0 else 0, 1)
+        hdr.put(0, 1)  # no_output_of_prior_pics
+        hdr.ue(0)
+        if first:
+            if any(d for _, d in segments):
+                hdr.put(1 if dependent else 0, 1)
+            hdr.put(order[first], ceil_log2(wc * hc))
+        if not dependent:
+            hdr.ue(2)  # I slice
+            hdr.se(0)  # slice_qp_delta
+            if across_slices and deblock:
+                hdr.put(1, 1)
+        if tiles or wpp:
+            hdr.ue(len(entry))
+            if entry:
+                sizes = [entry[0]] + [entry[i] - entry[i - 1] for i in range(1, len(entry))]
+                width = max(s - 1 for s in sizes).bit_length() or 1
+                hdr.ue(width - 1)
+                for s in sizes:
+                    hdr.put(s - 1, width)
+        hdr.trailing()
+        payload = hdr.to_bytes() + body
+        assert not re.search(rb"\x00\x00[\x00-\x03]", payload), "emulation prevention needed"
+        out += nal(19, payload)
+    return out, expected_y, expected_u, expected_v
+
+
+def synth_case(name, w, h, check_picture=True, **kw):
+    if not wanted(name):
+        return
+    try:
+        for seed in range(1, 40):
+            try:
+                data, ey, eu, ev = synth_stream(w, h, SEED * 100 + seed, **kw)
+                break
+            except AssertionError as error:
+                if "emulation" not in str(error):
+                    raise
+        else:
+            raise AssertionError("no seed gives a stream without emulation prevention")
+        path = work / f"{name}.hevc"
+        path.write_bytes(VPS + data)
+        expected = reference(path)
+        raw = bytes([c for row in ey for c in row] + [c for row in eu for c in row] + [c for row in ev for c in row])
+        unfiltered = not kw.get("deblock") or kw.get("pcm_lf_disabled")
+        if unfiltered and check_picture:
+            assert expected == raw, "FFmpeg does not decode the stream to the PCM samples (generator problem)"
+        if not unfiltered:
+            assert expected != raw, "the deblocking filter changed nothing"
+        actual = decode(path)
+        if actual != expected:
+            at = first_difference(actual, expected)
+            raise AssertionError(f"differs at byte {at}; sizes {len(actual)} vs {len(expected)}")
+        counts["pass"] += 1
+        print(f"ok   {name}")
+    except Exception as error:
+        counts["fail"] += 1
+        failures.append(name)
+        print(f"FAIL {name}: {error}")
+
+
+VPS = bytes.fromhex("0000000140010c01ffff0408000003009fa800000300001eba0240")
+
+
+def synthetic():
+    synth_case("pcm_plain", 64, 48)
+    synth_case("pcm_low_depth", 64, 48, luma_bits=6, chroma_bits=5)
+    synth_case("pcm_wpp", 80, 64, wpp=1)
+    synth_case("pcm_tiles_uniform", 96, 64, tiles=([3, 3], [2, 2]))
+    synth_case("pcm_tiles_uneven", 96, 64, tiles=([1, 3, 2], [1, 3]))
+    # Uniform spacing: seven blocks over three columns are 2, 2 and 3 wide; four over three rows 1, 1 and 2.
+    synth_case("pcm_tiles_spacing", 112, 64, tiles=([2, 2, 3], [1, 1, 2]), uniform=True)
+    synth_case("pcm_slices", 80, 64, segments=((0, False), (5, False), (11, False)))
+    synth_case("pcm_dependent", 80, 64, segments=((0, False), (3, True), (7, False), (9, True), (15, True)))
+    synth_case("pcm_wpp_slices", 80, 64, wpp=1, segments=((0, False), (10, False)))
+    synth_case("pcm_wpp_dependent", 80, 64, wpp=1, segments=((0, False), (5, True), (10, True), (15, True)))
+    synth_case("pcm_tile_slices", 96, 64, tiles=([3, 3], [2, 2]), segments=((0, False), (6, False), (12, False), (18, False)))
+    synth_case("pcm_tile_dependent", 96, 64, tiles=([3, 3], [2, 2]), segments=((0, False), (3, True), (6, False), (12, True)))
+    for name, kw in [
+        ("deblock", {}),
+        ("deblock_pcm_kept", {"pcm_lf_disabled": 1}),
+        ("deblock_slices", {"segments": ((0, False), (5, False), (11, False))}),
+        ("deblock_slices_across_off", {"segments": ((0, False), (5, False), (11, False)), "across_slices": 0}),
+        ("deblock_tiles", {"tiles": ([3, 3], [2, 2])}),
+        ("deblock_tiles_across_off", {"tiles": ([3, 3], [2, 2]), "across_tiles": 0}),
+    ]:
+        synth_case(f"pcm_{name}", 96 if "tiles" in name else 80, 64, deblock=True, **kw)
+
+
 def matrix():
     """Intra pictures from the fastest preset to the slowest, quantizers 10 to 45."""
     for preset in ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"]:
@@ -247,6 +695,7 @@ def speed():
 
 
 matrix()
+synthetic()
 damaged()
 speed()
 print(f"{counts['pass']} passed, {counts['fail']} failed")
