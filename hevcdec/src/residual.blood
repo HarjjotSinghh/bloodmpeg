@@ -1,0 +1,281 @@
+namespace hevcdec
+
+// Residual coding syntax (7.3.8.11), scaling (8.6.4) and inverse transforms (8.6.4.2).
+
+/// The scan a block uses after an intra mode, 7.4.9.11: 0 up-right diagonal, 1 horizontal, 2 vertical.
+fn scan_for(c: u64, log2: u64, mode: u64) -> u64 {
+    if log2 == 2 || (log2 == 3 && c == 0) {
+        if mode >= 6 && mode <= 14 { return 2 }
+        if mode >= 22 && mode <= 30 { return 1 }
+    }
+    0
+}
+
+/// Context increment of sig_coeff_flag, 9.3.4.2.5. (sx, sy) is the sub-block, (xc, yc) the
+/// position in the block and right/below tell whether those sub-blocks have coefficients.
+fn sig_ctx(c: u64, log2: u64, scan: u64, xc: u64, yc: u64, right: u64, below: u64, sx: u64, sy: u64) -> u64 {
+    let s: u64 = 0
+    if log2 == 2 {
+        s = SIG_MAP[(yc << 2) + xc].to_u64()
+    } else if xc + yc > 0 {
+        let xp = xc & 3
+        let yp = yc & 3
+        let seen = right | (below << 1)
+        s = if seen == 0 {
+            if xp + yp == 0 { 2 } else if xp + yp < 3 { 1 } else { 0 }
+        } else if seen == 1 {
+            if yp == 0 { 2 } else if yp == 1 { 1 } else { 0 }
+        } else if seen == 2 {
+            if xp == 0 { 2 } else if xp == 1 { 1 } else { 0 }
+        } else {
+            2
+        }
+        if c == 0 {
+            if sx + sy > 0 { s += 3 }
+            s += if log2 == 3 { if scan == 0 { 9 } else { 15 } } else { 21 }
+        } else {
+            s += if log2 == 3 { 9 } else { 12 }
+        }
+    }
+    if c == 0 { s } else { 27 + s }
+}
+
+fn Dec.last_prefix(mut d: Dec, base: u64, offset: u64, shift: u64, cmax: u64) -> u64 {
+    let v: u64 = 0
+    while v < cmax && d.c.bin(base + offset + (v >> shift)) == 1 { v += 1 }
+    v
+}
+
+fn Dec.last_value(mut d: Dec, prefix: u64) -> u64 {
+    if prefix <= 3 { return prefix }
+    let nb = (prefix >> 1) - 1
+    (1u64 << nb) * (2 + (prefix & 1)) + d.c.bits(nb)
+}
+
+/// coeff_abs_level_remaining: a Rice prefix of up to three ones, then an escape of growing length.
+fn Dec.remaining(mut d: Dec, rice: u64) -> i64 fails { Error } {
+    let u: u64 = 0
+    while d.c.bypass() == 1 {
+        u += 1
+        refuse(u > 32, "bad coefficient level")?
+    }
+    if u <= 3 { return ((u << rice) + d.c.bits(rice)).to_i64() }
+    ((((1u64 << (u - 3)) + 2) << rice) + d.c.bits(u - 3 + rice)).to_i64()
+}
+
+/// Stores one decoded level, scaled unless the unit is lossless.
+fn Dec.put(mut d: Dec, c: u64, log2: u64, xc: u64, yc: u64, level: i64, qp: i64) {
+    let n = 1u64 << log2
+    let v = std.num.clamp(level, -32768, 32767)
+    if xc > d.max_x { d.max_x = xc }
+    if yc > d.max_y { d.max_y = yc }
+    if d.bypass {
+        d.coef[yc * n + xc] = v
+        return
+    }
+    let m: i64 = 16
+    if d.sps.scaling_enabled && !(d.tskip && n > 4) {
+        let at = factor_at(log2 - 2, c) + yc * n + xc
+        m = if d.pps.scaling_present { d.pps.scaling[at].to_i64() } else { d.sps.scaling[at].to_i64() }
+    }
+    let shift = (log2 + 3).to_i64()
+    let scaled = ((v * m * (LEVEL_SCALE[(qp % 6).to_u64()].to_i64() << (qp / 6))) + (1 << (shift - 1))) >> shift
+    d.coef[yc * n + xc] = std.num.clamp(scaled, -32768, 32767)
+}
+
+/// Parses the residual of one transform block of component `c` and adds it to the picture. `pmode`
+/// is the intra mode of the block, `qp` its quantizer.
+fn Dec.residual(mut d: Dec, c: u64, x0: u64, y0: u64, log2: u64, pmode: u64, qp: i64) fails { Error } {
+    let n = 1u64 << log2
+    for i in 0..n * n { d.coef[i] = 0 }
+    d.max_x = 0
+    d.max_y = 0
+    d.tskip = false
+    if d.pps.transform_skip && !d.bypass && log2 == 2 {
+        let inc: u64 = if c == 0 { 0 } else { 1 }
+        d.tskip = d.c.bin(C_TSKIP + inc) == 1
+    }
+    let offset: u64 = if c == 0 { 3 * (log2 - 2) + ((log2 - 1) >> 2) } else { 15 }
+    let shift: u64 = if c == 0 { (log2 + 1) >> 2 } else { log2 - 2 }
+    let cmax = 2 * log2 - 1
+    let px = d.last_prefix(C_LAST_X, offset, shift, cmax)
+    let py = d.last_prefix(C_LAST_Y, offset, shift, cmax)
+    let lx = d.last_value(px)
+    let ly = d.last_value(py)
+    let scan = scan_for(c, log2, pmode)
+    if scan == 2 {
+        let t = lx
+        lx = ly
+        ly = t
+    }
+    refuse(lx >= n || ly >= n, "bad last coefficient position")?
+    let sbl = log2 - 2
+    let sbw = 1u64 << sbl
+    let sb_count = sbw * sbw
+    let sb_base = (sbl * 3 + scan) * 64
+    let cf_base = (2 * 3 + scan) * 64
+    let want_sb = ((lx >> 2) | ((ly >> 2) << 4)).to_u8()
+    let want_pos = ((lx & 3) | ((ly & 3) << 4)).to_u8()
+    let lsb = sb_count
+    for i in 0..sb_count {
+        if d.scans[sb_base + i] == want_sb {
+            lsb = i
+            break
+        }
+    }
+    let lpos: u64 = 16
+    for i in 0..16 {
+        if d.scans[cf_base + i] == want_pos {
+            lpos = i
+            break
+        }
+    }
+    refuse(lsb == sb_count || lpos == 16, "bad last coefficient position")?
+    for i in 0..64 { d.csbf[i] = 0 }
+    let c1: u64 = 1
+    let chroma: u64 = if c == 0 { 0 } else { 1 }
+    for k in 0..lsb + 1 {
+        let i = lsb - k
+        let sv = d.scans[sb_base + i].to_u64()
+        let sx = sv & 15
+        let sy = sv >> 4
+        let right: u64 = if sx + 1 < sbw { d.csbf[sy * 8 + sx + 1].to_u64() } else { 0 }
+        let below: u64 = if sy + 1 < sbw { d.csbf[(sy + 1) * 8 + sx].to_u64() } else { 0 }
+        let coded = true
+        let infer = false
+        if i < lsb && i > 0 {
+            coded = d.c.bin(C_CSBF + std.num.min(right + below, 1) + 2 * chroma) == 1
+            infer = true
+        }
+        if !coded { continue }
+        d.csbf[sy * 8 + sx] = 1
+        // Which positions of the sub-block hold coefficients, highest scan position first.
+        let cnt: u64 = 0
+        let nn: i64 = 15
+        if i == lsb {
+            d.sigp[0] = lpos
+            cnt = 1
+            nn = lpos.to_i64() - 1
+        }
+        while nn >= 0 {
+            let p = nn.to_u64()
+            let pos = d.scans[cf_base + p].to_u64()
+            let sig = true
+            if p > 0 || !infer {
+                let inc = sig_ctx(c, log2, scan, (sx << 2) + (pos & 15), (sy << 2) + (pos >> 4), right, below, sx, sy)
+                sig = d.c.bin(C_SIG + inc) == 1
+                if sig { infer = false }
+            }
+            if sig {
+                d.sigp[cnt] = p
+                cnt += 1
+            }
+            nn -= 1
+        }
+        if cnt == 0 { continue }
+        let ctx_set: u64 = if i == 0 || c > 0 { 0 } else { 2 }
+        if c1 == 0 { ctx_set += 1 }
+        c1 = 1
+        let g1n = std.num.min(cnt, 8)
+        let first2: u64 = 16
+        for j in 0..cnt { d.lev[j] = 1 }
+        for j in 0..g1n {
+            let f = d.c.bin(C_GREATER1 + ctx_set * 4 + c1 + 16 * chroma)
+            if f == 1 {
+                d.lev[j] = 2
+                c1 = 0
+                if first2 == 16 { first2 = j }
+            } else if c1 > 0 && c1 < 3 {
+                c1 += 1
+            }
+        }
+        if first2 != 16 {
+            d.lev[first2] += d.c.bin(C_GREATER2 + ctx_set + 4 * chroma).to_i64()
+        }
+        let hide = d.pps.sign_hiding && !d.bypass && d.sigp[0] - d.sigp[cnt - 1] > 3
+        let nsign = if hide { cnt - 1 } else { cnt }
+        let signs = d.c.bits(nsign)
+        let rice: u64 = 0
+        let sum: i64 = 0
+        for j in 0..cnt {
+            let base = d.lev[j]
+            let want: i64 = if j < 8 { if j == first2 { 3 } else { 2 } } else { 1 }
+            let level = base
+            if base == want {
+                level = base + d.remaining(rice)?
+                if level > 3 * (1i64 << rice.to_i64()) { rice = std.num.min(rice + 1, 4) }
+            }
+            sum += level
+            let neg = if j < nsign { ((signs >> (nsign - 1 - j)) & 1) == 1 } else { false }
+            if hide && j == cnt - 1 && (sum & 1) == 1 { neg = true }
+            let pos = d.scans[cf_base + d.sigp[j]].to_u64()
+            d.put(c, log2, (sx << 2) + (pos & 15), (sy << 2) + (pos >> 4), if neg { -level } else { level }, qp)
+        }
+    }
+    if d.bypass {
+    } else if d.tskip {
+        for i in 0..n * n { d.coef[i] = (d.coef[i] * 128 + 2048) >> 12 }
+    } else if c == 0 && n == 4 {
+        d.inverse_dst()
+    } else {
+        d.inverse_dct(log2)
+    }
+    d.add_residual(c, x0, y0, n)
+}
+
+/// The inverse 4x4 DST of intra luma blocks, 8.6.4.2.
+fn Dec.inverse_dst(mut d: Dec) {
+    for x in 0..4 {
+        for y in 0..4 {
+            let e: i64 = 0
+            for k in 0..4 { e += DST[k * 4 + y].to_i64() * d.coef[k * 4 + x] }
+            d.tmp[y * 4 + x] = std.num.clamp((e + 64) >> 7, -32768, 32767)
+        }
+    }
+    for y in 0..4 {
+        for x in 0..4 {
+            let e: i64 = 0
+            for j in 0..4 { e += DST[j * 4 + x].to_i64() * d.tmp[y * 4 + j] }
+            d.coef[y * 4 + x] = (e + 2048) >> 12
+        }
+    }
+}
+
+/// The inverse DCT of an n x n block, only over the rows and columns that can hold coefficients.
+fn Dec.inverse_dct(mut d: Dec, log2: u64) {
+    let n = 1u64 << log2
+    let step = 32u64 >> log2
+    let mx = d.max_x
+    let my = d.max_y
+    if mx == 0 && my == 0 {
+        let t = std.num.clamp((64 * d.coef[0] + 64) >> 7, -32768, 32767)
+        let v = (64 * t + 2048) >> 12
+        for i in 0..n * n { d.coef[i] = v }
+        return
+    }
+    for x in 0..=mx {
+        for y in 0..n {
+            let e: i64 = 0
+            for k in 0..=my { e += d.dct[k * step * 32 + y] * d.coef[k * n + x] }
+            d.tmp[y * n + x] = std.num.clamp((e + 64) >> 7, -32768, 32767)
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let e: i64 = 0
+            for j in 0..=mx { e += d.dct[j * step * 32 + x] * d.tmp[y * n + j] }
+            d.coef[y * n + x] = (e + 2048) >> 12
+        }
+    }
+}
+
+fn Dec.add_residual(mut d: Dec, c: u64, x0: u64, y0: u64, n: u64) {
+    let stride = d.stride(c)
+    let pb = d.base(c) + y0 * stride + x0
+    for y in 0..n {
+        for x in 0..n {
+            let i = pb + y * stride + x
+            d.planes[i] = std.num.clamp(d.planes[i].to_i64() + d.coef[y * n + x], 0, 255).to_u8()
+        }
+    }
+}

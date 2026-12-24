@@ -1,0 +1,214 @@
+namespace hevcdec
+
+// Intra sample prediction, clause 8.4.4.2. Reference samples sit in `Dec.refs` as one line of
+// `4 * n + 1` values: index 0 is the lowest left sample, `2 * n - 1` the highest, `2 * n` the
+// corner and `2 * n + 1` onwards the top row. So left(i) is `refs[2n - 1 - i]` and top(i) is
+// `refs[2n + 1 + i]`.
+
+/// Whether the sample at (x, y) of component `c` is decoded and in the same slice and tile.
+fn Dec.ready(d: Dec, c: u64, x: i64, y: i64) -> bool {
+    if x < 0 || y < 0 { return false }
+    let s: u64 = if c == 0 { 0 } else { 1 }
+    let lx = x.to_u64() << s
+    let ly = y.to_u64() << s
+    if lx >= d.w || ly >= d.h { return false }
+    d.done[(ly >> 2) * d.cells_w + (lx >> 2)] == d.cur_tag
+}
+
+/// Reads the neighbours of the n x n block at (x0, y0) into `refs` and fills the missing ones.
+fn Dec.neighbours(mut d: Dec, c: u64, x0: u64, y0: u64, n: u64) {
+    let s: u64 = if c == 0 { 0 } else { 1 }
+    let us = 4u64 >> s
+    let stride = d.stride(c)
+    let base = d.base(c)
+    let n2 = 2 * n
+    let total = 4 * n + 1
+    let any = false
+    let xi = x0.to_i64()
+    let yi = y0.to_i64()
+    for k in 0..n2 / us {
+        let y = y0 + k * us
+        let a = d.ready(c, xi - 1, y.to_i64())
+        for j in 0..us {
+            let i = n2 - 1 - (k * us + j)
+            if a {
+                d.avl[i] = 1
+                d.refs[i] = d.planes[base + (y + j) * stride + x0 - 1].to_i64()
+            } else {
+                d.avl[i] = 0
+            }
+        }
+        if a { any = true }
+    }
+    if d.ready(c, xi - 1, yi - 1) {
+        d.avl[n2] = 1
+        d.refs[n2] = d.planes[base + (y0 - 1) * stride + x0 - 1].to_i64()
+        any = true
+    } else {
+        d.avl[n2] = 0
+    }
+    for k in 0..n2 / us {
+        let x = x0 + k * us
+        let a = d.ready(c, x.to_i64(), yi - 1)
+        for j in 0..us {
+            let i = n2 + 1 + k * us + j
+            if a {
+                d.avl[i] = 1
+                d.refs[i] = d.planes[base + (y0 - 1) * stride + x + j].to_i64()
+            } else {
+                d.avl[i] = 0
+            }
+        }
+        if a { any = true }
+    }
+    if !any {
+        for i in 0..total { d.refs[i] = 128 }
+        return
+    }
+    if d.avl[0] == 0 {
+        let k: u64 = 1
+        while d.avl[k] == 0 { k += 1 }
+        d.refs[0] = d.refs[k]
+    }
+    for i in 1..total {
+        if d.avl[i] == 0 { d.refs[i] = d.refs[i - 1] }
+    }
+}
+
+/// Smooths the reference line of a luma block, 8.4.4.2.3.
+fn Dec.smooth(mut d: Dec, n: u64, log2: u64, mode: u64) {
+    let m = mode.to_i64()
+    let a = m - 26
+    let b = m - 10
+    let da = if a < 0 { -a } else { a }
+    let db = if b < 0 { -b } else { b }
+    let dist = std.num.min(da, db)
+    let thr: i64 = if n == 8 { 7 } else if n == 16 { 1 } else { 0 }
+    if dist <= thr { return }
+    let n2 = 2 * n
+    let total = 4 * n + 1
+    let corner = d.refs[n2]
+    if d.sps.strong_intra_smoothing && n == 32 {
+        let t = corner + d.refs[4 * n] - 2 * d.refs[3 * n]
+        let l = corner + d.refs[0] - 2 * d.refs[n]
+        if t < 8 && t > -8 && l < 8 && l > -8 {
+            let lo = d.refs[0]
+            let hi = d.refs[128]
+            for y in 0..63 {
+                let k = y.to_i64()
+                d.filt[63 - y] = ((63 - k) * corner + (k + 1) * lo + 32) >> 6
+                d.filt[65 + y] = ((63 - k) * corner + (k + 1) * hi + 32) >> 6
+            }
+            d.filt[0] = lo
+            d.filt[64] = corner
+            d.filt[128] = hi
+            for i in 0..total { d.refs[i] = d.filt[i] }
+            return
+        }
+    }
+    d.filt[0] = d.refs[0]
+    d.filt[total - 1] = d.refs[total - 1]
+    for i in 1..total - 1 {
+        d.filt[i] = (d.refs[i - 1] + 2 * d.refs[i] + d.refs[i + 1] + 2) >> 2
+    }
+    for i in 0..total { d.refs[i] = d.filt[i] }
+}
+
+fn Dec.planar(mut d: Dec, pb: u64, stride: u64, n: u64, log2: u64) {
+    let n2 = 2 * n
+    let ni = n.to_i64()
+    let tr = d.refs[n2 + 1 + n]
+    let bl = d.refs[n2 - 1 - n]
+    for y in 0..n {
+        let yi = y.to_i64()
+        let left = d.refs[n2 - 1 - y]
+        for x in 0..n {
+            let xi = x.to_i64()
+            let top = d.refs[n2 + 1 + x]
+            let v = ((ni - 1 - xi) * left + (xi + 1) * tr + (ni - 1 - yi) * top + (yi + 1) * bl + ni) >> (log2 + 1).to_i64()
+            d.planes[pb + y * stride + x] = v.to_u8()
+        }
+    }
+}
+
+fn Dec.dc(mut d: Dec, c: u64, pb: u64, stride: u64, n: u64, log2: u64) {
+    let n2 = 2 * n
+    let sum: i64 = n.to_i64()
+    for i in 0..n { sum += d.refs[n2 + 1 + i] + d.refs[n2 - 1 - i] }
+    let dc = sum >> (log2 + 1).to_i64()
+    let v = dc.to_u8()
+    for y in 0..n {
+        for x in 0..n { d.planes[pb + y * stride + x] = v }
+    }
+    if c == 0 && n < 32 {
+        d.planes[pb] = ((d.refs[n2 - 1] + 2 * dc + d.refs[n2 + 1] + 2) >> 2).to_u8()
+        for x in 1..n { d.planes[pb + x] = ((d.refs[n2 + 1 + x] + 3 * dc + 2) >> 2).to_u8() }
+        for y in 1..n { d.planes[pb + y * stride] = ((d.refs[n2 - 1 - y] + 3 * dc + 2) >> 2).to_u8() }
+    }
+}
+
+fn Dec.angular(mut d: Dec, c: u64, pb: u64, stride: u64, n: u64, mode: u64) {
+    let ni = n.to_i64()
+    let angle = ANGLE[mode].to_i64()
+    let n2 = 2 * n
+    let vertical = mode >= 18
+    d.ang[32] = d.refs[n2]
+    for x in 1..=n { d.ang[32 + x] = if vertical { d.refs[n2 + x] } else { d.refs[n2 - x] } }
+    let last = (ni * angle) >> 5
+    if angle < 0 {
+        if last < -1 {
+            let inv = INV_ANGLE[mode - 11].to_i64()
+            loop (x: i64 = last) {
+                if x > -1 { break }
+                let k = ((x * inv + 128) >> 8).to_u64()
+                d.ang[(32 + x).to_u64()] = if vertical { d.refs[n2 - k] } else { d.refs[n2 + k] }
+                continue(x + 1)
+            }
+        }
+    } else {
+        for x in n + 1..=n2 { d.ang[32 + x] = if vertical { d.refs[n2 + x] } else { d.refs[n2 - x] } }
+    }
+    for t in 0..n {
+        let pos = (t.to_i64() + 1) * angle
+        let idx = pos >> 5
+        let fact = pos & 31
+        for u in 0..n {
+            let a = (33 + u.to_i64() + idx).to_u64()
+            let v = if fact != 0 { ((32 - fact) * d.ang[a] + fact * d.ang[a + 1] + 16) >> 5 } else { d.ang[a] }
+            let at = if vertical { pb + t * stride + u } else { pb + u * stride + t }
+            d.planes[at] = v.to_u8()
+        }
+    }
+    if c == 0 && n < 32 {
+        let corner = d.refs[n2]
+        if mode == 26 {
+            let top = d.refs[n2 + 1]
+            for y in 0..n {
+                let v = std.num.clamp(top + ((d.refs[n2 - 1 - y] - corner) >> 1), 0, 255)
+                d.planes[pb + y * stride] = v.to_u8()
+            }
+        } else if mode == 10 {
+            let left = d.refs[n2 - 1]
+            for x in 0..n {
+                let v = std.num.clamp(left + ((d.refs[n2 + 1 + x] - corner) >> 1), 0, 255)
+                d.planes[pb + x] = v.to_u8()
+            }
+        }
+    }
+}
+
+/// Predicts the n x n block (n = 1 << log2) at (x0, y0) of component `c` straight into the plane.
+fn Dec.predict(mut d: Dec, c: u64, x0: u64, y0: u64, log2: u64, mode: u64) {
+    let n = 1u64 << log2
+    d.neighbours(c, x0, y0, n)
+    if c == 0 && mode != 1 && n != 4 { d.smooth(n, log2, mode) }
+    let stride = d.stride(c)
+    let pb = d.base(c) + y0 * stride + x0
+    if mode == 0 {
+        d.planar(pb, stride, n, log2)
+    } else if mode == 1 {
+        d.dc(c, pb, stride, n, log2)
+    } else {
+        d.angular(c, pb, stride, n, mode)
+    }
+}
