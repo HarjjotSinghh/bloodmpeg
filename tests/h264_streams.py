@@ -26,7 +26,6 @@ WIDTH, HEIGHT, FRAMES = 192, 112, 30
 
 # Cases bmpeg refuses on purpose. Keep this list short; each entry is a limit.
 REFUSED = {
-    "cqm jvt": "scaling matrices are not supported",
     "lossless": "profile is not Baseline, Main or High",
     "interlaced ildct": "macroblock-adaptive frame and field coding is not supported",
     "interlaced mbaff": "macroblock-adaptive frame and field coding is not supported",
@@ -156,6 +155,17 @@ def cases():
     yield "weight direct 8x8 inference off", dict(x264="direct=temporal:bframes=3:partitions=all:threads=1")
     yield "cqm flat", dict(x264="cqm=flat:threads=1")
     yield "cqm jvt", dict(x264="cqm=jvt:threads=1")
+    yield "cqm jvt cavlc", dict(x264="cqm=jvt:cabac=0:bframes=3:threads=1")
+    yield "cqm jvt no 8x8", dict(x264="cqm=jvt:8x8dct=0:threads=1")
+    yield "cqm jvt slices", dict(x264="cqm=jvt:slices=3:weightp=2:threads=1")
+    yield "cqm jvt qp low", dict(x264="cqm=jvt:qp=10:threads=1")
+    yield "cqm jvt qp high", dict(x264="cqm=jvt:qp=44:threads=1")
+    yield "cqm custom", dict(x264="threads=1", cqm=lambda k: [16 + (i * 3 + k * 5) % 40 for i in range(64)])
+    # Weights of 1 make levels so large that CAVLC needs level_prefix above 15. Weights near 255
+    # are left out: x264 then builds streams whose sums exceed 16 bits, and FFmpeg's own SIMD and C
+    # code disagree on them (bmpeg matches the C code, which follows the standard exactly).
+    yield "cqm custom extremes", dict(x264="cabac=0:threads=1", cqm=lambda k: [1 if (i + k) % 3 else 200 for i in range(64)])
+    yield "cqm custom no 8x8", dict(x264="8x8dct=0:bframes=0:threads=1", cqm=lambda k: [8 + (i * 7 + k) % 90 for i in range(64)])
     yield "chroma qp offset", dict(x264="chroma-qp-offset=4:threads=1")
     yield "chroma qp offset negative", dict(x264="chroma-qp-offset=-5:threads=1")
     yield "lossless", dict(x264="qp=0:threads=1")
@@ -194,6 +204,8 @@ def build(directory, spec):
         source = faded
     extra = list(spec.get("extra", []))
     x264 = spec.get("x264")
+    if spec.get("cqm"):
+        x264 = write_cqm(directory, spec["cqm"], x264)
     if x264:
         extra += ["-x264-params", x264]
     # Merge several -x264-params values into one option.
@@ -210,6 +222,22 @@ def build(directory, spec):
     kept += ["-x264-params", ":".join(merged)]
     encode(source, target, kept, spec.get("bsf"))
     return target
+
+
+CQM_LISTS = ["INTRA4X4_LUMA", "INTRA4X4_CHROMA", "INTER4X4_LUMA", "INTER4X4_CHROMA",
+             "INTRA8X8_LUMA", "INTER8X8_LUMA"]
+
+
+def write_cqm(directory, make, params):
+    """x264 quantiser matrix file in zigzag order, with its own weights for every list, and the
+    parameter string that names it."""
+    lines = []
+    for k, name in enumerate(CQM_LISTS):
+        size = 16 if name.startswith(("INTRA4", "INTER4")) else 64
+        lines.append(f"{name} = " + ",".join(str(v) for v in make(k)[:size]))
+    path = directory / "matrix.cqm"
+    path.write_text("\n".join(lines) + "\n")
+    return f"{params}:cqmfile={path}" if params else f"cqmfile={path}"
 
 
 def build_changed(directory, source, kind):

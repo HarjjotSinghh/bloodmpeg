@@ -1,7 +1,8 @@
 /// Reads H.264 headers as MP4 and Matroska store them: the avcC record, then length-prefixed NAL
-/// units. It accepts what x264 writes for Baseline, Main and High: 8-bit progressive 4:2:0 with one
-/// slice per picture, CAVLC or CABAC, I, P and B slices, several references, weighted prediction and
-/// the 8x8 transform. Everything else is refused.
+/// units. It accepts what x264 writes for Baseline, Main and High: 8-bit 4:2:0 frame pictures with
+/// one or several slices, CAVLC or CABAC, I, P and B slices, several references, weighted
+/// prediction, the 8x8 transform, scaling matrices and constrained intra prediction. Field pictures,
+/// macroblock-adaptive frame and field coding and everything else is refused.
 namespace avchead
 
 /// Why the input was refused.
@@ -39,6 +40,11 @@ pub struct Config {
     pub weighted_bipred: u64
     /// constrained_intra_pred_flag: intra macroblocks predict only from intra neighbours.
     pub constrained_intra: bool
+    /// Scaling lists, or empty when every weight is 16. Six lists of 16 weights for 4x4 blocks
+    /// (intra Y, Cb, Cr, then inter Y, Cb, Cr) start at `list * 16`. Two lists of 64 weights for
+    /// 8x8 blocks (intra Y, inter Y) start at `96 + k * 64`. Weights are in zigzag order, the order
+    /// that levels arrive in, so the weight of the i-th level of a block is `weights[start + i]`.
+    pub weights: Vec<i64>
     priv length_size: u64
     /// Every parameter set the stream has sent so far, so that a picture may name any of them.
     priv held: Vec<Held>
@@ -250,6 +256,91 @@ priv fn keep(mut held: Vec<Held>, nal: [u8]) -> bool fails { Error } {
     true
 }
 
+/// Weights of the 4x4 and 8x8 scaling lists, 6 of 16 then 2 of 64, all 16 as in a stream that has
+/// no scaling matrix.
+priv fn flat_lists() -> Vec<i64> { Vec.filled<i64>(LISTS_LEN, 16) }
+
+priv fn all_flat(lists: [i64]) -> bool {
+    for w in lists {
+        if w != 16 { return false }
+    }
+    true
+}
+
+const LISTS_LEN: u64 = 224
+
+/// Default_4x4_Intra, Default_4x4_Inter, Default_8x8_Intra and Default_8x8_Inter of Tables 7-3 and
+/// 7-4, in zigzag order.
+const DEFAULT_4X4_INTRA: [i64; 16] = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42]
+const DEFAULT_4X4_INTER: [i64; 16] = [10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34]
+const DEFAULT_8X8_INTRA: [i64; 64] = [
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+]
+const DEFAULT_8X8_INTER: [i64; 64] = [
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+]
+
+/// Where list `i` starts in `Config.weights`, and how many weights it has.
+priv fn list_start(i: u64) -> u64 { if i < 6 { i * 16 } else { 96 + (i - 6) * 64 } }
+priv fn list_size(i: u64) -> u64 { if i < 6 { 16 } else { 64 } }
+
+/// Sets list `i` to the default for its kind.
+priv fn use_default(mut lists: Vec<i64>, i: u64) {
+    let start = list_start(i)
+    for j in 0..list_size(i) {
+        lists[start + j] = if i < 3 { DEFAULT_4X4_INTRA[j] }
+            else if i < 6 { DEFAULT_4X4_INTER[j] }
+            else if i == 6 { DEFAULT_8X8_INTRA[j] }
+            else { DEFAULT_8X8_INTER[j] }
+    }
+}
+
+/// Fills list `i` that the stream does not send, by the fall-back rules of Table 7-2. The first
+/// list of each kind comes from `outer` (the SPS lists, for a PPS) or the default when `outer` is
+/// empty. The others copy the list before them.
+priv fn inherit(mut lists: Vec<i64>, i: u64, outer: [i64]) {
+    if i != 0 && i != 3 && i < 6 {
+        for j in 0..16 { lists[i * 16 + j] = lists[(i - 1) * 16 + j] }
+    } else if outer.is_empty() {
+        use_default(mut lists, i)
+    } else {
+        let start = list_start(i)
+        for j in 0..list_size(i) { lists[start + j] = outer[start + j] }
+    }
+}
+
+/// Reads one scaling_list(): delta coded weights, where a zero weight repeats the one before it
+/// and ends the list, and a zero first weight asks for the default list.
+priv fn read_list(mut r: Bits, mut lists: Vec<i64>, i: u64) -> () fails { Error } {
+    let start = list_start(i)
+    let last: i64 = 8
+    let next: i64 = 8
+    let fallback = false
+    for j in 0..list_size(i) {
+        if next != 0 {
+            next = (last + r.se(-128, 127)? + 256) % 256
+            if j == 0 && next == 0 { fallback = true }
+        }
+        if next != 0 { last = next }
+        lists[start + j] = last
+    }
+    if fallback { use_default(mut lists, i) }
+}
+
+/// Reads `count` scaling_list_present_flags and the lists they announce, then fills the lists
+/// after `count` and the ones left out by the fall-back rules.
+priv fn read_lists(mut r: Bits, mut lists: Vec<i64>, count: u64, outer: [i64]) -> () fails { Error } {
+    for i in 0u64..8 {
+        if i < count && r.flag()? { read_list(mut r, mut lists, i)? } else { inherit(mut lists, i, outer) }
+    }
+}
+
 /// The settings for pictures that use PPS `pps_id`, with the SPS it names.
 priv fn build(held: Vec<Held>, length_size: u64, pps_id: u64) -> Config fails { Error } {
     let p = find(held, 8, pps_id)
@@ -298,11 +389,17 @@ priv fn settings(sps: [u8], pps: [u8], length_size: u64, held: Vec<Held>) -> Con
         "only the Baseline, Main and High profiles are supported")?
     let _ = r.take(16)?
     let sps_id = r.ue(31)?
+    // The lists of the SPS, filled in by `read_lists` when it has any.
+    let seq = flat_lists()
+    let sps_flat = true
     if profile == 100 {
         refuse(r.ue(3)? != 1, "only 4:2:0 chroma is supported")?
         refuse(r.ue(6)? != 0 || r.ue(6)? != 0, "only 8-bit video is supported")?
         refuse(r.flag()?, "lossless transform bypass is not supported")?
-        refuse(r.flag()?, "scaling matrices are not supported")?
+        if r.flag()? {
+            read_lists(mut r, mut seq, 8, [])?
+            sps_flat = false
+        }
     }
     let frame_num_bits = r.ue(12)? + 4
     let poc_type = r.ue(2)?
@@ -363,16 +460,24 @@ priv fn settings(sps: [u8], pps: [u8], length_size: u64, held: Vec<Held>) -> Con
     let constrained_intra = p.flag()?
     refuse(p.flag()?, "redundant pictures are not supported")?
     let transform8 = false
+    let lists = seq.clone()
     if p.pos != p.end {
         refuse(profile != 100, "PPS extensions need the High profile")?
         transform8 = p.flag()?
-        refuse(p.flag()?, "scaling matrices are not supported")?
+        if p.flag()? {
+            // Lists that the PPS leaves out come from the SPS when it has lists, else from the
+            // defaults.
+            lists = flat_lists()
+            let outer: Vec<i64> = if sps_flat { [] } else { seq.clone() }
+            read_lists(mut p, mut lists, if transform8 { 8 } else { 6 }, outer)?
+        }
         refuse(p.se(-12, 12)? != chroma_offset, "different Cb and Cr QP offsets are not supported")?
         refuse(p.pos != p.end, "data after the PPS")?
     }
 
+    let weights: Vec<i64> = if all_flat(lists) { [] } else { lists }
     Config {
-        width, height, crop_x, crop_y, coded_w, coded_h, chroma_offset, cabac, transform8, direct8, max_refs,
+        weights, width, height, crop_x, crop_y, coded_w, coded_h, chroma_offset, cabac, transform8, direct8, max_refs,
         max_frame_num: 1u64 << frame_num_bits, poc_type,
         max_poc_lsb: if poc_type == 0 { 1u64 << poc_bits } else { 0 }, weighted_bipred,
         constrained_intra, length_size, held: held.clone(), sps_id, pps_id, frame_num_bits, poc_bits, poc_delta,
