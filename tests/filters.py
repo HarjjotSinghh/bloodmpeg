@@ -109,6 +109,8 @@ CASES = [
     ("drawbox=color=0x80ff40:t=5", None, 0, 0),
     ("drawbox=5:3:11:7:cyan:2", None, 0, 0),
     ("drawbox=6:4:-2:0:green:t=2", None, 0, 0),
+    ("drawbox=x=-100:y=0:w=50:h=20", None, 0, 0),
+    ("drawbox=x=0:y=-100:w=50:h=20", None, 0, 0),
     ("format=yuv420p", None, 0, 0),
     ("format=gray", "format=gray,format=yuv420p", 0, 0),
     ("setsar=1", None, 0, 0),
