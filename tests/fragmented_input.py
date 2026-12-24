@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import traceback
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -64,13 +65,12 @@ def check_copy(work, source, label, audio=True):
     assert ("audio" in kinds) == audio, kinds
     if audio:
         assert payloads(out, "0:a:0") == payloads(source, "0:a:0"), "audio packets differ"
-        got, want = times(out, "a:0"), times(source, "a:0")
-        _, original = probe(source, "a:0")
-        if original[0]["duration"] > original[1]["duration"]:
-            # FFmpeg stretches the first sound packet of a file with B-frames to the start of the
-            # pictures. bmpeg shifts the pictures back and gives the packet the length of the others.
-            want = [round(i * 1024 * 1000 / 48000) for i in range(len(got))]
-        close(got, want, "audio times")
+        close(times(out, "a:0"), times(source, "a:0"), "audio times")
+        # FFmpeg shows pictures with negative offsets later by the largest of them, one frame here, when no
+        # edit list says otherwise. The file itself says that they start with the sound.
+        extra = Fraction(1, 25) if "negative_cts" in label else 0
+        apart = [probe(f, "a:0")[1][0]["pts"] - min(p["pts"] for p in probe(f)[1]) for f in (out, source)]
+        assert abs(apart[0] - apart[1] - extra) <= 0.002, ("the sound moved against the pictures", *map(float, apart))
     command("ffprobe", "-v", "error", str(out))
     # What FFmpeg makes of the same input has the same packets.
     ref = work / f"{label}.ref.mp4"
