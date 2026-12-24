@@ -1,0 +1,216 @@
+/// H.264 in-loop deblocking (clause 8.7) for progressive 8-bit 4:2:0 pictures.
+namespace deblock
+
+/// One 4x4 luma block. `qp` is the luma QP of its macroblock, 0 for I_PCM.
+@derive(Copy)
+pub struct Info {
+    pub intra: bool,
+    /// The block has a nonzero transform coefficient.
+    pub nonzero: bool,
+    pub qp: i64,
+    /// Motion vector in quarter luma samples.
+    pub mvx: i64,
+    pub mvy: i64,
+}
+
+pub struct Error { pub reason: str }
+
+/// Filter limits for one edge segment. `tc0` is unused at strength 4.
+@derive(Copy)
+struct Limits { alpha: i64, beta: i64, tc0: i64 }
+
+/// How one plane maps to the block grid: `unit` samples per 4x4 luma block, 4 for luma and 2 for chroma.
+@derive(Copy)
+struct Plane { base: u64, stride: u64, unit: u64 }
+
+@derive(Copy)
+struct Offsets { alpha: i64, beta: i64, chroma: i64 }
+
+/// Table 8-16, from index 16. Lower indexes are 0 and switch the filter off.
+const ALPHA: [u8; 36] = [
+    4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28, 32, 36,
+    40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226, 255, 255,
+]
+const BETA: [u8; 36] = [
+    2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9, 9,
+    10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+]
+/// Table 8-17, from index 16, for strengths 1, 2 and 3.
+const TC1: [u8; 36] = [
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2,
+    2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13,
+]
+const TC2: [u8; 36] = [
+    0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2,
+    2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
+]
+const TC3: [u8; 36] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3,
+    4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25,
+]
+/// Table 8-15, from index 30. Lower indexes map to themselves.
+const CHROMA_QP: [u8; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
+
+/// Far beyond any legal vector, and small enough that differences cannot overflow.
+const MAX_MV: i64 = 1 << 30
+
+fn clip(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+fn abs(x: i64) -> i64 { if x < 0 { -x } else { x } }
+
+fn chroma_qp(qp: i64, offset: i64) -> i64 {
+    let i = clip(qp + offset, 0, 51)
+    if i < 30 { i } else { CHROMA_QP[(i - 30).to_u64()].to_i64() }
+}
+
+/// Boundary strength, clause 8.7.2.1, for one reference picture and frame macroblocks.
+fn strength(p: Info, q: Info, macroblock_edge: bool) -> i64 {
+    if p.intra || q.intra { return if macroblock_edge { 4 } else { 3 } }
+    if p.nonzero || q.nonzero { return 2 }
+    if abs(p.mvx - q.mvx) >= 4 || abs(p.mvy - q.mvy) >= 4 { 1 } else { 0 }
+}
+
+/// Limits for an averaged QP, or `.None` when the filter is off at that QP.
+fn limits(qp: i64, bs: i64, o: Offsets) -> Option<Limits> {
+    let a = clip(qp + o.alpha, 0, 51)
+    let b = clip(qp + o.beta, 0, 51)
+    if a < 16 || b < 16 { return .None }
+    let i = (a - 16).to_u64()
+    let tc0 = if bs == 1 { TC1[i] } else if bs == 2 { TC2[i] } else { TC3[i] }
+    .Some(Limits { alpha: ALPHA[i].to_i64(), beta: BETA[(b - 16).to_u64()].to_i64(), tc0: tc0.to_i64() })
+}
+
+/// Filters the samples on both sides of an edge. `q` is the index of q0 and `d` the distance between samples.
+fn sample(mut px: [u8], q: u64, d: u64, bs: i64, m: Limits, luma: bool) {
+    let p0 = px[q - d].to_i64()
+    let q0 = px[q].to_i64()
+    if abs(p0 - q0) >= m.alpha { return }
+    let p1 = px[q - 2 * d].to_i64()
+    let q1 = px[q + d].to_i64()
+    if abs(p1 - p0) >= m.beta || abs(q1 - q0) >= m.beta { return }
+
+    if !luma {
+        if bs == 4 {
+            px[q - d] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u8()
+            px[q] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u8()
+        } else {
+            let tc = m.tc0 + 1
+            let delta = clip((4 * (q0 - p0) + p1 - q1 + 4) >> 3, -tc, tc)
+            px[q - d] = clip(p0 + delta, 0, 255).to_u8()
+            px[q] = clip(q0 - delta, 0, 255).to_u8()
+        }
+        return
+    }
+
+    let p2 = px[q - 3 * d].to_i64()
+    let q2 = px[q + 2 * d].to_i64()
+    let p_flat = abs(p2 - p0) < m.beta
+    let q_flat = abs(q2 - q0) < m.beta
+    if bs == 4 {
+        let close = abs(p0 - q0) < (m.alpha >> 2) + 2
+        if p_flat && close {
+            let p3 = px[q - 4 * d].to_i64()
+            px[q - d] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u8()
+            px[q - 2 * d] = ((p2 + p1 + p0 + q0 + 2) >> 2).to_u8()
+            px[q - 3 * d] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).to_u8()
+        } else {
+            px[q - d] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u8()
+        }
+        if q_flat && close {
+            let q3 = px[q + 3 * d].to_i64()
+            px[q] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u8()
+            px[q + d] = ((p0 + q0 + q1 + q2 + 2) >> 2).to_u8()
+            px[q + 2 * d] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3).to_u8()
+        } else {
+            px[q] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u8()
+        }
+        return
+    }
+
+    let tc = m.tc0 + (if p_flat { 1 } else { 0 }) + (if q_flat { 1 } else { 0 })
+    let delta = clip((4 * (q0 - p0) + p1 - q1 + 4) >> 3, -tc, tc)
+    let middle = (p0 + q0 + 1) >> 1
+    if p_flat { px[q - 2 * d] = (p1 + clip((p2 + middle - 2 * p1) >> 1, -m.tc0, m.tc0)).to_u8() }
+    if q_flat { px[q + d] = (q1 + clip((q2 + middle - 2 * q1) >> 1, -m.tc0, m.tc0)).to_u8() }
+    px[q - d] = clip(p0 + delta, 0, 255).to_u8()
+    px[q] = clip(q0 - delta, 0, 255).to_u8()
+}
+
+/// Filters the macroblock whose first block is (`left`, `top`): vertical edges, then horizontal ones.
+fn macroblock(mut px: [u8], pl: Plane, blocks: [Info], cols: u64, left: u64, top: u64, o: Offsets) {
+    let luma = pl.unit == 4
+    for horizontal in [false, true] {
+        let across = if horizontal { pl.stride } else { 1 }
+        let along = if horizontal { 1 } else { pl.stride }
+        for e in 0..4u64 {
+            // Chroma has half the samples, so only every second luma edge lies on its 4x4 grid.
+            if !luma && e % 2 == 1 { continue }
+            if e == 0 && (if horizontal { top } else { left }) == 0 { continue }
+            for k in 0..4u64 {
+                let x = left + (if horizontal { k } else { e })
+                let y = top + (if horizontal { e } else { k })
+                let at = y * cols + x
+                let q = blocks[at]
+                let p = blocks[at - (if horizontal { cols } else { 1 })]
+                let bs = strength(p, q, e == 0)
+                if bs == 0 { continue }
+                let sum = if luma { p.qp + q.qp } else { chroma_qp(p.qp, o.chroma) + chroma_qp(q.qp, o.chroma) }
+                let .Some(m) = limits((sum + 1) >> 1, bs, o) else { continue }
+                let first = pl.base + pl.unit * (y * pl.stride + x)
+                for i in 0..pl.unit { sample(mut px, first + i * along, across, bs, m, luma) }
+            }
+        }
+    }
+}
+
+fn check(pixels: [u8], width: u64, height: u64, blocks: [Info], o: Offsets) fails { Error } {
+    if width == 0 || height == 0 || width % 16 != 0 || height % 16 != 0 {
+        fail Error { reason: "picture size is not a positive multiple of 16" }
+    }
+    // Dividing first keeps the products below from overflowing.
+    if height > pixels.len() / width || pixels.len() != width * height / 2 * 3 {
+        fail Error { reason: "pixel buffer does not match the picture size" }
+    }
+    if blocks.len() != width / 4 * (height / 4) {
+        fail Error { reason: "block count does not match the picture size" }
+    }
+    for v in [o.alpha, o.beta] {
+        if v < -12 || v > 12 || v % 2 != 0 { fail Error { reason: "filter offset is not an even number in -12..12" } }
+    }
+    if o.chroma < -12 || o.chroma > 12 { fail Error { reason: "chroma QP offset is outside -12..12" } }
+    for b in blocks {
+        if b.qp < 0 || b.qp > 51 { fail Error { reason: "luma QP is outside 0..51" } }
+        if b.mvx < -MAX_MV || b.mvx > MAX_MV || b.mvy < -MAX_MV || b.mvy > MAX_MV {
+            fail Error { reason: "motion vector is out of range" }
+        }
+    }
+}
+
+/// Deblocks a picture in place. `pixels` holds the packed Y, U and V planes, and `blocks` has one entry
+/// per 4x4 luma block in raster order across the whole picture. `alpha` and `beta` are the slice's
+/// FilterOffsetA and FilterOffsetB (the coded div2 values times two), and `chroma_offset` is
+/// chroma_qp_index_offset. On failure the pixels are unchanged. Skip the call when
+/// disable_deblocking_filter_idc is 1.
+pub fn filter(
+    mut pixels: [u8],
+    width: u64,
+    height: u64,
+    blocks: [Info],
+    alpha: i64,
+    beta: i64,
+    chroma_offset: i64,
+) fails { Error } {
+    let o = Offsets { alpha, beta, chroma: chroma_offset }
+    check(pixels, width, height, blocks, o)?
+    let size = width * height
+    let planes = [
+        Plane { base: 0, stride: width, unit: 4 },
+        Plane { base: size, stride: width / 2, unit: 2 },
+        Plane { base: size + size / 4, stride: width / 2, unit: 2 },
+    ]
+    for pl in planes {
+        for my in 0..height / 16 {
+            for mx in 0..width / 16 { macroblock(mut pixels, pl, blocks, width / 4, mx * 4, my * 4, o) }
+        }
+    }
+}

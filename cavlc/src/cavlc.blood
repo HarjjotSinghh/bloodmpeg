@@ -1,0 +1,159 @@
+namespace cavlc
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// One decoded residual block.
+pub struct Block {
+    /// `max_coeff` levels in forward scan order (lowest frequency first), before any inverse zigzag.
+    /// AC blocks (`max_coeff` 15) have no slot for the DC coefficient.
+    pub coeff: Vec<i64>
+    /// TotalCoeff: how many levels are not zero. Neighbouring blocks need it to derive nC.
+    pub total: u64
+}
+
+fn truncated() -> Error { Error { reason: "residual data ends early" } }
+
+fn malformed(why: str) -> Error { Error { reason: "malformed residual: $why" } }
+
+/// The next 16 bits, first bit highest. Bits after the end of the data read as 0.
+fn peek16(data: [u8], pos: u64) -> u32 {
+    let at = pos / 8
+    let word: u32 = 0
+    for i in at..at + 3 {
+        word = (word << 8) | (if i < data.len() { data[i].to_u32() } else { 0 })
+    }
+    (word >> (8 - pos % 8).to_u32()) & 0xffff
+}
+
+/// Moves past `n` bits, which must all be inside the data.
+fn skip(data: [u8], mut pos: u64, n: u64) fails { Error } {
+    if n > data.len() * 8 - pos { fail truncated() }
+    pos += n
+}
+
+/// Reads up to 16 bits as an unsigned number.
+fn read(data: [u8], mut pos: u64, n: u64) -> u64 fails { Error } {
+    let value = peek16(data, pos) >> (16 - n).to_u32()
+    skip(data, mut pos, n)?
+    value.to_u64()
+}
+
+/// Reads one code and returns its index in `table`. See tables.blood for the format.
+fn read_code(data: [u8], mut pos: u64, table: [u32], what: str) -> u64 fails { Error } {
+    let window = peek16(data, pos) | 0x10000
+    for i in 0..table.len() {
+        let code = table[i]
+        if code == 0 { break }
+        let length = 31 - std.u32.leading_zeros(code)
+        if window >> (16 - length) == code {
+            skip(data, mut pos, length.to_u64())?
+            return i
+        }
+    }
+    if data.len() * 8 - pos < 16 { fail truncated() }
+    fail malformed(what)
+}
+
+/// Reads coeff_token (9.2.1). Returns TotalCoeff and TrailingOnes.
+fn read_token(data: [u8], mut pos: u64, nc: i64) -> (u64, u64) fails { Error } {
+    if nc >= 8 {
+        // The last column of Table 9-5 is a plain 6-bit field with one special value.
+        let code = read(data, mut pos, 6)?
+        if code == 3 { return (0, 0) }
+        let total = code / 4 + 1
+        if code % 4 > total { fail malformed("coeff_token") }
+        return (total, code % 4)
+    }
+    let index = if nc < 0 {
+        read_code(data, mut pos, TOKEN_DC, "coeff_token")?
+    } else if nc < 2 {
+        read_code(data, mut pos, TOKEN_0, "coeff_token")?
+    } else if nc < 4 {
+        read_code(data, mut pos, TOKEN_2, "coeff_token")?
+    } else {
+        read_code(data, mut pos, TOKEN_4, "coeff_token")?
+    }
+    // Rows for totals 0, 1 and 2 have 1, 2 and 3 entries. Every later row has 4.
+    if index == 0 { return (0, 0) }
+    if index < 3 { return (1, index - 1) }
+    if index < 6 { return (2, index - 3) }
+    ((index - 6) / 4 + 3, (index - 6) % 4)
+}
+
+/// Reads the levels (9.2.2), highest frequency first.
+fn read_levels(data: [u8], mut pos: u64, total: u64, ones: u64) -> [i64; 16] fails { Error } {
+    let levels: [i64; 16] = [0; 16]
+    for i in 0..ones {
+        levels[i] = if read(data, mut pos, 1)? == 1 { -1 } else { 1 }
+    }
+    let suffix_length: u64 = if total > 10 && ones < 3 { 1 } else { 0 }
+    for i in ones..total {
+        let prefix = std.u32.leading_zeros(peek16(data, pos)).to_u64() - 16
+        if prefix == 16 {
+            if data.len() * 8 - pos < 16 { fail truncated() }
+            // Baseline, Main and Extended profiles stop at 15 (Annex A.2).
+            fail malformed("level_prefix above 15")
+        }
+        skip(data, mut pos, prefix + 1)?
+        let suffix_size = if prefix == 15 { 12 } else if prefix == 14 && suffix_length == 0 { 4 } else { suffix_length }
+        let code = (prefix << suffix_length) + read(data, mut pos, suffix_size)?
+        if prefix == 15 && suffix_length == 0 { code += 15 }
+        // With fewer than 3 trailing ones, the first level cannot be 1 or -1, so those codes are skipped.
+        if i == ones && ones < 3 { code += 2 }
+        let magnitude = code / 2 + 1
+        levels[i] = if code % 2 == 0 { magnitude.to_i64() } else { -magnitude.to_i64() }
+        if suffix_length == 0 { suffix_length = 1 }
+        if magnitude > (3u64 << (suffix_length - 1)) && suffix_length < 6 { suffix_length += 1 }
+    }
+    levels
+}
+
+/// Decodes one CAVLC residual block (Rec. ITU-T H.264, 7.3.5.3.2 and 9.2).
+///
+/// `pos` is a bit offset into `data`, first bit highest. It moves past the block, and stays put on failure.
+/// `max_coeff` is 4 for 4:2:0 chroma DC (`nc` must be -1), or 15 or 16 for the other blocks
+/// (`nc` from 0 to 16). `data` must already have its emulation prevention bytes removed.
+pub fn block(data: [u8], mut pos: u64, nc: i64, max_coeff: u64) -> Block fails { Error } {
+    let valid = if max_coeff == 4 { nc == -1 } else { (max_coeff == 15 || max_coeff == 16) && nc >= 0 && nc <= 16 }
+    if !valid { fail Error { reason: "unsupported nC and coefficient count" } }
+    if pos > data.len() * 8 { fail truncated() }
+
+    let at = pos
+    let coeff: Vec<i64> = std.Vec.with_capacity<i64>(max_coeff)
+    for _ in 0..max_coeff { coeff.push(0) }
+
+    let (total, ones) = read_token(data, mut at, nc)?
+    if total > max_coeff { fail malformed("too many coefficients") }
+    if total == 0 {
+        pos = at
+        return Block { coeff, total }
+    }
+    let levels = read_levels(data, mut at, total, ones)?
+
+    let zeros_left: u64 = 0
+    if total < max_coeff {
+        zeros_left = if max_coeff == 4 {
+            read_code(data, mut at, ZEROS_DC[total - 1], "total_zeros")?
+        } else {
+            read_code(data, mut at, ZEROS[total - 1], "total_zeros")?
+        }
+        // The 4x4 tables also serve 15-coefficient blocks, where their last entry does not fit.
+        if zeros_left > max_coeff - total { fail malformed("total_zeros") }
+    }
+
+    // Place levels from the highest frequency down. Zeros left at the end go before the first level.
+    let index = total + zeros_left
+    for i in 0..total {
+        index -= 1
+        coeff[index] = levels[i]
+        if zeros_left > 0 && i + 1 < total {
+            let run = read_code(data, mut at, RUNS[std.num.min(zeros_left, 7) - 1], "run_before")?
+            if run > zeros_left { fail malformed("run_before") }
+            zeros_left -= run
+            index -= run
+        }
+    }
+    pos = at
+    Block { coeff, total }
+}

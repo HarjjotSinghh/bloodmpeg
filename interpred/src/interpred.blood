@@ -1,0 +1,337 @@
+/// Inter prediction for H.264 Baseline P macroblocks: motion vector prediction, mvd parsing and
+/// quarter-sample motion compensation. It handles progressive 8-bit 4:2:0 frames with one
+/// reference picture and one slice in raster order.
+namespace interpred
+
+@derive(Show)
+pub struct Error { pub reason: str }
+
+/// A motion vector in quarter luma samples. `valid` marks a decoded inter block.
+@derive(Copy)
+pub struct MV {
+    pub x: i64
+    pub y: i64
+    pub valid: bool
+}
+
+/// A neighbouring block. `there` with an invalid `mv` means intra; not `there` means unavailable.
+@derive(Copy)
+priv struct Near {
+    there: bool
+    mv: MV
+}
+
+/// A partition of the macroblock, in units of 4 luma samples.
+@derive(Copy)
+priv struct Part {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+const ZERO: MV = MV { x: 0, y: 0, valid: false }
+const MAX_SIDE: u64 = 65536
+/// Side of the scratch block: 16 samples plus 5 for the six-tap filter.
+const SIDE: u64 = 21
+
+priv fn bit(data: [u8], mut pos: u64) -> u64 fails { Error } {
+    if pos / 8 >= data.len() { fail Error { reason: "truncated macroblock" } }
+    let b = (data[pos / 8].to_u64() >> (7 - pos % 8)) & 1
+    pos += 1
+    b
+}
+
+/// ue(v)
+priv fn ue(data: [u8], mut pos: u64) -> u64 fails { Error } {
+    let zeros: u64 = 0
+    while bit(data, mut pos)? == 0 {
+        zeros += 1
+        if zeros > 31 { fail Error { reason: "bad Exp-Golomb code" } }
+    }
+    let v: u64 = 1
+    for _ in 0..zeros {
+        v = v * 2 + bit(data, mut pos)?
+    }
+    v - 1
+}
+
+/// se(v)
+priv fn se(data: [u8], mut pos: u64) -> i64 fails { Error } {
+    let k = ue(data, mut pos)?.to_i64()
+    if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) }
+}
+
+/// The block at (`bx`, `by`) relative to the macroblock whose first block is (`mx`, `my`).
+/// `cur` holds this macroblock's vectors; those not decoded yet are invalid.
+priv fn near(vectors: [MV], stride: u64, mx: u64, my: u64, cur: [MV], bx: i64, by: i64) -> Near {
+    let none = Near { there: false, mv: ZERO }
+    if by >= 0 && bx >= 0 {
+        if bx > 3 { return none }
+        let mv = cur[(by * 4 + bx).to_u64()]
+        return Near { there: mv.valid, mv }
+    }
+    let x = mx.to_i64() + bx
+    let y = my.to_i64() + by
+    if x < 0 || y < 0 || x >= stride.to_i64() { return none }
+    let mv = vectors[y.to_u64() * stride + x.to_u64()]
+    Near { there: true, mv: if mv.valid { mv } else { ZERO } }
+}
+
+priv fn median(a: i64, b: i64, c: i64) -> i64 {
+    std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+}
+
+/// Motion vector prediction, 8.4.1.3, with the P_Skip rule of 8.4.1.1.
+priv fn guess(vectors: [MV], stride: u64, mx: u64, my: u64, cur: [MV], p: Part, skip: bool) -> MV {
+    let x = p.x.to_i64()
+    let y = p.y.to_i64()
+    let a = near(vectors, stride, mx, my, cur, x - 1, y)
+    let b = near(vectors, stride, mx, my, cur, x, y - 1)
+    let c = near(vectors, stride, mx, my, cur, x + p.w.to_i64(), y - 1)
+    if !c.there { c = near(vectors, stride, mx, my, cur, x - 1, y - 1) }
+    if skip {
+        let still_a = a.mv.valid && a.mv.x == 0 && a.mv.y == 0
+        let still_b = b.mv.valid && b.mv.x == 0 && b.mv.y == 0
+        if !a.there || !b.there || still_a || still_b { return ZERO }
+    }
+    if p.w == 4 && p.h == 2 {
+        let side = if p.y == 0 { b } else { a }
+        if side.mv.valid { return side.mv }
+    }
+    if p.w == 2 && p.h == 4 {
+        let side = if p.x == 0 { a } else { c }
+        if side.mv.valid { return side.mv }
+    }
+    // With one reference picture, a lone inter neighbour also covers "only A is available".
+    if a.mv.valid && !b.mv.valid && !c.mv.valid { return a.mv }
+    if b.mv.valid && !a.mv.valid && !c.mv.valid { return b.mv }
+    if c.mv.valid && !a.mv.valid && !b.mv.valid { return c.mv }
+    MV { x: median(a.mv.x, b.mv.x, c.mv.x), y: median(a.mv.y, b.mv.y, c.mv.y), valid: true }
+}
+
+/// Copies a `w` by `h` block at (`x`, `y`) of a plane, repeating the picture's edge samples.
+priv fn fetch(mut out: [i32], plane: [u8], pw: u64, ph: u64, x: i64, y: i64, w: u64, h: u64) {
+    let right = pw.to_i64() - 1
+    let bottom = ph.to_i64() - 1
+    for j in 0..h {
+        let row = std.num.clamp(y + j.to_i64(), 0, bottom).to_u64() * pw
+        for i in 0..w {
+            let col = std.num.clamp(x + i.to_i64(), 0, right).to_u64()
+            out[j * SIDE + i] = plane[row + col].to_i32()
+        }
+    }
+}
+
+priv fn clip(v: i32) -> i32 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+/// The six-tap filter over `s`, ending at `at`, with samples `step` apart.
+priv fn tap(s: [i32], at: u64, step: u64) -> i32 {
+    let near_sum = s[at + 2 * step] + s[at + 3 * step]
+    let mid_sum = s[at + step] + s[at + 4 * step]
+    s[at] + s[at + 5 * step] - 5 * mid_sum + 20 * near_sum
+}
+
+/// Horizontal half samples, `dy` rows down.
+priv fn across(mut out: [i32], s: [i32], w: u64, h: u64, dy: u64) {
+    for j in 0..h {
+        for i in 0..w {
+            out[j * 16 + i] = clip((tap(s, (j + dy + 2) * SIDE + i, 1) + 16) >> 5)
+        }
+    }
+}
+
+/// Vertical half samples, `dx` columns right.
+priv fn down(mut out: [i32], s: [i32], w: u64, h: u64, dx: u64) {
+    for j in 0..h {
+        for i in 0..w {
+            out[j * 16 + i] = clip((tap(s, j * SIDE + i + dx + 2, SIDE) + 16) >> 5)
+        }
+    }
+}
+
+/// Half samples in both directions.
+priv fn centre(mut out: [i32], s: [i32], w: u64, h: u64) {
+    let rows: [i32; 441] = [0; 441]
+    for j in 0..h + 5 {
+        for i in 0..w {
+            rows[j * SIDE + i] = tap(s, j * SIDE + i, 1)
+        }
+    }
+    for j in 0..h {
+        for i in 0..w {
+            out[j * 16 + i] = clip((tap(rows, j * SIDE + i, SIDE) + 512) >> 10)
+        }
+    }
+}
+
+priv fn whole(mut out: [i32], s: [i32], w: u64, h: u64, dx: u64, dy: u64) {
+    for j in 0..h {
+        for i in 0..w {
+            out[j * 16 + i] = s[(j + dy + 2) * SIDE + i + dx + 2]
+        }
+    }
+}
+
+/// Luma sample interpolation, 8.4.2.2.1. Quarter samples average two whole or half samples.
+priv fn luma(
+    mut pixels: [u8], plane: [u8], width: u64, height: u64, x: u64, y: u64, w: u64, h: u64, mv: MV,
+) {
+    let s: [i32; 441] = [0; 441]
+    let a: [i32; 256] = [0; 256]
+    let b: [i32; 256] = [0; 256]
+    let left = x.to_i64() + (mv.x >> 2) - 2
+    let top = y.to_i64() + (mv.y >> 2) - 2
+    fetch(mut s, plane, width, height, left, top, w + 5, h + 5)
+    let fx = (mv.x & 3).to_u64()
+    let fy = (mv.y & 3).to_u64()
+    // The nearer whole sample, or half-sample row or column, for a fraction of three quarters.
+    let dx = fx / 3
+    let dy = fy / 3
+    if fx == 0 && fy == 0 {
+        whole(mut a, s, w, h, 0, 0)
+    } else if fx == 2 && fy == 2 {
+        centre(mut a, s, w, h)
+    } else if fy == 0 {
+        across(mut a, s, w, h, 0)
+    } else if fx == 0 {
+        down(mut a, s, w, h, 0)
+    } else if fx == 2 {
+        centre(mut a, s, w, h)
+        across(mut b, s, w, h, dy)
+    } else if fy == 2 {
+        centre(mut a, s, w, h)
+        down(mut b, s, w, h, dx)
+    } else {
+        across(mut a, s, w, h, dy)
+        down(mut b, s, w, h, dx)
+    }
+    if fx % 2 == 1 && fy == 0 { whole(mut b, s, w, h, dx, 0) }
+    if fy % 2 == 1 && fx == 0 { whole(mut b, s, w, h, 0, dy) }
+    let average = fx % 2 == 1 || fy % 2 == 1
+    for j in 0..h {
+        for i in 0..w {
+            let v = a[j * 16 + i]
+            if average { v = (v + b[j * 16 + i] + 1) >> 1 }
+            pixels[(y + j) * width + x + i] = v.to_u8()
+        }
+    }
+}
+
+/// Chroma sample interpolation, 8.4.2.2.2, for the plane that starts at `base`.
+priv fn chroma(
+    mut pixels: [u8], reference: [u8], base: u64, width: u64, height: u64,
+    x: u64, y: u64, w: u64, h: u64, mv: MV,
+) {
+    let s: [i32; 441] = [0; 441]
+    let plane = reference[base..base + width * height]
+    let left = x.to_i64() + (mv.x >> 3)
+    let top = y.to_i64() + (mv.y >> 3)
+    fetch(mut s, plane, width, height, left, top, w + 1, h + 1)
+    let fx = (mv.x & 7).to_i32()
+    let fy = (mv.y & 7).to_i32()
+    for j in 0..h {
+        for i in 0..w {
+            let at = j * SIDE + i
+            let upper = (8 - fx) * s[at] + fx * s[at + 1]
+            let lower = (8 - fx) * s[at + SIDE] + fx * s[at + SIDE + 1]
+            let v = ((8 - fy) * upper + fy * lower + 32) >> 6
+            pixels[base + (y + j) * width + x + i] = v.to_u8()
+        }
+    }
+}
+
+/// Splits the block `p` into `w` by `h` pieces in decoding order.
+priv fn split(mut parts: [Part], mut count: u64, p: Part, w: u64, h: u64) {
+    for j in 0..p.h / h {
+        for i in 0..p.w / w {
+            parts[count] = Part { x: p.x + i * w, y: p.y + j * h, w, h }
+            count += 1
+        }
+    }
+}
+
+/// Predicts the macroblock at luma position (`x`, `y`) into `pixels`, without any residual.
+///
+/// `kind` is the P-slice mb_type 0 to 4, or 5 for P_Skip, which reads no bits. `pos` is a bit offset
+/// into the RBSP: just after mb_type on entry, at coded_block_pattern on return. `vectors` holds one
+/// entry per 4x4 luma block of the frame in raster order. Blocks that are intra or not yet decoded
+/// must be invalid, so reset it for each picture. A failure leaves every argument unchanged.
+pub fn predict(
+    mut pixels: [u8], reference: [u8], width: u64, height: u64, x: u64, y: u64,
+    kind: u64, data: [u8], mut pos: u64, mut vectors: [MV],
+) fails { Error } {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE
+        || width % 16 != 0 || height % 16 != 0 { fail Error { reason: "bad frame size" } }
+    if x >= width || y >= height || x % 16 != 0 || y % 16 != 0 {
+        fail Error { reason: "bad macroblock position" }
+    }
+    let area = width * height
+    if pixels.len() < area / 2 * 3 || reference.len() < area / 2 * 3 || vectors.len() < area / 16 {
+        fail Error { reason: "buffer too small" }
+    }
+    let at = pos
+    let all = Part { x: 0, y: 0, w: 4, h: 4 }
+    let parts: [Part; 16] = [all; 16]
+    let count: u64 = 0
+    match kind {
+        0 | 5 => split(mut parts, mut count, all, 4, 4),
+        1 => split(mut parts, mut count, all, 4, 2),
+        2 => split(mut parts, mut count, all, 2, 4),
+        3 | 4 => {
+            let subs: [u64; 4] = [0; 4]
+            for i in 0..4 {
+                subs[i] = ue(data, mut at)?
+                if subs[i] > 3 { fail Error { reason: "bad sub-macroblock type" } }
+            }
+            for i in 0..4 {
+                let quarter = Part { x: i % 2 * 2, y: i / 2 * 2, w: 2, h: 2 }
+                let w: u64 = if subs[i] < 2 { 2 } else { 1 }
+                let h: u64 = if subs[i] % 2 == 0 { 2 } else { 1 }
+                split(mut parts, mut count, quarter, w, h)
+            }
+        },
+        _ => fail Error { reason: "bad P macroblock type" },
+    }
+
+    let stride = width / 4
+    let mx = x / 4
+    let my = y / 4
+    let cur: [MV; 16] = [ZERO; 16]
+    for n in 0..count {
+        let p = parts[n]
+        let mv = guess(vectors, stride, mx, my, cur, p, kind == 5)
+        if kind != 5 {
+            mv.x += se(data, mut at)?
+            mv.y += se(data, mut at)?
+        }
+        // The widest ranges any level allows: [-2048, 2047.75] across and [-512, 511.75] down.
+        if mv.x < -8192 || mv.x > 8191 || mv.y < -2048 || mv.y > 2047 {
+            fail Error { reason: "motion vector out of range" }
+        }
+        mv.valid = true
+        for j in p.y..p.y + p.h {
+            for i in p.x..p.x + p.w {
+                cur[j * 4 + i] = mv
+            }
+        }
+    }
+
+    pos = at
+    for i in 0..16 {
+        vectors[(my + i / 4) * stride + mx + i % 4] = cur[i]
+    }
+    for n in 0..count {
+        let p = parts[n]
+        let mv = cur[p.y * 4 + p.x]
+        luma(mut pixels, reference, width, height, x + p.x * 4, y + p.y * 4, p.w * 4, p.h * 4, mv)
+        for base in [area, area + area / 4] {
+            chroma(
+                mut pixels, reference, base, width / 2, height / 2,
+                x / 2 + p.x * 2, y / 2 + p.y * 2, p.w * 2, p.h * 2, mv,
+            )
+        }
+    }
+}

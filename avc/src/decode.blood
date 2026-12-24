@@ -1,0 +1,158 @@
+namespace avc
+
+pub struct Decoder {
+    priv config: avchead.Config
+    priv reference: Vec<u8>
+}
+
+pub fn Decoder.new(config: [u8], width: u64, height: u64) -> Decoder fails { Error } {
+    let c = try { avchead.parse(config)? } catch { avchead.Error { reason } => fail Error { reason } }
+    if width != c.width || height != c.height || c.coded_w > 4096 || c.coded_h > 4096 {
+        fail Error { reason: "invalid or inconsistent video dimensions" }
+    }
+    Decoder { config: c, reference: [] }
+}
+
+fn pcm(mut p: Picture, d: [u8], mut pos: u64, x: u64, y: u64, w: u64, h: u64) fails { Error } {
+    while pos % 8 != 0 {
+        if bits(d, mut pos, 1)? != 0 { fail Error { reason: "bad I_PCM alignment" } }
+    }
+    if pos / 8 + 384 > d.len() { fail Error { reason: "truncated I_PCM" } }
+    let base: u64 = 0
+    for channel in 0..3 {
+        let sub: u64 = if channel == 0 { 1 } else { 2 }
+        let stride = w / sub
+        for row in 0..(16 / sub) {
+            let at = base + (y / sub + row) * stride + x / sub
+            for col in 0..(16 / sub) {
+                p.pixels[at + col] = d[pos / 8]
+                pos += 8
+            }
+        }
+        base += stride * (h / sub)
+    }
+    for i in 0..16 { p.counts[(y / 4 + by(i)) * (w / 4) + x / 4 + bx(i)] = 16 }
+    for i in 0..4 {
+        let index = (y / 8 + i / 2) * (w / 8) + x / 8 + i % 2
+        p.cb[index] = 16
+        p.cr[index] = 16
+    }
+}
+
+fn record(mut p: Picture, x: u64, y: u64, w: u64, qp: i64, intra: bool) {
+    for i in 0..16 {
+        let index = (y / 4 + by(i)) * (w / 4) + x / 4 + bx(i)
+        let mv = p.motion[index]
+        p.info[index] = deblock.Info { intra, qp, nonzero: p.counts[index] != 0, mvx: mv.x, mvy: mv.y }
+    }
+}
+
+fn macroblock(mut p: Picture, c: avchead.Config, reference: [u8], s: avchead.Slice,
+              mut pos: u64, mut qp: i64, addr: u64, skipped: bool) fails { Error } {
+    let w = c.coded_w
+    let h = c.coded_h
+    let x = addr % (w / 16) * 16
+    let y = addr / (w / 16) * 16
+    let kind = if skipped { 5u64 } else { ue(s.data, mut pos)? }
+    let intra = !s.is_p || (!skipped && kind >= 5)
+    let imode = if intra && s.is_p { kind - 5 } else { kind }
+    let large = intra && imode > 0
+    let chroma_mode: u64 = 0
+    if !intra {
+        try {
+            interpred.predict(mut p.pixels, reference, w, h, x, y, kind, s.data, mut pos, mut p.motion)?
+        } catch { interpred.Error { reason } => fail Error { reason } }
+        if skipped {
+            record(mut p, x, y, w, qp, false)
+            return
+        }
+    } else {
+        if imode > 25 { fail Error { reason: "invalid intra macroblock type" } }
+        if imode == 25 {
+            pcm(mut p, s.data, mut pos, x, y, w, h)?
+            record(mut p, x, y, w, 0, true)
+            return
+        }
+        if large {
+            predict(mut p.pixels, w, x, y, 16, (imode - 1) % 4)?
+        } else {
+            for i in 0..16 {
+                let index = (y / 4 + by(i)) * (w / 4) + x / 4 + bx(i)
+                let mode = mode4(s.data, mut pos, p.modes, index, w / 4)?
+                p.modes[index] = mode
+            }
+        }
+        chroma_mode = ue(s.data, mut pos)?
+        if chroma_mode > 3 { fail Error { reason: "invalid chroma mode" } }
+    }
+    let cbp = if large {
+        ((imode - 1) / 4 % 3) * 16 + ((imode - 1) / 12) * 15
+    } else { pattern(ue(s.data, mut pos)?, intra)? }
+    if cbp != 0 || large { qp = (qp + delta_qp(s.data, mut pos)? + 52) % 52 }
+    let mb = Macro { x, y, w, intra, large, pattern: cbp, chroma_mode, qp }
+    luma(mut p, mb, s.data, mut pos)?
+    let qpc = chroma_qp(qp, c.chroma_offset)
+    let u: Vec<i64> = []
+    let v: Vec<i64> = []
+    // Both chroma DC blocks precede all chroma AC blocks in the bitstream.
+    if cbp >= 16 {
+        u = chroma_dc(read_block(s.data, mut pos, -1, 4)?.coeff, qpc)
+        v = chroma_dc(read_block(s.data, mut pos, -1, 4)?.coeff, qpc)
+    }
+    let area = w * h
+    let mid = area + area / 4
+    chroma(mut p.pixels[area..mid], mut p.cb, mb, s.data, mut pos, qpc, u)?
+    chroma(mut p.pixels[mid..], mut p.cr, mb, s.data, mut pos, qpc, v)?
+    record(mut p, x, y, w, qp, intra)
+}
+
+fn reconstruct(c: avchead.Config, s: avchead.Slice, reference: [u8]) -> Vec<u8> fails { Error } {
+    if s.is_p && reference.is_empty() { fail Error { reason: "P picture has no reference" } }
+    let p = picture(c.coded_w, c.coded_h)
+    let pos = s.pos
+    let qp = s.qp
+    let count = c.coded_w * c.coded_h / 256
+    let addr: u64 = 0
+    while addr < count {
+        let skip = if s.is_p { ue(s.data, mut pos)? } else { 0u64 }
+        if skip > count - addr { fail Error { reason: "skip run extends beyond picture" } }
+        for i in 0..skip {
+            macroblock(mut p, c, reference, s, mut pos, mut qp, addr, true)?
+            addr += 1
+        }
+        if addr < count {
+            try { macroblock(mut p, c, reference, s, mut pos, mut qp, addr, false)? }
+            catch { Error { reason } => fail Error { reason: "macroblock $addr: $reason" } }
+            addr += 1
+        }
+    }
+    finish_slice(s.data, mut pos)?
+    if s.deblock {
+        try {
+            deblock.filter(mut p.pixels, c.coded_w, c.coded_h, p.info, s.alpha, s.beta, c.chroma_offset)?
+        } catch { deblock.Error { reason } => fail Error { reason } }
+    }
+    p.pixels
+}
+
+// Reference pictures include coded padding. Only crop when returning the visible image.
+fn visible(c: avchead.Config, pixels: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(c.width * c.height * 3 / 2)
+    let base: u64 = 0
+    for channel in 0..3 {
+        let sub: u64 = if channel == 0 { 1 } else { 2 }
+        for y in 0..(c.height / sub) {
+            let start = base + y * (c.coded_w / sub)
+            out.push_bytes(pixels[start..start + c.width / sub])
+        }
+        base += (c.coded_w / sub) * (c.coded_h / sub)
+    }
+    out
+}
+
+pub fn Decoder.decode(mut decoder: Decoder, sample: [u8]) -> Vec<u8> fails { Error } {
+    let s = try { avchead.slice(decoder.config, sample)? }
+        catch { avchead.Error { reason } => fail Error { reason } }
+    decoder.reference = reconstruct(decoder.config, s, decoder.reference)?
+    visible(decoder.config, decoder.reference)
+}
