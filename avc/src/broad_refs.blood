@@ -1,0 +1,381 @@
+namespace avc
+
+// Reference pictures of the general decoder: picture order counts (8.2.1), the lists for a slice
+// (8.2.4) and marking (8.2.5), for frames and for single fields. What marks a frame marks both of
+// its fields. Masks hold bit 0 for the top field and bit 1 for the bottom field.
+
+@derive(Copy)
+struct BroadHeld {
+    id: i32
+    slot: u64
+    /// frame_num.
+    number: u64
+    /// Order counts of the top and the bottom field.
+    pocs: [i64; 2]
+    /// Which fields are decoded.
+    have: u8
+    /// Which fields are short-term and long-term references.
+    short: u8
+    long: u8 = 0
+    /// LongTermFrameIdx, when `long` is not zero.
+    index: i64 = -1
+    /// Stands in for a frame number that was left out.
+    filler: bool = false
+}
+
+struct BroadStore {
+    /// The counters of the picture before. Its own list of pictures stays empty.
+    clock: Store
+    held: Vec<BroadHeld>
+}
+
+fn BroadStore.snapshot(s: BroadStore) -> BroadStore {
+    BroadStore { clock: s.clock.snapshot(), held: s.held.clone() }
+}
+
+/// Order counts of a picture. A field sets only its own one.
+struct BroadOrder { pocs: [i64; 2], high: i64 = 0, offset: i64 = 0 }
+
+fn broad_order(b: BroadStore, c: avchead.Config, s: avchead.Slice) -> BroadOrder {
+    let r = b.clock
+    if c.poc_type != 0 {
+        let (offset, base) = expected(r, c, s.frame_num, s.is_ref, s.idr)
+        if c.poc_type == 2 { return BroadOrder { pocs: [base.to_i32().to_i64(); 2], offset } }
+        let top = base + s.poc_delta[0]
+        let bottom = if s.field { top + c.poc_bottom } else { top + c.poc_bottom + s.poc_delta[1] }
+        return BroadOrder { pocs: [broad_i32(top), broad_i32(bottom)], offset }
+    }
+    let range = c.max_poc_lsb.to_i64()
+    let low = s.poc_lsb.to_i64()
+    let high = if s.idr { 0i64 } else { r.high }
+    let prev = if s.idr { 0i64 } else { r.low }
+    if low - prev > range / 2 { high -= range }
+    else if prev - low >= range / 2 { high += range }
+    let top = broad_i32(high + low)
+    BroadOrder { pocs: [top, if s.field { top } else { broad_i32(top + s.poc_delta[0]) }], high }
+}
+
+/// Keeps a count within 32 bits. Only damaged streams go beyond.
+fn broad_i32(v: i64) -> i64 { std.num.clamp(v, -2147483648, 2147483647) }
+
+/// The order count of what is decoded of a held frame.
+fn BroadHeld.poc(h: BroadHeld) -> i64 {
+    if h.have == 1 { h.pocs[0] } else if h.have == 2 { h.pocs[1] } else { std.num.min(h.pocs[0], h.pocs[1]) }
+}
+
+fn BroadHeld.entry(h: BroadHeld, parity: u8) -> BroadRef {
+    BroadRef { slot: h.slot, parity, key: h.id * 4 + parity.to_i32(), pocs: h.pocs, long: h.long & parity == parity }
+}
+
+/// Puts `i` into a list that is sorted by rising keys.
+priv fn broad_sorted(dpb: [BroadHeld], pick: |BroadHeld| -> Option<i64>) -> Vec<u64> {
+    let list: Vec<(i64, u64)> = []
+    for i in 0..dpb.len() { if pick(dpb[i]) is .Some(key) { insert_by(mut list, key, i) } }
+    let out: Vec<u64> = []
+    for v in list { out.push(v.1) }
+    out
+}
+
+/// 8.2.4.2.5: takes fields from the frames in turns, first one of the parity `own`. When one parity
+/// runs out, the rest of the other follows.
+priv fn broad_turns(mut out: Vec<BroadRef>, dpb: [BroadHeld], frames: [u64], own: u8, long: bool) {
+    let next: [u64; 2] = [0; 2]
+    let want = own
+    let missed = false
+    while true {
+        let k = (want - 1).to_u64()
+        while next[k] < frames.len() {
+            let h = dpb[frames[next[k]]]
+            if (if long { h.long } else { h.short }) & want != 0 { break }
+            next[k] += 1
+        }
+        if next[k] < frames.len() {
+            out.push(dpb[frames[next[k]]].entry(want))
+            next[k] += 1
+            // Once one parity has run out, the other goes on alone.
+            if !missed { want = 3 - want }
+        } else {
+            if missed { return }
+            missed = true
+            want = 3 - want
+        }
+    }
+}
+
+/// Whether the short-term lists hold `h`: a frame needs both of its fields, a field only one.
+priv fn BroadHeld.usable(h: BroadHeld, field: bool, fillers: bool) -> bool {
+    (if field { h.short != 0 } else { h.short == 3 }) && (fillers || !h.filler)
+}
+
+/// The lists before any changes the slice asks for. They can be longer than the slice needs.
+priv fn broad_first(b: Broad, c: avchead.Config, s: avchead.Slice) -> (Vec<BroadRef>, Vec<BroadRef>) {
+    let dpb: [BroadHeld] = b.store.held
+    let own = b.w.parity
+    let field = s.field
+    let poc = if own == 3 { std.num.min(b.w.pocs[0], b.w.pocs[1]) } else { b.w.pocs[(own - 1).to_u64()] }
+    let limit = c.max_frame_num.to_i64()
+    let number = s.frame_num
+    let fillers = !s.is_b || c.poc_type != 0
+    let long = broad_sorted(dpb, |h| {
+        if (if field { h.long != 0 } else { h.long == 3 }) { .Some(h.index) } else { .None }
+    })
+    let first: Vec<u64> = []
+    let second: Vec<u64> = []
+    if s.is_b {
+        let before = broad_sorted(dpb, |h| {
+            if h.usable(field, fillers) && (h.poc() < poc || (field && h.poc() == poc)) { .Some(-h.poc()) } else { .None }
+        })
+        let after = broad_sorted(dpb, |h| {
+            if h.usable(field, fillers) && (h.poc() > poc || (!field && h.poc() == poc)) { .Some(h.poc()) } else { .None }
+        })
+        for i in before { first.push(i) }
+        for i in after { first.push(i) }
+        for i in after { second.push(i) }
+        for i in before { second.push(i) }
+    } else {
+        first = broad_sorted(dpb, |h| {
+            if !h.usable(field, fillers) { .None } else if h.number > number { .Some(limit - h.number.to_i64()) } else { .Some(-h.number.to_i64()) }
+        })
+    }
+    let zero = broad_entries(dpb, first, long, own)
+    let one: Vec<BroadRef> = []
+    if s.is_b {
+        one = broad_entries(dpb, second, long, own)
+        let same = zero.len() == one.len()
+        for i in 0..std.num.min(zero.len(), one.len()) { if zero[i].key != one[i].key { same = false } }
+        if same && one.len() > 1 { one.swap(0, 1) }
+    }
+    (zero, one)
+}
+
+priv fn broad_entries(dpb: [BroadHeld], short: [u64], long: [u64], own: u8) -> Vec<BroadRef> {
+    let out: Vec<BroadRef> = []
+    if own == 3 {
+        for i in short { out.push(dpb[i].entry(3)) }
+        for i in long { out.push(dpb[i].entry(3)) }
+    } else {
+        broad_turns(mut out, dpb, short, own, false)
+        broad_turns(mut out, dpb, long, own, true)
+    }
+    out
+}
+
+/// The picture that a list change names. In a field, odd numbers are fields of the same parity.
+priv fn broad_named(dpb: [BroadHeld], own: u8, long: bool, value: u64) -> BroadRef fails { Error } {
+    let parity: u8 = if own == 3 { 3 } else if value % 2 == 1 { own } else { 3 - own }
+    let number = if own == 3 { value } else { value / 2 }
+    for h in dpb {
+        if long {
+            if h.long & parity == parity && h.index == number.to_i64() { return h.entry(parity) }
+        } else if h.short & parity == parity && h.number == number { return h.entry(parity) }
+    }
+    if long { fail Error { reason: "long-term reference picture $value is missing" } }
+    fail Error { reason: "reference picture $value is missing" }
+}
+
+/// Applies the changes of 8.2.4.3 and cuts the list to `count` entries.
+priv fn broad_modify(mut list: Vec<BroadRef>, b: Broad, c: avchead.Config, s: avchead.Slice, delta: [i64], count: u64)
+    fails { Error } {
+    let own = b.w.parity
+    let limit = if own == 3 { c.max_frame_num } else { 2 * c.max_frame_num }
+    let pred = (if own == 3 { s.frame_num } else { 2 * s.frame_num + 1 }).to_i64()
+    list.truncate(count)
+    for i in 0..delta.len() {
+        let long = delta[i] >= avchead.LONG_TERM
+        if !long { pred = (pred + delta[i]) & (limit.to_i64() - 1) }
+        let value = if long { delta[i] - avchead.LONG_TERM } else { pred }
+        let target = broad_named(b.store.held, own, long, value.to_u64())?
+        let j = std.num.min(i, list.len())
+        while j < list.len() && list[j].key != target.key { j += 1 }
+        if j == list.len() { list.push(target) }
+        while j > i {
+            list.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    if list.is_empty() { fail Error { reason: "insufficient reference pictures" } }
+    list.truncate(count)
+}
+
+/// Sets up the lists of a slice, for field macroblocks too.
+fn broad_lists(mut b: Broad, c: avchead.Config, s: avchead.Slice) fails { Error } {
+    b.w.lists = [[], []]
+    b.w.half_lists = [[], [], [], []]
+    if !s.is_b && !s.is_p { return }
+    let (zero, one) = broad_first(b, c, s)
+    broad_modify(mut zero, b, c, s, s.mods0, s.refs0)?
+    if s.is_b { broad_modify(mut one, b, c, s, s.mods1, s.refs1)? }
+    if b.w.paired {
+        for r in zero { for k in 0..2u8 {
+            b.w.half_lists[(k * 2).to_u64()].push(r.half(k + 1))
+            b.w.half_lists[(k * 2).to_u64()].push(r.half(2 - k))
+        } }
+        for r in one { for k in 0..2u8 {
+            b.w.half_lists[(k * 2 + 1).to_u64()].push(r.half(k + 1))
+            b.w.half_lists[(k * 2 + 1).to_u64()].push(r.half(2 - k))
+        } }
+    }
+    b.w.lists = [zero, one]
+}
+
+/// Forgets frames none of whose fields is a reference any more.
+priv fn BroadStore.sweep(mut b: BroadStore) {
+    let i: u64 = 0
+    while i < b.held.len() {
+        if b.held[i].short | b.held[i].long == 0 { let _ = b.held.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// Frees the long-term index `index`, unless the frame `keep` has it.
+priv fn BroadStore.free(mut b: BroadStore, index: i64, keep: i32) {
+    for i in 0..b.held.len() {
+        if b.held[i].long != 0 && b.held[i].index == index && b.held[i].id != keep { b.held[i].long = 0 }
+    }
+}
+
+/// The sliding window: drops the oldest short-term frames until one more fits. `id` never goes.
+priv fn BroadStore.slide(mut b: BroadStore, capacity: u64, id: i32) {
+    let i: u64 = 0
+    let count: u64 = 0
+    for h in b.held { if h.id != id { count += 1 } }
+    while count >= capacity && i < b.held.len() {
+        if b.held[i].short != 0 && b.held[i].id != id {
+            if b.held[i].long != 0 { b.held[i].short = 0 } else {
+                let _ = b.held.try_remove(i)
+                count -= 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Stands in for the frame numbers between the last reference picture and this one.
+fn BroadStore.fill(mut b: BroadStore, c: avchead.Config, frame_num: u64, id: i32) {
+    let limit = c.max_frame_num
+    if frame_num == b.clock.last { return }
+    let missing = (frame_num + limit - b.clock.last - 1) % limit
+    let capacity = std.num.max(1u64, c.max_refs)
+    for back in 0..std.num.min(missing, capacity) {
+        let number = (frame_num + limit - std.num.min(missing, capacity) + back) % limit
+        let (offset, top) = expected(b.clock, c, number, true, false)
+        b.clock.offset = offset
+        b.clock.number = number.to_i64()
+        b.clock.last = number
+        if b.held.is_empty() { continue }
+        let shown = b.held[b.held.len() - 1]
+        for h in b.held { if h.short != 0 { shown = h } }
+        b.slide(capacity, id)
+        if b.held.len() >= capacity { continue }
+        let filler = shown
+        filler.number = number
+        filler.have = 3
+        filler.short = 3
+        filler.long = 0
+        filler.filler = true
+        if c.poc_type != 0 { filler.pocs = [broad_i32(top), broad_i32(top + c.poc_bottom)] }
+        else if shown.have != 3 { filler.pocs = [shown.poc(); 2] }
+        b.held.push(filler)
+    }
+}
+
+/// Which fields of the frame a short-term number counted back from this picture means.
+priv fn broad_back(c: avchead.Config, s: avchead.Slice, own: u8, back: u64) -> (u64, u8) {
+    if own == 3 { return ((s.frame_num + c.max_frame_num - back % c.max_frame_num) % c.max_frame_num, 3) }
+    let limit = 2 * c.max_frame_num
+    let value = (2 * s.frame_num + 1 + limit - back % limit) % limit
+    (value / 2, if value % 2 == 1 { own } else { 3 - own })
+}
+
+/// Runs the marking commands of a picture. Returns the long-term index the picture itself gets, or
+/// -1, and whether command 5 reset everything. A command for a picture that is not there does
+/// nothing, as in FFmpeg.
+priv fn BroadStore.command(mut b: BroadStore, c: avchead.Config, s: avchead.Slice, own: u8, id: i32) -> (i64, bool) {
+    let index: i64 = -1
+    let reset = false
+    for m in s.marks {
+        if m.op == 1 || m.op == 3 {
+            let (number, fields) = broad_back(c, s, own, m.a)
+            for i in 0..b.held.len() {
+                if b.held[i].number != number || b.held[i].short & fields != fields { continue }
+                if m.op == 3 {
+                    b.free(m.b.to_i64(), b.held[i].id)
+                    if b.held[i].index != m.b.to_i64() { b.held[i].long = 0 }
+                    b.held[i].long |= fields
+                    b.held[i].index = m.b.to_i64()
+                }
+                b.held[i].short &= 3 - fields
+                break
+            }
+        } else if m.op == 2 {
+            let fields: u8 = if own == 3 { 3 } else if m.a % 2 == 1 { own } else { 3 - own }
+            let number = if own == 3 { m.a } else { m.a / 2 }
+            for i in 0..b.held.len() {
+                if b.held[i].index == number.to_i64() && b.held[i].long & fields != 0 { b.held[i].long &= 3 - fields }
+            }
+        } else if m.op == 4 {
+            for i in 0..b.held.len() { if b.held[i].index >= m.a.to_i64() { b.held[i].long = 0 } }
+        } else if m.op == 5 {
+            b.held.clear()
+            reset = true
+            index = -1
+        } else if m.op == 6 {
+            b.free(m.a.to_i64(), id)
+            index = m.a.to_i64()
+        }
+        b.sweep()
+    }
+    (index, reset)
+}
+
+/// Moves the counters on after a picture and adds it to the references when it is one.
+fn BroadStore.remember(mut b: BroadStore, c: avchead.Config, s: avchead.Slice, o: BroadOrder, slot: u64, id: i32) {
+    b.clock.offset = o.offset
+    b.clock.number = s.frame_num.to_i64()
+    let own: u8 = if !s.field { 3 } else if s.bottom { 2 } else { 1 }
+    let mine: u64 = b.held.len()
+    for i in 0..b.held.len() { if b.held[i].id == id && !b.held[i].filler { mine = i } }
+    let second = mine < b.held.len()
+    // The first field may stay a reference while the second one is not.
+    if second {
+        b.held[mine].have |= own
+        for k in 0..2u64 { if (own >> k.to_u8()) & 1 == 1 { b.held[mine].pocs[k] = o.pocs[k] } }
+    }
+    if !s.is_ref { return }
+    b.clock.last = s.frame_num
+    b.clock.high = o.high
+    b.clock.low = s.poc_lsb.to_i64()
+    let capacity = std.num.max(1u64, c.max_refs)
+    let pocs = o.pocs
+    let number = s.frame_num
+    let index: i64 = -1
+    if s.idr {
+        if s.long_idr { index = 0 }
+    } else if s.adaptive {
+        let (given, reset) = b.command(c, s, own, id)
+        index = given
+        if reset {
+            let base = if own == 3 { std.num.min(pocs[0], pocs[1]) } else { pocs[(own - 1).to_u64()] }
+            pocs = [pocs[0] - base, pocs[1] - base]
+            number = 0
+            b.clock.high = 0
+            b.clock.low = if own == 2 { 0 } else { pocs[0] }
+            b.clock.offset = 0
+            b.clock.number = 0
+            b.clock.last = 0
+        }
+    } else if !second || b.held[mine].short == 0 { b.slide(capacity, id) }
+    let at = b.held.len()
+    for i in 0..b.held.len() { if b.held[i].id == id && !b.held[i].filler { at = i } }
+    if at == b.held.len() {
+        while b.held.len() >= capacity { let _ = b.held.try_remove(0) }
+        at = b.held.len()
+        b.held.push(BroadHeld { id, slot, number, pocs, have: own, short: 0 })
+    }
+    if index >= 0 {
+        if b.held[at].index != index { b.held[at].long = 0 }
+        b.held[at].long |= own
+        b.held[at].index = index
+    } else { b.held[at].short |= own }
+    b.held[at].have |= own
+}
