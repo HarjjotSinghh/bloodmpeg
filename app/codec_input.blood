@@ -1,0 +1,133 @@
+namespace app
+
+// Sound inputs that the packet copying paths do not know: raw AC-3 and E-AC-3, Vorbis in Ogg, and
+// Apple Lossless, AC-3 or E-AC-3 in MP4, M4A and MOV. Such an input is decoded whole, at most
+// 256 MiB, to a WAV file in memory, and goes on from there like any other WAV input: 32-bit floats
+// for the lossy codecs, and the samples as they were for Apple Lossless.
+
+/// The sound of `data` as a WAV file when `path` names one of the inputs above, else nothing. The
+/// caller then goes on with a path that ends with `.wav`. -ac 1 and -ac 2 are done here for the
+/// AC-3 codecs, whose frames say how loud the center and the surround speakers are in a mix.
+fn codec_wav(data: [u8], path: str, o: Options) -> Option<Vec<u8>> fails { Problem } {
+    let wide = if path.ends_with(".ac3") || path.ends_with(".eac3") || path.ends_with(".ec3") {
+        codec_ac3_file(data, o)?
+    } else if (path.ends_with(".ogg") || path.ends_with(".oga")) && vorbis.is_vorbis(data) {
+        codec_vorbis(data)?
+    } else if path.ends_with(".m4a") || mov_family(path) {
+        let .Some(track) = codec_mp4_find(data)? else { return .None }
+        if track.kind == "alac" { codec_alac(data, track)? } else { codec_ac3_track(data, track, o)? }
+    } else { return .None }
+    if o.audio == "copy" { fail Problem { message: "this sound can only be decoded, not copied" } }
+    .Some(try { sound.wide_to_wav(wide)? } catch { e => fail Problem { message: "audio conversion failed ($e)" } })
+}
+
+/// Keeps the samples `start..end` of each channel, where an `end` of 0 means all there are.
+priv fn codec_cut(move w: sound.Wide, start: u64, end: u64) -> sound.Wide fails { Problem } {
+    let align = w.channels * w.coding.bytes()
+    let frames = w.bytes.len() / align
+    let last = if end == 0 { frames } else { std.num.min(end, frames) }
+    if start >= last { fail Problem { message: "the edit leaves no sound" } }
+    if start == 0 && last == frames { return move w }
+    sound.Wide {
+        rate: w.rate, channels: w.channels, mask: w.mask, coding: w.coding
+        bytes: w.bytes[start * align..last * align].to_vec()
+    }
+}
+
+priv fn codec_alac(data: [u8], track: CodecMp4) -> sound.Wide fails { Problem } {
+    try {
+        let format = alac.read_format(track.config)?
+        let decoder = alac.Decoder { format }
+        let coding = if format.bits == 16 { sound.Coding.Int16 } else { sound.Coding.Int24 }
+        if format.bits != 16 && format.bits != 24 { fail Problem { message: "ALAC of ${format.bits} bits is not supported" } }
+        if track.clock != format.rate { fail Problem { message: "the clock of the ALAC track is not its sample rate" } }
+        let bytes: Vec<u8> = []
+        for (at, size) in track.packets {
+            for v in decoder.decode(data[at..at + size])? {
+                bytes.push_u16_le((v & 0xFFFF).to_u16())
+                if format.bits == 24 { bytes.push((v >> 16 & 0xFF).to_u8()) }
+            }
+            if bytes.len() > LIMIT - 128 { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+        }
+        let w = sound.Wide { rate: format.rate, channels: format.channels, mask: alac.channel_mask(format.channels), coding, bytes }
+        codec_cut(move w, track.start, track.end)?
+    } catch {
+        alac.Error { reason } => fail Problem { message: "ALAC: $reason" }
+        Problem { message } => fail Problem { message }
+    }
+}
+
+/// AC-3 frames one after another, all of one rate and layout.
+struct CodecAc3 {
+    decoder: ac3.Decoder
+    /// The first frame, once there is one.
+    head: Vec<ac3.Head>
+    /// 0, or the 1 or 2 channels to mix to.
+    mix: u64
+    /// Whether the mix goes to 16-bit samples, which FFmpeg makes quieter so that it cannot clip.
+    whole: bool
+    /// How the first frame wants to be mixed.
+    levels: Vec<ac3.Levels>
+    bytes: Vec<u8>
+}
+
+/// Decodes the packet at the start of `data`, and returns its size.
+priv fn CodecAc3.packet(mut c: CodecAc3, data: [u8]) -> u64 fails { Problem } {
+    try {
+        let size = ac3.packet_size(data)?
+        if size > data.len() { fail ac3.Error { reason: "the last frame is not whole" } }
+        let head = ac3.read_head(data)?
+        if size != head.size { fail ac3.Error { reason: "E-AC-3 with more than 5.1 channels or one program is not supported" } }
+        if c.head.is_empty() { c.head.push(head) }
+        if head.rate != c.head[0].rate || head.mask != c.head[0].mask {
+            fail ac3.Error { reason: "the sample rate or the speakers change" }
+        }
+        let samples = c.decoder.decode(data)?
+        if c.levels.is_empty() { c.levels.push(c.decoder.levels) }
+        if c.mix != 0 && c.mix < head.channels { samples = c.levels[0].mix(samples, head.mask, head.channels, c.mix, c.whole) }
+        for v in samples { c.bytes.push_u32_le(sound.float_bits(v.to_f64())) }
+        if c.bytes.len() > LIMIT - 128 { fail ac3.Error { reason: "decoded PCM exceeds 256 MiB" } }
+        size
+    } catch { ac3.Error { reason } => fail Problem { message: "AC-3: $reason" } }
+}
+
+priv fn codec_ac3_open(o: Options) -> CodecAc3 {
+    // AAC and WAV of floats take the mix as it is; every other output has whole numbers.
+    let floats = o.audio == "pcm_f32le" || (o.format != "wav" && o.format != "flac" && o.format != "mp3" && o.format != "ogg" && o.format != "opus")
+    CodecAc3 { decoder: ac3.Decoder.new(), head: [], mix: o.ac, whole: !floats, levels: [], bytes: [] }
+}
+
+priv fn CodecAc3.finish(move c: CodecAc3) -> sound.Wide fails { Problem } {
+    if c.head.is_empty() { fail Problem { message: "AC-3: no frames" } }
+    let head = c.head[0]
+    let mixed = c.mix != 0 && c.mix < head.channels
+    let (channels, mask) = if mixed { (c.mix, sound.default_mask(c.mix)) } else { (head.channels, head.mask) }
+    sound.Wide { rate: head.rate, channels, mask, coding: .Float32, bytes: c.bytes }
+}
+
+priv fn codec_ac3_file(data: [u8], o: Options) -> sound.Wide fails { Problem } {
+    let c = codec_ac3_open(o)
+    let at: u64 = 0
+    while at < data.len() { at += c.packet(data[at..])? }
+    (move c).finish()?
+}
+
+priv fn codec_ac3_track(data: [u8], track: CodecMp4, o: Options) -> sound.Wide fails { Problem } {
+    let c = codec_ac3_open(o)
+    for (from, size) in track.packets {
+        let at: u64 = 0
+        while at < size { at += c.packet(data[from + at..from + size])? }
+    }
+    let w = (move c).finish()?
+    if track.clock != w.rate { fail Problem { message: "the clock of the AC-3 track is not its sample rate" } }
+    codec_cut(move w, track.start, track.end)?
+}
+
+priv fn codec_vorbis(data: [u8]) -> sound.Wide fails { Problem } {
+    try {
+        let v = vorbis.decode(data, (LIMIT - 128) / 4)?
+        let bytes = Vec.with_capacity<u8>(v.samples.len() * 4)
+        for x in v.samples { bytes.push_u32_le(sound.float_bits(x.to_f64())) }
+        sound.Wide { rate: v.rate, channels: v.channels, mask: v.mask, coding: .Float32, bytes }
+    } catch { vorbis.Error { reason } => fail Problem { message: "Vorbis: $reason" } }
+}
