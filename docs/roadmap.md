@@ -9,9 +9,8 @@ Convert between MP4, MOV, MKV and MPEG-TS, cut without re-encoding, decode 8-bit
 ## Next milestone
 
 1. Accept the everyday options `-to`, `-y`, `-n`, `-s` and `-loglevel`, and write several outputs.
-2. Speed up H.264 decoding.
-3. Normalize loudness, change tempo and compress audio.
-4. Decode interlaced H.264.
+2. Bring H.264 decoding at 720p and above closer to FFmpeg on all threads.
+3. Decode interlaced H.264.
 
 The [parity list](parity.md) shows every tracked FFmpeg feature with its state and test.
 
