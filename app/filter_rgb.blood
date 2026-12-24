@@ -1,0 +1,389 @@
+namespace app
+
+// Filters that FFmpeg runs on RGB pictures, `rotate` and `vignette`.
+//
+// `colorchannelmixer` and `curves` convert each group of four pixels to RGB, look up tables and
+// convert back. FFmpeg makes two passes with its scaler around the same tables, so results differ
+// by a few steps. `rotate` uses FFmpeg's integer steps and matches it exactly.
+
+// ---- colour tables ----
+
+/// Reads `colorchannelmixer`. The second result is the gain of the alpha plane.
+fn rgb_parse_mixer(text: str) -> (Option<Filter>, f64) fails { Problem } {
+    let names = ["rr", "rg", "rb", "ra", "gr", "gg", "gb", "ga", "br", "bg", "bb", "ba", "ar", "ag", "ab", "aa", "pc", "pa"]
+    let args = parse_args("colorchannelmixer", text, names)?
+    if args.get("pc") is .Some(_) || args.get("pa") is .Some(_) { fail Problem { message: "colorchannelmixer pc and pa are not supported" } }
+    let gains: Vec<f64> = []
+    for i in 0u64..16 {
+        let own: f64 = if i % 5 == 0 { 1.0 } else { 0.0 }
+        let v = if args.get(names[i]) is .Some(value) { evaluate(value, Vars.new())? } else { own }
+        if v < -2.0 || v > 2.0 { fail Problem { message: "colorchannelmixer ${names[i]} must be between -2 and 2" } }
+        if v != 0.0 && (i % 4 == 3 || i >= 12) && i != 15 {
+            fail Problem { message: "colorchannelmixer ${names[i]} is not supported" }
+        }
+        gains.push(v)
+    }
+    let tables: Vec<i32> = []
+    let same = true
+    for to in 0u64..3 {
+        for from in 0u64..3 {
+            let gain = gains[to * 4 + from]
+            if gain != (if to == from { 1.0 } else { 0.0 }) { same = false }
+            for i in 0u64..256 { tables.push(hue_rint(gain * i.to_f64()).to_i32()) }
+        }
+    }
+    (if same { .None } else { .Some(.Mix { tables }) }, gains[15])
+}
+
+priv const CURVES_PRESETS: [[str; 5]; 11] = [
+    ["none", "", "", "", ""],
+    ["color_negative", "", "0.129/1 0.466/0.498 0.725/0", "0.109/1 0.301/0.498 0.517/0", "0.098/1 0.235/0.498 0.423/0"],
+    ["cross_process", "", "0/0 0.25/0.156 0.501/0.501 0.686/0.745 1/1", "0/0 0.25/0.188 0.38/0.501 0.745/0.815 1/0.815",
+        "0/0 0.231/0.094 0.709/0.874 1/1"],
+    ["darker", "0/0 0.5/0.4 1/1", "", "", ""],
+    ["increase_contrast", "0/0 0.149/0.066 0.831/0.905 0.905/0.98 1/1", "", "", ""],
+    ["lighter", "0/0 0.4/0.5 1/1", "", "", ""],
+    ["linear_contrast", "0/0 0.305/0.286 0.694/0.713 1/1", "", "", ""],
+    ["medium_contrast", "0/0 0.286/0.219 0.639/0.643 1/1", "", "", ""],
+    ["negative", "0/1 1/0", "", "", ""],
+    ["strong_contrast", "0/0 0.301/0.196 0.592/0.6 0.686/0.737 1/1", "", "", ""],
+    ["vintage", "", "0/0.11 0.42/0.51 1/0.95", "0/0 0.50/0.48 1/1", "0/0.22 0.49/0.44 1/0.8"],
+]
+
+/// Reads `curves` with a preset, point lists such as `0/0 0.5/0.6 1/1`, or both.
+fn rgb_parse_curves(text: str) -> Filter fails { Problem } {
+    let args = parse_args("curves", text, ["preset", "master|m", "red|r", "green|g", "blue|b", "all", "psfile", "plot", "interp"])?
+    if args.get("psfile") is .Some(_) || args.get("plot") is .Some(_) { fail Problem { message: "curves psfile and plot are not supported" } }
+    let interp = args.text("interp", "natural")
+    if interp != "natural" && interp != "0" { fail Problem { message: "curves supports only natural interpolation" } }
+    let points: Vec<str> = [args.text("master", ""), args.text("red", ""), args.text("green", ""), args.text("blue", "")]
+    for k in 1u64..4 { if points[k].is_empty() { points[k] = args.text("all", "") } }
+    let want = args.text("preset", "none")
+    let known = false
+    for i in 0..CURVES_PRESETS.len() {
+        let row = CURVES_PRESETS[i]
+        if row[0] != want && "$i" != want { continue }
+        known = true
+        for k in 0u64..4 { if points[k].is_empty() { points[k] = row[k + 1].clone() } }
+    }
+    if !known { fail Problem { message: "unknown curves preset '$want'" } }
+    let master = curve_table(points[0])?
+    let tables: Vec<i32> = []
+    for to in 0u64..3 {
+        let own = curve_table(points[to + 1])?
+        for from in 0u64..3 {
+            for i in 0u64..256 { tables.push(if from == to { master[own[i].to_u64()] } else { 0 }) }
+        }
+    }
+    .Mix { tables }
+}
+
+/// The points of one curve. X must grow and all numbers lie between 0 and 1.
+priv fn curve_points(text: str) -> Vec<(f64, f64)> fails { Problem } {
+    let out: Vec<(f64, f64)> = []
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        let xy = word.split("/")
+        if xy.len() != 2 { fail Problem { message: "curve point '$word' must look like 0.5/0.6" } }
+        let x = evaluate(xy[0], Vars.new())?
+        let y = evaluate(xy[1], Vars.new())?
+        if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 { fail Problem { message: "curve point '$word' must lie between 0 and 1" } }
+        if out.len() > 0 && (out[out.len() - 1].0 * 255.0).to_i64() >= (x * 255.0).to_i64() {
+            fail Problem { message: "curve point '$word' is too close to the one before it" }
+        }
+        out.push((x, y))
+    }
+    out
+}
+
+priv fn curve_byte(v: f64) -> i32 { std.num.clamp(v * 255.0, 0.0, 255.0).to_i32() }
+
+/// The natural cubic spline through the points as a table, like FFmpeg's `interpolate`.
+fn curve_table(text: str) -> Vec<i32> fails { Problem } {
+    let p = curve_points(text)?
+    let n = p.len()
+    if n == 0 { return [i.to_i32() for i in 0u64..256] }
+    if n == 1 { return Vec.filled<i32>(256, curve_byte(p[0].1)) }
+    let h: Vec<f64> = [p[i + 1].0 - p[i].0 for i in 0..n - 1]
+    let r = Vec.filled<f64>(n, 0.0)
+    let over = Vec.filled<f64>(n, 0.0)
+    for i in 1..n - 1 {
+        let slope = 6.0 * ((p[i + 1].1 - p[i].1) / h[i] - (p[i].1 - p[i - 1].1) / h[i - 1])
+        let den = 2.0 * (h[i - 1] + h[i]) - h[i - 1] * over[i - 1]
+        over[i] = h[i] / den
+        r[i] = (slope - h[i - 1] * r[i - 1]) / den
+    }
+    let i = n - 1
+    while i > 0 { i -= 1; r[i] = r[i] - over[i] * r[i + 1] }
+    let table = Vec.filled<i32>(256, curve_byte(p[0].1))
+    for i in 0..n - 1 {
+        let (x0, y0) = p[i]
+        let (x1, y1) = p[i + 1]
+        let b = (y1 - y0) / h[i] - h[i] * r[i] / 2.0 - h[i] * (r[i + 1] - r[i]) / 6.0
+        let d = (r[i + 1] - r[i]) / (6.0 * h[i])
+        let from = (x0 * 255.0).to_u64()
+        for x in from..(x1 * 255.0).to_u64() + 1 {
+            let xx = (x - from).to_f64() / 255.0
+            table[x] = curve_byte(y0 + b * xx + r[i] / 2.0 * xx * xx + d * xx * xx * xx)
+        }
+    }
+    for x in (p[n - 1].0 * 255.0).to_u64()..256u64 { table[x] = curve_byte(p[n - 1].1) }
+    table
+}
+
+/// Runs RGB tables over a frame: output channel `c` is the sum of tables `3c`, `3c+1` and `3c+2`
+/// at red, green and blue.
+fn rgb_mix_frame(src: [u8], g: Geometry, tables: [i32]) -> Vec<u8> {
+    let luma = g.w * g.h
+    let cw = g.w / 2
+    let out = Vec.filled<u8>(src.len(), 0)
+    for by in 0..g.h / 2 {
+        for bx in 0..cw {
+            let c = by * cw + bx
+            let u = src[luma + c].to_i64() - 128
+            let v = src[luma + luma / 4 + c].to_i64() - 128
+            // BT.601 limited range with 16 fraction bits.
+            let dr = 104597 * v + 32768
+            let dg = 32768 - 25675 * u - 53279 * v
+            let db = 132201 * u + 32768
+            let sum_r: i64 = 0
+            let sum_g: i64 = 0
+            let sum_b: i64 = 0
+            for k in 0u64..4 {
+                let at = (by * 2 + k / 2) * g.w + bx * 2 + k % 2
+                let y = (src[at].to_i64() - 16) * 76309
+                let r = std.num.clamp((y + dr) >> 16, 0, 255).to_u64()
+                let gr = std.num.clamp((y + dg) >> 16, 0, 255).to_u64()
+                let b = std.num.clamp((y + db) >> 16, 0, 255).to_u64()
+                let nr = std.num.clamp((tables[r] + tables[256 + gr] + tables[512 + b]).to_i64(), 0, 255)
+                let ng = std.num.clamp((tables[768 + r] + tables[1024 + gr] + tables[1280 + b]).to_i64(), 0, 255)
+                let nb = std.num.clamp((tables[1536 + r] + tables[1792 + gr] + tables[2048 + b]).to_i64(), 0, 255)
+                out[at] = ((16829 * nr + 33039 * ng + 6416 * nb + (16 << 16) + 32768) >> 16).to_u8()
+                sum_r += nr
+                sum_g += ng
+                sum_b += nb
+            }
+            out[luma + c] = clip8((-9714 * sum_r - 19070 * sum_g + 28784 * sum_b + (128 << 18) + 131072) >> 18)
+            out[luma + luma / 4 + c] = clip8((28784 * sum_r - 24103 * sum_g - 4681 * sum_b + (128 << 18) + 131072) >> 18)
+        }
+    }
+    out
+}
+
+// ---- vignette ----
+
+/// Reads `vignette=angle:x0:y0:mode`. The factors for all pixels are worked out once.
+fn vignette_parse(text: str, src: Geometry) -> Filter fails { Problem } {
+    let args = parse_args("vignette", text, ["angle|a", "x0", "y0", "mode", "eval", "dither", "aspect"])?
+    let init = args.text("eval", "init")
+    if init != "init" && init != "0" { fail Problem { message: "vignette eval=frame is not supported" } }
+    let aspect = args.text("aspect", "1/1")
+    if aspect != "1/1" && aspect != "1" && aspect != "1:1" { fail Problem { message: "vignette supports only aspect=1/1" } }
+    let mode = args.text("mode", "forward")
+    let backward = mode == "backward" || mode == "1"
+    if !backward && mode != "forward" && mode != "0" { fail Problem { message: "vignette mode must be forward or backward" } }
+    let dither = args.text("dither", "1")
+    if dither != "0" && dither != "1" && dither != "false" && dither != "true" { fail Problem { message: "vignette dither must be 0 or 1" } }
+    let vars = Vars.new()
+    vars.set("w", src.w.to_f64())
+    vars.set("h", src.h.to_f64())
+    let angle = f32_round(std.num.clamp(evaluate(args.text("angle", "PI/5"), vars)?, 0.0, std.f64.PI / 2.0))
+    let x0 = evaluate(args.text("x0", "w/2"), vars)?
+    let y0 = evaluate(args.text("y0", "h/2"), vars)?
+    let reach = std.f64.sqrt((src.w * src.w + src.h * src.h).to_f64()) / 2.0
+    let map: Vec<f32> = Vec.with_capacity(src.w * src.h)
+    for y in 0..src.h {
+        for x in 0..src.w {
+            // FFmpeg drops the fraction of both distances.
+            let dx = std.f64.trunc(x.to_f64() - x0)
+            let dy = std.f64.trunc(y.to_f64() - y0)
+            let far = std.f64.sqrt(dx * dx + dy * dy) / reach
+            let c = if far > 1.0 { 0.0 } else { std.f64.cos(angle * far) }
+            let f = c * c * c * c
+            map.push((if backward { 1.0 / f } else { f }).to_f32())
+        }
+    }
+    .Vignette { map, dither: dither == "1" || dither == "true" }
+}
+
+/// Darkens towards the corners. The dither noise starts anew for every picture, where FFmpeg lets
+/// it run on, so later pictures can differ by one step.
+fn vignette_frame(src: [u8], g: Geometry, map: [f32], dither: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let seed: u64 = if dither { 1 } else { 0 }
+    let base: u64 = 0
+    for plane in 0..3 {
+        let sub: u64 = if plane == 0 { 1 } else { 2 }
+        let mid: f64 = if plane == 0 { 0.0 } else { 127.0 }
+        let w = g.w / sub
+        for y in 0..g.h / sub {
+            for x in 0..w {
+                let noise = seed.to_f64() / 4294967296.0
+                seed = if dither { (seed * 1664525 + 1013904223) & 4294967295 } else { 0 }
+                let f = map[y * sub * g.w + x * sub].to_f64()
+                let v = f * (src[base + y * w + x].to_f64() - mid) + mid + noise
+                out.push(std.f64.max(0.0, std.f64.min(255.0, v)).to_u8())
+            }
+        }
+        base += w * (g.h / sub)
+    }
+    out
+}
+
+// ---- rotate ----
+
+priv const ROTATE_PI: i64 = 3294199
+
+// Sine of an angle with 20 fraction bits, as a 16.16 number.
+priv fn rotate_sin(angle: i64) -> i64 {
+    let a = if angle < 0 { ROTATE_PI - angle } else { angle }
+    a = a % (2 * ROTATE_PI)
+    if a >= ROTATE_PI * 3 / 2 { a -= 2 * ROTATE_PI }
+    if a >= ROTATE_PI / 2 { a = ROTATE_PI - a }
+    let square = a * a / 1048576
+    let sum: i64 = 0
+    let i: i64 = 2
+    while i < 11 {
+        sum += a
+        a = (0 - a) * square / (1048576 * i * (i + 1))
+        i += 2
+    }
+    (sum + 8) >> 4
+}
+
+/// A checked `rotate`. `angle` is the text for the angle in radians, which may use `n` and `t`.
+struct Rotate { angle: str, size: Geometry, fill: Yuv, smooth: bool }
+
+fn rotate_parse(text: str, src: Geometry) -> Rotate fails { Problem } {
+    let args = parse_args("rotate", text, ["angle|a", "out_w|ow", "out_h|oh", "fillcolor|c", "bilinear"])?
+    let fill = args.text("fillcolor", "black")
+    if fill == "none" { fail Problem { message: "rotate fillcolor=none is not supported" } }
+    let vars = size_vars(src)
+    vars.set("in_w", src.w.to_f64())
+    vars.set("in_h", src.h.to_f64())
+    // Either size may name the other one.
+    let w = 0.0
+    let h = 0.0
+    if try_evaluate(args.text("out_w", "iw"), vars) is .Some(first) {
+        w = first
+        rotate_set(mut vars, "ow", "out_w", w)
+        h = evaluate(args.text("out_h", "ih"), vars)?
+    } else {
+        h = evaluate(args.text("out_h", "ih"), vars)?
+        rotate_set(mut vars, "oh", "out_h", h)
+        w = evaluate(args.text("out_w", "iw"), vars)?
+    }
+    let size = checked_size(whole(std.f64.floor(w + 0.5)), whole(std.f64.floor(h + 0.5)))?
+    let smooth = args.text("bilinear", "1")
+    if smooth != "0" && smooth != "1" && smooth != "true" && smooth != "false" { fail Problem { message: "rotate bilinear must be 0 or 1" } }
+    Rotate { angle: args.text("angle", "0"), size, fill: parse_color(fill)?, smooth: smooth == "1" || smooth == "true" }
+}
+
+priv fn rotate_set(mut vars: Vars, a: str, b: str, value: f64) {
+    vars.set(a, value)
+    vars.set(b, value)
+}
+
+/// The angle for picture `n` at `t` seconds.
+fn Rotate.at(r: Rotate, src: Geometry, n: u64, t: f64) -> f64 fails { Problem } {
+    let vars = size_vars(src)
+    vars.set("in_w", src.w.to_f64())
+    vars.set("in_h", src.h.to_f64())
+    rotate_set(mut vars, "ow", "out_w", r.size.w.to_f64())
+    rotate_set(mut vars, "oh", "out_h", r.size.h.to_f64())
+    vars.set("n", n.to_f64())
+    vars.set("t", t)
+    rotate_check(evaluate(r.angle, vars)?)?
+}
+
+priv fn rotate_check(angle: f64) -> f64 fails { Problem } {
+    if !(angle.abs() <= 1000000.0) { fail Problem { message: "rotate angle is out of range" } }
+    angle
+}
+
+/// Whether the angle changes from picture to picture.
+fn Rotate.moves(r: Rotate, src: Geometry) -> bool {
+    let vars = size_vars(src)
+    vars.set("in_w", src.w.to_f64())
+    vars.set("in_h", src.h.to_f64())
+    rotate_set(mut vars, "ow", "out_w", r.size.w.to_f64())
+    rotate_set(mut vars, "oh", "out_h", r.size.h.to_f64())
+    try_evaluate(r.angle, vars) is .None
+}
+
+/// `rotate` as a filter with one angle for all pictures.
+fn rotate_step(text: str, src: Geometry) -> Step fails { Problem } {
+    let r = rotate_parse(text, src)?
+    if r.moves(src) {
+        fail Problem { message: "a rotate angle that changes with n or t works only on MP4 and MKV files" }
+    }
+    let angle = r.at(src, 0, 0.0)?
+    Step { op: .Some(.Rotate { angle, size: r.size, fill: r.fill, smooth: r.smooth }), dst: r.size }
+}
+
+/// Turns a frame by `angle` radians clockwise around its centre.
+fn rotate_frame(src: [u8], g: Geometry, to: Geometry, angle: f64, fill: Yuv, smooth: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(to.bytes())
+    let fixed = std.f64.trunc(angle * 1048576.0).to_i64()
+    let s = rotate_sin(fixed)
+    let c = rotate_sin(fixed + ROTATE_PI / 2)
+    let base: u64 = 0
+    for plane in 0..3 {
+        let sub: u64 = if plane == 0 { 1 } else { 2 }
+        let blank = if plane == 0 { fill.y } else if plane == 1 { fill.u } else { fill.v }
+        let iw = g.w / sub
+        let ih = g.h / sub
+        rotate_plane(src[base..base + iw * ih], iw, ih, to.w / sub, to.h / sub, angle, c, s, blank, smooth, mut out)
+        base += iw * ih
+    }
+    out
+}
+
+priv fn rotate_plane(src: [u8], iw: u64, ih: u64, ow: u64, oh: u64, angle: f64, c: i64, s: i64, blank: u8, smooth: bool, mut out: Vec<u8>) {
+    let near = 0.00000011920929
+    let half = std.f64.PI / 2.0
+    let same = ow == iw && oh == ih
+    let swapped = ow == ih && oh == iw
+    if angle.abs() < near && same { out.push_bytes(src); return }
+    if (angle - half).abs() < near && swapped {
+        for j in 0..oh { for i in 0..ow { out.push(src[(ih - 1 - i) * iw + j]) } }
+        return
+    }
+    if (angle - std.f64.PI).abs() < near && same {
+        for i in 0..iw * ih { out.push(src[iw * ih - 1 - i]) }
+        return
+    }
+    if (angle - 3.0 * half).abs() < near && swapped {
+        for j in 0..oh { for i in 0..ow { out.push(src[i * iw + iw - 1 - j]) } }
+        return
+    }
+    let w = iw.to_i64()
+    let h = ih.to_i64()
+    let left: i64 = 0 - (ow.to_i64() - 1) * c / 2 - (oh.to_i64() - 1) * s / 2
+    let above: i64 = (ow.to_i64() - 1) * s / 2 - (oh.to_i64() - 1) * c / 2
+    left += 65536 * (w - 1) / 2
+    above += 65536 * (h - 1) / 2
+    for j in 0..oh {
+        let x = left + j.to_i64() * s
+        let y = above + j.to_i64() * c
+        for _ in 0..ow {
+            let px = x >> 16
+            let py = y >> 16
+            if px >= -1 && px <= w && py >= -1 && py <= h {
+                let x0 = std.num.clamp(px, 0, w - 1).to_u64()
+                let y0 = std.num.clamp(py, 0, h - 1).to_u64()
+                if smooth {
+                    let fx = x & 65535
+                    let fy = y & 65535
+                    let x1 = std.num.min(x0 + 1, iw - 1)
+                    let y1 = std.num.min(y0 + 1, ih - 1)
+                    let top = (65536 - fx) * src[y0 * iw + x0].to_i64() + fx * src[y0 * iw + x1].to_i64()
+                    let low = (65536 - fx) * src[y1 * iw + x0].to_i64() + fx * src[y1 * iw + x1].to_i64()
+                    out.push((((65536 - fy) * top + fy * low) >> 32).to_u8())
+                } else { out.push(src[y0 * iw + x0]) }
+            } else { out.push(blank) }
+            x += c
+            y -= s
+        }
+    }
+}

@@ -182,7 +182,7 @@ def reordered_input():
 def refusals():
     source = variable_mkv("variable.mkv", VARIABLE)
     out = work / "refused.mkv"
-    for spec in ["fade=in:color=red", "fade=in:color=0xff0000", "fade=in:alpha=1", "fade=in:n=0",
+    for spec in ["fade=in:color=nosuchcolour", "fade=in:color=0xff00", "fade=in:alpha=1", "fade=in:n=0",
                  "fade=sideways", "trim=start_pts=3", "trim=end_pts=3", "trim=start=abc",
                  "trim=start=0.1234567", "fps=0", "fps=abc", "fps=25:start_time=1", "fps=25:eof_action=pass",
                  "fps=25:round=sideways", "fps=5000", "fps=25/0", "setpts=PTS-1000", "setpts=nonsense(", "setpts=9e14",
