@@ -1,0 +1,244 @@
+namespace vp9dec
+
+/// The modes of a block in a key or intra-only frame, section 6.4.6.
+fn Tile.intra_frame_modes(mut t: Tile, f: Shared, mut b: Block, near: Around) {
+    b.segment = t.intra_segment(f, b)
+    t.read_skip(f, mut b, near)
+    t.read_transform(f, mut b, near, true)
+    let size = b.size.to_u64()
+    if size >= SIZE_8 {
+        let m = t.key_mode(b, near, 0)
+        b.modes = [m, m, m, m]
+    } else {
+        // A 4x8 or 8x4 shares one mode between two quarters.
+        for i in 0u64..4 {
+            b.modes[i] = if size == 1 && i >= 2 { b.modes[i - 2] } else if size == 2 && i % 2 == 1 { b.modes[i - 1] } else { t.key_mode(b, near, i) }
+        }
+    }
+    let at = b.modes[3].to_u64() * 9
+    b.uv = t.b.tree(TREE_MODES, KF_UV_PROBS[at..at + 9]).to_u8()
+}
+
+/// The mode of quarter `i`, whose probabilities depend on the modes above and to the left.
+priv fn Tile.key_mode(mut t: Tile, b: Block, near: Around, i: u64) -> u8 {
+    let above: u8 = if i >= 2 { b.modes[i - 2] } else if near.has_above { near.above.modes[i + 2] } else { 0 }
+    let left: u8 = if i % 2 == 1 { b.modes[i - 1] } else if near.has_left { near.left.modes[i + 1] } else { 0 }
+    let at = (above.to_u64() * 10 + left.to_u64()) * 9
+    t.b.tree(TREE_MODES, KF_Y_PROBS[at..at + 9]).to_u8()
+}
+
+/// The modes of a block in any other frame, section 6.4.11.
+fn Tile.inter_frame_modes(mut t: Tile, f: Shared, mut b: Block, near: Around) fails { Error } {
+    t.inter_segment(f, mut b, near)
+    t.read_skip(f, mut b, near)
+    let inter = t.read_is_inter(f, b, near)
+    t.read_transform(f, mut b, near, !b.skip || !inter)
+    if inter { t.inter_modes(f, mut b, near)? } else { t.intra_modes(f, mut b) }
+}
+
+/// Intra modes in an inter frame, whose probabilities depend on the block size only.
+priv fn Tile.intra_modes(mut t: Tile, f: Shared, mut b: Block) {
+    let size = b.size.to_u64()
+    if size >= SIZE_8 {
+        let m = t.plain_mode(f, LARGEST[size].to_u64())
+        b.modes = [m, m, m, m]
+    } else {
+        for i in 0u64..4 {
+            b.modes[i] = if size == 1 && i >= 2 { b.modes[i - 2] } else if size == 2 && i % 2 == 1 { b.modes[i - 1] } else { t.plain_mode(f, 0) }
+        }
+    }
+    let m = b.modes[3].to_u64()
+    let at = P_UV + m * 9
+    let uv = t.b.tree(TREE_MODES, f.probs[at..at + 9])
+    t.counts[N_UV + m * 10 + uv] += 1
+    b.uv = uv.to_u8()
+}
+
+priv fn Tile.plain_mode(mut t: Tile, f: Shared, group: u64) -> u8 {
+    let at = P_Y + group * 9
+    let m = t.b.tree(TREE_MODES, f.probs[at..at + 9])
+    t.counts[N_Y + group * 10 + m] += 1
+    m.to_u8()
+}
+
+/// Stores the segment of a block for the frames after this one.
+priv fn Tile.keep_segment(mut t: Tile, b: Block, segment: u8) {
+    let n = t.right - t.left
+    let x = b.col.to_u64() - t.left
+    let wide = std.num.min(WIDE[b.size.to_u64()].to_u64(), n - x)
+    let row = b.row.to_u64()
+    for r in row..std.num.min(row + HIGH[b.size.to_u64()].to_u64(), t.rows) {
+        std.slice.fill(mut t.map[r * n + x..r * n + x + wide], segment)
+    }
+}
+
+/// The lowest segment that the last map has under a block.
+priv fn Tile.old_segment(t: Tile, f: Shared, b: Block) -> u8 {
+    if f.map.is_empty() { return 0 }
+    let col = b.col.to_u64()
+    let row = b.row.to_u64()
+    let wide = std.num.min(WIDE[b.size.to_u64()].to_u64(), f.cols - col)
+    let least: u8 = 7
+    for r in row..std.num.min(row + HIGH[b.size.to_u64()].to_u64(), t.rows) {
+        for v in f.map[r * f.cols + col..r * f.cols + col + wide] { least = std.num.min(least, v) }
+    }
+    least
+}
+
+/// Copies the last map under a block to the new one.
+priv fn Tile.copy_segments(mut t: Tile, f: Shared, b: Block) {
+    if f.map.is_empty() { return }
+    let n = t.right - t.left
+    let col = b.col.to_u64()
+    let row = b.row.to_u64()
+    let wide = std.num.min(WIDE[b.size.to_u64()].to_u64(), t.right - col)
+    for r in row..std.num.min(row + HIGH[b.size.to_u64()].to_u64(), t.rows) {
+        let to = r * n + col - t.left
+        std.slice.copy_from(mut t.map[to..to + wide], f.map[r * f.cols + col..r * f.cols + col + wide])
+    }
+}
+
+priv fn Tile.intra_segment(mut t: Tile, f: Shared, b: Block) -> u8 {
+    let s = f.s.segments
+    if !s.on { return 0 }
+    if !s.update {
+        t.copy_segments(f, b)
+        return 0
+    }
+    let v = t.b.tree(TREE_SEG, s.tree).to_u8()
+    t.keep_segment(b, v)
+    v
+}
+
+priv fn Tile.inter_segment(mut t: Tile, f: Shared, mut b: Block, near: Around) {
+    if !f.s.segments.on { return }
+    if !f.s.segments.update {
+        b.segment = t.old_segment(f, b)
+        t.copy_segments(f, b)
+        return
+    }
+    if f.s.segments.temporal {
+        let ctx = (if near.above.predicted { 1u64 } else { 0 }) + (if near.left.predicted { 1u64 } else { 0 })
+        b.predicted = t.b.flag(f.s.segments.pred[ctx].to_u64())
+    }
+    b.segment = if b.predicted { t.old_segment(f, b) } else { t.b.tree(TREE_SEG, f.s.segments.tree).to_u8() }
+    t.keep_segment(b, b.segment)
+}
+
+priv fn Tile.read_skip(mut t: Tile, f: Shared, mut b: Block, near: Around) {
+    if f.s.segments.active(b.segment.to_u64(), SEG_SKIP) {
+        b.skip = true
+        return
+    }
+    let ctx = (if near.above.skip { 1u64 } else { 0 }) + (if near.left.skip { 1u64 } else { 0 })
+    let v = t.b.read(f.probs[P_SKIP + ctx].to_u64())
+    t.counts[N_SKIP + ctx * 2 + v] += 1
+    b.skip = v == 1
+}
+
+/// The transform size: chosen by the block when `may`, else the largest that is allowed.
+priv fn Tile.read_transform(mut t: Tile, f: Shared, mut b: Block, near: Around, may: bool) {
+    let most = LARGEST[b.size.to_u64()].to_u64()
+    if !may || f.c.transform != 4 || most == 0 {
+        b.transform = std.num.min(most, std.num.min(f.c.transform, 3)).to_u8()
+        return
+    }
+    let above = if near.has_above && !near.above.skip { near.above.transform.to_u64() } else { most }
+    let left = if near.has_left && !near.left.skip { near.left.transform.to_u64() } else { most }
+    if !near.has_left { left = above }
+    if !near.has_above { above = left }
+    let ctx: u64 = if above + left > most { 1 } else { 0 }
+    let p = if most == 1 { P_TX8 + ctx } else if most == 2 { P_TX16 + ctx * 2 } else { P_TX32 + ctx * 3 }
+    let v: u64 = 0
+    while v < most && t.b.flag(f.probs[p + v].to_u64()) { v += 1 }
+    let n = if most == 1 { N_TX8 + ctx * 2 } else if most == 2 { N_TX16 + ctx * 3 } else { N_TX32 + ctx * 4 }
+    t.counts[n + v] += 1
+    b.transform = v.to_u8()
+}
+
+priv fn Tile.read_is_inter(mut t: Tile, f: Shared, b: Block, near: Around) -> bool {
+    let segment = b.segment.to_u64()
+    if f.s.segments.active(segment, SEG_REF) { return f.s.segments.value[segment * 4 + SEG_REF] != 0 }
+    let above = near.has_above && !near.above.inter()
+    let left = near.has_left && !near.left.inter()
+    let ctx: u64 = if near.has_above && near.has_left {
+        if above && left { 3 } else if above || left { 1 } else { 0 }
+    } else {
+        if above || left { 2 } else { 0 }
+    }
+    let v = t.b.read(f.probs[P_INTER + ctx].to_u64())
+    t.counts[N_INTER + ctx * 2 + v] += 1
+    v == 1
+}
+
+/// References, modes, filter and vectors of an inter block, section 6.4.16.
+priv fn Tile.inter_modes(mut t: Tile, f: Shared, mut b: Block, near: Around) fails { Error } {
+    t.read_refs(f, mut b, near)
+    let size = b.size.to_u64()
+    let ctx = t.mode_context(f, b)
+    let whole = ZERO
+    if f.s.segments.active(b.segment.to_u64(), SEG_SKIP) {
+        refuse(size < SIZE_8, "a skipped segment has blocks below 8x8")?
+    } else if size >= SIZE_8 {
+        whole = t.inter_mode(f, ctx)
+    }
+    b.filter = t.read_filter(f, near)
+    if size >= SIZE_8 && whole == ZERO {
+        b.modes = [ZERO, ZERO, ZERO, ZERO]
+        return
+    }
+    let refs: u64 = if b.pair() { 2 } else { 1 }
+    let lists: [[Mv; 2]; 2] = [t.candidates(f, b, b.ref0, 4), [Mv {}, Mv {}]]
+    if b.pair() { lists[1] = t.candidates(f, b, b.ref1, 4) }
+    // The best vector of the whole block, which new vectors add to.
+    let best: [Mv; 2] = [f.lowered(lists[0][0]), f.lowered(lists[1][0])]
+    if size >= SIZE_8 {
+        b.modes = [whole, whole, whole, whole]
+        for r in 0..refs {
+            let v = if whole == NEAREST { best[r] } else if whole == NEAR { f.lowered(lists[r][1]) } else { t.new_vector(f, best[r]) }
+            for i in 0u64..4 { b.mv[r * 4 + i] = v }
+        }
+        return
+    }
+    for i in 0u64..4 {
+        if size == 1 && i >= 2 || size == 2 && i % 2 == 1 {
+            let from = if size == 1 { i - 2 } else { i - 1 }
+            b.modes[i] = b.modes[from]
+            for r in 0..refs { b.mv[r * 4 + i] = b.mv[r * 4 + from] }
+            continue
+        }
+        let m = t.inter_mode(f, ctx)
+        b.modes[i] = m
+        for r in 0..refs {
+            let v = if m == ZERO { Mv {} } else if m == NEW { t.new_vector(f, best[r]) } else { t.quarter_vector(f, b, r, i, m == NEAR) }
+            b.mv[r * 4 + i] = v
+        }
+        // The quarters that this one also covers are read by the ones after it.
+        if size == 1 { copy_quarter(mut b, i, i + 2) }
+        if size == 2 { copy_quarter(mut b, i, i + 1) }
+    }
+}
+
+priv fn copy_quarter(mut b: Block, from: u64, to: u64) {
+    if to > 3 { return }
+    b.mv[to] = b.mv[from]
+    b.mv[4 + to] = b.mv[4 + from]
+}
+
+priv fn Tile.inter_mode(mut t: Tile, f: Shared, ctx: u64) -> u8 {
+    let at = P_MODE + ctx * 3
+    let m = t.b.tree(TREE_INTER, f.probs[at..at + 3])
+    t.counts[N_MODE + ctx * 4 + m] += 1
+    NEAREST + m.to_u8()
+}
+
+priv fn Tile.read_filter(mut t: Tile, f: Shared, near: Around) -> u8 {
+    if f.h.filter != FILTER_CHOSEN { return f.h.filter.to_u8() }
+    let above: u64 = if near.has_above && near.above.inter() { near.above.filter.to_u64() } else { 3 }
+    let left: u64 = if near.has_left && near.left.inter() { near.left.filter.to_u64() } else { 3 }
+    let ctx = if left == above { left } else if left == 3 { above } else if above == 3 { left } else { 3 }
+    let at = P_FILTER + ctx * 2
+    let v = t.b.tree(TREE_FILTER, f.probs[at..at + 2])
+    t.counts[N_FILTER + ctx * 3 + v] += 1
+    v.to_u8()
+}

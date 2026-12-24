@@ -1,0 +1,238 @@
+namespace vp9dec
+
+/// One column of tiles: the arithmetic decoder of the current tile, the contexts that pass between
+/// blocks, and what was read. Tile columns do not depend on each other, so each may be read by a
+/// task of its own, and no samples are needed to read them.
+struct Tile {
+    b: Bool
+    /// The columns of the tile, in blocks of 8x8.
+    left: u64
+    right: u64
+    rows: u64
+    /// More than 8 bits per sample.
+    deep: bool
+    /// Bits of the longest coefficients.
+    long: u64
+    counts: Vec<u32>
+    /// Magnitude classes of the coefficients read so far in a transform block.
+    cache: Vec<u8>
+    blocks: Vec<Block>
+    /// The block that covers each 8x8 of the column.
+    grid: Vec<u32>
+    /// The first block of each row of superblocks, and the end.
+    starts: Vec<u32>
+    /// Scan positions read in each transform block, in coding order.
+    ends: Vec<u16>
+    words: Vec<u32>
+    /// The new segment of each 8x8.
+    map: Vec<u8>
+    /// Partition marks above and to the left.
+    mark_above: Vec<u8>
+    mark_left: Vec<u8>
+    /// Whether each 4x4 above and to the left has coefficients, by plane.
+    near_above: [Vec<u8>; 3]
+    near_left: [Vec<u8>; 3]
+}
+
+fn Tile.new(f: Shared, left: u64, right: u64) -> Tile {
+    let n = right - left
+    // Rooms go past the picture because blocks do.
+    let wide = (n + 7) / 8 * 8
+    Tile {
+        b: Bool { data: Vec.new() }, left, right, rows: f.rows
+        deep: f.s.format.bits > 8
+        long: f.s.format.bits + 6
+        counts: Vec.filled<u32>(N_SIZE, 0)
+        cache: Vec.zeroed_u8(1024)
+        blocks: Vec.with_capacity<Block>(n * f.rows / 4 + 1)
+        grid: Vec.filled<u32>(n * f.rows, 0)
+        starts: Vec.new()
+        ends: Vec.new()
+        words: Vec.new()
+        map: Vec.zeroed_u8(if f.s.segments.on { n * f.rows } else { 0 })
+        mark_above: Vec.zeroed_u8(wide)
+        mark_left: Vec.zeroed_u8(8)
+        near_above: [Vec.zeroed_u8(wide * 2), Vec.zeroed_u8(wide * 2), Vec.zeroed_u8(wide * 2)]
+        near_left: [Vec.zeroed_u8(16), Vec.zeroed_u8(16), Vec.zeroed_u8(16)]
+    }
+}
+
+/// Reads one tile: the rows `top` to `bottom` of the column.
+fn Tile.read(mut t: Tile, f: Shared, data: [u8], top: u64, bottom: u64) fails { Error } {
+    t.b = Bool.open(data)?
+    let row = top
+    while row < bottom {
+        std.slice.fill(mut t.mark_left, 0)
+        for p in 0u64..3 { std.slice.fill(mut t.near_left[p], 0) }
+        t.starts.push(t.blocks.len().to_u32())
+        let col = t.left
+        while col < t.right {
+            t.split(f, row, col, SIZE_64)?
+            col += 8
+        }
+        refuse(t.b.overrun(), "truncated tile")?
+        row += 8
+    }
+}
+
+/// Reads a square of the partition tree, section 6.4.3.
+priv fn Tile.split(mut t: Tile, f: Shared, row: u64, col: u64, size: u64) fails { Error } {
+    if row >= f.rows || col >= f.cols { return }
+    let n = WIDE[size].to_u64()
+    let half = n / 2
+    let below = row + half < f.rows
+    let beside = col + half < f.cols
+    let how = t.partition(f, row, col, size, below, beside)
+    let small = size - how
+    if size == SIZE_8 {
+        t.block(f, row, col, small)?
+    } else if how == 3 {
+        t.split(f, row, col, small)?
+        t.split(f, row, col + half, small)?
+        t.split(f, row + half, col, small)?
+        t.split(f, row + half, col + half, small)?
+        return
+    } else {
+        t.block(f, row, col, small)?
+        if how == 1 && below { t.block(f, row + half, col, small)? }
+        if how == 2 && beside { t.block(f, row, col + half, small)? }
+    }
+    let x = col - t.left
+    std.slice.fill(mut t.mark_above[x..x + n], MARK_ABOVE[small])
+    std.slice.fill(mut t.mark_left[row % 8..row % 8 + n], MARK_LEFT[small])
+}
+
+/// How a square is cut: whole, across, down or in four. At the edge of the picture only some ways
+/// are possible.
+priv fn Tile.partition(mut t: Tile, f: Shared, row: u64, col: u64, size: u64, below: bool, beside: bool) -> u64 {
+    let level = size / 3 - 1
+    let above = (t.mark_above[col - t.left] >> level) & 1
+    let left = (t.mark_left[row % 8] >> level) & 1
+    let ctx = level * 4 + left.to_u64() * 2 + above.to_u64()
+    let p: [u8; 3] = if f.h.intra() {
+        [KF_PARTITION_PROBS[ctx * 3], KF_PARTITION_PROBS[ctx * 3 + 1], KF_PARTITION_PROBS[ctx * 3 + 2]]
+    } else {
+        let at = P_PART + ctx * 3
+        [f.probs[at], f.probs[at + 1], f.probs[at + 2]]
+    }
+    let how: u64 = 3
+    if below && beside {
+        how = t.b.tree(TREE_PART, p)
+    } else if beside {
+        how = if t.b.flag(p[1].to_u64()) { 3 } else { 1 }
+    } else if below {
+        how = if t.b.flag(p[2].to_u64()) { 3 } else { 2 }
+    }
+    t.counts[N_PART + ctx * 4 + how] += 1
+    how
+}
+
+/// The neighbours of a block that contexts come from. A missing one has size 255.
+struct Around { above: Block, left: Block, has_above: bool, has_left: bool }
+
+/// Reads a block: its modes, then its coefficients.
+priv fn Tile.block(mut t: Tile, f: Shared, row: u64, col: u64, size: u64) fails { Error } {
+    let n = t.right - t.left
+    let at = row * n + col - t.left
+    let near = Around { above: Block {}, left: Block {}, has_above: row > 0, has_left: col > t.left }
+    if near.has_above { near.above = t.blocks[t.grid[at - n].to_u64()] }
+    if near.has_left { near.left = t.blocks[t.grid[at - 1].to_u64()] }
+    let b = Block { row: row.to_u16(), col: col.to_u16(), size: size.to_u8() }
+    if f.h.intra() { t.intra_frame_modes(f, mut b, near) } else { t.inter_frame_modes(f, mut b, near)? }
+    b.transform_uv = uv_transform(size, b.transform.to_u64(), f.s.format).to_u8()
+    b.ends = t.ends.len().to_u32()
+    b.words = t.words.len().to_u32()
+    if b.skip {
+        t.clear_near(f, b)
+    } else if !t.coefficients(f, b) && b.inter() && size >= SIZE_8 {
+        // Later contexts and the loop filter see a block without coefficients as skipped.
+        b.skip = true
+        t.ends.truncate(b.ends.to_u64())
+    }
+    let i = t.blocks.len().to_u32()
+    let wide = std.num.min(WIDE[size].to_u64(), t.right - col)
+    for r in 0..std.num.min(HIGH[size].to_u64(), f.rows - row) {
+        std.slice.fill(mut t.grid[at + r * n..at + r * n + wide], i)
+    }
+    t.blocks.push(b)
+}
+
+/// Marks the 4x4 above and beside a skipped block as empty.
+priv fn Tile.clear_near(mut t: Tile, f: Shared, b: Block) {
+    let x = (b.col.to_u64() - t.left) * 2
+    let y = b.row.to_u64() % 8 * 2
+    let w = WIDE[b.size.to_u64()].to_u64() * 2
+    let h = HIGH[b.size.to_u64()].to_u64() * 2
+    for p in 0u64..3 {
+        let sx = if p > 0 { f.s.format.sx } else { 0 }
+        let sy = if p > 0 { f.s.format.sy } else { 0 }
+        std.slice.fill(mut t.near_above[p][x >> sx..(x + w) >> sx], 0)
+        std.slice.fill(mut t.near_left[p][y >> sy..(y + h) >> sy], 0)
+    }
+}
+
+/// Reads the coefficients of all transform blocks inside the picture, plane by plane. Says whether
+/// there were any.
+priv fn Tile.coefficients(mut t: Tile, f: Shared, b: Block) -> bool {
+    let any = false
+    let inter: u64 = if b.inter() { 1 } else { 0 }
+    let size = b.size.to_u64()
+    let steps = b.segment.to_u64() * 4
+    for p in 0u64..3 {
+        let sx = if p > 0 { f.s.format.sx } else { 0 }
+        let sy = if p > 0 { f.s.format.sy } else { 0 }
+        let kind: u64 = if p > 0 { 1 } else { 0 }
+        let size4 = if p > 0 { b.transform_uv.to_u64() } else { b.transform.to_u64() }
+        let step = 1u64 << size4
+        let s = Span { kind, inter, transform: size4, sine: 0, near: 0, dc: f.steps[steps + kind * 2], ac: f.steps[steps + kind * 2 + 1] }
+        // In units of 4x4 of this plane.
+        let x0 = (b.col.to_u64() - t.left) * 2 >> sx
+        let y0 = b.row.to_u64() % 8 * 2 >> sy
+        let wide = WIDE[size].to_u64() * 2 >> sx
+        let high = HIGH[size].to_u64() * 2 >> sy
+        let across = std.num.min(wide, (f.cols - b.col.to_u64()) * 2 >> sx)
+        let down = std.num.min(high, (f.rows - b.row.to_u64()) * 2 >> sy)
+        let sines = inter == 0 && p == 0 && !f.h.lossless()
+        let y: u64 = 0
+        while y < down {
+            let x: u64 = 0
+            while x < across {
+                if sines { s.sine = SINE[b.mode_at(x, y).to_u64()].to_u64() }
+                s.near = t.near(p, x0 + x, y0 + y, step)
+                let n = t.tokens(f.probs, s)
+                t.ends.push(n.to_u16())
+                if n > 0 { any = true }
+                t.leave(p, x0 + x, y0 + y, step, x0 + across, y0 + down, if n > 0 { 1 } else { 0 })
+                x += step
+            }
+            y += step
+        }
+    }
+    any
+}
+
+/// The luma mode of the 4x4 at `x`, `y` of a block.
+@inline
+fn Block.mode_at(b: Block, x: u64, y: u64) -> u8 {
+    if b.size >= 3 { return b.modes[0] }
+    b.modes[(y & 1) * 2 + (x & 1)]
+}
+
+/// How many of the two sides of a transform block have coefficients next to it.
+@inline
+priv fn Tile.near(t: Tile, p: u64, x: u64, y: u64, step: u64) -> u64 {
+    let a: u8 = 0
+    let l: u8 = 0
+    for v in t.near_above[p][x..x + step] { a = a | v }
+    for v in t.near_left[p][y..y + step] { l = l | v }
+    a.to_u64() + l.to_u64()
+}
+
+/// Marks both sides of a transform block, as empty past the ends `right` and `bottom` of the picture.
+@inline
+priv fn Tile.leave(mut t: Tile, p: u64, x: u64, y: u64, step: u64, right: u64, bottom: u64, mark: u8) {
+    let a = t.near_above[p].slice_mut(x, x + step)
+    for i in 0..a.len() { a[i] = if x + i < right { mark } else { 0 } }
+    let l = t.near_left[p].slice_mut(y, y + step)
+    for i in 0..l.len() { l[i] = if y + i < bottom { mark } else { 0 } }
+}
