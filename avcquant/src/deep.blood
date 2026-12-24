@@ -1,19 +1,36 @@
 namespace avcquant
 
-/// A coded picture: its slices, each after its length in four bytes, and what references need.
-struct DeepShot {
-    data: Vec<u8>
-    pixels: Vec<u8>
-    /// The picture as a reference, if others refer to it.
-    frame: DeepFrame
-}
+/// Macroblock rows that a reference must be ahead in, and the vertical room that gives a vector.
+/// The last rows of a part of a reference are still to be deblocked and interpolated.
+const DEEP_LEAD: i64 = 42
 
-/// Some macroblock rows of a picture, coded as one slice and not deblocked yet.
-struct DeepSlice {
-    /// Without its NAL unit header.
-    data: Vec<u8>
+/// Some macroblock rows of a picture, coded as one slice, a few rows at a time. They are not
+/// deblocked here.
+struct DeepRun {
+    /// The number of the picture in decoding order, and its place among the jobs.
+    serial: u64
+    job: u64 = 0
+    top: u64
+    end: u64
+    /// The rows of the picture up to `next` are coded, and now those up to `until` may be.
+    next: u64
+    until: u64 = 0
+    writer: DeepWriter
+    /// Packed 4:2:0 samples of the rows, as if they were a picture of their own.
     pixels: Vec<u8>
     infos: Vec<DeepInfo>
+    /// QP of the last macroblock, and whether it changed it.
+    qp: i64
+    delta: bool = false
+    fault: Option<str> = .None
+}
+
+fn DeepRun.new(s: DeepSpec, t: DeepTask, serial: u64, top: u64, end: u64) -> DeepRun {
+    let area = s.w * (end - top) * 16
+    DeepRun {
+        serial, top, end, next: top, writer: DeepWriter.new(deep_states(t.qp, t.slice == KEY), area / 8 + 64)
+        pixels: Vec.filled(area + area / 2, 0), infos: Vec.filled(s.cols * (end - top), DEEP_NOTHING), qp: t.qp
+    }
 }
 
 /// The slice header (7.3.3), up to the first bin.
@@ -58,104 +75,130 @@ fn DeepSpec.header(s: DeepSpec, t: DeepTask, first: u64, base: i64, reorder: boo
     b.data
 }
 
-/// Codes the macroblock rows from `top` up to `end` as one slice. Nothing in it depends on the rest
-/// of the picture, so the rows are laid out as if they were a picture of their own.
-fn DeepSpec.shoot(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], top: u64, end: u64, base: i64, reorder: bool) -> DeepSlice fails { Error } {
-    let count = s.cols * (end - top)
-    let h = (end - top) * 16
-    let area = s.w * h
-    let cur: Vec<u8> = Vec.filled(area + area / 2, 0)
-    let infos: Vec<DeepInfo> = Vec.filled(count, DEEP_NOTHING)
-    let writer = DeepWriter.new(deep_states(t.qp, t.slice == KEY), area / 8 + 64)
-    let k = DeepTools.new(t.qp, writer.states, true)
-    let qp = t.qp
-    let delta = false
-    for i in 0..count {
+/// Codes the rows from `next` up to `until`. Nothing in them depends on other slices of the picture.
+fn DeepRun.advance(mut r: DeepRun, s: DeepSpec, t: DeepTask, dpb: [DeepFrame]) fails { Error } {
+    let count = s.cols * (r.end - r.top)
+    let h = (r.end - r.top) * 16
+    let k = DeepTools.new(t.qp, r.writer.states, true)
+    for i in (r.next - r.top) * s.cols..(r.until - r.top) * s.cols {
         let mx = i % s.cols
         let row = i / s.cols
-        let at = top * s.cols + i
+        let at = r.top * s.cols + i
         k.trellis = true
-        if k.qp != t.qps[at] { k = DeepTools.new(t.qps[at], writer.states, true) } else { k.states = writer.states }
+        if k.qp != t.qps[at] { k = DeepTools.new(t.qps[at], r.writer.states, true) } else { k.states = r.writer.states }
         let p = DeepSpot {
-            mx, my: top + row, src: deep_load(t.source, s.w, s.h, mx, top + row)
-            near: DeepNear.new(infos, i, s.cols, t.slice, t.counts, qp, delta, s.high)
-            edges: DeepEdges.new(cur, s.w, h, mx, row), starts: [(0, 0); 2]
+            mx, my: r.top + row, src: deep_load(t.source, s.w, s.h, mx, r.top + row)
+            near: DeepNear.new(r.infos, i, s.cols, t.slice, t.counts, r.qp, r.delta, s.high)
+            edges: DeepEdges.new(r.pixels, s.w, h, mx, row), starts: [(0, 0); 2]
         }
         let c = if t.slice == KEY {
             if s.intra(p, k, 1 << 40) is .Some(v) { v } else { fail Error { reason: "no way to code a macroblock" } }
         } else { s.inter(t, dpb, p, mut k, at) }
-        let mark = writer.mark()
-        let info = deep_macroblock(mut writer, p.near, c)
-        if writer.since(mark) > MAX_MB_BITS {
+        let mark = r.writer.mark()
+        let info = deep_macroblock(mut r.writer, p.near, c)
+        if r.writer.since(mark) > MAX_MB_BITS {
             // The QP that the next macroblock starts from stays.
-            writer.restore(mark)
+            r.writer.restore(mark)
             let raw = DeepCand.raw(p.src)
-            infos[i] = deep_macroblock(mut writer, p.near, raw)
-            writer.samples(p.src)
-            delta = false
-            deep_store(mut cur, s.w, h, mx, row, raw.rec)
+            r.infos[i] = deep_macroblock(mut r.writer, p.near, raw)
+            r.writer.samples(p.src)
+            r.delta = false
+            deep_store(mut r.pixels, s.w, h, mx, row, raw.rec)
         } else {
-            delta = info.qp != qp
-            qp = info.qp
-            infos[i] = info
-            deep_store(mut cur, s.w, h, mx, row, c.rec)
+            r.delta = info.qp != r.qp
+            r.qp = info.qp
+            r.infos[i] = info
+            deep_store(mut r.pixels, s.w, h, mx, row, c.rec)
         }
-        if i + 1 < count { writer.proceed() }
+        if i + 1 < count { r.writer.proceed() }
     }
-    writer.finish()
-    let data = s.header(t, top * s.cols, base, reorder)
-    data.push_bytes(writer.out)
-    DeepSlice { data, pixels: cur, infos }
+    r.next = r.until
+    if r.next == r.end { r.writer.finish() }
 }
 
-/// Joins the slices of a picture, given from top to bottom, and deblocks it as a whole.
-fn DeepSpec.develop(s: DeepSpec, t: DeepTask, slices: [DeepSlice]) -> DeepShot fails { Error } {
-    let count = s.cols * s.rows
-    let cur = Vec.with_capacity<u8>(s.w * s.h * 3 / 2)
-    for i in slices { cur.push_bytes(i.pixels[0..i.pixels.len() / 3 * 2]) }
-    for plane in 4u64..6 {
-        for i in slices {
-            let sixth = i.pixels.len() / 6
-            cur.push_bytes(i.pixels[plane * sixth..(plane + 1) * sixth])
-        }
-    }
-    let infos = Vec.with_capacity<DeepInfo>(count)
+/// The slice that has row `row` of a picture, if that row is coded.
+priv fn deep_holder(runs: [DeepRun], serial: u64, row: u64) -> Option<u64> {
+    for i in 0..runs.len() { if runs[i].serial == serial && runs[i].top <= row && row < runs[i].next { return .Some(i) } }
+    .None
+}
+
+/// Joins the slices of a picture when all are complete, each after its length in four bytes.
+fn DeepSpec.join(s: DeepSpec, t: DeepTask, runs: [DeepRun], serial: u64, base: i64, reorder: bool) -> Option<Vec<u8>> {
     let data: Vec<u8> = []
-    for i in slices {
-        for m in i.infos { infos.push(m) }
-        let unit = nal(if t.slice == KEY { 0x65 } else if t.kept { 0x61 } else { 0x01 }, i.data)
+    let row: u64 = 0
+    while row < s.rows {
+        let i = if deep_holder(runs, serial, row) is .Some(v) { v } else { return .None }
+        if runs[i].next < runs[i].end { return .None }
+        let slice = s.header(t, row * s.cols, base, reorder)
+        slice.push_bytes(runs[i].writer.out)
+        let unit = nal(if t.slice == KEY { 0x65 } else if t.kept { 0x61 } else { 0x01 }, slice)
         for shift in [24u64, 16, 8, 0] { data.push((unit.len() >> shift).to_u8()) }
         data.push_bytes(unit)
+        row = runs[i].end
     }
-    try { deblock.filter(mut cur, s.w, s.h, s.outline(t, infos), 0, 0, 0)? }
-    catch { deblock.Error { reason } => fail Error { reason } }
-    let motion = Vec.with_capacity<DeepMove>(count)
-    for i in infos { motion.push(i.motion) }
-    let frame = if t.kept { DeepFrame.new(cur, s.w, s.h, t.poc, move motion) } else { DeepFrame.none() }
-    DeepShot { data, pixels: cur, frame }
+    .Some(data)
 }
 
-/// What deblocking needs of every 4x4 block.
-priv fn DeepSpec.outline(s: DeepSpec, t: DeepTask, infos: [DeepInfo]) -> Vec<deblock.Info> {
-    let out = Vec.with_capacity<deblock.Info>(s.cols * s.rows * 16)
-    for y in 0..s.rows * 4 {
-        for mx in 0..s.cols {
-            let m = infos[y / 4 * s.cols + mx]
-            for x in 0..4 {
-                let b = y % 4 / 2 * 2 + x / 2
-                let r0 = m.motion.refs[b]
-                let r1 = m.motion.refs[b + 4]
-                let f0 = if r0 < 0 { 0 } else { r0.to_u64() }
-                let f1 = if r1 < 0 { 0 } else { r1.to_u64() }
-                out.push(deblock.Info {
-                    intra: m.intra, nonzero: m.nz[y % 4 * 4 + x] != 0, qp: m.qp, eight: m.t8
-                    ref0: if r0 < 0 { -1 } else { t.lists[0][f0].to_i64() }
-                    ref1: if r1 < 0 { -1 } else { t.lists[1][f1].to_i64() }
-                    mvx: m.motion.x[b].to_i64(), mvy: m.motion.y[b].to_i64()
-                    mvx1: m.motion.x[b + 4].to_i64(), mvy1: m.motion.y[b + 4].to_i64()
-                })
-            }
+/// Deblocks the rows that are coded without a gap from the top and are not in the picture yet.
+fn DeepFrame.grow(mut f: DeepFrame, s: DeepSpec, j: DeepJob, runs: [DeepRun]) fails { Error } {
+    let rows = f.rows
+    while deep_holder(runs, f.serial, rows) is .Some(i) { rows = runs[i].next }
+    if rows == f.rows { return }
+    let lead: u64 = if f.rows > 0 { 1 } else { 0 }
+    let from = f.rows - lead
+    let tall = (rows - from) * 16
+    let band = Vec.with_capacity<u8>(s.w * tall * 3 / 2)
+    for plane in 0u64..3 {
+        // Samples of a macroblock row, and where the plane starts in a slice of `n` rows.
+        let part = if plane == 0 { s.w * 16 } else { s.w * 4 }
+        if lead > 0 {
+            let start = if plane == 0 { 0 } else { s.w * 16 + (plane - 1) * part }
+            band.push_bytes(f.tail[start..start + part])
+        }
+        let row = f.rows
+        while row < rows {
+            let i = if deep_holder(runs, f.serial, row) is .Some(v) { v } else { break }
+            let n = runs[i].end - runs[i].top
+            let start = if plane == 0 { 0 } else { n * (s.w * 16 + (plane - 1) * part) }
+            band.push_bytes(runs[i].pixels[start + (row - runs[i].top) * part..start + (runs[i].next - runs[i].top) * part])
+            row = runs[i].next
         }
     }
+    let rules = Vec.with_capacity<deblock.Rule>((rows - from) * s.cols)
+    for i in 0..(rows - from) * s.cols { rules.push(deblock.Rule { alpha: 0, beta: 0, filter: i >= lead * s.cols, across: true, slice: 0 }) }
+    try { deblock.filter_ex(mut band, s.w, tall, s.outline(j, runs, from, rows), rules, 0)? }
+    catch { deblock.Error { reason } => fail Error { reason } }
+    for row in f.rows..rows {
+        let i = if deep_holder(runs, f.serial, row) is .Some(v) { v } else { break }
+        for x in 0..s.cols { f.motion[row * s.cols + x] = runs[i].infos[(row - runs[i].top) * s.cols + x].motion }
+    }
+    f.extend(band, s.w, s.h, rows)
+}
+
+/// What deblocking needs of every 4x4 block of the macroblock rows from `from` up to `to`.
+priv fn DeepSpec.outline(s: DeepSpec, j: DeepJob, runs: [DeepRun], from: u64, to: u64) -> Vec<deblock.Info> {
+    let out = Vec.with_capacity<deblock.Info>(s.cols * (to - from) * 16)
+    for row in from..to {
+        let i = if deep_holder(runs, j.serial, row) is .Some(v) { v } else { break }
+        let at = (row - runs[i].top) * s.cols
+        for y in 0..4 { for mx in 0..s.cols { deep_outline(mut out, runs[i].infos[at + mx], j.refs, y) } }
+    }
     out
+}
+
+/// Adds the row `y` of 4x4 blocks of a macroblock.
+@inline(always)
+priv fn deep_outline(mut out: Vec<deblock.Info>, m: DeepInfo, refs: [[u64; 4]; 2], y: u64) {
+    for x in 0..4 {
+        let b = y / 2 * 2 + x / 2
+        let r0 = m.motion.refs[b]
+        let r1 = m.motion.refs[b + 4]
+        out.push(deblock.Info {
+            intra: m.intra, nonzero: m.nz[y * 4 + x] != 0, qp: m.qp, eight: m.t8
+            ref0: if r0 < 0 { -1 } else { refs[0][r0.to_u64() & 3].to_i64() }
+            ref1: if r1 < 0 { -1 } else { refs[1][r1.to_u64() & 3].to_i64() }
+            mvx: m.motion.x[b].to_i64(), mvy: m.motion.y[b].to_i64()
+            mvx1: m.motion.x[b + 4].to_i64(), mvy1: m.motion.y[b + 4].to_i64()
+        })
+    }
 }
