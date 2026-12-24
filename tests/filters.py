@@ -111,6 +111,8 @@ CASES = [
     ("drawbox=6:4:-2:0:green:t=2", None, 0, 0),
     ("drawbox=x=-100:y=0:w=50:h=20", None, 0, 0),
     ("drawbox=x=0:y=-100:w=50:h=20", None, 0, 0),
+    ("drawbox=x=(iw-w)/2:y=(ih-h)/2:w=20:h=12", None, 0, 0),
+    ("drawbox=x=(w-iw)/2:w=20:h=12:y=t", None, 0, 0),
     ("format=yuv420p", None, 0, 0),
     ("format=gray", "format=gray,format=yuv420p", 0, 0),
     ("setsar=1", None, 0, 0),
