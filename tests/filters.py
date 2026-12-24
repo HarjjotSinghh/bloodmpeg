@@ -203,6 +203,38 @@ REFUSALS = [
 ]
 
 
+# Quoted and escaped commas inside a filter graph: FFmpeg and bmpeg must read one filter, not two.
+GRAPH_QUOTING = [
+    "[0:v]lutyuv=y='clip(val,50,60)',hflip[out]",
+    "[0:v]lutyuv=y=clip(val\\,50\\,60),hflip[out]",
+    "[0:v]scale='min(iw,40)':'min(ih,24)',vflip[out]",
+    "[0:v]hue=h='30*gt(1,0)':s=1.5[x];[x]hflip[out]",
+]
+GRAPH_QUOTING_REFUSALS = [("[0:v]hflip,[out]", b"missing filter"), (",hflip[out]", b"missing filter"),
+                          ("[0:v]lutyuv=y='clip(val,50,60[out]", b"unterminated quote")]
+
+
+def check_graph_quoting():
+    source = fixture("testsrc2", (50, 30))
+    for spec in GRAPH_QUOTING:
+        want = ffmpeg("-filter_threads", "1", "-i", str(source), "-filter_complex", spec, "-map", "[out]",
+                      "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+        target = work / "graph.y4m"
+        target.unlink(missing_ok=True)
+        result = subprocess.run([binary, "-i", str(source), "-filter_complex", spec, "-map", "[out]", str(target)],
+                                env={**os.environ, "PATH": "/nonexistent"}, capture_output=True, timeout=60)
+        assert result.returncode == 0, (spec, result.stderr)
+        worst, psnr = compare(raw(target), want)
+        assert worst <= 4, (spec, worst, psnr)
+    for spec, reason in GRAPH_QUOTING_REFUSALS:
+        target = work / "graph-refused.y4m"
+        target.unlink(missing_ok=True)
+        result = subprocess.run([binary, "-i", str(source), "-filter_complex", spec, "-map", "[out]", str(target)],
+                                env={**os.environ, "PATH": "/nonexistent"}, capture_output=True, timeout=60)
+        assert result.returncode != 0 and b"bmpeg:" in result.stderr and reason in result.stderr and not target.exists(), (spec, result.stderr)
+    print(f"PASS {len(GRAPH_QUOTING)} quoted filter graphs match FFmpeg, {len(GRAPH_QUOTING_REFUSALS)} refused")
+
+
 def main():
     worst_by_kind = {}
     count = skipped = 0
@@ -239,3 +271,4 @@ def main():
 
 
 main()
+check_graph_quoting()
