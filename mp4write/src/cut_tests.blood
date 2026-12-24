@@ -1,0 +1,109 @@
+namespace mp4write
+
+// A `udta` box that holds one `free` box, which readers skip.
+priv fn free_udta() -> Vec<u8> { [0, 0, 0, 16, 0x75, 0x64, 0x74, 0x61, 0, 0, 0, 8, 0x66, 0x72, 0x65, 0x65] }
+
+/// Copies a parsed movie with `tags` in its header.
+priv fn copy_tagged(path: str, m: mp4read.Movie, audio: Option<mp4read.Audio>, limit: u64, tags: [u8])
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let video = timed_video(m.width, m.height, m.config, m.packets.len(), m.times_ms, m.frame_ns)?
+    copy_frames(path, move video, (m.config[4] & 3).to_u64() + 1, m.packets.len(), audio, limit, tags, { i =>
+        .Ok(m.packets[i].clone())
+    })?
+}
+
+test "no tags give the usual head and tags move every offset" {
+    let m = small()
+    let tracks: Vec<Track> = [timed_video(m.width, m.height, m.config, 4, m.times_ms, m.frame_ns)?]
+    for p in m.packets { add_frame(mut tracks[0], p, 4)? }
+    let plan = lay_out(mut tracks)
+    for limit in [MAX_32, 100] {
+        let plain = file_head(tracks, plan.size, limit)
+        assert tagged_head(tracks, plan.size, limit, [])? == plain
+        let tagged = tagged_head(tracks, plan.size, limit, free_udta())?
+        assert tagged.len() == plain.len() + 16
+        // The box ends the header of the movie, in front of the media data.
+        let moov = mp4write_tests.be32(plain, 0)
+        assert mp4write_tests.be32(tagged, moov) == mp4write_tests.be32(plain, moov) + 16
+        let header: u64 = if limit == 100 { 16 } else { 8 }
+        assert tagged[tagged.len() - header - 16..tagged.len() - header] == free_udta()
+    }
+}
+
+test "tags stay in the header of a copy with 32-bit and 64-bit offsets" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4cut")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let m = mp4write_tests.sample(dir)?
+        let .Some(a) = m.audio else { assert false; return }
+        for limit in [MAX_32, 1000] {
+            let out = "$dir/tagged.mp4"
+            copy_tagged(out, m, m.audio, limit, free_udta())?
+            let d = std.sys.Fs.read(out)?
+            assert (mp4write_tests.find(d, "co64") < d.len()) == (limit == 1000)
+            let at = mp4write_tests.find(d, "udta")
+            let mdat = mp4write_tests.find(d, "mdat")
+            assert at > mp4write_tests.find(d, "moov")
+            // `udta` is the last box in `moov`, and `moov` ends where the media data begins.
+            let moov = mp4write_tests.be32(d, 0)
+            assert moov + mp4write_tests.be32(d, moov) == mdat - 4
+            assert at - 4 + 16 == mdat - 4
+            let back = mp4read.parse(d)?
+            assert back.packets == m.packets
+            assert back.times_ms == m.times_ms
+            let .Some(b) = back.audio else { assert false; return }
+            mp4write_tests.same_sound(a, b)
+            // FFmpeg reads the same file.
+            mp4write_tests.same(dir, "ffprobe", "sample.mp4", "tagged.mp4", "-select_streams v -of csv=p=0 FILE -show_entries packet=pts_time,size,flags")?
+            std.sys.Fs.remove(out)?
+        }
+    }
+}
+
+priv fn range_reason(path: str, idx: mp4read.Index, first: u64, end: u64, times: [u64]) -> str needs { std.sys.Fs } {
+    try { copy_range(path, idx, first, end, times, idx.audio, [])?; "accepted" } catch {
+        Error { reason } => reason,
+        std.sys.IoError { kind, .. } => if kind == .Exists { "exists" } else { "io" },
+    }
+}
+
+test "a range of an indexed file is the file that mux makes of it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4cut")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let _ = mp4write_tests.make(dir, "${mp4write_tests.SOURCE} ${mp4write_tests.SILENCE} -t 3 ${mp4write_tests.X264} -bf 2 -g 30 -c:a aac", "in.mp4")?
+        let m = mp4read.parse(std.sys.Fs.read("$dir/in.mp4")?)?
+        let idx = mp4read.open_index("$dir/in.mp4")?
+        let n = m.packets.len()
+        let first: u64 = 0
+        for i in 1..n { if first == 0 && is_idr(m.config, m.packets[i])? { first = i } }
+        assert first > 0
+        let from = m.times_ms[first]
+        let times: Vec<u64> = [m.times_ms[i] - from for i in first..n]
+
+        copy_range("$dir/tail.mp4", idx, first, n, times, m.audio, [])?
+        let want = mux(m.width, m.height, m.config, m.packets[first..n].to_vec(), times, m.frame_ns, m.audio)?
+        assert std.sys.Fs.read("$dir/tail.mp4")? == want
+
+        // The head of the file and a single frame.
+        let head: Vec<u64> = [m.times_ms[i] for i in 0..first]
+        copy_range("$dir/head.mp4", idx, 0, first, head, .None, [])?
+        assert std.sys.Fs.read("$dir/head.mp4")? == mux(m.width, m.height, m.config, m.packets[0..first].to_vec(), head, m.frame_ns, .None)?
+        copy_range("$dir/one.mp4", idx, first, first + 1, [0], .None, free_udta())?
+        let one = mp4read.parse(std.sys.Fs.read("$dir/one.mp4")?)?
+        assert one.packets == [m.packets[first].clone()]
+        let d = std.sys.Fs.read("$dir/one.mp4")?
+        assert mp4write_tests.find(d, "udta") < mp4write_tests.find(d, "mdat")
+
+        // Ranges that are no frames, times that do not fit, and an output that is there already.
+        assert range_reason("$dir/bad.mp4", idx, first, first, []) == "no frames in the range"
+        assert range_reason("$dir/bad.mp4", idx, 0, n + 1, times) == "no frames in the range"
+        assert range_reason("$dir/bad.mp4", idx, first, n, [0]) == "need one time for each frame"
+        assert range_reason("$dir/tail.mp4", idx, first, n, times) == "exists"
+        assert !std.sys.Fs.exists("$dir/bad.mp4")?
+        assert std.sys.Fs.read("$dir/tail.mp4")? == want
+    }
+}
