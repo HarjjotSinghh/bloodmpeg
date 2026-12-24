@@ -30,12 +30,12 @@ STREAMS = {
 }
 
 
-def decoded(folder, source, *flags, name=None, times=True):
+def decoded(folder, source, *flags, name=None, times=True, video="null", exact=False):
     """bmpeg decodes `source` into a lossless MP4, which has to hold FFmpeg's pictures and times."""
     out = folder / "out.mp4"
     out.unlink(missing_ok=True)
     bmpeg("-i", source, "-an", "-qp", "0", out)
-    same_frames(frames(out), frames(source, *flags), name or source.name, times)
+    same_frames(frames(out, exact=exact), frames(source, *flags, video=video, exact=exact), name or source.name, times)
 
 
 def elementary_streams(folder):
@@ -106,6 +106,26 @@ def program_streams(folder):
         same_samples(samples(out), ffmpeg_samples(path, folder), 2, name)
 
 
+def other_containers(folder):
+    """MPEG-TS and M2TS files with each kind of sound that FFmpeg puts into them."""
+    mpeg1 = ["-c:v", "mpeg1video", "-bf", "2"]
+    mpeg2 = ["-c:v", "mpeg2video", "-bf", "2"]
+    for name, video, sound, tolerance in (
+            ("a.ts", mpeg2, ["-c:a", "mp2"], 2), ("b.ts", mpeg2, ["-c:a", "ac3"], 2), ("c.ts", mpeg1, ["-c:a", "aac"], 2),
+            ("d.m2ts", mpeg2, ["-c:a", "ac3"], 2)):
+        path, out = folder / name, folder / f"{name}.mp4"
+        ffmpeg(*picture(), *TONE, "-map", "0:v", "-map", "1:a", *video, "-q:v", "3", *sound, path)
+        decoded(folder, path, exact=True)
+        bmpeg("-i", path, "-crf", "30", out)
+        kinds = [s["codec_name"] for s in streams(out)]
+        assert kinds == ["h264", "aac"], (name, kinds)
+        got, want = len(ffmpeg_samples(out, folder)), len(ffmpeg_samples(path, folder))
+        assert abs(got - want) <= 8192, (name, got, want)
+        bmpeg("-i", path, "-crf", "30", folder / f"{name}.avi")
+        kinds = [s["codec_name"] for s in streams(folder / f"{name}.avi")]
+        assert kinds == ["h264", "pcm_s16le"], (name, kinds)
+
+
 def layer2_sound(folder):
     tones = ["-f", "lavfi", "-i", "aevalsrc='0.5*sin(440*2*PI*t)+0.3*random(0)|0.6*sin(3000*2*PI*t*t)':s={0}:d=1.5"]
     for rate, channels, bits in ((48000, 2, "384k"), (48000, 2, "128k"), (44100, 2, "64k"), (44100, 1, "192k"),
@@ -158,5 +178,5 @@ def damaged(folder):
 
 
 if __name__ == "__main__":
-    main([elementary_streams, frame_rates, random_streams, wide_chroma, halved_chroma, program_streams, layer2_sound, converted_with_filters,
-          refusals, damaged], __doc__)
+    main([elementary_streams, frame_rates, random_streams, wide_chroma, halved_chroma, program_streams, other_containers,
+          layer2_sound, converted_with_filters, refusals, damaged], __doc__)
