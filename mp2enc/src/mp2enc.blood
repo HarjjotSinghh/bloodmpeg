@@ -1,0 +1,292 @@
+/// An MPEG audio Layer II encoder: MPEG-1 at 32, 44.1 and 48 kHz and MPEG-2 at 16, 22.05 and 24 kHz, in mono
+/// or stereo, at a constant bitrate.
+///
+/// Limits: no joint stereo, no checksums, no free format. As in FFmpeg a packet comes out for every 1152
+/// samples that go in and nothing is added at the end, so a decoder gives the sound 481 samples late.
+namespace mp2enc
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Samples of each channel in a frame, and the delay of an encoder and a decoder together.
+pub const FRAME: u64 = 1152
+pub const DELAY: u64 = 481
+
+@derive(Copy, Show, Eq)
+pub struct Settings {
+    pub rate: u64
+    pub channels: u64
+    /// Bits per second. 0 stands for the usual one.
+    pub bitrate: u64
+}
+
+/// The samples before a frame that it still needs: the first transform of the hearing model starts there.
+const PAST: u64 = 640
+
+pub struct Encoder {
+    priv set: Settings
+    priv low: bool
+    /// The bitrate and sampling rate codes of the header, and the allocation table.
+    priv code: u64
+    priv pace: u64
+    priv table: u64
+    priv bands: u64
+    priv split: Split
+    priv fourier: Fourier
+    priv hearing: Hearing
+    priv scales: Vec<f64>
+    /// By channel: the last samples of the frame before, then the frame.
+    priv held: [Vec<f64>; 2]
+    priv count: u64
+}
+
+pub fn Encoder.new(s: Settings) -> Encoder fails { Error } {
+    let low = s.rate == 24000 || s.rate == 22050 || s.rate == 16000
+    let whole = if low { s.rate * 2 } else { s.rate }
+    let pace: u64 = if whole == 44100 { 0 } else if whole == 48000 { 1 } else if whole == 32000 { 2 } else {
+        fail Error { reason: "MP2 does not take ${s.rate} Hz" }
+    }
+    if s.channels == 0 || s.channels > 2 { fail Error { reason: "MP2 takes one or two channels, not ${s.channels}" } }
+    let list = if low { mp2dec.LAYER2_LOW_RATES } else { mp2dec.LAYER2_RATES }
+    let code: u64 = if s.bitrate == 0 { 14 } else { 0 }
+    for i in 1u64..15 { if list[i] * 1000 == s.bitrate { code = i } }
+    if code == 0 { fail Error { reason: "MP2 at ${s.rate} Hz has no bitrate of ${s.bitrate} bit/s" } }
+    let (table, bands) = mp2dec.layer2_table(low, s.rate, list[code] / s.channels)
+    let held: Vec<f64> = Vec.filled(PAST + FRAME, 0.0)
+    Encoder {
+        set: Settings { rate: s.rate, channels: s.channels, bitrate: list[code] * 1000 }
+        low, code, pace, table, bands
+        split: split_new()
+        fourier: fourier_new()
+        hearing: hearing_new(s.rate)
+        scales: [std.f64.pow(2.0, 1.0 - i.to_f64() / 3.0) for i in 0..63]
+        held: [held.clone(), held]
+        count: 0
+    }
+}
+
+/// The bitrate in use.
+pub fn Encoder.bitrate(e: Encoder) -> u64 { e.set.bitrate }
+
+/// What a frame is made of, by channel * 32 + band.
+struct Plan {
+    /// Band samples by channel, then block, then band.
+    lines: Vec<f64>
+    /// The code of each third's scale factor, and how the thirds share them.
+    scales: [u64; 192]
+    ways: [u64; 64]
+    /// The noise to mask ratio without any bits, and that of a quantizer with one level.
+    bare: [f64; 64]
+    ratio: [f64; 64]
+    codes: [u64; 64]
+}
+
+/// Encodes the next 1152 samples of each channel, interleaved. Fewer are filled up with silence.
+pub fn Encoder.frame(mut e: Encoder, samples: [f32]) -> Vec<u8> fails { Error } {
+    let channels = e.set.channels
+    if samples.len() > FRAME * channels || samples.len() % channels != 0 { fail Error { reason: "an MP2 frame takes 1152 samples of each channel" } }
+    for c in 0..channels {
+        for i in 0..PAST { e.held[c][i] = e.held[c][FRAME + i] }
+        for i in 0..FRAME {
+            let at = i * channels + c
+            let v = if at < samples.len() { samples[at].to_f64() } else { 0.0 }
+            // Not a number becomes silence, and the bank has little room above full scale.
+            e.held[c][PAST + i] = if v != v { 0.0 } else { std.f64.clamp(v, -1.0, 1.0) }
+        }
+    }
+    let p = Plan {
+        lines: Vec.filled(2 * FRAME, 0.0), scales: [0; 192], ways: [2; 64], bare: [0.0; 64], ratio: [0.0; 64], codes: [0; 64]
+    }
+    for c in 0..channels {
+        for i in 0u64..36 {
+            let from = (c * 36 + i) * 32
+            e.split.block(e.held[c], PAST + (i + 1) * 32, mut p.lines[from..from + 32])
+        }
+    }
+    e.weigh(mut p)
+    let size = e.size()
+    e.allot(mut p, size * 8 - 32)
+    e.count += 1
+    e.write(p, size)
+}
+
+/// The bytes of the next frame. At 44.1 and 22.05 kHz some have one more, so that the bitrate comes out right.
+fn Encoder.size(e: Encoder) -> u64 {
+    let each = 144 * e.set.bitrate
+    (e.count + 1) * each / e.set.rate - e.count * each / e.set.rate
+}
+
+/// Runs the hearing model on each third of the frame, and picks the scale factors.
+fn Encoder.weigh(mut e: Encoder, mut p: Plan) {
+    let hides: Vec<f64> = Vec.filled(192, 1.0)
+    let left: Vec<f64> = Vec.filled(SPAN / 2, 0.0)
+    let right: Vec<f64> = Vec.filled(SPAN / 2, 0.0)
+    for part in 0u64..3 {
+        // The band samples of a third are centred 128 samples before its start plus 384 for every part.
+        let from = part * 384
+        e.fourier.powers(e.held[0][from..from + SPAN], e.held[1][from..from + SPAN], mut left, mut right)
+        for c in 0..e.set.channels {
+            let to = (c * 3 + part) * 32
+            e.hearing.hides(if c == 0 { left } else { right }, mut hides[to..to + 32])
+        }
+    }
+    for c in 0..e.set.channels {
+        for band in 0..e.bands {
+            let i = c * 32 + band
+            let worth: [f64; 3] = [0.0; 3]
+            for part in 0u64..3 {
+                let most = 0.0
+                let sum = 0.0
+                for k in 0u64..12 {
+                    let v = p.lines[(c * 36 + part * 12 + k) * 32 + band]
+                    most = std.f64.max(most, std.f64.abs(v))
+                    sum += v * v
+                }
+                worth[part] = 1.0 / hides[(c * 3 + part) * 32 + band]
+                p.scales[i * 3 + part] = scale_for(most, e.scales)
+                p.bare[i] = std.f64.max(p.bare[i], sum / 12.0 * worth[part])
+            }
+            e.share(mut p, i, worth)
+        }
+    }
+}
+
+/// The code of the smallest scale factor that is not below `most`.
+fn scale_for(most: f64, scales: [f64]) -> u64 {
+    if most <= scales[62] { return 62 }
+    let code = std.num.clamp((3.0 * (1.0 - std.f64.log2(most))).to_i64(), 0, 62).to_u64()
+    while code > 0 && scales[code] < most { code -= 1 }
+    code
+}
+
+/// Lets thirds of a frame share a scale factor where that hardly raises the noise that can be heard.
+/// `worth` says how much a unit of noise counts in each third.
+fn Encoder.share(e: Encoder, mut p: Plan, i: u64, worth: [f64; 3]) {
+    let own: [u64; 3] = [p.scales[i * 3], p.scales[i * 3 + 1], p.scales[i * 3 + 2]]
+    let least = e.worst(own, worth)
+    let all = std.num.min(own[0], std.num.min(own[1], own[2]))
+    let first = std.num.min(own[0], own[1])
+    let last = std.num.min(own[1], own[2])
+    let ways: [(u64, [u64; 3]); 4] = [(2, [all, all, all]), (1, [first, first, own[2]]), (3, [own[0], last, last]), (0, own)]
+    for (way, codes) in ways {
+        let noise = e.worst(codes, worth)
+        if noise > least * 1.3 { continue }
+        for part in 0u64..3 { p.scales[i * 3 + part] = codes[part] }
+        p.ways[i] = way
+        p.ratio[i] = noise
+        return
+    }
+}
+
+/// The noise to mask ratio of a quantizer with one level, in the third where it is highest.
+fn Encoder.worst(e: Encoder, codes: [u64; 3], worth: [f64; 3]) -> f64 {
+    let most = 0.0
+    for part in 0u64..3 {
+        let scale = e.scales[codes[part]]
+        most = std.f64.max(most, scale * scale / 3.0 * worth[part])
+    }
+    most
+}
+
+/// The bits of 36 samples with a step number.
+fn step_cost(step: u64) -> u64 {
+    let bits = mp2dec.STEP_BITS[step]
+    12 * (if bits != 0 { 3 * bits } else if step == 0 { 5 } else if step == 1 { 7 } else { 10 })
+}
+
+/// Hands out `size` bits, always to the band whose noise is heard most.
+fn Encoder.allot(e: Encoder, mut p: Plan, size: u64) {
+    let room = size
+    let noise: [f64; 64] = [-1.0; 64]
+    for band in 0..e.bands {
+        for c in 0..e.set.channels {
+            room -= mp2dec.code_bits(e.table, band)
+            // Bands that hold nothing stay without bits.
+            if p.bare[c * 32 + band] > 0.0000000001 { noise[c * 32 + band] = p.bare[c * 32 + band] }
+        }
+    }
+    let factors: [u64; 4] = [20, 14, 8, 14]
+    loop {
+        let best: u64 = 64
+        let most = 0.0
+        for i in 0u64..64 { if noise[i] > most { most = noise[i]; best = i } }
+        if best == 64 { return }
+        let band = best & 31
+        let code = p.codes[best]
+        let bits = mp2dec.code_bits(e.table, band)
+        if code + 1 == 1 << bits { noise[best] = -1.0; continue }
+        let step = mp2dec.step_of(e.table, band, code + 1)
+        let cost = step_cost(step) + if code == 0 { factors[p.ways[best]] } else { 0 }
+        let paid = if code == 0 { 0 } else { step_cost(mp2dec.step_of(e.table, band, code)) }
+        if cost - paid > room { noise[best] = -1.0; continue }
+        room -= cost - paid
+        p.codes[best] = code + 1
+        let levels = mp2dec.STEPS[step].to_f64()
+        noise[best] = p.ratio[best] / (levels * levels)
+    }
+}
+
+/// Bits from the most significant end.
+struct Pen { out: Vec<u8>, at: u64 }
+
+fn Pen.put(mut w: Pen, value: u64, count: u64) {
+    for i in 0..count {
+        if value >> (count - 1 - i) & 1 != 0 { w.out[w.at >> 3] |= 128u8 >> (w.at & 7).to_u8() }
+        w.at += 1
+    }
+}
+
+fn Encoder.write(e: Encoder, p: Plan, size: u64) -> Vec<u8> {
+    let w = Pen { out: Vec.filled(size, 0), at: 0 }
+    let pad = size - 144 * e.set.bitrate / e.set.rate
+    // Sync word, version, Layer II, no checksum.
+    w.put(0xFFF, 12)
+    w.put(if e.low { 0 } else { 1 }, 1)
+    w.put(5, 3)
+    w.put(e.code, 4)
+    w.put(e.pace, 2)
+    w.put(pad, 1)
+    w.put(0, 1)
+    // Stereo or mono, and an original without copyright.
+    w.put(if e.set.channels == 1 { 0xC4 } else { 0x04 }, 8)
+    for band in 0..e.bands {
+        for c in 0..e.set.channels { w.put(p.codes[c * 32 + band], mp2dec.code_bits(e.table, band)) }
+    }
+    for band in 0..e.bands {
+        for c in 0..e.set.channels { if p.codes[c * 32 + band] != 0 { w.put(p.ways[c * 32 + band], 2) } }
+    }
+    for band in 0..e.bands {
+        for c in 0..e.set.channels {
+            let i = c * 32 + band
+            if p.codes[i] == 0 { continue }
+            w.put(p.scales[i * 3], 6)
+            if p.ways[i] == 0 || p.ways[i] == 3 { w.put(p.scales[i * 3 + 1], 6) }
+            if p.ways[i] == 0 || p.ways[i] == 1 { w.put(p.scales[i * 3 + 2], 6) }
+        }
+    }
+    for group in 0u64..12 {
+        for band in 0..e.bands {
+            for c in 0..e.set.channels { if p.codes[c * 32 + band] != 0 { e.write_three(mut w, p, c, band, group) } }
+        }
+    }
+    move w.out
+}
+
+/// Writes three samples in a row of one band.
+fn Encoder.write_three(e: Encoder, mut w: Pen, p: Plan, c: u64, band: u64, group: u64) {
+    let i = c * 32 + band
+    let step = mp2dec.step_of(e.table, band, p.codes[i])
+    let levels = mp2dec.STEPS[step]
+    let scale = e.scales[p.scales[i * 3 + group / 4]]
+    let q: [u64; 3] = [0; 3]
+    for k in 0u64..3 {
+        let v = p.lines[(c * 36 + group * 3 + k) * 32 + band] / scale
+        q[k] = std.num.clamp((std.f64.floor((v + 1.0) * levels.to_f64() / 2.0)).to_i64(), 0, levels.to_i64() - 1).to_u64()
+    }
+    let bits = mp2dec.STEP_BITS[step]
+    if bits != 0 {
+        for v in q { w.put(v, bits) }
+        return
+    }
+    w.put(q[0] + levels * (q[1] + levels * q[2]), if step == 0 { 5 } else if step == 1 { 7 } else { 10 })
+}
