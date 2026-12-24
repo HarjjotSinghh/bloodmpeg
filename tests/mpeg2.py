@@ -1,0 +1,127 @@
+"""Check the MPEG-1 and MPEG-2 video decoder and the program stream reader against FFmpeg.
+
+Usage: python3 tests/mpeg2.py /absolute/path/to/bmpeg [CHECK]
+
+The pictures have to be identical to those of FFmpeg's default decoder. Streams by FFmpeg's encoder
+cover I, P and B pictures, both scans, all DC precisions, interlaced frame pictures and both kinds
+of quantizer. `mpeg2_maker.py` adds random streams with field pictures, 16x8 and dual prime
+vectors, concealment vectors and stuffing. For those FFmpeg runs with `-cpuflags 0`: noise makes the
+transform overflow, where FFmpeg's C code wraps around and its SSE code saturates, and this decoder
+does what the C code does. Layer II sound may differ by 2 of 65536 steps, since FFmpeg decodes it
+with floating point numbers.
+"""
+import subprocess
+import sys
+from pathlib import Path
+
+from old_tools import (TONE, bmpeg, damage, ffmpeg, ffmpeg_samples, frames, main, picture, same_frames,
+                       same_samples, samples, streams, survives)
+
+MAKER = Path(__file__).resolve().parent / "mpeg2_maker.py"
+
+STREAMS = {
+    "one_i.m2v": ["-c:v", "mpeg2video", "-q:v", "3", "-g", "1"],
+    "one_p.m2v": ["-c:v", "mpeg2video", "-q:v", "5", "-g", "12"],
+    "one_b.m2v": ["-c:v", "mpeg2video", "-q:v", "2", "-bf", "2", "-dc", "10"],
+    "low_rate.m2v": ["-c:v", "mpeg2video", "-b:v", "150k", "-bf", "2", "-intra_vlc", "1"],
+    "interlaced.m2v": ["-c:v", "mpeg2video", "-q:v", "3", "-bf", "2", "-flags", "+ildct+ilme", "-alternate_scan", "1"],
+    "quantizer.m2v": ["-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", "-non_linear_quant", "1", "-qmax", "28"],
+    "first.m1v": ["-c:v", "mpeg1video", "-q:v", "3", "-bf", "2", "-f", "mpeg1video"],
+}
+
+
+def decoded(folder, source, *flags, name=None, times=True):
+    """bmpeg decodes `source` into a lossless MP4, which has to hold FFmpeg's pictures and times."""
+    out = folder / "out.mp4"
+    out.unlink(missing_ok=True)
+    bmpeg("-i", source, "-an", "-qp", "0", out)
+    same_frames(frames(out), frames(source, *flags), name or source.name, times)
+
+
+def elementary_streams(folder):
+    for name, options in STREAMS.items():
+        size = "162x98" if name in ("one_p.m2v", "first.m1v") else "160x96"
+        ffmpeg(*picture(size), *options, folder / name)
+        decoded(folder, folder / name)
+
+
+def frame_rates(folder):
+    for rate in ("30000/1001", "24", "50"):
+        ffmpeg(*picture(rate=rate, seconds="0.8"), "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", folder / "r.m2v")
+        decoded(folder, folder / "r.m2v", name=rate)
+
+
+def random_streams(folder):
+    path = folder / "random.m2v"
+    for seed in range(1, 9):
+        for kind, fields in (("1", "0"), ("2", "0"), ("2", "0.5"), ("2", "1")):
+            subprocess.run([sys.executable, MAKER, str(seed), kind, fields, path], check=True, timeout=120)
+            decoded(folder, path, "-cpuflags", "0", "-idct", "simple", name=(seed, kind, fields), times=False)
+
+
+def program_streams(folder):
+    for name, options in (("a.mpg", ["-c:v", "mpeg1video", "-bf", "2"]), ("b.mpg", ["-c:v", "mpeg2video", "-bf", "2", "-f", "vob"]),
+                          ("c.vob", ["-c:v", "mpeg2video", "-flags", "+ildct+ilme"])):
+        path = folder / name
+        ffmpeg(*picture(), *TONE, "-map", "0:v", "-map", "1:a", *options, "-q:v", "3", "-c:a", "mp2", "-b:a", "192k", path)
+        decoded(folder, path)
+        out = folder / f"{name}.wav"
+        bmpeg("-i", path, "-vn", out)
+        same_samples(samples(out), ffmpeg_samples(path, folder), 2, name)
+
+
+def layer2_sound(folder):
+    tones = ["-f", "lavfi", "-i", "aevalsrc='0.5*sin(440*2*PI*t)+0.3*random(0)|0.6*sin(3000*2*PI*t*t)':s={0}:d=1.5"]
+    for rate, channels, bits in ((48000, 2, "384k"), (48000, 2, "128k"), (44100, 2, "64k"), (44100, 1, "192k"),
+                                 (32000, 1, "48k"), (24000, 2, "96k"), (22050, 1, "32k"), (16000, 1, "160k")):
+        path, out = folder / "s.mpg", folder / "s.wav"
+        out.unlink(missing_ok=True)
+        source = [t.format(rate) for t in tones]
+        ffmpeg(*picture(seconds="0.4"), *source, "-map", "0:v", "-map", "1:a", "-c:v", "mpeg2video", "-c:a", "mp2",
+               "-ac", channels, "-b:a", bits, path)
+        bmpeg("-i", path, "-vn", out)
+        same_samples(samples(out), ffmpeg_samples(path, folder), 2, (rate, channels, bits))
+
+
+def converted_with_filters(folder):
+    """The normal way of use: a filter, H.264 and AAC in MP4."""
+    source, out = folder / "a.mpg", folder / "a.mp4"
+    ffmpeg(*picture("320x192"), *TONE, "-map", "0:v", "-map", "1:a", "-c:v", "mpeg2video", "-q:v", "2", "-bf", "2",
+           "-c:a", "mp2", source)
+    bmpeg("-i", source, "-vf", "scale=160:96", "-crf", "20", out)
+    kinds = [(s["codec_name"], s.get("width")) for s in streams(out)]
+    assert kinds == [("h264", 160), ("aac", None)], kinds
+    got, want = frames(out), frames(source)
+    assert len(got) == len(want)
+    assert all(abs(a[0] - b[0]) <= 1.01 for a, b in zip(got, want)), (got[:3], want[:3])
+
+
+def refusals(folder):
+    ffmpeg(*picture(), "-c:v", "mpeg2video", "-pix_fmt", "yuv422p", folder / "wide.m2v")
+    bmpeg("-i", folder / "wide.m2v", folder / "x.mp4", reject="only 4:2:0 MPEG-2 video is supported")
+    ffmpeg(*picture(), "-c:v", "mpeg2video", "-q:v", "3", folder / "good.m2v")
+    bmpeg("-i", folder / "good.m2v", "-c:v", "copy", folder / "x.mp4", reject="bmpeg:")
+    data = (folder / "good.m2v").read_bytes()
+    (folder / "none.m2v").write_bytes(data[:8])
+    bmpeg("-i", folder / "none.m2v", folder / "x.mp4", reject="bmpeg:")
+    (folder / "empty.mpg").write_bytes(b"")
+    bmpeg("-i", folder / "empty.mpg", folder / "x.mp4", reject="bmpeg:")
+    ffmpeg(*picture("176x112"), "-c:v", "mpeg2video", "-q:v", "3", folder / "other.m2v")
+    (folder / "two.m2v").write_bytes(data + (folder / "other.m2v").read_bytes())
+    bmpeg("-i", folder / "two.m2v", folder / "x.mp4", reject="the picture size changes")
+    ffmpeg(*picture(), *TONE, "-map", "0:v", "-map", "1:a", "-c:v", "mpeg2video", "-c:a", "ac3", "-f", "vob", folder / "ac3.vob")
+    bmpeg("-i", folder / "ac3.vob", folder / "x.mp4", reject="use -an to leave the sound out")
+    bmpeg("-i", folder / "ac3.vob", "-an", folder / "x.mp4")
+
+
+def damaged(folder):
+    ffmpeg(*picture(seconds="0.3"), *TONE, "-map", "0:v", "-map", "1:a", "-c:v", "mpeg2video", "-bf", "2", "-c:a", "mp2",
+           "-t", "0.3", folder / "a.mpg")
+    codes = [survives(folder / "bad.mpg", folder / "x.mp4", "-qp", "30") for _ in damage(folder / "a.mpg", folder / "bad.mpg", 60, 1)]
+    codes += [survives(folder / "bad.mpg", folder / "x.mp4", "-qp", "30") for _ in damage(folder / "a.mpg", folder / "bad.mpg", 40, 2, last=400)]
+    assert 0 < sum(codes), "no damaged file was refused"
+
+
+if __name__ == "__main__":
+    main([elementary_streams, frame_rates, random_streams, program_streams, layer2_sound, converted_with_filters,
+          refusals, damaged], __doc__)

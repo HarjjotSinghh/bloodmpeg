@@ -1,0 +1,277 @@
+namespace app
+
+// A QuickTime-style movie with Motion JPEG pictures and, if there is one, an AAC track. The audio
+// track is the one that `mp4write` makes for an M4A file, with its sample offsets moved. The sound
+// lies behind the pictures in the file, not between them.
+
+priv fn old_open(mut o: Vec<u8>, kind: str) -> u64 {
+    let at = o.len()
+    o.push_u32_be(0)
+    o.push_bytes(std.bytes.of_str(kind))
+    at
+}
+
+/// Like `old_open`, for a box with a version and flags, here always version 0.
+priv fn old_open_full(mut o: Vec<u8>, kind: str, flags: u32) -> u64 {
+    let at = old_open(mut o, kind)
+    o.push_u32_be(flags)
+    at
+}
+
+priv fn old_close(mut o: Vec<u8>, at: u64) {
+    let size = (o.len() - at).to_u32()
+    o.put_u32_be(at, size)
+}
+
+priv fn old_put32(mut o: Vec<u8>, values: [u64]) {
+    for v in values { o.push_u32_be((v & 0xFFFFFFFF).to_u32()) }
+}
+
+/// How long each picture lasts, in ticks of `scale`.
+struct OldClock {
+    scale: u64
+    first: u64
+    lasts: Vec<u64>
+}
+
+/// Exact steps when the pictures come at a constant rate, else ticks of 1/90000 second.
+fn old_clock_of(stamps: [u64], frame_ns: u64) -> OldClock fails { Problem } {
+    let rate = probe_rate(frame_ns)
+    let steady = rate.num <= 1000000 && rate.den <= 1000000
+    let scale = if steady { rate.num } else { 90000 }
+    let unit = if steady { rate.den } else { 1 }
+    let ticks: Vec<u64> = []
+    for t in stamps {
+        old_refuse(t / 1000000000 > 1000000, "the video is too long")?
+        let exact = t.to_f64() * scale.to_f64() / 1000000000.0
+        let near = std.f64.floor(exact / unit.to_f64() + 0.5) * unit.to_f64()
+        // Two milliseconds, since times that came through a container are rounded.
+        if steady && std.f64.abs(exact - near) / scale.to_f64() > 0.002 { return old_clock_free(stamps, frame_ns)? }
+        ticks.push((near + 0.5).to_u64())
+    }
+    old_clock_made(ticks, scale, if steady { rate.den } else { frame_ns * 9 / 100000 })?
+}
+
+priv fn old_clock_free(stamps: [u64], frame_ns: u64) -> OldClock fails { Problem } {
+    let ticks = [(t * 9 + 50000) / 100000 for t in stamps]
+    old_clock_made(ticks, 90000, frame_ns * 9 / 100000)?
+}
+
+priv fn old_clock_made(ticks: [u64], scale: u64, last: u64) -> OldClock fails { Problem } {
+    let lasts: Vec<u64> = []
+    for i in 1..ticks.len() {
+        old_refuse(ticks[i] <= ticks[i - 1], "two pictures have the same time")?
+        lasts.push(ticks[i] - ticks[i - 1])
+    }
+    lasts.push(std.num.max(last, 1))
+    for n in lasts { old_refuse(n > 0x7FFFFFFF, "a picture lasts too long")? }
+    old_refuse(ticks[ticks.len() - 1] > 0x7FFFFFFF * 1, "the video is too long")?
+    OldClock { scale, first: ticks[0], lasts: move lasts }
+}
+
+/// The boxes of an M4A file that matter here: the audio track, its clock, and its samples.
+struct OldTrak {
+    trak: Vec<u8>
+    scale: u64
+    length: u64
+    data: Vec<u8>
+    /// Where the samples were in the file they come from.
+    from: u64
+}
+
+priv fn old_kind(d: [u8], at: u64, kind: str) -> bool { std.bytes.eq(d[at + 4..at + 8], std.bytes.of_str(kind)) }
+
+/// Takes apart a file that `mp4write.audio_only` just made, whose boxes all have 32-bit sizes.
+priv fn old_trak(audio: mp4read.Audio) -> OldTrak fails { Problem } {
+    let d = try { mp4write.audio_only(audio)? } catch { mp4write.Error { reason } => fail Problem { message: "sound: $reason" } }
+    let t = OldTrak { trak: [], scale: 0, length: 0, data: [], from: 0 }
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        let size = std.bytes.load_u32_be(d, at).to_u64()
+        old_refuse(size < 8 || size > d.len() - at, "unexpected audio track")?
+        if old_kind(d, at, "moov") { at += 8; continue }
+        if old_kind(d, at, "mvhd") {
+            old_refuse(d[at + 8] != 0, "the sound is too long")?
+            t.scale = std.bytes.load_u32_be(d, at + 20).to_u64()
+            t.length = std.bytes.load_u32_be(d, at + 24).to_u64()
+        } else if old_kind(d, at, "trak") {
+            t.trak = d[at..at + size].to_vec()
+        } else if old_kind(d, at, "mdat") {
+            t.from = at
+            t.data = d[at..at + size].to_vec()
+        }
+        at += size
+    }
+    old_refuse(t.trak.is_empty() || t.data.is_empty() || t.scale == 0, "unexpected audio track")?
+    move t
+}
+
+/// Moves the audio track to where its samples went, and makes it the second track.
+priv fn old_move_trak(mut trak: Vec<u8>, from: u64, to: u64) fails { Problem } {
+    let head = std.bytes.find(trak, 0, trak.len(), std.bytes.of_str("tkhd"))
+    old_refuse(head + 24 > trak.len() || trak[head + 4] != 0, "unexpected audio track")?
+    trak.put_u32_be(head + 16, 2)
+    let table = old_box_in(trak, ["mdia", "minf", "stbl", "stco"])?
+    let count = std.bytes.load_u32_be(trak, table + 12).to_u64()
+    for i in 0..count {
+        let at = table + 16 + i * 4
+        let old = std.bytes.load_u32_be(trak, at).to_u64()
+        trak.put_u32_be(at, (old + to - from).to_u32())
+    }
+}
+
+/// Where the box at the end of `path` starts, inside the box that `d` holds.
+priv fn old_box_in(d: [u8], path: [str]) -> u64 fails { Problem } {
+    let at: u64 = 8
+    let found: u64 = 0
+    for kind in path {
+        let hit = false
+        while !hit && at + 8 <= d.len() {
+            if old_kind(d, at, kind) { hit = true } else { at += std.num.max(8, std.bytes.load_u32_be(d, at).to_u64()) }
+        }
+        old_refuse(!hit, "unexpected audio track")?
+        found = at
+        at += 8
+    }
+    found
+}
+
+/// Sample tables of the pictures, each in a chunk of its own. The caller fills in the offsets, which
+/// start at the returned place.
+priv fn old_picture_tables(mut o: Vec<u8>, w: u64, h: u64, frames: [Vec<u8>], clock: OldClock) -> u64 {
+    let stbl = old_open(mut o, "stbl")
+    let stsd = old_open_full(mut o, "stsd", 0)
+    old_put32(mut o, [1])
+    let entry = old_open(mut o, "jpeg")
+    old_put32(mut o, [0, 1, 0, 0, 0, 0, w << 16 | h, 0x480000, 0x480000, 0, 0x10000 | 12])
+    // The name of the compressor in 32 bytes, of which the first is its length, then the depth.
+    o.push_bytes(std.bytes.of_str("Photo - JPEG"))
+    for _ in 0..19 { o.push(0) }
+    old_put32(mut o, [24 << 16 | 0xFFFF])
+    old_close(mut o, entry)
+    old_close(mut o, stsd)
+    let stts = old_open_full(mut o, "stts", 0)
+    let runs_at = o.len()
+    old_put32(mut o, [0])
+    let runs: u64 = 0
+    let i: u64 = 0
+    while i < frames.len() {
+        let end = i + 1
+        while end < frames.len() && clock.lasts[end] == clock.lasts[i] { end += 1 }
+        old_put32(mut o, [end - i, clock.lasts[i]])
+        runs += 1
+        i = end
+    }
+    o.put_u32_be(runs_at, runs.to_u32())
+    old_close(mut o, stts)
+    let stsc = old_open_full(mut o, "stsc", 0)
+    old_put32(mut o, [1, 1, 1, 1])
+    old_close(mut o, stsc)
+    let stsz = old_open_full(mut o, "stsz", 0)
+    old_put32(mut o, [0, frames.len()])
+    for f in frames { old_put32(mut o, [f.len()]) }
+    old_close(mut o, stsz)
+    let stco = old_open_full(mut o, "stco", 0)
+    old_put32(mut o, [frames.len()])
+    let table = o.len()
+    for _ in frames { old_put32(mut o, [0]) }
+    old_close(mut o, stco)
+    old_close(mut o, stbl)
+    table
+}
+
+priv fn old_matrix(mut o: Vec<u8>) { old_put32(mut o, [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]) }
+
+/// The picture track. Returns where its offsets belong.
+priv fn old_picture_track(mut o: Vec<u8>, w: u64, h: u64, frames: [Vec<u8>], clock: OldClock, movie_scale: u64) -> u64 {
+    let total: u64 = 0
+    for n in clock.lasts { total += n }
+    let wait = clock.first * movie_scale / clock.scale
+    let shown = (total * movie_scale + clock.scale - 1) / clock.scale
+    let trak = old_open(mut o, "trak")
+    let tkhd = old_open_full(mut o, "tkhd", 3)
+    old_put32(mut o, [0, 0, 1, 0, wait + shown, 0, 0, 0, 0])
+    old_matrix(mut o)
+    old_put32(mut o, [w << 16, h << 16])
+    old_close(mut o, tkhd)
+    let edts = old_open(mut o, "edts")
+    let elst = old_open_full(mut o, "elst", 0)
+    old_put32(mut o, [if wait > 0 { 2 } else { 1 }])
+    if wait > 0 { old_put32(mut o, [wait, 0xFFFFFFFF, 0x10000]) }
+    old_put32(mut o, [shown, 0, 0x10000])
+    old_close(mut o, elst)
+    old_close(mut o, edts)
+    let mdia = old_open(mut o, "mdia")
+    let mdhd = old_open_full(mut o, "mdhd", 0)
+    // The language is not known.
+    old_put32(mut o, [0, 0, clock.scale, total, 0x55C40000])
+    old_close(mut o, mdhd)
+    let hdlr = old_open_full(mut o, "hdlr", 0)
+    old_put32(mut o, [0])
+    o.push_bytes(std.bytes.of_str("vide"))
+    old_put32(mut o, [0, 0, 0])
+    o.push_bytes(std.bytes.of_str("video"))
+    o.push(0)
+    old_close(mut o, hdlr)
+    let minf = old_open(mut o, "minf")
+    let vmhd = old_open_full(mut o, "vmhd", 1)
+    old_put32(mut o, [0, 0])
+    old_close(mut o, vmhd)
+    let dinf = old_open(mut o, "dinf")
+    let dref = old_open_full(mut o, "dref", 0)
+    old_put32(mut o, [1])
+    let url = old_open_full(mut o, "url ", 1)
+    old_close(mut o, url)
+    old_close(mut o, dref)
+    old_close(mut o, dinf)
+    let table = old_picture_tables(mut o, w, h, frames, clock)
+    old_close(mut o, minf)
+    old_close(mut o, mdia)
+    old_close(mut o, trak)
+    table
+}
+
+/// Writes the movie. `stamps` are the times of the pictures in nanoseconds, in rising order, and the
+/// last picture lasts `frame_ns`. The caller keeps the packets below 256 MiB, so that all offsets
+/// have 32 bits.
+fn old_jpeg_movie(w: u64, h: u64, frames: [Vec<u8>], stamps: [u64], frame_ns: u64, audio: Option<mp4read.Audio>) -> Vec<u8> fails { Problem } {
+    let clock = old_clock_of(stamps, frame_ns)?
+    let sound: Option<OldTrak> = if audio is .Some(a) { .Some(old_trak(a)?) } else { .None }
+    let movie_scale = if sound is .Some(s) { s.scale } else { std.num.max(clock.scale, 1000) }
+    let length = clock.first
+    for n in clock.lasts { length += n }
+    old_refuse(length / clock.scale * movie_scale > 0x7FFFFFFF, "the video is too long")?
+    length = (length * movie_scale + clock.scale - 1) / clock.scale
+    if sound is .Some(s) { length = std.num.max(length, s.length) }
+    let o: Vec<u8> = []
+    let ftyp = old_open(mut o, "ftyp")
+    o.push_bytes(std.bytes.of_str("isom"))
+    old_put32(mut o, [512])
+    o.push_bytes(std.bytes.of_str("isom"))
+    old_close(mut o, ftyp)
+    let moov = old_open(mut o, "moov")
+    let mvhd = old_open_full(mut o, "mvhd", 0)
+    old_put32(mut o, [0, 0, movie_scale, length, 0x10000, 0x1000000, 0, 0])
+    old_matrix(mut o)
+    old_put32(mut o, [0, 0, 0, 0, 0, 0, 3])
+    old_close(mut o, mvhd)
+    let table = old_picture_track(mut o, w, h, frames, clock, movie_scale)
+    let bytes: u64 = 8
+    for f in frames { bytes += f.len() }
+    let tail: Vec<u8> = []
+    if sound.take() is .Some(s) {
+        old_move_trak(mut s.trak, s.from, o.len() + s.trak.len() + bytes)?
+        o.push_bytes(s.trak)
+        tail = std.mem.take(mut s.data)
+    }
+    old_close(mut o, moov)
+    let mdat = old_open(mut o, "mdat")
+    for i in 0..frames.len() {
+        let at = o.len().to_u32()
+        o.put_u32_be(table + i * 4, at)
+        o.push_bytes(frames[i])
+    }
+    old_close(mut o, mdat)
+    o.push_bytes(tail)
+    o
+}
