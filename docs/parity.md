@@ -79,12 +79,16 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | crop, pad, transpose, drawbox, format, eq, boxblur | done | `filters.py` | Exact on yuv420p |
 | scale | partial | `filters.py` | `neighbor` is exact, other kernels differ by up to 4 levels |
 | overlay, hstack, vstack, split on one input | done | `workflows.py` | |
-| overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py` | MP4 inputs, even offsets |
-| concat with audio | done | `multi_input.py` | MP4 inputs |
-| amix | partial | `mixing.py` | Not in the same graph as several video inputs |
+| overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py`, `graphs.py` | MP4, MOV, MKV, TS, PNG and JPEG inputs. Odd and moving overlay positions, `enable` |
+| concat with audio | done | `multi_input.py`, `graphs.py` | |
+| amix | done | `mixing.py`, `graphs.py` | Also next to pictures in one graph |
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |
-| fps, setpts, fade, trim | partial | `timing_filters.py` | In `-vf` only, fades to black only |
-| xfade | missing | | |
+| fps, setpts, fade, trim | partial | `timing_filters.py`, `graphs.py` | In `-vf` and in graphs. Fades to black, or in alpha |
+| xfade and acrossfade | partial | `xfade.py` | 12 of the transitions. Chroma within 2 levels |
+| reverse, loop, tpad, select, tile, zoompan | done | `xfade.py` | A graph holds up to 1 GiB of pictures |
+| curves, colorchannelmixer, vignette, hqdn3d | done | `more_filters.py`, `xfade.py` | Within a few levels, as they work on RGB in FFmpeg |
+| rotate | partial | `more_filters.py`, `graphs.py` | No transparent `fillcolor` |
+| yadif | partial | `more_filters.py` | Progressive pictures pass through. Interlaced pictures are not supported |
 | hue, gblur, unsharp, lutyuv | done | `timing_filters.py` | Exact on yuv420p |
 | drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Not in `-filter_complex`. Clips, blur, rotation, karaoke and drawings in ASS are left out with a warning |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |

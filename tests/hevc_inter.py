@@ -34,6 +34,10 @@ def wanted(name):
     return not only or any(f in name for f in only)
 
 
+class EncoderCrash(Exception):
+    """The reference encoder died, which says nothing about bmpeg."""
+
+
 def make(name, size, frames, x265, source="testsrc2", noise=6, vf="", rate=25):
     """Encodes a fixture with libx265 at default GOP settings plus `x265` and returns its path."""
     path = work / f"{name}.hevc"
@@ -41,7 +45,9 @@ def make(name, size, frames, x265, source="testsrc2", noise=6, vf="", rate=25):
     result = ffmpeg("-f", "lavfi", "-i", f"{source}=size={size}:rate={rate}", "-frames:v", str(frames),
                     "-vf", ",".join(filters) or "null", "-pix_fmt", "yuv420p", "-c:v", "libx265",
                     "-x265-params", f"pools=none:frame-threads=1:log-level=error:{x265}", "-f", "hevc", str(path))
-    assert result.returncode == 0, result.stderr
+    if result.returncode < 0:
+        raise EncoderCrash(f"x265 died with signal {-result.returncode} on {name}")
+    assert result.returncode == 0, (result.returncode, result.stderr)
     return path
 
 
@@ -327,10 +333,13 @@ def refusals():
     # Without its first picture the stream has nothing to start from.
     finishes("refuse_no_start", join(heads + [u for u in units[slices[1]:] if kind(u) < 32]), may_decode=False)
     # Without a thread pool x265 still takes `slices` but loses all blocks after the first slice, which has no
-    # end. FFmpeg reports errors and shows noise in their place.
-    lossy = make("slices_lost_source", "320x240", 4, "slices=3:pools=none:qp=28")
-    require_slices(lossy)
-    finishes("refuse_unended_slice", lossy.read_bytes(), may_decode=False)
+    # end. FFmpeg reports errors and shows noise in their place. On macOS x265 crashes instead.
+    try:
+        lossy = make("slices_lost_source", "320x240", 4, "slices=3:pools=none:qp=28")
+        require_slices(lossy)
+        finishes("refuse_unended_slice", lossy.read_bytes(), may_decode=False)
+    except EncoderCrash as crash:
+        print(f"skip refuse_unended_slice: {crash}")
     # A picture removed from the middle leaves references missing: the decoder invents grey pictures or refuses.
     finishes("damaged_missing_picture", join(units[:slices[4]] + units[slices[5]:]))
     finishes("damaged_missing_ref_picture", join(units[:slices[1]] + units[slices[2]:]))
