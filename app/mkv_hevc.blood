@@ -1,0 +1,120 @@
+namespace app
+
+// HEVC in Matroska, copied to and from MP4. The access units are never touched: Matroska stores them
+// length-prefixed like MP4 does, and its CodecPrivate is the same HEVCDecoderConfigurationRecord as
+// the hvcC box. Only the times change shape. Matroska has one presentation time for each block,
+// in milliseconds, in decode order. MP4 has decode durations and offsets, so the decode times come
+// back from the presentation times: the n-th decoded frame gets the n-th smallest time.
+//
+// Limits: one video track; the packets stay within 256 MiB; times are rounded to the millisecond
+// on the way into Matroska and the decode times are rebuilt on the way out, so they may differ
+// from the original MP4's by a few milliseconds while the order of pictures is the same; no cuts.
+
+const MKV_HEVC: str = "V_MPEGH/ISO/HEVC"
+/// Matroska counts milliseconds.
+const MKV_HEVC_SCALE: u64 = 1000
+
+/// The HEVC track `v` of a Matroska file as video for `mp4write.mux_hevc`, with a clock of
+/// milliseconds. Fails when the track has no configuration record, no frames or too many bytes.
+priv fn mkv_hevc_video(m: mkvread.Mkv, v: u64) -> mp4write.HevcVideo needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = m.tracks[v]
+    if t.frames.is_empty() { fail Problem { message: "no video frames" } }
+    if t.private.len() < 23 { fail Problem { message: "HEVC track without a decoder configuration" } }
+    if mkv_bytes(m, v) > LIMIT {
+        fail Problem { message: "Matroska packets exceed 256 MiB, only Matroska to Matroska copy handles that" }
+    }
+    let n = t.frames.len()
+    let times = [mkv_ms(f.time_ns) for f in t.frames]
+    let shown = std.slice.to_vec(times)
+    shown.sort_u64()
+    let step = std.num.max(1, mkv_ms(mkv_frame_ns(t, times)))
+    let deltas: Vec<u64> = Vec.with_capacity<u64>(n)
+    let offsets: Vec<i64> = Vec.with_capacity<i64>(n)
+    for i in 0..n {
+        deltas.push(if i + 1 < n { shown[i + 1] - shown[i] } else { step })
+        // The decode time of the frame is the i-th shown time, counted from the first.
+        offsets.push(times[i].to_i64() - shown[i].to_i64())
+    }
+    let packets = try { m.packets(v)? } catch {
+        mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    mp4write.HevcVideo {
+        width: t.width, height: t.height, tag: "hvc1", config: t.private.clone(), extra: [],
+        scale: MKV_HEVC_SCALE, packets, deltas, offsets, keys: [f.key for f in t.frames],
+        wait: shown[0], from: 0, length: shown[n - 1] + step - shown[0], matrix: []
+    }
+}
+
+/// `-c copy` from a Matroska file whose first video track is HEVC into MP4, with its AAC audio unless
+/// `-an` says no or `extra` holds the audio.
+fn mkv_hevc_to_mp4(m: mkvread.Mkv, v: u64, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs } fails { Problem, mp4write.Error, std.sys.IoError } {
+    if o.video != "copy" { fail Problem { message: "HEVC from Matroska can only be copied, use -c copy" } }
+    if o.trim() { fail Problem { message: "HEVC stream copy does not support cuts" } }
+    let video = mkv_hevc_video(m, v)?
+    let a: Option<u64> = if extra.is_some() { .None } else { mkv_pick_one(m, o)? }
+    let source: Option<mp4read.Audio> = .None
+    if a is .Some(i) { source = .Some(mkv_audio(m, i)?) }
+    let audio = select_audio(o, source.take(), move extra)?
+    mp4write.mux_hevc(video, audio)?
+}
+
+/// The times of the frames of `video` on the clock of the finished movie, in whole milliseconds, in
+/// decode order. A frame that the edit cuts off cannot go into a Matroska file.
+priv fn mkv_hevc_times(video: mp4write.HevcVideo) -> Vec<u64> fails { Problem } {
+    let times: Vec<u64> = Vec.with_capacity<u64>(video.packets.len())
+    let now: i64 = 0
+    for i in 0..video.packets.len() {
+        let ticks = now + video.offsets[i] - video.from.to_i64() + video.wait.to_i64()
+        if ticks < 0 { fail Problem { message: "HEVC frame before the start of the movie" } }
+        if ticks.to_u64() > HMUX_MAX_TICKS { fail Problem { message: "HEVC times do not fit" } }
+        times.push((ticks.to_u64() * 1000 + video.scale / 2) / video.scale)
+        now += video.deltas[i].to_i64()
+    }
+    times
+}
+
+/// The Matroska file for HEVC video and its AAC, from what an MP4 file holds. The packets are moved.
+fn mkv_from_hevc(move video: mp4write.HevcVideo, move audio: Option<mp4read.Audio>) -> Vec<u8> fails { Problem } {
+    let times = mkv_hevc_times(video)?
+    let step = mkv_step_ns(times)
+    let tracks: Vec<mkvwrite.TrackInfo> = [mkvwrite.TrackInfo {
+        kind: 1, codec: MKV_HEVC, private: video.config.clone(), width: video.width, height: video.height,
+        rate: 0, channels: 0, bit_depth: 0, default_ns: step, delay_ns: 0, preroll_ns: 0
+    }]
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    let last: u64 = 0
+    for i in 0..video.packets.len() {
+        frames.push(mkvwrite.FrameInfo {
+            track: 0, time_ms: times[i], len: video.packets[i].len(), key: video.keys[i], discard_ns: 0, duration_ms: 0
+        })
+        last = std.num.max(last, times[i])
+    }
+    let end_ms = last.to_f64() + step.to_f64() / 1000000.0
+    let ends = (video.wait + video.length) * 1000 / video.scale
+    if ends.to_f64() > end_ms { end_ms = ends.to_f64() }
+    let data: Vec<Vec<u8>> = []
+    for p in move video.packets { data.push(move p) }
+    if audio.take() is .Some(a) { end_ms = mkv_add_audio(mut tracks, mut frames, mut data, move a, end_ms) }
+    try { mkvwrite.mux_tracks(tracks, frames, data, end_ms)? }
+    catch { mkvwrite.TrackError { reason } => fail Problem { message: "Matroska muxer: $reason" } }
+}
+
+/// The Matroska bytes for the HEVC of an MP4 file, with its AAC audio unless `-an` says no or `extra`
+/// holds the audio, or `.None` when the file holds no HEVC. Then `extra` stays as it was.
+fn mkv_hevc_from_mp4(data: [u8], o: Options, mut extra: Option<mp4read.Audio>) -> Option<Vec<u8>> fails { Problem } {
+    let .Some(video) = hmux_read(data)? else { return .None }
+    if o.trim() { fail Problem { message: "HEVC stream copy does not support cuts" } }
+    let source: Option<mp4read.Audio> = .None
+    if !o.no_audio && extra.is_none() {
+        match try mp4read.extract_audio(data) {
+            .Ok(track) => { source = .Some(track) },
+            .Err(mp4read.Error { reason, .. }) => {
+                if reason != "no audio track" { fail Problem { message: "HEVC audio: $reason" } }
+            }
+        }
+    }
+    let audio = select_audio(o, source.take(), extra.take())?
+    .Some(mkv_from_hevc(move video, move audio)?)
+}
