@@ -1,164 +1,336 @@
 namespace avc
 
-// Partition dimensions are in 4x4 blocks. Subpartitions of one 8x8 group share
-// a reference index, but each carries its own motion vector differences.
+// Motion vectors of a picture (8.4.1) and the strength of its deblocking edges (8.7.2.1), worked out
+// from the parsed syntax before any sample is touched. A picture depends on another one here only
+// for the co-located motion of its B slices.
+
+/// The motion of one 4x4 block: vectors in quarter samples and what they refer to, for both lists.
 @derive(Copy)
-struct Part {
-    x: u64
-    y: u64
-    w: u64
-    h: u64
-    group: u64
-    mask: u64
+struct Cell {
+    x: [i16; 2] = [0; 2]
+    y: [i16; 2] = [0; 2]
+    /// The id of the picture times 256 plus the reference index. `UNUSED` when the list is not used,
+    /// and then the vector is zero.
+    r: [i32; 2] = [-1; 2]
 }
 
-fn partitions(c: avchead.Config, s: avchead.Slice, kind: u64, mut r: cabac.Reader, mut pos: u64)
-    -> Vec<Part> fails { Error, cabac.Error } {
-    let out: Vec<Part> = []
-    if (s.is_b && kind == 22) || (!s.is_b && kind >= 3) {
-        for i in 0..4 {
-            let sub = if c.cabac { cabac.sub_type(mut r, s.data, s.is_b)? } else { ue(s.data, mut pos)? }
-            if (s.is_b && sub > 12) || (!s.is_b && sub > 3) {
-                fail Error { reason: "invalid sub-macroblock type" }
-            }
-            let mask = if !s.is_b { 1u64 } else if sub <= 3 { sub }
-                else if sub < 10 { 1 + (sub - 4) / 2 } else { sub - 9 }
-            let shape = if !s.is_b { sub } else if sub <= 3 { 0u64 }
-                else if sub < 10 { 1 + sub % 2 } else { 3u64 }
-            let w = 2 - shape / 2
-            let h = 2 - shape % 2
-            for row in 0..(2/h) {
-                for col in 0..(2/w) {
-                    out.push(Part { x: i%2*2 + col*w, y: i/2*2 + row*h, w, h, group: i, mask })
+const UNUSED: i32 = -1
+/// In place of a neighbour that is outside the slice or not decoded yet.
+const NOWHERE: Cell = Cell { r: [-2; 2] }
+
+/// Whether `v` uses the reference index. Neither `UNUSED` nor `NOWHERE` matches any index.
+@inline
+fn hit(v: i32, index: i32) -> bool { (v & 255) == index }
+
+@inline
+fn middle(a: i32, b: i32, c: i32) -> i32 {
+    std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+}
+
+/// Loads the cells around a macroblock into a table for `cell`, and clears its inside. `whole` is for
+/// a macroblock with one partition, which needs only four of them.
+fn surround(mut near: [Cell; 64], cells: [Cell], addr: u64, cols: u64, first: u64, whole: bool) {
+    let col = addr % cols
+    let left = col > 0 && addr > first
+    let top = addr >= first + cols
+    near[0] = if col > 0 && addr > first + cols { cells[(addr - cols) * 16 - 1] } else { NOWHERE }
+    near[5] = if col + 1 < cols && addr + 1 >= first + cols { cells[(addr + 1 - cols) * 16 + 12] } else { NOWHERE }
+    near[1] = if top { cells[(addr - cols) * 16 + 12] } else { NOWHERE }
+    near[8] = if left { cells[addr * 16 - 13] } else { NOWHERE }
+    if whole { return }
+    for i in 1..4u64 {
+        near[1 + i] = if top { cells[(addr - cols) * 16 + 12 + i] } else { NOWHERE }
+        near[8 + i * 8] = if left { cells[addr * 16 - 13 + i * 4] } else { NOWHERE }
+    }
+    for y in 0..4u64 { for x in 0..4u64 { near[cell(x, y)] = NOWHERE } }
+}
+
+/// The predicted vector of 8.4.1.3 for a partition `w` cells wide at the cell `at`.
+@inline
+fn predict(near: [Cell; 64], at: u64, w: u64, l: u64, index: i32) -> (i32, i32) {
+    let a = near[(at - 1) & 63]
+    let b = near[(at - 8) & 63]
+    let c = near[(at - 8 + w) & 63]
+    if c.r[l] == -2 { c = near[(at - 9) & 63] }
+    if b.r[l] == -2 && c.r[l] == -2 && a.r[l] != -2 { return (a.x[l].to_i32(), a.y[l].to_i32()) }
+    let ha = hit(a.r[l], index)
+    let hb = hit(b.r[l], index)
+    let hc = hit(c.r[l], index)
+    if ha && !hb && !hc { return (a.x[l].to_i32(), a.y[l].to_i32()) }
+    if hb && !ha && !hc { return (b.x[l].to_i32(), b.y[l].to_i32()) }
+    if hc && !ha && !hb { return (c.x[l].to_i32(), c.y[l].to_i32()) }
+    (middle(a.x[l].to_i32(), b.x[l].to_i32(), c.x[l].to_i32()), middle(a.y[l].to_i32(), b.y[l].to_i32(), c.y[l].to_i32()))
+}
+
+/// `predict` with the preferred neighbours of 16x8 and 8x16 partitions.
+fn expect(near: [Cell; 64], x: u64, y: u64, w: u64, h: u64, l: u64, index: i32) -> (i32, i32) {
+    let at = cell(x, y)
+    if w == 4 && h == 2 {
+        let v = if y == 0 { near[(at - 8) & 63] } else { near[(at - 1) & 63] }
+        if hit(v.r[l], index) { return (v.x[l].to_i32(), v.y[l].to_i32()) }
+    } else if w == 2 && h == 4 {
+        let v = if x == 0 { near[(at - 1) & 63] } else { near[(at - 8 + w) & 63] }
+        if x != 0 && v.r[l] == -2 { v = near[(at - 9) & 63] }
+        if hit(v.r[l], index) { return (v.x[l].to_i32(), v.y[l].to_i32()) }
+    }
+    predict(near, at, w, l, index)
+}
+
+/// Motion of a P_Skip macroblock, 8.4.1.1.
+fn skipped(near: [Cell; 64], plan: Plan) -> Cell {
+    let v = Cell { r: [plan.names[0], UNUSED] }
+    let a = near[8]
+    let b = near[1]
+    if a.r[0] == -2 || b.r[0] == -2 { return v }
+    if hit(a.r[0], 0) && a.x[0] == 0 && a.y[0] == 0 { return v }
+    if hit(b.r[0], 0) && b.x[0] == 0 && b.y[0] == 0 { return v }
+    let (x, y) = predict(near, 9, 4, 0, 0)
+    v.x[0] = x.to_i16()
+    v.y[0] = y.to_i16()
+    v
+}
+
+/// The motion that spatial direct prediction gives a whole macroblock, before still blocks are taken
+/// out (8.4.1.2.2).
+fn spatial(near: [Cell; 64], plan: Plan) -> Cell {
+    let out = Cell {}
+    for l in 0..2u64 {
+        let c = near[5]
+        if c.r[l] == -2 { c = near[0] }
+        // Seen as unsigned bytes, unused and missing neighbours are above every index.
+        let index = std.num.min(near[8].r[l] & 255, std.num.min(near[1].r[l] & 255, c.r[l] & 255))
+        if index >= 254 { continue }
+        let (x, y) = predict(near, 9, 4, l, index)
+        out.x[l] = x.to_i16()
+        out.y[l] = y.to_i16()
+        out.r[l] = plan.names[l * 32 + (index & 31).to_u64()]
+    }
+    if out.r[0] < 0 && out.r[1] < 0 { out.r = [plan.names[0], plan.names[32]] }
+    out
+}
+
+/// Direct motion of the 8x8 block `n`. `base` is from `spatial`, and `other` the co-located macroblock.
+fn direct8(plan: Plan, base: Cell, other: [Cell], n: u64) -> Cell fails { Error } {
+    let c = other[n / 2 * 12 + n % 2 * 3]
+    let l = if c.r[0] >= 0 { 0u64 } else { 1u64 }
+    if plan.spatial {
+        let out = base
+        let still = plan.moving && hit(c.r[l], 0) && c.x[l] >= -1 && c.x[l] <= 1 && c.y[l] >= -1 && c.y[l] <= 1
+        if still {
+            for k in 0..2u64 {
+                if hit(out.r[k], 0) {
+                    out.x[k] = 0
+                    out.y[k] = 0
                 }
             }
         }
-    } else if kind == 0 || (s.is_b && kind < 4) {
-        out.push(Part { x: 0, y: 0, w: 4, h: 4, group: 0, mask: if s.is_b { kind } else { 1u64 } })
-    } else {
-        let horizontal = if s.is_b { kind % 2 == 0 } else { kind == 1 }
-        let first: [u64; 9] = [1,2,1,2,1,2,3,3,3]
-        let last: [u64; 9] = [1,2,2,1,3,3,1,2,3]
-        let k = if s.is_b { (kind-4)/2 } else { 0u64 }
-        let w = if horizontal { 4u64 } else { 2u64 }
-        let h = if horizontal { 2u64 } else { 4u64 }
-        out.push(Part { x: 0, y: 0, w, h, group: 0, mask: first[k] })
-        out.push(Part { x: 4-w, y: 4-h, w, h, group: 1, mask: last[k] })
+        return out
+    }
+    let out = Cell { r: [plan.names[0], plan.names[32]] }
+    if c.r[l] < 0 { return out }
+    let i: u64 = 0
+    while i < plan.count && plan.names[i & 31] >> 8 != c.r[l] >> 8 { i += 1 }
+    if i >= plan.count { fail Error { reason: "co-located reference not in list 0" } }
+    out.r[0] = plan.names[i & 31]
+    let scale = plan.scale[i & 31]
+    let x = (scale * c.x[l].to_i32() + 128) >> 8
+    let y = (scale * c.y[l].to_i32() + 128) >> 8
+    out.x = [x.to_i16(), (x - c.x[l].to_i32()).to_i16()]
+    out.y = [y.to_i16(), (y - c.y[l].to_i32()).to_i16()]
+    out
+}
+
+fn alike(a: Cell, b: Cell) -> bool {
+    a.r[0] == b.r[0] && a.r[1] == b.r[1] && a.x[0] == b.x[0] && a.y[0] == b.y[0] && a.x[1] == b.x[1] && a.y[1] == b.y[1]
+}
+
+// How the motion of a macroblock is divided, `Head.shape`.
+const WHOLE: u8 = 1
+const ROWS: u8 = 2
+const COLUMNS: u8 = 3
+const QUARTERS: u8 = 4
+const SMALL: u8 = 5
+
+@inline
+fn put_cells(mut near: [Cell; 64], x: u64, y: u64, w: u64, h: u64, v: Cell) {
+    for j in 0..h { for i in 0..w { near[cell(x + i, y + j)] = v } }
+}
+
+/// The motion of an inter macroblock whose partitions are in `words`. `near` is from `surround`, and
+/// takes the cells. Returns the shape. This is for B_Skip too, which has no partition.
+fn partitioned(mut near: [Cell; 64], plan: Plan, words: [i32], parts: u64, other: [Cell]) -> u8 fails { Error } {
+    let base = Cell {}
+    let known = false
+    let at: u64 = 0
+    let shape: u8 = 0
+    for _ in 0..std.num.max(parts, 1) {
+        // Without any partition, the whole macroblock is direct.
+        let info = if parts == 0 { 0xf0i32 } else { words[at] }
+        at += 1
+        let x = (info & 3).to_u64()
+        let y = ((info >> 2) & 3).to_u64()
+        let w = ((info >> 4) & 3).to_u64() + 1
+        let h = ((info >> 6) & 3).to_u64() + 1
+        shape = std.num.max(shape, if w == 4 { if h == 4 { WHOLE } else { ROWS } } else if h == 4 { COLUMNS }
+            else if w == 2 && h == 2 { QUARTERS } else { SMALL })
+        if (info >> 8) & 3 == 0 {
+            if other.len() != 16 { fail Error { reason: "missing direct reference" } }
+            if !known && plan.spatial { base = spatial(near, plan) }
+            known = true
+            if w == 2 {
+                put_cells(mut near, x, y, 2, 2, direct8(plan, base, other, y + x / 2)?)
+                continue
+            }
+            let first = direct8(plan, base, other, 0)?
+            put_cells(mut near, 0, 0, 2, 2, first)
+            for n in 1..4u64 {
+                let v = direct8(plan, base, other, n)?
+                if !alike(v, first) { shape = QUARTERS }
+                put_cells(mut near, n % 2 * 2, n / 2 * 2, 2, 2, v)
+            }
+            continue
+        }
+        let v = Cell {}
+        for l in 0..2u64 {
+            if (info >> (8 + l.to_i32())) & 1 == 0 { continue }
+            let index = (info >> (10 + 6 * l.to_i32())) & 63
+            let name = if index < 32 { plan.names[l * 32 + (index & 31).to_u64()] } else { UNUSED }
+            if name < 0 { fail Error { reason: "invalid reference index" } }
+            let (px, py) = expect(near, x, y, w, h, l, index)
+            let mx = px + words[at + l * 2]
+            let my = py + words[at + l * 2 + 1]
+            if mx < -32768 || mx > 32767 || my < -32768 || my > 32767 {
+                fail Error { reason: "motion vector out of range" }
+            }
+            v.x[l] = mx.to_i16()
+            v.y[l] = my.to_i16()
+            v.r[l] = name
+        }
+        at += 4
+        put_cells(mut near, x, y, w, h, v)
+    }
+    shape
+}
+
+/// Whether two vectors are a whole sample apart. `tall` is that distance in the units of `y`.
+@inline
+fn apart(a: Cell, l: u64, b: Cell, k: u64, tall: i32) -> bool {
+    let x = a.x[l].to_i32() - b.x[k].to_i32()
+    let y = a.y[l].to_i32() - b.y[k].to_i32()
+    x >= 4 || x <= -4 || y >= tall || y <= -tall
+}
+
+/// Whether motion differs enough across an edge to filter it.
+fn differs(a: Cell, b: Cell, tall: i32) -> bool {
+    let a0 = a.r[0] >> 8
+    let a1 = a.r[1] >> 8
+    let b0 = b.r[0] >> 8
+    let b1 = b.r[1] >> 8
+    let straight = a0 == b0 && a1 == b1
+    let crossed = a0 == b1 && a1 == b0
+    if straight && !(apart(a, 0, b, 0, tall) || apart(a, 1, b, 1, tall)) { return false }
+    if crossed && !(apart(a, 0, b, 1, tall) || apart(a, 1, b, 0, tall)) { return false }
+    true
+}
+
+/// Strengths along one edge between inter blocks, 4 bits for each of its 4 parts. Bit k * `gap` of
+/// `levels` tells whether either side of part k has levels.
+@inline
+fn strengths(levels: u32, gap: u32, p: [Cell], pat: u64, q: [Cell], qat: u64, step: u64, tall: i32) -> u64 {
+    let out: u64 = 0
+    for k in 0..4u32 {
+        let i = k.to_u64() * step
+        let s: u64 = if (levels >> (k * gap)) & 1 == 1 { 2 }
+            else if differs(p[pat + i], q[qat + i], tall) { 1 } else { 0 }
+        out |= s << (k * 4)
     }
     out
 }
 
-fn vector(pair: interpred.Pair, list: u64) -> interpred.Vector {
-    if list == 0 { pair.a } else { pair.b }
+/// What a macroblock needs of its left or upper neighbour to filter their edge.
+@derive(Copy)
+struct Beside {
+    open: bool
+    intra: bool
+    nonzero: u32
 }
 
-fn put(mut grid: [interpred.Pair], at: u64, cols: u64, part: Part, list: u64, v: interpred.Vector) {
-    for row in 0..part.h {
-        for col in 0..part.w {
-            let j = at + row*cols + col
-            if list == 0 { grid[j].a = v } else { grid[j].b = v }
-        }
-    }
+fn beside(heads: [Head], plan: Plan, head: Head, exists: bool, addr: u64) -> Beside {
+    if !exists || !plan.filter { return Beside { open: false, intra: false, nonzero: 0 } }
+    let h = heads[addr]
+    Beside { open: plan.across || h.slice == head.slice, intra: h.kind != INTER, nonzero: h.nonzero.to_u32() }
 }
 
-fn difference(data: [u8], mut pos: u64) -> i64 fails { Error } {
-    let v = ue(data, mut pos)?.to_i64()
-    if v > 65536 { fail Error { reason: "motion difference out of range" } }
-    if v % 2 == 0 { -(v / 2) } else { (v + 1) / 2 }
+/// The edges of macroblock `addr`. The cells and heads up to it are complete.
+fn edges_of(heads: [Head], cells: [Cell], addr: u64, cols: u64, plan: Plan) -> deblock.Edges {
+    let head = heads[addr]
+    let out = deblock.Edges { qp: head.qp, alpha: plan.alpha, beta: plan.beta }
+    if !plan.filter { return out }
+    let a = beside(heads, plan, head, addr % cols > 0, addr - std.num.min(addr, 1u64))
+    let b = beside(heads, plan, head, addr >= cols, addr - std.num.min(addr, cols))
+    if head.kind != INTER {
+        let inside: u64 = if head.eight { 0x0000_3333_0000_0000 } else { 0x3333_3333_3333_0000 }
+        out.vertical = inside | (if a.open { 0x4444u64 } else { 0 })
+        out.horizontal = inside | (if b.open { if plan.field { 0x3333u64 } else { 0x4444 } } else { 0 })
+        return out
+    }
+    let own = cells[addr * 16..addr * 16 + 16]
+    let nonzero = head.nonzero.to_u32()
+    let tall: i32 = if plan.field { 2 } else { 4 }
+    if a.open {
+        out.vertical = if a.intra { 0x4444 } else {
+            strengths(nonzero | (a.nonzero >> 3), 4, cells[addr * 16 - 16..addr * 16], 3, own, 0, 4, tall)
+        }
+    }
+    if b.open {
+        let up = (addr - cols) * 16
+        out.horizontal = if b.intra { if plan.field { 0x3333u64 } else { 0x4444 } } else {
+            strengths(nonzero | (b.nonzero >> 12), 1, cells[up..up + 16], 12, own, 0, 1, tall)
+        }
+    }
+    if nonzero == 0 && head.shape == WHOLE { return out }
+    let e: u64 = if head.eight || (nonzero == 0 && head.shape != SMALL) { 2 } else { 1 }
+    let step = e
+    while e < 4 {
+        let shift = e.to_u32()
+        let v = strengths((nonzero | (nonzero << 1)) >> shift, 4, own, e - 1, own, e, 4, tall)
+        let h = strengths((nonzero | (nonzero << 4)) >> (shift * 4), 1, own, e * 4 - 4, own, e * 4, 1, tall)
+        out.vertical |= v << (shift * 16)
+        out.horizontal |= h << (shift * 16)
+        e += step
+    }
+    out
 }
 
-priv fn ref_index(c: avchead.Config, s: avchead.Slice, mut r: cabac.Reader, mut pos: u64,
-             grid: [interpred.Pair], at: u64, cols: u64, list: u64, n: u64, left: bool, top: bool)
-    -> u64 fails { Error, cabac.Error } {
-    if n == 1 { return 0 }
-    if !c.cabac {
-        if n == 2 { return 1 - bits(s.data, mut pos, 1)? }
-        return ue(s.data, mut pos)?
-    }
-    let inc: u64 = 0
-    if left && vector(grid[at-1], list).idx > 0 { inc += 1 }
-    if top && vector(grid[at-cols], list).idx > 0 { inc += 2 }
-    cabac.ref_idx(mut r, s.data, inc)?
-}
-
-fn motion(mut p: Picture, dec: Decoder, s: avchead.Slice, mut r: cabac.Reader, mut pos: u64,
-          lists: Lists, x: u64, y: u64, kind: u64, skip: bool) -> bool fails { Error, cabac.Error, interpred.Error } {
-    let cols = dec.config.coded_w / 4
-    let base = y * cols + x
-    let parts = partitions(dec.config, s, kind, mut r, mut pos)?
-    let direct_mask: u64 = 0
-    let allow8 = true
-    for part in parts {
-        if part.mask == 0 {
-            if part.w == 4 { direct_mask = 15 } else { direct_mask |= 1u64 << part.group }
-        }
-        if part.w < 2 || part.h < 2 { allow8 = false }
-    }
-    if direct_mask != 0 {
-        if lists.one.is_empty() || lists.zero.is_empty() { fail Error { reason: "missing direct reference" } }
-        interpred.direct_ex(mut p.motion, p.owner, p.slice, cols, x, y, direct_mask, s.direct_spatial, lists.poc,
-                            lists.past, lists.future, dec.dpb[lists.one[0]].motion)?
-    }
-    // Store syntax values separately. CABAC uses differences, not resolved vectors.
-    for list in 0..2 {
-        let prev: u64 = 4
-        let idx: u64 = 0
-        let n = if list == 0 { lists.past.len() } else { lists.future.len() }
-        for part in parts {
-            if (part.mask & (1u64 << list)) == 0 { continue }
-            let at = base + part.y * cols + part.x
-            if part.group != prev {
-                if !skip && (s.is_b || kind != 4) {
-                    idx = ref_index(dec.config, s, mut r, mut pos, p.diff, at, cols, list, n,
-                                    part.x > 0 || p.left, part.y > 0 || p.top)?
-                }
-                if idx >= n { fail Error { reason: "out-of-range reference $idx of $n" } }
-                prev = part.group
-            }
-            let poc = if list == 0 { lists.past[idx] } else { lists.future[idx] }
-            put(mut p.diff, at, cols, part, list, interpred.Vector { idx: idx.to_i64(), poc })
-        }
-    }
-    for list in 0..2 {
-        for part in parts {
-            if skip || (part.mask & (1u64 << list)) == 0 { continue }
-            let at = base + part.y * cols + part.x
-            let v = vector(p.diff[at], list)
-            if dec.config.cabac {
-                let a = if part.x > 0 || p.left { vector(p.diff[at-1], list) } else { interpred.Vector {} }
-                let b = if part.y > 0 || p.top { vector(p.diff[at-cols], list) } else { interpred.Vector {} }
-                v.x = cabac.mvd(mut r, s.data, false, a.x.unsigned_abs() + b.x.unsigned_abs())?
-                v.y = cabac.mvd(mut r, s.data, true, a.y.unsigned_abs() + b.y.unsigned_abs())?
-            } else {
-                v.x = difference(s.data, mut pos)?
-                v.y = difference(s.data, mut pos)?
-            }
-            put(mut p.diff, at, cols, part, list, v)
-        }
-    }
-    for part in parts {
-        if part.mask == 0 { continue }
-        let at = base + part.y * cols + part.x
-        p.motion[at] = p.diff[at]
-        interpred.derive_ex(mut p.motion, p.owner, p.slice, cols, x+part.x, y+part.y, part.w, part.h, skip)?
-    }
-    // derive fills every cell of a coded partition with the same pair.
-    // Direct B prediction assigns one pair per 8x8 group, even for B_Skip.
-    for part in parts {
-        let at = base + part.y * cols + part.x
-        let left = (x + part.x) * 4
-        let top = (y + part.y) * 4
-        if part.mask != 0 {
-            let pair = p.motion[at]
-            blend(mut p, dec.config, s, lists, dec.dpb, left, top, part.w * 4, part.h * 4, pair)?
+/// Works out the motion and the edges of a picture whose macroblocks are complete. `frames` has the
+/// cells of the co-located pictures.
+fn trace(mut heads: [Head], mut cells: [Cell], mut edges: [deblock.Edges], cols: u64, plans: [Plan], parsed: [Parsed],
+         frames: [Frame]) fails { Error } {
+    let near: [Cell; 64] = [NOWHERE; 64]
+    for addr in 0..heads.len() {
+        let head = heads[addr]
+        let s = head.slice.to_u64()
+        let at = addr * 16
+        if head.kind != INTER {
+            std.slice.fill(mut cells[at..at + 16], Cell {})
         } else {
-            for j in 0..(part.h / 2) {
-                for i in 0..(part.w / 2) {
-                    let pair = p.motion[at + j * 2 * cols + i * 2]
-                    blend(mut p, dec.config, s, lists, dec.dpb, left + i*8, top + j*8, 8, 8, pair)?
+            let plan = plans[s]
+            let parts = head.parts.to_u64()
+            surround(mut near, cells, addr, cols, parsed[s].first, parts <= 1)
+            if parts == 0 && !plan.is_b {
+                heads[addr].shape = WHOLE
+                std.slice.fill(mut cells[at..at + 16], skipped(near, plan))
+            } else {
+                let other: [Cell] = if plan.is_b { frames[plan.other].cells[at..at + 16] } else { [] }
+                let shape = try { partitioned(mut near, plan, parsed[s].words[head.motion.to_u64()..parsed[s].words.len()], parts, other)? }
+                    catch { Error { reason } => fail Error { reason: "macroblock $addr: $reason" } }
+                heads[addr].shape = shape
+                if shape == WHOLE { std.slice.fill(mut cells[at..at + 16], near[9]) }
+                else {
+                    for y in 0..4u64 { for x in 0..4u64 { cells[at + y * 4 + x] = near[cell(x, y)] } }
                 }
             }
         }
+        edges[addr] = edges_of(heads, cells, addr, cols, plans[s])
     }
-    allow8
 }

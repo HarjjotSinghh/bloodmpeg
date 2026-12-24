@@ -1,8 +1,9 @@
 /// Reads H.264 headers as MP4 and Matroska store them: the avcC record, then length-prefixed NAL
 /// units. It accepts what x264 writes for Baseline, Main and High: 8-bit 4:2:0 frame pictures with
 /// one or several slices, CAVLC or CABAC, I, P and B slices, several references, weighted
-/// prediction, the 8x8 transform, scaling matrices and constrained intra prediction. Field pictures,
-/// macroblock-adaptive frame and field coding and everything else is refused.
+/// prediction, the 8x8 transform, scaling matrices and constrained intra prediction. It also accepts
+/// 8-bit 4:2:0 pictures of the High 4:4:4 Predictive profile, which is what x264 calls lossless video.
+/// Field pictures, macroblock-adaptive frame and field coding and everything else is refused.
 namespace avchead
 
 /// Why the input was refused.
@@ -32,8 +33,19 @@ pub struct Config {
     pub max_refs: u64
     /// Frame numbers wrap here.
     pub max_frame_num: u64
-    /// 0 when slices carry `poc_lsb`, 2 when output order is decoding order.
+    /// Frame numbers may skip values, for pictures that were left out on purpose.
+    pub gaps: bool
+    /// Macroblocks with luma QP 0 are lossless.
+    pub bypass: bool
+    /// How slices tell the picture order count: 0 by `poc_lsb`, 1 by differences from a cycle of
+    /// expected values, 2 not at all, since output order is decoding order.
     pub poc_type: u64
+    /// Type 1: the expected steps from one reference picture to the next, at most 255.
+    pub poc_cycle: Vec<i64>
+    /// Type 1: what a picture that is not a reference adds.
+    pub poc_non_ref: i64
+    /// Type 1: the bottom field's distance from the top field.
+    pub poc_bottom: i64
     /// `poc_lsb` wraps here. Zero for type 2.
     pub max_poc_lsb: u64
     /// How B slices are weighted: 0 not at all, 1 by the slice's tables, 2 by picture distance.
@@ -53,7 +65,10 @@ pub struct Config {
     priv frame_num_bits: u64
     /// Zero when the stream has no picture order count fields (type 2).
     priv poc_bits: u64
+    /// The PPS promises fields for the order of the bottom field.
     priv poc_delta: bool
+    /// Type 1: slices carry no differences.
+    priv poc_steady: bool
     priv baseline: bool
     /// References used when a slice does not say.
     priv refs0: u64
@@ -75,6 +90,21 @@ pub struct Weight {
     pub offset: [i64; 3]
 }
 
+/// Added to a long-term picture number in a list of reference changes.
+pub const LONG_TERM: i64 = 1i64 << 32
+
+/// A memory_management_control_operation, 7.4.3.3.
+@derive(Copy)
+pub struct Mark {
+    /// 1 to 6.
+    pub op: u64
+    /// Commands 1 and 3: how far back the picture's number is. Command 2: a long-term picture
+    /// number. Command 4: how many long-term indices stay in use. Command 6: a long-term index.
+    pub a: u64
+    /// Command 3: the long-term index to give the picture.
+    pub b: u64
+}
+
 pub struct Slice {
     /// The slice without its NAL header, emulation prevention bytes or CABAC zero words.
     pub data: Vec<u8>
@@ -89,6 +119,9 @@ pub struct Slice {
     pub is_ref: bool
     pub frame_num: u64
     pub poc_lsb: u64
+    /// Type 0: the bottom field's distance from the top field, then 0. Type 1: what to add to the
+    /// expected order of the picture, and of its bottom field.
+    pub poc_delta: [i64; 2]
     /// Direct motion comes from neighbours, not from the co-located picture. False outside B.
     pub direct_spatial: bool
     /// Active entries of lists 0 and 1. Zero for a list the slice does not have. This can exceed
@@ -97,13 +130,16 @@ pub struct Slice {
     pub refs1: u64
     /// Changes to each initial list, in order: what to add to the predicted picture number, modulo
     /// `max_frame_num`. The first prediction is `frame_num`, then the result before.
-    /// `max_frame_num` itself, of either sign, names the predicted picture again.
+    /// `max_frame_num` itself, of either sign, names the predicted picture again. `LONG_TERM` plus
+    /// a long-term picture number names that picture and leaves the prediction alone.
     pub mods0: Vec<i64>
     pub mods1: Vec<i64>
-    /// Marking is explicit: drop only the pictures in `remove`, without the sliding window.
+    /// Marking is explicit: only `marks` apply, without the sliding window.
     pub adaptive: bool
-    /// Pictures to drop after this one, as distances back from its picture number.
-    pub remove: Vec<u64>
+    /// Commands to run after this picture, in order.
+    pub marks: Vec<Mark>
+    /// An IDR picture that becomes the long-term reference with index 0.
+    pub long_idr: bool
     /// Which table starts the CABAC contexts, cabac_init_idc. Zero in I slices and with CAVLC.
     pub cabac_init: u64
     /// Explicit weights for each active entry. Empty when the slice has no tables.
@@ -130,6 +166,8 @@ priv struct Held {
 /// Largest picture of any H.264 level, in macroblocks, and the longest side that level allows.
 const MAX_MBS: u64 = 139264
 const MAX_SIDE_MBS: u64 = 1055
+/// Bound of every difference between picture order counts.
+const MAX_POC_STEP: i64 = 2147483647
 
 priv struct Bits {
     data: Vec<u8>
@@ -179,17 +217,22 @@ priv fn refuse(when: bool, reason: str) -> () fails { Error } {
 /// allows CABAC zero words at the end.
 priv fn unescape(nal: [u8], padded: bool) -> Bits fails { Error } {
     let data: Vec<u8> = Vec.with_capacity(nal.len())
-    let zeros: u64 = 0
-    for i in 1..nal.len() {
-        let b = nal[i]
-        if zeros == 2 && b <= 3 {
-            refuse(b < 3 || (i + 1 < nal.len() && nal[i + 1] > 3), "bad emulation prevention")?
-            zeros = 0
-            continue
+    let from: u64 = 1
+    let i: u64 = 3
+    // Only a third byte of 3 or less needs a look at the two before it.
+    while i < nal.len() {
+        if nal[i] > 3 {
+            i += 3
+        } else if nal[i - 1] == 0 && nal[i - 2] == 0 && i >= from + 2 {
+            refuse(nal[i] < 3 || (i + 1 < nal.len() && nal[i + 1] > 3), "bad emulation prevention")?
+            data.push_bytes(nal[from..i])
+            from = i + 1
+            i += 3
+        } else {
+            i += 1
         }
-        data.push(b)
-        zeros = if b == 0 { zeros + 1 } else { 0 }
     }
+    if from < nal.len() { data.push_bytes(nal[from..nal.len()]) }
     // The last zero word is followed by an emulation prevention byte.
     if padded && nal[nal.len() - 1] != 0 {
         while !data.is_empty() && data[data.len() - 1] == 0 { let _ = data.pop() ?? 0 }
@@ -385,17 +428,19 @@ pub fn parse(config: [u8]) -> Config fails { Error } {
 priv fn settings(sps: [u8], pps: [u8], length_size: u64, held: Vec<Held>) -> Config fails { Error } {
     let r = unescape(sps, false)?
     let profile = r.take(8)?
-    refuse(profile != 66 && profile != 77 && profile != 100,
-        "only the Baseline, Main and High profiles are supported")?
+    let high = profile == 100 || profile == 244
+    refuse(profile != 66 && profile != 77 && !high, "only the Baseline, Main and High profiles are supported")?
     let _ = r.take(16)?
     let sps_id = r.ue(31)?
     // The lists of the SPS, filled in by `read_lists` when it has any.
     let seq = flat_lists()
     let sps_flat = true
-    if profile == 100 {
+    let bypass = false
+    if high {
         refuse(r.ue(3)? != 1, "only 4:2:0 chroma is supported")?
         refuse(r.ue(6)? != 0 || r.ue(6)? != 0, "only 8-bit video is supported")?
-        refuse(r.flag()?, "lossless transform bypass is not supported")?
+        bypass = r.flag()?
+        refuse(bypass && profile == 100, "lossless transform bypass is not allowed in the High profile")?
         if r.flag()? {
             read_lists(mut r, mut seq, 8, [])?
             sps_flat = false
@@ -403,10 +448,18 @@ priv fn settings(sps: [u8], pps: [u8], length_size: u64, held: Vec<Held>) -> Con
     }
     let frame_num_bits = r.ue(12)? + 4
     let poc_type = r.ue(2)?
-    refuse(poc_type == 1, "picture order count type 1 is not supported")?
     let poc_bits = if poc_type == 0 { r.ue(12)? + 4 } else { 0 }
+    let poc_steady = poc_type == 1 && r.flag()?
+    let poc_non_ref: i64 = 0
+    let poc_bottom: i64 = 0
+    let poc_cycle: Vec<i64> = []
+    if poc_type == 1 {
+        poc_non_ref = r.se(-MAX_POC_STEP, MAX_POC_STEP)?
+        poc_bottom = r.se(-MAX_POC_STEP, MAX_POC_STEP)?
+        for _ in 0..r.ue(255)? { poc_cycle.push(r.se(-MAX_POC_STEP, MAX_POC_STEP)?) }
+    }
     let max_refs = r.ue(16)?
-    refuse(r.flag()?, "frame number gaps are not supported")?
+    let gaps = r.flag()?
     let mbs_w = r.ue(MAX_SIDE_MBS - 1)? + 1
     let mbs_h = r.ue(MAX_SIDE_MBS - 1)? + 1
     refuse(mbs_w * mbs_h > MAX_MBS, "picture is too large")?
@@ -462,7 +515,7 @@ priv fn settings(sps: [u8], pps: [u8], length_size: u64, held: Vec<Held>) -> Con
     let transform8 = false
     let lists = seq.clone()
     if p.pos != p.end {
-        refuse(profile != 100, "PPS extensions need the High profile")?
+        refuse(!high, "PPS extensions need the High profile")?
         transform8 = p.flag()?
         if p.flag()? {
             // Lists that the PPS leaves out come from the SPS when it has lists, else from the
@@ -478,7 +531,7 @@ priv fn settings(sps: [u8], pps: [u8], length_size: u64, held: Vec<Held>) -> Con
     let weights: Vec<i64> = if all_flat(lists) { [] } else { lists }
     Config {
         weights, width, height, crop_x, crop_y, coded_w, coded_h, chroma_offset, cabac, transform8, direct8, max_refs,
-        max_frame_num: 1u64 << frame_num_bits, poc_type,
+        max_frame_num: 1u64 << frame_num_bits, gaps, bypass, poc_type, poc_cycle, poc_non_ref, poc_bottom, poc_steady,
         max_poc_lsb: if poc_type == 0 { 1u64 << poc_bits } else { 0 }, weighted_bipred,
         constrained_intra, length_size, held: held.clone(), sps_id, pps_id, frame_num_bits, poc_bits, poc_delta,
         baseline: profile == 66, refs0, refs1, weighted, qp, deblock_control, frame_only
@@ -548,9 +601,12 @@ pub fn slices(c: Config, sample: [u8]) -> Vec<Slice> fails { Error } {
 /// What every slice of a picture shares: the picture's number, order and reference marking.
 priv fn same_picture(a: Slice, b: Slice) -> bool {
     if a.frame_num != b.frame_num || a.poc_lsb != b.poc_lsb || a.idr != b.idr || a.is_ref != b.is_ref
-        || a.adaptive != b.adaptive || a.remove.len() != b.remove.len() { return false }
-    for i in 0..a.remove.len() {
-        if a.remove[i] != b.remove[i] { return false }
+        || a.adaptive != b.adaptive || a.long_idr != b.long_idr || a.marks.len() != b.marks.len()
+        || a.poc_delta[0] != b.poc_delta[0] || a.poc_delta[1] != b.poc_delta[1] { return false }
+    for i in 0..a.marks.len() {
+        let m = a.marks[i]
+        let n = b.marks[i]
+        if m.op != n.op || m.a != n.a || m.b != n.b { return false }
     }
     true
 }
@@ -585,8 +641,12 @@ priv fn Bits.mods(mut r: Bits, c: Config, refs: u64) -> Vec<i64> fails { Error }
     if !r.flag()? { return out }
     let op = r.ue(3)?
     while op != 3 {
-        refuse(op == 2, "long-term references are not supported")?
         refuse(out.len() == refs, "too many reference list changes")?
+        if op == 2 {
+            out.push(LONG_TERM + r.ue(15)?.to_i64())
+            op = r.ue(3)?
+            continue
+        }
         let delta = r.ue(c.max_frame_num - 1)?.to_i64() + 1
         out.push(if op == 0 { -delta } else { delta })
         op = r.ue(3)?
@@ -619,13 +679,21 @@ priv fn Bits.weights(mut r: Bits, refs: u64, luma: i64, chroma: i64) -> Vec<Weig
 }
 
 /// The commands of adaptive reference marking, up to and including the end command.
-priv fn Bits.removals(mut r: Bits, c: Config) -> Vec<u64> fails { Error } {
-    let out: Vec<u64> = []
+priv fn Bits.marks(mut r: Bits, c: Config) -> Vec<Mark> fails { Error } {
+    let out: Vec<Mark> = []
+    let short: u64 = 0
     let op = r.ue(6)?
     while op != 0 {
-        refuse(op != 1, "only reference marking command 1 is supported")?
-        refuse(out.len() == c.max_refs, "too many reference marking commands")?
-        out.push(r.ue(c.max_frame_num - 2)? + 1)
+        // Commands 1 and 3 each need a short-term picture of their own.
+        if op == 1 || op == 3 { short += 1 }
+        refuse(short > c.max_refs || out.len() == 2 * c.max_refs + 2, "too many reference marking commands")?
+        let a = match op {
+            1 | 3 => r.ue(c.max_frame_num - 2)? + 1,
+            2 | 6 => r.ue(15)?,
+            4 => r.ue(16)?,
+            _ => 0
+        }
+        out.push(Mark { op, a, b: if op == 3 { r.ue(15)? } else { 0 } })
         op = r.ue(6)?
     }
     out
@@ -655,14 +723,13 @@ priv fn header(c: Config, nal: [u8], many: bool) -> Slice fails { Error } {
         let _ = r.ue(65535)?
     }
     let poc_lsb: u64 = 0
+    let poc_delta: [i64; 2] = [0; 2]
     if c.poc_type == 0 {
         poc_lsb = r.take(c.poc_bits)?
-        if c.poc_delta {
-            // A frame's order is its earlier field's, so `poc_lsb` is only right when that is the
-            // top one. Without B slices the order does not matter.
-            let bottom = r.se(-2147483647, 2147483647)?
-            refuse(bottom < 0 && !c.baseline, "bottom field first is not supported")?
-        }
+        if c.poc_delta { poc_delta[0] = r.se(-MAX_POC_STEP, MAX_POC_STEP)? }
+    } else if c.poc_type == 1 && !c.poc_steady {
+        poc_delta[0] = r.se(-MAX_POC_STEP, MAX_POC_STEP)?
+        if c.poc_delta { poc_delta[1] = r.se(-MAX_POC_STEP, MAX_POC_STEP)? }
     }
     let direct_spatial = is_b && r.flag()?
     let refs0: u64 = 0
@@ -689,13 +756,14 @@ priv fn header(c: Config, nal: [u8], many: bool) -> Slice fails { Error } {
         }
     }
     let adaptive = false
-    let remove: Vec<u64> = []
+    let marks: Vec<Mark> = []
+    let long_idr = false
     if idr {
         let _ = r.flag()?
-        refuse(r.flag()?, "long-term references are not supported")?
+        long_idr = r.flag()?
     } else if is_ref {
         adaptive = r.flag()?
-        if adaptive { remove = r.removals(c)? }
+        if adaptive { marks = r.marks(c)? }
     }
     let cabac_init = if c.cabac && inter { r.ue(2)? } else { 0 }
     let qp = c.qp + r.se(-51, 51)?
@@ -716,7 +784,7 @@ priv fn header(c: Config, nal: [u8], many: bool) -> Slice fails { Error } {
     refuse(r.pos == r.end, "slice has no macroblocks")?
     Slice {
         data: r.data, pos: r.pos, qp, is_p, is_b, idr, is_ref, frame_num, poc_lsb, direct_spatial,
-        refs0, refs1, mods0, mods1, adaptive, remove, cabac_init, weights0, weights1,
+        refs0, refs1, mods0, mods1, adaptive, marks, long_idr, poc_delta, cabac_init, weights0, weights1,
         deblock, alpha, beta, first_mb, across
     }
 }

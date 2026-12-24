@@ -1,0 +1,303 @@
+namespace interpred
+
+// Sample interpolation for one block, written as plain loops over rows of a fixed length so that the
+// compiler can drop the bounds checks and use vector instructions.
+
+/// Row length of the scratch blocks. It holds 16 samples plus 5 for the six-tap filter.
+const PAD: u64 = 32
+/// 24 scratch rows, for 16 rows of samples plus 5.
+const PATCH: u64 = 768
+
+/// A block of a plane in place, or its copy with repeated picture edges in a scratch block.
+@derive(Copy)
+struct Spot { at: u64, stride: u64 }
+
+/// True when `w` by `h` samples from (`x`, `y`) lie inside the plane.
+@inline
+fn inside(width: u64, height: u64, x: i64, y: i64, w: u64, h: u64) -> bool {
+    x >= 0 && y >= 0 && x.to_u64() + w <= width && y.to_u64() + h <= height
+}
+
+/// Copies a `w` by `h` block at (`x`, `y`) of a plane, repeating the picture's edge samples.
+@cold
+fn patch(mut out: [u8; 768], plane: [u8], width: u64, height: u64, x: i64, y: i64, w: u64, h: u64) {
+    let right = width.to_i64() - 1
+    let bottom = height.to_i64() - 1
+    for j in 0..h {
+        let row = std.num.clamp(y + j.to_i64(), 0, bottom).to_u64() * width
+        for i in 0..w {
+            out[j * PAD + i] = plane[row + std.num.clamp(x + i.to_i64(), 0, right).to_u64()]
+        }
+    }
+}
+
+@overflow(wrap)
+@inline
+fn six(a: i16, b: i16, c: i16, d: i16, e: i16, f: i16) -> i16 {
+    a + f - 5i16 * (b + e) + 20i16 * (c + d)
+}
+
+@inline
+fn round5(v: i16) -> u8 { std.num.clamp(v.wrapping_add(16) >> 5, 0i16, 255i16).to_u8() }
+
+@inline
+fn mean(a: u8, b: u8) -> u8 { ((a.to_u16() + b.to_u16() + 1u16) >> 1).to_u8() }
+
+// Each `_row` function takes a sample count of 16, 8 or 4 through `fixed`, which compiles one copy for
+// each length.
+
+@inline(always)
+fn copy_row(mut d: [u8], s: [u8], n: u64) {
+    if d.len() != n || s.len() != n { return }
+    for x in 0..n { d[x] = s[x] }
+}
+
+@inline(always)
+fn mean_row(mut d: [u8], a: [u8], b: [u8], n: u64) {
+    if d.len() != n || a.len() != n || b.len() != n { return }
+    for x in 0..n { d[x] = mean(a[x], b[x]) }
+}
+
+/// Half samples between columns. `s` starts two samples to the left.
+@inline(always)
+fn across_row(mut d: [u8], s: [u8], n: u64) {
+    if d.len() != n || s.len() != n + 5 { return }
+    for x in 0..n {
+        d[x] = round5(six(s[x].to_i16(), s[x + 1].to_i16(), s[x + 2].to_i16(), s[x + 3].to_i16(),
+                          s[x + 4].to_i16(), s[x + 5].to_i16()))
+    }
+}
+
+/// Half samples between rows `c` and `e`.
+@inline(always)
+fn down_row(mut d: [u8], a: [u8], b: [u8], c: [u8], e: [u8], f: [u8], g: [u8], n: u64) {
+    if d.len() != n || a.len() != n || b.len() != n || c.len() != n ||
+        e.len() != n || f.len() != n || g.len() != n { return }
+    for x in 0..n {
+        d[x] = round5(six(a[x].to_i16(), b[x].to_i16(), c[x].to_i16(), e[x].to_i16(),
+                          f[x].to_i16(), g[x].to_i16()))
+    }
+}
+
+/// Unrounded half samples between columns, from -2550 to 10710.
+@inline(always)
+fn raw_row(mut d: [i16], s: [u8], n: u64) {
+    if d.len() != n || s.len() != n + 5 { return }
+    for x in 0..n {
+        d[x] = six(s[x].to_i16(), s[x + 1].to_i16(), s[x + 2].to_i16(), s[x + 3].to_i16(),
+                   s[x + 4].to_i16(), s[x + 5].to_i16())
+    }
+}
+
+/// Half samples in both directions from six rows of `raw_row`.
+@overflow(wrap)
+@inline(always)
+fn centre_row(mut d: [u8], a: [i16], b: [i16], c: [i16], e: [i16], f: [i16], g: [i16], n: u64) {
+    if d.len() != n || a.len() != n || b.len() != n || c.len() != n ||
+        e.len() != n || f.len() != n || g.len() != n { return }
+    for x in 0..n {
+        let v = a[x].to_i32() + g[x].to_i32() - 5i32 * (b[x].to_i32() + f[x].to_i32()) +
+            20i32 * (c[x].to_i32() + e[x].to_i32())
+        d[x] = std.num.clamp((v + 512i32) >> 10, 0i32, 255i32).to_u8()
+    }
+}
+
+/// Copies `h` rows.
+@inline(always)
+fn copy(mut d: [u8], to: Spot, s: [u8], from: Spot, n: u64, h: u64) {
+    for y in 0..h {
+        let i = to.at + y * to.stride
+        let k = from.at + y * from.stride
+        copy_row(mut d[i..i + n], s[k..k + n], n)
+    }
+}
+
+/// Averages the block in `d` with another one.
+@inline(always)
+fn blend(mut d: [u8], to: Spot, s: [u8], from: Spot, n: u64, h: u64) {
+    for y in 0..h {
+        let i = to.at + y * to.stride
+        let k = from.at + y * from.stride
+        let row: [u8; 16] = [0; 16]
+        copy_row(mut row[0..n], d[i..i + n], n)
+        mean_row(mut d[i..i + n], row[0..n], s[k..k + n], n)
+    }
+}
+
+/// Half samples to the right of the block at `from`.
+@inline(always)
+fn across(mut d: [u8], to: Spot, s: [u8], from: Spot, n: u64, h: u64) {
+    for y in 0..h {
+        let i = to.at + y * to.stride
+        let k = from.at + y * from.stride - 2
+        across_row(mut d[i..i + n], s[k..k + n + 5], n)
+    }
+}
+
+/// Half samples below the block at `from`.
+@inline(always)
+fn down(mut d: [u8], to: Spot, s: [u8], from: Spot, n: u64, h: u64) {
+    let p = from.stride
+    for y in 0..h {
+        let i = to.at + y * to.stride
+        let k = from.at + y * p - 2 * p
+        down_row(mut d[i..i + n], s[k..k + n], s[k + p..k + p + n], s[k + 2 * p..k + 2 * p + n],
+                 s[k + 3 * p..k + 3 * p + n], s[k + 4 * p..k + 4 * p + n], s[k + 5 * p..k + 5 * p + n], n)
+    }
+}
+
+/// Half samples to the right of and below the block at `from`.
+@inline(always)
+fn centre(mut d: [u8], to: Spot, s: [u8], from: Spot, n: u64, h: u64) {
+    let raw: [i16; 336] = [0; 336]
+    for y in 0..h + 5 {
+        let k = from.at + y * from.stride - 2 * from.stride - 2
+        raw_row(mut raw[y * 16..y * 16 + n], s[k..k + n + 5], n)
+    }
+    for y in 0..h {
+        let i = to.at + y * to.stride
+        let k = y * 16
+        centre_row(mut d[i..i + n], raw[k..k + n], raw[k + 16..k + 16 + n], raw[k + 32..k + 32 + n],
+                   raw[k + 48..k + 48 + n], raw[k + 64..k + 64 + n], raw[k + 80..k + 80 + n], n)
+    }
+}
+
+/// Luma samples at the quarter position (`fx`, `fy`), 8.4.2.2.1. A quarter sample is the average of the
+/// two nearest whole or half samples.
+@inline(always)
+fn quarter(mut d: [u8], to: Spot, s: [u8], from: Spot, n: u64, h: u64, fx: u64, fy: u64) {
+    let right = Spot { at: from.at + fx / 3, stride: from.stride }
+    let below = Spot { at: from.at + fy / 3 * from.stride, stride: from.stride }
+    if fx == 0 && fy == 0 {
+        copy(mut d, to, s, from, n, h)
+        return
+    }
+    let half: [u8; 256] = [0; 256]
+    let own = Spot { at: 0, stride: 16 }
+    if fy == 0 {
+        across(mut d, to, s, from, n, h)
+        if fx != 2 { blend(mut d, to, s, right, n, h) }
+        return
+    }
+    if fx == 0 {
+        down(mut d, to, s, from, n, h)
+        if fy != 2 { blend(mut d, to, s, below, n, h) }
+        return
+    }
+    if fx == 2 || fy == 2 {
+        centre(mut d, to, s, from, n, h)
+        if fx == 2 && fy == 2 { return }
+        if fx == 2 { across(mut half, own, s, below, n, h) } else { down(mut half, own, s, right, n, h) }
+    } else {
+        across(mut d, to, s, below, n, h)
+        down(mut half, own, s, right, n, h)
+    }
+    blend(mut d, to, half, own, n, h)
+}
+
+@inline(never)
+fn quarter16(mut d: [u8], to: Spot, s: [u8], from: Spot, h: u64, fx: u64, fy: u64) {
+    quarter(mut d, to, s, from, 16, h, fx, fy)
+}
+
+@inline(never)
+fn quarter8(mut d: [u8], to: Spot, s: [u8], from: Spot, h: u64, fx: u64, fy: u64) {
+    quarter(mut d, to, s, from, 8, h, fx, fy)
+}
+
+@inline(never)
+fn quarter4(mut d: [u8], to: Spot, s: [u8], from: Spot, h: u64, fx: u64, fy: u64) {
+    quarter(mut d, to, s, from, 4, h, fx, fy)
+}
+
+/// Predicts a `w` by `h` luma block at (`x`, `y`) from a plane of `width` by `height` samples, moved by
+/// (`mx`, `my`) quarter samples. The result starts at `at` in `d`, with rows `stride` apart. `w` is 16, 8
+/// or 4 and `h` is at most 16. The plane must have at least `width` * `height` samples.
+pub fn luma_block(mut d: [u8], at: u64, stride: u64, plane: [u8], width: u64, height: u64,
+                  x: u64, y: u64, w: u64, h: u64, mx: i64, my: i64) {
+    let left = x.to_i64() + (mx >> 2)
+    let top = y.to_i64() + (my >> 2)
+    let fx = (mx & 3).to_u64()
+    let fy = (my & 3).to_u64()
+    let to = Spot { at, stride }
+    let whole = fx == 0 && fy == 0
+    if (whole && inside(width, height, left, top, w, h)) ||
+        inside(width, height, left - 2, top - 2, w + 5, h + 5) {
+        let from = Spot { at: top.to_u64() * width + left.to_u64(), stride: width }
+        sized(mut d, to, plane, from, w, h, fx, fy)
+        return
+    }
+    let edge: [u8; 768] = [0; 768]
+    patch(mut edge, plane, width, height, left - 2, top - 2, w + 5, h + 5)
+    sized(mut d, to, edge, Spot { at: 2 * PAD + 2, stride: PAD }, w, h, fx, fy)
+}
+
+@inline
+fn sized(mut d: [u8], to: Spot, s: [u8], from: Spot, w: u64, h: u64, fx: u64, fy: u64) {
+    if w == 16 {
+        quarter16(mut d, to, s, from, h, fx, fy)
+    } else if w == 8 {
+        quarter8(mut d, to, s, from, h, fx, fy)
+    } else {
+        quarter4(mut d, to, s, from, h, fx, fy)
+    }
+}
+
+/// One row of chroma samples from two rows that each have one more sample.
+@overflow(wrap)
+@inline(always)
+fn slant_row(mut d: [u8], a: [u8], b: [u8], n: u64, fx: u16, fy: u16) {
+    if d.len() != n || a.len() != n + 1 || b.len() != n + 1 { return }
+    let wa = (8u16 - fx) * (8u16 - fy)
+    let wb = fx * (8u16 - fy)
+    let wc = (8u16 - fx) * fy
+    let wd = fx * fy
+    for x in 0..n {
+        d[x] = ((wa * a[x].to_u16() + wb * a[x + 1].to_u16() + wc * b[x].to_u16() +
+            wd * b[x + 1].to_u16() + 32u16) >> 6).to_u8()
+    }
+}
+
+@inline(always)
+fn slant(mut d: [u8], to: Spot, s: [u8], from: Spot, n: u64, h: u64, fx: u16, fy: u16) {
+    for y in 0..h {
+        let i = to.at + y * to.stride
+        let k = from.at + y * from.stride
+        let m = k + from.stride
+        slant_row(mut d[i..i + n], s[k..k + n + 1], s[m..m + n + 1], n, fx, fy)
+    }
+}
+
+/// Predicts a `w` by `h` chroma block, 8.4.2.2.2, moved by (`mx`, `my`) eighths of a sample. `w` is 8, 4
+/// or 2 and `h` is at most 8. The other arguments are as for `luma_block`.
+pub fn chroma_block(mut d: [u8], at: u64, stride: u64, plane: [u8], width: u64, height: u64,
+                    x: u64, y: u64, w: u64, h: u64, mx: i64, my: i64) {
+    let left = x.to_i64() + (mx >> 3)
+    let top = y.to_i64() + (my >> 3)
+    let fx = (mx & 7).to_u16()
+    let fy = (my & 7).to_u16()
+    let to = Spot { at, stride }
+    if inside(width, height, left, top, w + 1, h + 1) {
+        let from = Spot { at: top.to_u64() * width + left.to_u64(), stride: width }
+        chroma_sized(mut d, to, plane, from, w, h, fx, fy)
+        return
+    }
+    let edge: [u8; 768] = [0; 768]
+    patch(mut edge, plane, width, height, left, top, w + 1, h + 1)
+    chroma_sized(mut d, to, edge, Spot { at: 0, stride: PAD }, w, h, fx, fy)
+}
+
+@inline
+fn chroma_sized(mut d: [u8], to: Spot, s: [u8], from: Spot, w: u64, h: u64, fx: u16, fy: u16) {
+    if fx == 0 && fy == 0 {
+        if w == 8 { copy(mut d, to, s, from, 8, h) }
+        else if w == 4 { copy(mut d, to, s, from, 4, h) }
+        else { copy(mut d, to, s, from, 2, h) }
+    } else if w == 8 {
+        slant(mut d, to, s, from, 8, h, fx, fy)
+    } else if w == 4 {
+        slant(mut d, to, s, from, 4, h, fx, fy)
+    } else {
+        slant(mut d, to, s, from, 2, h, fx, fy)
+    }
+}

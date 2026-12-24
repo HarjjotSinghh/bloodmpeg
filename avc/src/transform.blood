@@ -1,13 +1,30 @@
 namespace avc
 
-// ITU-T H.264 section 8.5, flat scaling lists, frame scan, 8-bit samples.
-const SCAN: [u64; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
-const FACTORS: [i64; 18] = [
+// Scaling and inverse transforms, ITU-T H.264 section 8.5, for the frame scan and 8-bit samples. Overflow
+// wraps everywhere, which only a damaged stream can cause.
+
+const FACTORS: [i32; 18] = [
     10, 13, 16, 11, 14, 18, 13, 16, 20,
     14, 18, 23, 16, 20, 25, 18, 23, 29
 ]
+const FACTORS8: [i32; 36] = [
+    20, 18, 32, 19, 25, 24, 22, 19, 35, 21, 28, 26, 26, 23, 42, 24, 33, 31,
+    28, 25, 45, 26, 35, 33, 32, 28, 51, 30, 40, 38, 36, 32, 58, 34, 46, 43
+]
+/// Row of `FACTORS8` columns for each row % 4 and column % 4.
+const KIND8: [u64; 16] = [0, 3, 4, 3, 3, 1, 5, 1, 4, 5, 2, 5, 3, 1, 5, 1]
 const CHROMA_QP: [i64; 22] = [
     29,30,31,32,32,33,34,34,35,35,36,36,37,37,37,38,38,38,39,39,39,39
+]
+
+/// Place of each scan position in a 4x4 block that is stored column after column.
+const PLACE: [u8; 16] = [0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15]
+/// The same for an 8x8 block.
+const PLACE8: [u8; 64] = [
+    0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40,
+    33, 26, 19, 12, 5, 6, 13, 20, 27, 34, 41, 48, 56, 49, 42, 35,
+    28, 21, 14, 7, 15, 22, 29, 36, 43, 50, 57, 58, 51, 44, 37, 30,
+    23, 31, 38, 45, 52, 59, 60, 53, 46, 39, 47, 54, 61, 62, 55, 63
 ]
 
 fn chroma_qp(qp: i64, offset: i64) -> i64 {
@@ -15,125 +32,164 @@ fn chroma_qp(qp: i64, offset: i64) -> i64 {
     if index < 30 { index } else { CHROMA_QP[index.to_u64() - 30] }
 }
 
-@inline
-fn level(qp: i64, pos: u64) -> i64 {
-    let kind = pos % 2 + (pos / 4) % 2
-    FACTORS[(qp.to_u64() % 6) * 3 + kind] * (1i64 << (qp / 6))
+/// What a level is multiplied by before the shift by qp / 6: its weight times normAdjust, 8.5.9.
+struct Scales {
+    /// 16 factors in scan order for each list (Y, Cb and Cr, first intra, then inter) and qp % 6.
+    four: Vec<i32>
+    /// 64 factors for the intra and then the inter luma list and each qp % 6.
+    eight: Vec<i32>
+    /// Macroblocks with QP 0 are lossless.
+    bypass: bool = false
 }
 
-fn pass(mut v: [i64], start: u64, step: u64, hadamard: bool) {
-    let a = v[start]
-    let b = v[start + step]
-    let c = v[start + step * 2]
-    let d = v[start + step * 3]
-    if hadamard {
-        v[start] = a + b + c + d
-        v[start + step] = a + b - c - d
-        v[start + step * 2] = a - b - c + d
-        v[start + step * 3] = a - b + c - d
-    } else {
+/// `weights` has six lists of 16 and two of 64 in scan order, or nothing for flat scaling.
+fn scales_of(weights: [i64]) -> Scales {
+    let out = Scales { four: Vec.filled<i32>(576, 0), eight: Vec.filled<i32>(768, 0) }
+    let flat = weights.len() < 224
+    for list in 0..6u64 { for m in 0..6u64 { for i in 0..16u64 {
+        let place = PLACE[i].to_u64()
+        let kind = place % 2 + place / 4 % 2
+        let weight = if flat { 16i32 } else { weights[list * 16 + i].to_i32() }
+        out.four[(list * 6 + m) * 16 + i] = weight * FACTORS[m * 3 + kind]
+    } } }
+    for list in 0..2u64 { for m in 0..6u64 { for i in 0..64u64 {
+        let place = PLACE8[i].to_u64()
+        let kind = KIND8[place / 8 % 4 * 4 + place % 4]
+        let weight = if flat { 16i32 } else { weights[96 + list * 64 + i].to_i32() }
+        out.eight[(list * 6 + m) * 64 + i] = weight * FACTORS8[m * 6 + kind]
+    } } }
+    out
+}
+
+/// The factors of a 4x4 list at a QP.
+@inline
+fn Scales.of4(s: Scales, list: u64, qp: u8) -> [i32] {
+    let at = (list * 6 + (qp % 6).to_u64()) * 16
+    s.four[at..at + 16]
+}
+
+/// The factors of an 8x8 list at a QP.
+@inline
+fn Scales.of8(s: Scales, list: u64, qp: u8) -> [i32] {
+    let at = (list * 6 + (qp % 6).to_u64()) * 64
+    s.eight[at..at + 64]
+}
+
+/// Scales the levels in `words` into a 4x4 block that is stored column after column. Scan positions
+/// count from `first`.
+@overflow(wrap)
+@inline
+fn scale4(mut c: [i32; 16], words: [i32], first: u64, factors: [i32], qp: u8) {
+    if factors.len() != 16 { return }
+    let shift = (qp / 6).to_i32()
+    for w in words {
+        let k = ((w & 255).to_u64() + first) & 15
+        c[(PLACE[k] & 15).to_u64()] = ((((w >> 8) * factors[k]) << shift) + 8i32) >> 4
+    }
+}
+
+/// The same for an 8x8 block.
+@overflow(wrap)
+@inline
+fn scale8(mut c: [i32; 64], words: [i32], factors: [i32], qp: u8) {
+    if factors.len() != 64 { return }
+    let shift = (qp / 6).to_i32()
+    for w in words {
+        let k = (w & 63).to_u64()
+        c[(PLACE8[k] & 63).to_u64()] = ((((w >> 8) * factors[k]) << shift) + 32i32) >> 6
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn butterfly(mut v: [i32; 16]) {
+    for i in 0..4u64 {
+        let a = v[i]
+        let b = v[4 + i]
+        let c = v[8 + i]
+        let d = v[12 + i]
+        v[i] = a + b + c + d
+        v[4 + i] = a + b - c - d
+        v[8 + i] = a - b - c + d
+        v[12 + i] = a - b + c - d
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn columns4(mut v: [i32; 16]) {
+    for i in 0..4u64 {
+        let a = v[i]
+        let b = v[4 + i]
+        let c = v[8 + i]
+        let d = v[12 + i]
         let odd = (b >> 1) - d
         let even = b + (d >> 1)
-        v[start] = a + c + even
-        v[start + step] = a - c + odd
-        v[start + step * 2] = a - c - odd
-        v[start + step * 3] = a + c - even
+        v[i] = a + c + even
+        v[4 + i] = a - c + odd
+        v[8 + i] = a - c - odd
+        v[12 + i] = a + c - even
     }
 }
 
-fn inverse(mut coeff: [i64], hadamard: bool) {
-    for i in 0..4 { pass(mut coeff, i * 4, 1, hadamard) }
-    for i in 0..4 { pass(mut coeff, i, 4, hadamard) }
+@inline(always)
+fn turn4(v: [i32; 16]) -> [i32; 16] {
+    [v[0], v[4], v[8], v[12], v[1], v[5], v[9], v[13], v[2], v[6], v[10], v[14], v[3], v[7], v[11], v[15]]
 }
 
-fn luma_dc(scan: [i64], qp: i64) -> Vec<i64> {
-    let dc = Vec.filled<i64>(16, 0)
-    for i in 0..16 { dc[SCAN[i]] = scan[i] }
-    inverse(mut dc, true)
-    let scale = level(qp, 0)
-    for i in 0..16 { dc[i] = (dc[i] * scale + 2) >> 2 }
-    dc
+/// Transforms and scales the Intra16x16 DC levels, 8.5.10. The result is in raster order of the 4x4
+/// blocks.
+@overflow(wrap)
+fn luma_dc(words: [i32], factors: [i32], qp: u8) -> [i32; 16] {
+    let c: [i32; 16] = [0; 16]
+    for w in words { c[(PLACE[(w & 15).to_u64()] & 15).to_u64()] = w >> 8 }
+    butterfly(mut c)
+    c = turn4(c)
+    butterfly(mut c)
+    let shift = (qp / 6).to_i32()
+    for i in 0..16u64 { c[i] = (((c[i] * factors[0]) << shift) + 32i32) >> 6 }
+    c
 }
 
-fn chroma_dc(scan: [i64], qp: i64) -> Vec<i64> {
-    let a = scan[0] + scan[1]
-    let b = scan[0] - scan[1]
-    let c = scan[2] + scan[3]
-    let d = scan[2] - scan[3]
-    let s = level(qp, 0)
-    [((a + c) * s) >> 1, ((b + d) * s) >> 1, ((a - c) * s) >> 1, ((b - d) * s) >> 1]
+/// Transforms and scales the chroma DC levels, 8.5.11.
+@overflow(wrap)
+fn chroma_dc(words: [i32], factors: [i32], qp: u8) -> [i32; 4] {
+    let v: [i32; 4] = [0; 4]
+    for w in words { v[(w & 3).to_u64()] = w >> 8 }
+    let a = v[0] + v[1]
+    let b = v[0] - v[1]
+    let c = v[2] + v[3]
+    let d = v[2] - v[3]
+    let shift = (qp / 6).to_i32()
+    let f = factors[0]
+    [((a + c) * f << shift) >> 5, ((b + d) * f << shift) >> 5, ((a - c) * f << shift) >> 5, ((b - d) * f << shift) >> 5]
 }
 
-// AC-only blocks receive their separately transformed DC value in raster order.
-fn add_residual(mut plane: [u8], stride: u64, at: u64, scan: [i64], qp: i64, dc: i64) {
-    if scan.is_empty() && dc == 0 { return }
-    let coeff: [i64; 16] = [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0]
-    coeff[0] = dc
-    let first = if scan.len() == 15 { 1u64 } else { 0u64 }
-    for i in 0..scan.len() {
-        let pos = SCAN[first + i]
-        coeff[pos] = scan[i] * level(qp, pos)
+@overflow(wrap)
+@inline(always)
+fn add_row4(mut d: [u8], r: [i32]) {
+    if d.len() != 4 || r.len() != 4 { return }
+    for i in 0..4u64 { d[i] = std.num.clamp(d[i].to_i32() + ((r[i] + 32i32) >> 6), 0i32, 255i32).to_u8() }
+}
+
+/// Inverse transform of a scaled 4x4 block that is stored column after column, added to the samples
+/// that start at `at`.
+fn add4(mut plane: [u8], stride: u64, at: u64, mut c: [i32; 16]) {
+    columns4(mut c)
+    c = turn4(c)
+    columns4(mut c)
+    for j in 0..4u64 {
+        let row = at + j * stride
+        add_row4(mut plane[row..row + 4], c[j * 4..j * 4 + 4])
     }
-    inverse(mut coeff, false)
-    for i in 0..16 {
-        let p = at + i / 4 * stride + i % 4
-        let sample = plane[p].to_i64() + ((coeff[i] + 32) >> 6)
-        plane[p] = std.num.clamp(sample, 0, 255).to_u8()
-    }
 }
 
-// Scaling lists, 8.5.9. `w` is the weight of the coefficient in its list, 1 to 255. Weights of 16
-// everywhere give the same results as the flat functions above.
-
-/// A 4x4 level `c` at raster position `pos` after scaling, other than a DC value that has its own
-/// transform.
-fn scale4(c: i64, qp: i64, pos: u64, w: i64) -> i64 {
-    let kind = pos % 2 + (pos / 4) % 2
-    let scaled = c * w * FACTORS[(qp.to_u64() % 6) * 3 + kind]
-    let shift = qp / 6
-    if shift >= 4 { scaled << (shift - 4) } else { (scaled + (1i64 << (3 - shift))) >> (4 - shift) }
-}
-
-/// Like `luma_dc`, for a list whose first weight is `w`.
-fn luma_dc_scaled(scan: [i64], qp: i64, w: i64) -> Vec<i64> {
-    let dc = Vec.filled<i64>(16, 0)
-    for i in 0..16 { dc[SCAN[i]] = scan[i] }
-    inverse(mut dc, true)
-    let scale = w * FACTORS[(qp.to_u64() % 6) * 3]
-    let shift = qp / 6
-    for i in 0..16 {
-        dc[i] = if shift >= 6 { (dc[i] * scale) << (shift - 6) }
-            else { (dc[i] * scale + (1i64 << (5 - shift))) >> (6 - shift) }
-    }
-    dc
-}
-
-/// Like `chroma_dc`, for a list whose first weight is `w`.
-fn chroma_dc_scaled(scan: [i64], qp: i64, w: i64) -> Vec<i64> {
-    let a = scan[0] + scan[1]
-    let b = scan[0] - scan[1]
-    let c = scan[2] + scan[3]
-    let d = scan[2] - scan[3]
-    let s = w * FACTORS[(qp.to_u64() % 6) * 3]
-    let shift = qp / 6
-    [(((a + c) * s) << shift) >> 5, (((b + d) * s) << shift) >> 5,
-     (((a - c) * s) << shift) >> 5, (((b - d) * s) << shift) >> 5]
-}
-
-/// Like `add_residual`, with the 16 weights `w` of the block's list in zigzag order.
-fn add_scaled(mut plane: [u8], stride: u64, at: u64, scan: [i64], qp: i64, dc: i64, w: [i64]) {
-    if scan.is_empty() && dc == 0 { return }
-    let coeff: [i64; 16] = [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0]
-    coeff[0] = dc
-    let first = if scan.len() == 15 { 1u64 } else { 0u64 }
-    for i in 0..scan.len() {
-        let pos = SCAN[first + i]
-        coeff[pos] = scale4(scan[i], qp, pos, w[first + i])
-    }
-    inverse(mut coeff, false)
-    for i in 0..16 {
-        let p = at + i / 4 * stride + i % 4
-        let sample = plane[p].to_i64() + ((coeff[i] + 32) >> 6)
-        plane[p] = std.num.clamp(sample, 0, 255).to_u8()
+/// `add4` for a block with nothing but the DC coefficient.
+@overflow(wrap)
+fn add_dc4(mut plane: [u8], stride: u64, at: u64, dc: i32) {
+    let v: [i32; 4] = [dc; 4]
+    for j in 0..4u64 {
+        let row = at + j * stride
+        add_row4(mut plane[row..row + 4], v)
     }
 }
