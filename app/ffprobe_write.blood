@@ -1,0 +1,412 @@
+namespace app
+
+// Writes sections the way ffprobe does, as JSON, CSV or its default `key=value` form.
+
+/// Output waits in memory until it is this long, so a long packet list is not held whole.
+const FFP_FLUSH: u64 = 1024 * 1024
+
+const FFP_TEXT: u64 = 0
+const FFP_NUMBER: u64 = 1
+/// A value ffprobe does not know. JSON leaves it out, the other forms print the stand-in.
+const FFP_MISSING: u64 = 2
+
+struct FfpField { key: str, value: str, kind: u64 }
+
+/// One `stream`, `format` or `packet`, with its fields in ffprobe's order.
+struct FfpSection {
+    name: str
+    fields: Vec<FfpField> = []
+    disposition: Vec<FfpField> = []
+    tags: Vec<FfpField> = []
+    /// One list of fields for every piece of side data.
+    side: Vec<Vec<FfpField>> = []
+}
+
+fn FfpSection.text(mut s: FfpSection, key: str, value: str) {
+    s.fields.push(FfpField { key: key.clone(), value: value.clone(), kind: FFP_TEXT })
+}
+
+fn FfpSection.number(mut s: FfpSection, key: str, value: i64) {
+    s.fields.push(FfpField { key: key.clone(), value: "$value", kind: FFP_NUMBER })
+}
+
+fn FfpSection.missing(mut s: FfpSection, key: str, stand_in: str) {
+    s.fields.push(FfpField { key: key.clone(), value: stand_in.clone(), kind: FFP_MISSING })
+}
+
+/// The text, or `stand_in` as a missing value when it is empty.
+fn FfpSection.known(mut s: FfpSection, key: str, value: str, stand_in: str) {
+    if value.is_empty() { s.missing(key, stand_in) } else { s.text(key, value) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Which sections and fields to show
+
+/// ffprobe's section names, each with its short name and the place of its parent in this list.
+priv const FFP_SECTIONS: [(str, str, u64); 13] = [
+    ("streams", "streams", 99), ("stream", "stream", 0), ("stream_disposition", "disposition", 1),
+    ("stream_tags", "tags", 1), ("stream_side_data_list", "side_data_list", 1),
+    ("stream_side_data", "side_data", 4), ("format", "format", 99), ("format_tags", "tags", 6),
+    ("packets", "packets", 99), ("packet", "packet", 8), ("packet_tags", "tags", 9),
+    ("packet_side_data_list", "side_data_list", 9), ("packet_side_data", "side_data", 11),
+]
+const FFP_STREAMS: u64 = 0
+const FFP_FORMAT: u64 = 6
+const FFP_PACKETS: u64 = 8
+
+/// What to show of one section: everything, or only the named keys.
+struct FfpPick { all: bool = false, keys: Vec<str> = [] }
+
+fn ffp_picks() -> Vec<FfpPick> { [FfpPick {} for _ in 0..FFP_SECTIONS.len()] }
+
+/// Shows all of a section and the sections inside it.
+fn ffp_pick_all(mut picks: Vec<FfpPick>, at: u64) {
+    let marked = [i == at for i in 0..picks.len()]
+    for i in 0..picks.len() {
+        let parent = FFP_SECTIONS[i].2
+        if parent < i && marked[parent] { marked[i] = true }
+        if marked[i] { picks[i].all = true }
+    }
+}
+
+fn ffp_picked(picks: [FfpPick], at: u64) -> bool {
+    let marked = [i == at for i in 0..picks.len()]
+    for i in 0..picks.len() {
+        let parent = FFP_SECTIONS[i].2
+        if parent < i && marked[parent] { marked[i] = true }
+        if marked[i] && (picks[i].all || !picks[i].keys.is_empty()) { return true }
+    }
+    false
+}
+
+/// Reads a `-show_entries` value such as `stream=index,codec_name:format=duration`.
+fn ffp_entries(mut picks: Vec<FfpPick>, text: str) fails { Problem } {
+    for part in text.split(":") {
+        if part.is_empty() { continue }
+        let at = part.find("=") ?? part.len()
+        let name: str = part[0..at].clone()
+        let found = false
+        for i in 0..FFP_SECTIONS.len() {
+            if name != FFP_SECTIONS[i].0 && name != FFP_SECTIONS[i].1 { continue }
+            found = true
+            if at == part.len() { ffp_pick_all(mut picks, i); continue }
+            picks[i].all = false
+            for key in part[at + 1..part.len()].clone().split(",") {
+                if !key.is_empty() { picks[i].keys.push(key.clone()) }
+            }
+        }
+        if !found { fail Problem { message: "-show_entries: no section named '$name' in this build" } }
+    }
+}
+
+priv fn ffp_shown(pick: FfpPick, key: str) -> bool {
+    if pick.all { return true }
+    for k in pick.keys { if k == key { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// The writer
+
+/// How to print, from the `-of` value.
+struct FfpForm {
+    /// `json`, `csv` or `default`.
+    name: str = "default"
+    /// Print values without their keys. The usual state for CSV.
+    bare: bool = false
+    /// Print the section name or its brackets.
+    wrap: bool = true
+    separator: str = ","
+}
+
+priv fn ffp_switch(value: str) -> bool fails { Problem } {
+    if value == "1" || value == "true" || value == "yes" { return true }
+    if value == "0" || value == "false" || value == "no" { return false }
+    fail Problem { message: "-of: expected 0 or 1, got '$value'" }
+}
+
+/// Reads `json`, `csv=p=0:s=x` or `default=nw=1:nk=1`.
+fn ffp_form(text: str) -> FfpForm fails { Problem } {
+    let at = text.find("=") ?? text.len()
+    let name: str = text[0..at].clone()
+    if name != "json" && name != "csv" && name != "default" {
+        fail Problem { message: "unknown output format with name '$name', this build has json, csv and default" }
+    }
+    let form = FfpForm { name: name.clone(), bare: name == "csv" }
+    if at == text.len() { return form }
+    for pair in text[at + 1..text.len()].clone().split(":") {
+        let eq = pair.find("=") ?? pair.len()
+        if eq == pair.len() { fail Problem { message: "-of $name: expected key=value, got '$pair'" } }
+        let key: str = pair[0..eq].clone()
+        let value: str = pair[eq + 1..pair.len()].clone()
+        if name != "json" && (key == "nk" || key == "nokey") { form.bare = ffp_switch(value)? }
+        else if name == "default" && (key == "nw" || key == "noprint_wrappers") { form.wrap = !ffp_switch(value)? }
+        else if name == "csv" && (key == "p" || key == "print_section") { form.wrap = ffp_switch(value)? }
+        else if name == "csv" && (key == "s" || key == "item_sep") && value.len() == 1 { form.separator = value }
+        else { fail Problem { message: "-of $name: '$pair' is not supported" } }
+    }
+    form
+}
+
+struct FfpOut {
+    form: FfpForm
+    picks: Vec<FfpPick>
+    out: std.bytes.Bytes
+    /// For every open JSON bracket, whether nothing was written in it yet.
+    fresh: Vec<bool>
+}
+
+fn FfpOut.new(form: FfpForm, picks: [FfpPick]) -> FfpOut {
+    let o = FfpOut { form: form.clone(), picks: std.slice.to_vec(picks), out: std.bytes.Bytes.new(), fresh: [] }
+    if o.form.name == "json" { o.out.push_str("{\n"); o.fresh.push(true) }
+    o
+}
+
+/// Hands what is ready to standard output once there is enough of it, or always with `all`.
+fn FfpOut.flush(mut o: FfpOut, all: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o.out.is_empty() || (!all && o.out.len() < FFP_FLUSH) { return }
+    let ready = std.mem.replace(mut o.out, std.bytes.Bytes.new())
+    std.sys.Stdio.write_out(std.text.from_utf8_slice(ready) ?? "")?
+}
+
+priv fn FfpOut.next(mut o: FfpOut) {
+    let depth = o.fresh.len()
+    if depth == 0 { return }
+    if o.fresh[depth - 1] { o.fresh[depth - 1] = false } else { o.out.push_str(",\n") }
+    for _ in 0..depth { o.out.push_str("    ") }
+}
+
+priv fn FfpOut.open(mut o: FfpOut, key: str, bracket: str) {
+    o.next()
+    if !key.is_empty() { o.out.push_str("\"$key\": ") }
+    o.out.push_str("$bracket\n")
+    o.fresh.push(true)
+}
+
+priv fn FfpOut.shut(mut o: FfpOut, bracket: str) {
+    o.fresh.truncate(o.fresh.len() - 1)
+    o.out.push_str("\n")
+    for _ in 0..o.fresh.len() { o.out.push_str("    ") }
+    o.out.push_str(bracket)
+}
+
+priv fn FfpOut.json(mut o: FfpOut, fields: [FfpField], at: u64) {
+    for f in fields {
+        if f.kind == FFP_MISSING || !ffp_shown(o.picks[at], f.key) { continue }
+        o.next()
+        probe_quoted(mut o.out, f.key)
+        o.out.push_str(": ")
+        if f.kind == FFP_NUMBER { o.out.push_str(f.value) } else { probe_quoted(mut o.out, f.value) }
+    }
+}
+
+/// Opens the list the next sections go into. Only JSON shows it.
+fn FfpOut.list(mut o: FfpOut, name: str) { if o.form.name == "json" { o.open(name, "[") } }
+
+fn FfpOut.list_end(mut o: FfpOut) { if o.form.name == "json" { o.shut("]") } }
+
+/// Closes the document.
+fn FfpOut.end(mut o: FfpOut) { if o.form.name == "json" { o.out.push_str("\n}\n") } }
+
+/// Writes one section. `at` is its place in the section list.
+fn FfpOut.section(mut o: FfpOut, s: FfpSection, at: u64) {
+    if o.form.name == "json" { o.section_json(s, at) }
+    else if o.form.name == "csv" { o.section_csv(s, at) }
+    else { o.section_lines(s, at) }
+}
+
+// The places of a section's disposition, tags and side data in the section list.
+priv fn ffp_parts(at: u64) -> (u64, u64, u64) {
+    if at == 1 { (2, 3, 5) } else if at == FFP_FORMAT { (99, 7, 99) } else { (99, 10, 12) }
+}
+
+priv fn FfpOut.section_json(mut o: FfpOut, s: FfpSection, at: u64) {
+    let (disposition, tags, side) = ffp_parts(at)
+    o.open(if at == FFP_FORMAT { "format" } else { "" }, "{")
+    o.json(s.fields, at)
+    if !s.disposition.is_empty() && ffp_picked(o.picks, disposition) {
+        o.open("disposition", "{")
+        o.json(s.disposition, disposition)
+        o.shut("}")
+    }
+    if !s.tags.is_empty() && ffp_picked(o.picks, tags) {
+        o.open("tags", "{")
+        o.json(s.tags, tags)
+        o.shut("}")
+    }
+    if !s.side.is_empty() {
+        o.open("side_data_list", "[")
+        for one in s.side {
+            o.open("", "{")
+            o.json(one, side)
+            o.shut("}")
+        }
+        o.shut("]")
+    }
+    o.shut("}")
+}
+
+/// A CSV value, in quotes when it holds the separator, a quote or a line end.
+priv fn ffp_csv(value: str, separator: str) -> str {
+    let mark = separator.byte(0)
+    let plain = true
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == mark || c == 34 || c == 10 || c == 13 { plain = false }
+    }
+    if plain { return value.clone() }
+    "\"${value.replace("\"", "\"\"")}\""
+}
+
+priv fn FfpOut.csv(mut o: FfpOut, fields: [FfpField], at: u64, prefix: str, filled: bool) -> bool {
+    let any = filled
+    for f in fields {
+        if !ffp_shown(o.picks[at], f.key) { continue }
+        if any { o.out.push_str(o.form.separator) }
+        any = true
+        if !o.form.bare { o.out.push_str("$prefix${f.key}=") }
+        o.out.push_str(ffp_csv(f.value, o.form.separator))
+    }
+    any
+}
+
+priv fn FfpOut.section_csv(mut o: FfpOut, s: FfpSection, at: u64) {
+    let (disposition, tags, side) = ffp_parts(at)
+    if o.form.wrap { o.out.push_str(s.name) }
+    let any = o.csv(s.fields, at, "", o.form.wrap)
+    if !s.disposition.is_empty() { any = o.csv(s.disposition, disposition, "disposition:", any) }
+    if !s.tags.is_empty() { any = o.csv(s.tags, tags, "tag:", any) }
+    for one in s.side { any = o.csv(one, side, ffp_side_prefix(one), any) }
+    o.out.push_str("\n")
+}
+
+/// ffprobe puts the kind of side data in front of its keys: `side_datum/skip_samples:`.
+priv fn ffp_side_prefix(one: [FfpField]) -> str {
+    let kind = ""
+    if one.len() > 0 {
+        let name = one[0].value
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if c >= 65 && c <= 90 { kind.push(std.text.from_utf8_slice([c + 32]) ?? "") }
+            else { kind.push(if c == 32 { "_" } else { name[i..i + 1] }) }
+        }
+    }
+    "side_datum/$kind:"
+}
+
+priv fn FfpOut.lines(mut o: FfpOut, fields: [FfpField], at: u64, prefix: str) {
+    for f in fields {
+        if !ffp_shown(o.picks[at], f.key) { continue }
+        if !o.form.bare { o.out.push_str("$prefix${f.key}=") }
+        o.out.push_str(f.value)
+        o.out.push_str("\n")
+    }
+}
+
+priv fn FfpOut.wrapper(mut o: FfpOut, text: str) { if o.form.wrap { o.out.push_str("[$text]\n") } }
+
+priv fn FfpOut.section_lines(mut o: FfpOut, s: FfpSection, at: u64) {
+    let (disposition, tags, side) = ffp_parts(at)
+    let name = if at == FFP_FORMAT { "FORMAT" } else if at == FFP_STREAMS + 1 { "STREAM" } else { "PACKET" }
+    o.wrapper(name)
+    o.lines(s.fields, at, "")
+    if !s.disposition.is_empty() { o.lines(s.disposition, disposition, "DISPOSITION:") }
+    if !s.tags.is_empty() { o.lines(s.tags, tags, "TAG:") }
+    for one in s.side {
+        o.wrapper("SIDE_DATA")
+        o.lines(one, side, "")
+        o.wrapper("/SIDE_DATA")
+    }
+    o.wrapper("/$name")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Numbers
+
+/// `ticks * num / den` in seconds with six decimals, rounded like C's `%f` rounds the same double.
+fn ffp_time(ticks: i64, num: u64, den: u64) -> str {
+    if den == 0 { return "0.000000" }
+    let size = if ticks < 0 { (0 - ticks).to_f64() } else { ticks.to_f64() }
+    let value = size * (num.to_f64() / den.to_f64())
+    let whole = value.to_u64()
+    let rest = value - whole.to_f64()
+    // The fraction is exactly `top / 2^k`.
+    let k: u64 = 0
+    while rest != rest.to_u64().to_f64() && k < 90 { rest = rest * 2.0; k += 1 }
+    let millionths = ffp_millionths(rest.to_u64(), k)
+    if millionths >= 1000000 { whole += 1; millionths -= 1000000 }
+    let digits = "${millionths}"
+    while digits.len() < 6 { digits = "0$digits" }
+    "${if ticks < 0 { "-" } else { "" }}$whole.$digits"
+}
+
+/// `top / 2^k * 1000000` to the nearest whole number, halves to the even one. `top` is below 2^53.
+priv fn ffp_millionths(top: u64, k: u64) -> u64 {
+    if k == 0 || top == 0 { return 0 }
+    let high = top
+    let low: u64 = 0
+    let shift = k
+    if k <= 43 { high = top * 1000000 }
+    else {
+        // Twenty bits are set aside so the product fits.
+        let a = (top >> 20) * 1000000
+        let b = (top & 0xFFFFF) * 1000000
+        high = a + (b >> 20)
+        low = b & 0xFFFFF
+        shift = k - 20
+    }
+    if shift >= 62 { return 0 }
+    let result = high >> shift
+    let rest = high & ((1 << shift) - 1)
+    let half: u64 = 1 << (shift - 1)
+    if rest > half || (rest == half && (low > 0 || result % 2 == 1)) { result += 1 }
+    result
+}
+
+/// `count * unit / rate` to the nearest whole number. A result past 2^53 stops there.
+fn ffp_scaled(count: u64, unit: u64, rate: u64) -> u64 {
+    if rate == 0 || rate > 0xFFFF_FFFF || unit > 0x7FFF_FFFF { return 0 }
+    let whole = count / rate
+    if unit > 0 && whole > 0x1F_FFFF_FFFF_FFFF / unit { return 0x1F_FFFF_FFFF_FFFF }
+    whole * unit + (count % rate * unit + rate / 2) / rate
+}
+
+/// The same for a time that may be before zero.
+fn ffp_scaled_time(ticks: i64, unit: u64, rate: u64) -> i64 {
+    if ticks < 0 { 0 - ffp_scaled((0 - ticks).to_u64(), unit, rate).to_i64() }
+    else { ffp_scaled(ticks.to_u64(), unit, rate).to_i64() }
+}
+
+/// The nearest fraction whose parts are at most `max`, found by continued fractions as FFmpeg's
+/// `av_reduce` does.
+fn ffp_reduce(num: u64, den: u64, max: u64) -> ProbeRatio {
+    let r = probe_ratio(num, den)
+    if r.den == 0 || (r.num <= max && r.den <= max) { return r }
+    let a0 = ProbeRatio { num: 0, den: 1 }
+    let a1 = ProbeRatio { num: 1, den: 0 }
+    let n = r.num
+    let d = r.den
+    while d != 0 {
+        let x = n / d
+        let next = n - d * x
+        // More than this does not fit under `max` either.
+        let fits = (a1.num == 0 || x <= (max - std.num.min(a0.num, max)) / a1.num) &&
+            (a1.den == 0 || x <= (max - std.num.min(a0.den, max)) / a1.den)
+        if !fits {
+            if a1.num != 0 { x = (max - a0.num) / a1.num }
+            if a1.den != 0 { x = std.num.min(x, (max - a0.den) / a1.den) }
+            // Compared as f64, the numbers can be too large to multiply exactly.
+            let left = d.to_f64() * (2 * x * a1.den + a0.den).to_f64()
+            if left > n.to_f64() * a1.den.to_f64() {
+                a1 = ProbeRatio { num: x * a1.num + a0.num, den: x * a1.den + a0.den }
+            }
+            break
+        }
+        let a2 = ProbeRatio { num: x * a1.num + a0.num, den: x * a1.den + a0.den }
+        a0 = a1
+        a1 = a2
+        n = d
+        d = next
+    }
+    a1
+}
