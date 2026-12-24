@@ -99,13 +99,13 @@ def snr(a, b):
     return 10 * math.log10(signal / noise)
 
 
-def compare(label, source, spec, tolerance=0, minimum_snr=None):
+def compare(label, source, spec, tolerance=0, minimum_snr=None, extra=()):
     mine, theirs = work / "mine.wav", work / "theirs.wav"
     for path in (mine, theirs):
         path.unlink(missing_ok=True)
-    done = ffmpeg("-i", str(source), "-af", spec, str(theirs))
+    done = ffmpeg("-i", str(source), "-af", spec, *extra, str(theirs))
     assert done.returncode == 0, (label, spec, done.stderr)
-    bmpeg("-i", str(source), "-af", spec, str(mine))
+    bmpeg("-i", str(source), "-af", spec, *extra, str(mine))
     m, t = read_wav(mine), read_wav(theirs)
     assert m[:2] == t[:2], (label, spec, "format", m[:2], t[:2])
     assert len(m[2]) == len(t[2]), (label, spec, "samples", len(m[2]), len(t[2]))
@@ -207,8 +207,13 @@ def resample_cases():
         # The mono fixture has noise up to its Nyquist frequency; only its frame count is checked.
         compare("resample", source, spec, minimum_snr=50 if source == wide else -200)
     compare("resample", wide, "aresample=44100")
-    print(f"ok {len(cases) + 1} resample cases, frame counts exact")
-    return len(cases) + 1
+    # -ar and -ac after a chain that ends in float clip last.
+    after = [("volume=3", "-ar", "16000"), ("volume=3", "-ac", "1"), ("volume=3", "-ar", "48000", "-ac", "1"),
+             ("volume=3,afade=d=1", "-ar", "48000"), ("volume=3,volumedetect", "-ac", "1")]
+    for spec, *extra in after:
+        compare("convert", wide, spec, minimum_snr=50, extra=extra)
+    print(f"ok {len(cases) + 1 + len(after)} resample cases, frame counts exact")
+    return len(cases) + 1 + len(after)
 
 
 def chain_with_filters():
