@@ -1,0 +1,260 @@
+namespace ogv
+
+/// Turns packets into pictures. It keeps three pictures: the one before, the last intra one and the one
+/// being made.
+pub struct Decoder {
+    pub info: Info
+    setup: Setup
+    layout: Layout
+    blocks: Blocks
+    now: Vec<Vec<u8>>
+    before: Vec<Vec<u8>>
+    golden: Vec<Vec<u8>>
+    ready: bool = false
+}
+
+/// Reads the three headers.
+pub fn open(headers: [Vec<u8>]) -> Decoder fails { Error } {
+    check(headers.len() >= 3, "the Theora headers are cut short")?
+    check(headers[1].len() >= 7 && std.bytes.eq(headers[1][0..7], b"\x81theora"), "damaged Theora comments")?
+    let info = read_info(headers[0])?
+    let setup = read_setup(headers[2])?
+    let layout = layout_of(info.wide, info.high)
+    let blocks = blocks_of(layout.count)
+    let size = info.wide * info.high * 256
+    Decoder { info, setup, layout, blocks, now: blank(size), before: blank(size), golden: blank(size) }
+}
+
+/// Three planes for `size` pixels.
+priv fn blank(size: u64) -> Vec<Vec<u8>> { [Vec.filled<u8>(size, 0), Vec.filled<u8>(size / 4, 0), Vec.filled<u8>(size / 4, 0)] }
+
+/// Where the values of a zigzag list belong in a block.
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// Decodes one packet. An empty packet shows the picture before once more. After an error the decoder
+/// must not be used again.
+pub fn Decoder.push(mut d: Decoder, packet: [u8]) fails { Error } {
+    if packet.is_empty() { check(d.ready, "the video does not start with an intra picture")?; return }
+    let b = Bits { data: packet.to_vec() }
+    check(b.one() == 0, "a header among the pictures")?
+    let intra = b.one() == 0
+    check(intra || d.ready, "the video does not start with an intra picture")?
+    let indexes: Vec<u64> = [b.take(6)]
+    while indexes.len() < 3 && b.one() == 1 { indexes.push(b.take(6)) }
+    if intra { check(b.take(3) == 0, "unknown kind of intra picture")? }
+    read_coded(mut b, d.layout, mut d.blocks.coded, intra)?
+    let coded: Vec<u64> = [n for n in d.layout.order if d.blocks.coded[n]]
+    if intra { for n in coded { d.blocks.from[n] = 0 } }
+    else {
+        let kinds = read_kinds(mut b, d.layout, d.blocks.coded)
+        read_motions(mut b, d.layout, kinds, mut d.blocks)
+    }
+    read_qualities(mut b, coded, mut d.blocks.quality, indexes.len())?
+    read_values(mut b, d.setup, coded, d.layout.first[1], mut d.blocks)?
+    for p in 0u64..3 {
+        restore_dc(d.layout, p, mut d.blocks)
+        d.draw(p, indexes)
+        smooth(d.layout, p, d.blocks.coded, d.setup.limits[indexes[0]].to_i64(), mut d.now[p])
+    }
+    let made = std.mem.replace(mut d.now, [])
+    d.now = std.mem.replace(mut d.before, move made)
+    if intra { for p in 0u64..3 { d.golden[p] = d.before[p].clone() } }
+    d.ready = true
+}
+
+/// Adds to the first value of each block what its neighbours made from the same picture foretell.
+priv fn restore_dc(l: Layout, p: u64, mut to: Blocks) {
+    let (w, h, first) = (l.wide[p], l.high[p], l.first[p])
+    let last: [i64; 3] = [0, 0, 0]
+    for y in 0..h { for x in 0..w {
+        let n = first + y * w + x
+        if !to.coded[n] { continue }
+        let kind = to.from[n]
+        let near: [i64; 4] = [0, 0, 0, 0]
+        let mask: u64 = 0
+        for i in 0u64..4 {
+            // Left, below left, below, below right.
+            if (i < 2 && x == 0) || (i > 0 && y == 0) || (i == 3 && x + 1 == w) { continue }
+            let m = if i == 0 { n - 1 } else { n + i - w - 2 }
+            if to.coded[m] && to.from[m] == kind { near[i] = to.values[m * 64].to_i64(); mask |= 1 << i }
+        }
+        let guess = if mask == 0 { last[kind.to_u64()] } else { foretell(mask, near[0], near[1], near[2], near[3]) }
+        let v = (to.values[n * 64].to_i64() + guess).to_i16()
+        to.values[n * 64] = v
+        last[kind.to_u64()] = v.to_i64()
+    } }
+}
+
+/// The value foretold by the neighbours in `mask`: left 1, below left 2, below 4, below right 8.
+priv fn foretell(mask: u64, l: i64, dl: i64, d: i64, dr: i64) -> i64 {
+    if mask == 1 || mask == 3 { return l }
+    if mask == 2 { return dl }
+    if mask == 4 || mask == 6 || mask == 12 { return d }
+    if mask == 5 { return (l + d) / 2 }
+    if mask == 8 { return dr }
+    if mask == 10 { return (dl + dr) / 2 }
+    if mask == 14 { return (3 * (dl + dr) + 10 * d) / 16 }
+    if mask == 9 || mask == 11 || mask == 13 { return (75 * l + 53 * dr) / 128 }
+    let v = (29 * (l + d) - 26 * dl) / 32
+    if std.num.max(v - d, d - v) > 128 { d }
+    else if std.num.max(v - l, l - v) > 128 { l }
+    else if std.num.max(v - dl, dl - v) > 128 { dl }
+    else { v }
+}
+
+/// Makes one plane from its blocks and clears their values.
+priv fn Decoder.draw(mut d: Decoder, p: u64, indexes: [u64]) {
+    let (w, h, first) = (d.layout.wide[p], d.layout.high[p], d.layout.first[p])
+    let base = Vec.filled<u8>(64, 0)
+    let rest = Vec.filled<i64>(64, 0)
+    for y in 0..h { for x in 0..w {
+        let n = first + y * w + x
+        let at = y * 8 * w * 8 + x * 8
+        if !d.blocks.coded[n] {
+            for row in 0u64..8 { for i in at + row * w * 8..at + row * w * 8 + 8 { d.now[p][i] = d.before[p][i] } }
+            continue
+        }
+        let from = d.blocks.from[n]
+        if from == 0 { for i in 0u64..64 { base[i] = 128 } }
+        else {
+            let step: i64 = if p == 0 { 2 } else { 4 }
+            fetch(if from == 1 { d.before[p] } else { d.golden[p] }, w * 8, h * 8, x * 8, y * 8, d.blocks.move_x[n].to_i64(), d.blocks.move_y[n].to_i64(), step, mut base)
+        }
+        let kind: u64 = (if from == 0 { 0 } else { 3 }) + p
+        let factors = (kind * 64 + indexes[0]) * 64
+        let dc = (d.blocks.values[n * 64].to_i64() * d.setup.factors[factors]).to_i16().to_i64()
+        if d.blocks.filled[n] < 2 {
+            let v = (dc + 15) >> 5
+            for i in 0u64..64 { rest[i] = v }
+        } else {
+            let factors = (kind * 64 + indexes[d.blocks.quality[n].to_u64()]) * 64
+            for i in 0u64..64 { rest[i] = 0 }
+            rest[0] = dc
+            for i in 1..d.blocks.filled[n].to_u64() {
+                let v = d.blocks.values[n * 64 + i]
+                if v == 0 { continue }
+                let to = ZIGZAG[i].to_u64()
+                rest[to] = (v.to_i64() * d.setup.factors[factors + to]).to_i16().to_i64()
+                d.blocks.values[n * 64 + i] = 0
+            }
+            turn_back(mut rest)
+        }
+        d.blocks.values[n * 64] = 0
+        for i in 0u64..64 {
+            d.now[p][at + i / 8 * w * 8 + i % 8] = std.num.clamp(base[i].to_i64() + rest[i], 0, 255).to_u8()
+        }
+    } }
+}
+
+/// Takes 8 by 8 pixels of a picture at (`x`, `y`) moved by a motion. A motion between pixels gives the
+/// mean of the two nearest ones. Pixels outside have the value of the nearest edge.
+priv fn fetch(plane: [u8], w: u64, h: u64, x: u64, y: u64, move_x: i64, move_y: i64, step: i64, mut to: Vec<u8>) {
+    let ax = move_x / step
+    let ay = move_y / step
+    let bx = ax + (if move_x % step == 0 { 0 } else if move_x < 0 { -1 } else { 1 })
+    let by = ay + (if move_y % step == 0 { 0 } else if move_y < 0 { -1 } else { 1 })
+    let same = ax == bx && ay == by
+    for row in 0u64..8 {
+        let a = std.num.clamp((y + row).to_i64() + ay, 0, h.to_i64() - 1).to_u64() * w
+        let b = std.num.clamp((y + row).to_i64() + by, 0, h.to_i64() - 1).to_u64() * w
+        for col in 0u64..8 {
+            let v = plane[a + std.num.clamp((x + col).to_i64() + ax, 0, w.to_i64() - 1).to_u64()]
+            to[row * 8 + col] = if same { v } else {
+                let u = plane[b + std.num.clamp((x + col).to_i64() + bx, 0, w.to_i64() - 1).to_u64()]
+                ((v.to_u64() + u.to_u64()) >> 1).to_u8()
+            }
+        }
+    }
+}
+
+/// `v` times a cosine that is held in 16 bits.
+@inline
+priv fn part(factor: i64, v: i64) -> i64 { (factor * v) >> 16 }
+
+/// One pass of the inverse transform over 8 values that are `step` apart.
+priv fn turn_line(mut v: Vec<i64>, at: u64, step: u64) {
+    let (x0, x1, x2, x3) = (v[at], v[at + step], v[at + 2 * step], v[at + 3 * step])
+    let (x4, x5, x6, x7) = (v[at + 4 * step], v[at + 5 * step], v[at + 6 * step], v[at + 7 * step])
+    let a0 = part(46341, (x0 + x4).to_i16().to_i64())
+    let a1 = part(46341, (x0 - x4).to_i16().to_i64())
+    let a2 = part(25080, x2) - part(60547, x6)
+    let a3 = part(60547, x2) + part(25080, x6)
+    let b4 = part(12785, x1) - part(64277, x7)
+    let b5 = part(54491, x5) - part(36410, x3)
+    let b6 = part(36410, x5) + part(54491, x3)
+    let b7 = part(64277, x1) + part(12785, x7)
+    let c4 = b4 + b5
+    let c5 = part(46341, (b4 - b5).to_i16().to_i64())
+    let c7 = b7 + b6
+    let c6 = part(46341, (b7 - b6).to_i16().to_i64())
+    let (e0, e3, e1, e2) = (a0 + a3, a0 - a3, a1 + a2, a1 - a2)
+    let (f6, f5) = (c6 + c5, c6 - c5)
+    v[at] = e0 + c7
+    v[at + step] = e1 + f6
+    v[at + 2 * step] = e2 + f5
+    v[at + 3 * step] = e3 + c4
+    v[at + 4 * step] = e3 - c4
+    v[at + 5 * step] = e2 - f5
+    v[at + 6 * step] = e1 - f6
+    v[at + 7 * step] = e0 - c7
+}
+
+/// The inverse transform of a block, rows first.
+priv fn turn_back(mut v: Vec<i64>) {
+    for i in 0u64..8 { turn_line(mut v, i * 8, 1) }
+    for i in 0u64..8 { turn_line(mut v, i, 8) }
+    for i in 0u64..64 { v[i] = (v[i] + 8) >> 4 }
+}
+
+/// Smooths the edges of coded blocks in the order that the format asks for.
+priv fn smooth(l: Layout, p: u64, coded: [bool], limit: i64, mut plane: Vec<u8>) {
+    if limit == 0 { return }
+    let (w, h, first) = (l.wide[p], l.high[p], l.first[p])
+    let line = w * 8
+    for y in 0..h { for x in 0..w {
+        let n = first + y * w + x
+        if !coded[n] { continue }
+        let at = y * 8 * line + x * 8
+        if x > 0 { smooth_edge(mut plane, at, 1, line, limit) }
+        if y > 0 { smooth_edge(mut plane, at, line, 1, limit) }
+        if x + 1 < w && !coded[n + 1] { smooth_edge(mut plane, at + 8, 1, line, limit) }
+        if y + 1 < h && !coded[n + w] { smooth_edge(mut plane, at + 8 * line, line, 1, limit) }
+    } }
+}
+
+/// Smooths 8 places along an edge. `across` is the step over the edge, `along` the step beside it.
+priv fn smooth_edge(mut plane: Vec<u8>, at: u64, across: u64, along: u64, limit: i64) {
+    for i in 0u64..8 {
+        let to = at + i * along
+        let (b, c) = (plane[to - across].to_i64(), plane[to].to_i64())
+        let r = (plane[to - 2 * across].to_i64() - 3 * b + 3 * c - plane[to + across].to_i64() + 4) >> 3
+        let size = if r < 0 { -r } else { r }
+        if size == 0 || size >= 2 * limit { continue }
+        let cut = if size < limit { size } else { 2 * limit - size }
+        let v = if r < 0 { -cut } else { cut }
+        plane[to - across] = std.num.clamp(b + v, 0, 255).to_u8()
+        plane[to] = std.num.clamp(c - v, 0, 255).to_u8()
+    }
+}
+
+/// The shown part of the last picture: planar 4:2:0, top row first. Odd sizes round up in the colour
+/// planes.
+pub fn Decoder.picture(d: Decoder) -> Vec<u8> {
+    let i = d.info
+    let out = Vec.with_capacity<u8>(i.width * i.height + (i.width + 1) / 2 * ((i.height + 1) / 2) * 2)
+    for p in 0u64..3 {
+        let half: u64 = if p == 0 { 1 } else { 2 }
+        let line = d.layout.wide[p] * 8
+        let top = d.layout.high[p] * 8 - (i.high * 16 - i.y - i.height) / half
+        let from = i.x / half
+        let width = (i.width + half - 1) / half
+        for row in 0..(i.height + half - 1) / half {
+            let at = (top - 1 - row) * line + from
+            out.push_bytes(d.before[p][at..at + width])
+        }
+    }
+    out
+}
