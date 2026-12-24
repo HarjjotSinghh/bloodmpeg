@@ -7,11 +7,13 @@ decoding with FFmpeg.
 """
 import array
 import hashlib
+import http.server
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 binary = Path(sys.argv[1]).resolve()
@@ -392,6 +394,52 @@ def hevc():
     print("PASS HEVC: MP4 to Matroska, Matroska to MP4 and Matroska to Matroska copy, with and without B-frames; decoding to H.264")
 
 
+def rotation():
+    """A turned HEVC movie: the display matrix that FFprobe reads back, and the pictures as shown."""
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25", "-t", "0.4", "-c:v", "libx265",
+           "-x265-params", "pools=none:log-level=error:frame-threads=1", "upright.mp4")
+    for name, flags in (("90", ["-display_rotation", "90"]), ("270", ["-display_rotation", "270"]),
+                        ("180", ["-display_rotation", "180"]), ("flip", ["-display_hflip"])):
+        ffmpeg(*flags, "-i", "upright.mp4", "-c", "copy", f"turned-{name}.mp4")
+        ffmpeg("-i", f"turned-{name}.mp4", "-c", "copy", f"turned-{name}.ref.mkv")
+        convert("-i", f"turned-{name}.mp4", "-c", "copy", f"turned-{name}.mkv")
+        convert("-i", f"turned-{name}.mkv", "-c", "copy", f"turned-{name}.again.mkv")
+        shown = [json.loads(command("ffprobe", "-v", "error", "-of", "json", "-show_entries",
+                                    "stream_side_data=displaymatrix,rotation", path))["streams"][0]
+                 for path in (f"turned-{name}.ref.mkv", f"turned-{name}.mkv", f"turned-{name}.again.mkv")]
+        assert shown[0]["side_data_list"], (name, shown)
+        assert shown[0] == shown[1] == shown[2], (name, shown)
+        assert pixels(f"turned-{name}.mkv") == pixels(f"turned-{name}.ref.mkv"), name
+    print("PASS a turned HEVC movie stays turned in Matroska")
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def from_url():
+    """An MP4 that is read over HTTP becomes the same Matroska file as the local one."""
+    sources = ("reference.mp4", "hevc-bframes.mp4", "pieces.mp4")
+    ffmpeg("-i", "reference.mp4", "-c", "copy", "-movflags", "frag_keyframe+delay_moov+default_base_moof", "pieces.mp4")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for source in sources:
+            url = f"http://127.0.0.1:{server.server_port}/{source}"
+            convert("-i", source, "-c", "copy", f"local-{source}.mkv")
+            convert("-i", url, "-c", "copy", f"url-{source}.mkv")
+            assert Path(f"url-{source}.mkv").read_bytes() == Path(f"local-{source}.mkv").read_bytes(), source
+            ffmpeg("-i", source, "-c", "copy", f"url-{source}.ref.mkv")
+            same_packets(f"url-{source}.ref.mkv", f"url-{source}.mkv", "v:0", f"{source} from a URL")
+        convert("-i", url + ".missing.mp4", "-c", "copy", "missing.mkv", reject=True)
+        assert not Path("missing.mkv").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("PASS MP4 from an HTTP address to Matroska, whole and fragmented")
+
+
 def payload(path, selector):
     """Size and hash of every packet, in order, with no times: Ogg, MP3 and FLAC files time their
     packets by their own rules."""
@@ -521,16 +569,12 @@ def refusals():
 
 
 def main():
+    groups = [h264_aac, layouts, decode, hevc, rotation, from_url, audio_codecs, several, cuts, refusals]
+    chosen = [g for g in groups if g.__name__ in sys.argv[2:]] or groups
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp)
-        h264_aac()
-        layouts()
-        decode()
-        hevc()
-        audio_codecs()
-        several()
-        cuts()
-        refusals()
+        for group in chosen:
+            group()
 
 
 main()

@@ -1,0 +1,171 @@
+namespace app
+
+priv fn hls_in_box(kind: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be((body.len() + 8).to_u32())
+    for i in 0..4 { out.push(kind.byte(i)) }
+    out.push_bytes(body)
+    out
+}
+
+/// The boxes of a track that say its number, kind and clock.
+priv fn hls_in_trak(id: u32, kind: str, scale: u32) -> Vec<u8> {
+    let head: Vec<u8> = Vec.zeroed_u8(12)
+    head.push_u32_be(id)
+    head.push_bytes([0u8; 68])
+    let clock: Vec<u8> = Vec.zeroed_u8(12)
+    clock.push_u32_be(scale)
+    clock.push_bytes([0u8; 8])
+    let name: Vec<u8> = Vec.zeroed_u8(8)
+    for i in 0..4 { name.push(kind.byte(i)) }
+    name.push_bytes([0u8; 13])
+    let media = hls_in_box("mdhd", clock)
+    media.push_bytes(hls_in_box("hdlr", name))
+    let body = hls_in_box("tkhd", head)
+    body.push_bytes(hls_in_box("mdia", media))
+    hls_in_box("trak", body)
+}
+
+/// A fragment of one track that starts at `time`, which `wide` stores in 64 bits.
+priv fn hls_in_moof(id: u32, time: u64, wide: bool) -> Vec<u8> {
+    let head: Vec<u8> = Vec.zeroed_u8(4)
+    head.push_u32_be(id)
+    let start: Vec<u8> = [if wide { 1 } else { 0 }, 0, 0, 0]
+    if wide { start.push_u64_be(time) } else { start.push_u32_be(time.to_u32()) }
+    let body = hls_in_box("tfhd", head)
+    body.push_bytes(hls_in_box("tfdt", start))
+    hls_in_box("moof", hls_in_box("traf", body))
+}
+
+priv fn hls_in_moov() -> Vec<u8> {
+    let tracks = hls_in_trak(1, "vide", 12800)
+    tracks.push_bytes(hls_in_trak(7, "soun", 48000))
+    hls_in_box("moov", tracks)
+}
+
+test "the clock of fragmented MP4 starts at zero after a rebase, which answers the time taken off" {
+    let file = hls_in_moov()
+    let same = hls_in_moov()
+    for (id, time, wide, left) in [(1u32, 6442450944u64, true, 0u64), (7u32, 96000u64, false, 0u64), (1u32, 6442476544u64, true, 25600u64), (7u32, 144000u64, false, 48000u64)] {
+        file.push_bytes(hls_in_moof(id, time, wide))
+        same.push_bytes(hls_in_moof(id, left, wide))
+    }
+    let tracks = hls_mp4_rebase(mut file)?
+    assert file == same
+    assert tracks.len() == 2 && tracks[0].sort == 1 && tracks[1].sort == 2
+    assert hls_mp4_ticks(tracks[0], 0)? == 45298483200
+    assert hls_mp4_ticks(tracks[1], 0)? == 180000
+}
+
+// A track box with an edit list put in front of its media.
+priv fn hls_in_edited(id: u32, kind: str, clock: u32, edits: [(u32, u32)], speed: u32) -> Vec<u8> {
+    let list: Vec<u8> = Vec.zeroed_u8(4)
+    list.push_u32_be(edits.len().to_u32())
+    for (length, from) in edits { list.push_u32_be(length); list.push_u32_be(from); list.push_u32_be(speed) }
+    let plain = hls_in_trak(id, kind, clock)
+    let body = hls_in_box("edts", hls_in_box("elst", list))
+    body.push_bytes(plain[8..plain.len()])
+    hls_in_box("trak", body)
+}
+
+priv fn hls_in_movie(track: [u8]) -> Vec<u8> {
+    let head: Vec<u8> = Vec.zeroed_u8(12)
+    head.push_u32_be(192000)
+    head.push_bytes([0u8; 84])
+    let body = hls_in_box("mvhd", head)
+    body.push_bytes(track)
+    hls_in_box("moov", body)
+}
+
+test "the edit lists that FFmpeg writes into an initialization section move a track and are taken out" {
+    // 80 ms of nothing, then the picture that shows 1024 ticks after the first is decoded.
+    let file = hls_in_movie(hls_in_edited(1, "vide", 12800, [(15360, 0xFFFFFFFF), (0, 1024)], 0x10000))
+    file.push_bytes(hls_in_moof(1, 0, true))
+    let tracks = hls_mp4_rebase(mut file)?
+    assert tracks[0].wait == 7200 && tracks[0].start == 1024
+    assert hls_mp4_ticks(tracks[0], 1024)? == 7200
+    assert hls_mp4_ticks(tracks[0], 0)? == 0
+    let .Some(moov) = hls_mp4_find(file, 0, file.len(), "moov")? else { assert false; return }
+    let .Some(trak) = hls_mp4_find(file, moov.body, moov.end, "trak")? else { assert false; return }
+    assert hls_mp4_find(file, trak.body, trak.end, "edts")? is .None
+    // Priming that an edit list hides starts before zero.
+    let sound = hls_in_movie(hls_in_edited(2, "soun", 48000, [(0, 1024)], 0x10000))
+    sound.push_bytes(hls_in_moof(2, 0, false))
+    let heard = hls_mp4_rebase(mut sound)?
+    assert hls_mp4_ticks(heard[0], 0)? == -1920
+}
+
+test "edit lists that a stream cannot have are refused" {
+    let none: u32 = 0xFFFFFFFF
+    let lists: Vec<Vec<(u32, u32)>> = [[(0, none)], [(5, 0), (5, 9)], [(5, none), (5, none)], [(1, none), (1, 0), (1, 0)]]
+    for list in lists {
+        let file = hls_in_movie(hls_in_edited(1, "vide", 12800, list, 0x10000))
+        assert (try hls_mp4_rebase(mut file)).is_err()
+    }
+    let fast = hls_in_movie(hls_in_edited(1, "vide", 12800, [(0, 0)], 0x20000))
+    assert (try hls_mp4_rebase(mut fast)).is_err()
+}
+
+test "a rebase survives cut files and refuses time that goes back" {
+    let file = hls_in_moov()
+    file.push_bytes(hls_in_moof(1, 9000, false))
+    file.push_bytes(hls_in_moof(1, 8999, false))
+    let back = file.clone()
+    assert (try hls_mp4_rebase(mut back)) is .Err(Problem { message: "HLS fragmented MP4 goes back in time" })
+    for n in 0..file.len() {
+        let part = file[0..n].to_vec()
+        let _ = try { hls_mp4_rebase(mut part)?.len() } catch { Problem { .. } => 0 }
+    }
+    // Far more than any clock counts.
+    let far = hls_in_moov()
+    far.push_bytes(hls_in_moof(1, 0xFFFFFFFFFFFFFFFF, true))
+    let tracks = hls_mp4_rebase(mut far)?
+    assert (try hls_mp4_ticks(tracks[0], 0)).is_err()
+}
+
+test "stamps of two transport streams are compared on the clock that starts again" {
+    assert hls_turn(0) == 0 && hls_turn(90000) == 0 && hls_turn(-90000) == 0
+    assert hls_turn(8589934592 - 5) == 8589934592 && hls_turn(5 - 8589934592) == -8589934592
+    assert hls_turn(2 * 8589934592 + 7) == 2 * 8589934592
+}
+
+test "audio segments without a container are told from transport packets" {
+    assert hls_is_packed(b"ID3\x04") && hls_is_packed([0xFF, 0xF1, 0x50]) && hls_is_packed([0xFF, 0xFB, 0x90])
+    assert !hls_is_packed(live_segment(0)) && !hls_is_packed([]) && !hls_is_packed([0xFF])
+}
+
+test "initialization sections are read from the playlist" {
+    let top = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+    let w = live_window("$top#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"720@16\"\n#EXTINF:1,\na.m4s\n#EXTINF:1,\nb.m4s\n#EXT-X-MAP:URI=\"j.mp4\"\n#EXTINF:1,\nc.m4s\n")?
+    assert w.maps == [1, 1, 2] && w.map_list[0].uri == "i.mp4" && w.map_list[0].start == 16 && w.map_list[0].size == 720
+    assert w.map_list[1].uri == "j.mp4" && w.map_list[1].start == 0 && w.map_list[1].size == 0
+    for (tag, why) in [
+        ("#EXT-X-MAP:BYTERANGE=\"1@2\"\n#EXTINF:1,", "HLS EXT-X-MAP has no URI"),
+        ("#EXT-X-MAP:URI=\"i\",BYTERANGE=\"0@2\"\n#EXTINF:1,", "bad HLS byte range"),
+        ("#EXTINF:1,\n#EXT-X-MAP:URI=\"i\"", "HLS EXT-X-MAP comes between EXTINF and its segment"),
+        ("#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXT-X-MAP:URI=\"i\"\n#EXTINF:1,", "HLS EXT-X-MAP is encrypted without an IV"),
+    ] {
+        assert (try live_window("$top$tag\na.m4s\n")) is .Err(Problem { message }) && message == why
+    }
+}
+
+test "a walk hands out an initialization section once, and refuses to lose it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        live_serve([])?
+        std.sys.Fs.write("/net/i.mp4", b"0123ftyp")?
+        let top = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+        std.sys.Fs.write("/net/live.m3u8", std.bytes.of_str("$top#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:1,\ns0.ts\n#EXTINF:1,\ns1.ts\n#EXT-X-ENDLIST\n"))?
+        provide { HlsSource.Files } {
+            let walk = HlsWalk.new(hls_first_playlist(LIVE_URL)?.file, 0)?
+            assert walk.is_mp4()
+            let .Some(a) = walk.next(1 << 20)? else { fail Problem { message: "no first segment" } }
+            let .Some(b) = walk.next(1 << 20)? else { fail Problem { message: "no second segment" } }
+            assert a.init == .Some(b"0123ftyp".to_vec()) && a.data == live_segment(0)
+            assert b.init is .None && b.data == live_segment(1)
+            assert walk.next(1 << 20)? is .None && walk.held == 2000000000
+        }
+        assert live_text("/asked") == "i.mp4 s0.ts s1.ts "
+        // What the section says is checked before anything is written.
+        assert live_result("/out.ts", 0) != "done" && !std.sys.Fs.exists("/out.ts")?
+    }
+}

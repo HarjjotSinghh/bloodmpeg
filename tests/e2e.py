@@ -629,6 +629,18 @@ def mkv_codecs():
     subprocess.run([sys.executable, suites / "mkv_codecs.py", binary], check=True)
 
 
+def large_ts():
+    subprocess.run([sys.executable, suites / "large_ts.py", binary], check=True)
+
+
+def hls_fmp4():
+    subprocess.run([sys.executable, suites / "hls_fmp4.py", binary], check=True)
+
+
+def mkv_subtitles():
+    subprocess.run([sys.executable, suites / "mkv_subtitles.py", binary], check=True)
+
+
 def audio_formats():
     subprocess.run([sys.executable, suites / "audio_formats.py", binary], check=True)
 
@@ -744,6 +756,9 @@ with tempfile.TemporaryDirectory() as tmp:
     edit_cuts()
     ts_input()
     mkv_codecs()
+    large_ts()
+    hls_fmp4()
+    mkv_subtitles()
     audio_formats()
     he_aac()
     ac3()

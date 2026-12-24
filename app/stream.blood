@@ -17,10 +17,12 @@ struct Stream {
     next_audio: u64 = 0
     end_ns: u64 = 0
     count: u64 = 0
+    // How HLS output is divided and listed.
+    hls: HlsOpts = HlsOpts {}
 }
 
 fn Stream.new(o: Options) -> Stream {
-    Stream { fd: .None, path: o.output.clone(), format: o.format.clone(), stdout: o.to_pipe(), segment: o.segment }
+    Stream { fd: .None, path: o.output.clone(), format: o.format.clone(), stdout: o.to_pipe(), segment: o.segment, hls: o.hls.clone() }
 }
 
 fn Stream.close(move s: Stream) needs { std.sys.Fs } {
@@ -69,23 +71,57 @@ fn Stream.chunk(mut s: Stream, g: Geometry, config: [u8], packet: [u8], audio: O
         let .Some(m) = s.ts.take() else { fail Problem { message: "missing transport writer" } }
         data = m.video(packet, ticks90(pts + delay), ticks90(dts + delay))?
         if audio is .Some(a) {
-            while s.next_audio < a.packets.len() && a.times_ms[s.next_audio] * 1000000 < until {
-                let i = s.next_audio
-                // A copied B-frame stream can have seconds of presentation
-                // delay at low frame rates. Keep audio behind the next DTS
-                // until the final access unit can drain the remainder.
-                if s.count + 1 < s.copy_frames && a.times_ms[i] * 1000000 + s.reorder_ns >= until { break }
-                let stamp = (i * 1024 * 90000 + a.rate / 2) / a.rate
-                let ms = a.times_ms[i]
-                let near = (stamp + 45) / 90
-                let time = if ms <= near + 1 && near <= ms + 1 { stamp } else { ms * 90 }
-                data.push_bytes(m.audio(a.packets[i], time + ticks90(s.reorder_ns))?)
+            while s.sound_time(a, until) is .Some(time) {
+                data.push_bytes(m.audio(a.packets[s.next_audio], time)?)
                 s.next_audio += 1
             }
         }
         s.ts = .Some(move m)
     }
     move data
+}
+
+// The time stamp of the next sound packet, if it goes out before the picture that ends at `until`.
+priv fn Stream.sound_time(s: Stream, a: mp4read.Audio, until: u64) -> Option<u64> {
+    let i = s.next_audio
+    if i >= a.packets.len() || a.times_ms[i] * 1000000 >= until { return .None }
+    // A copied B-frame stream can have seconds of presentation
+    // delay at low frame rates. Keep audio behind the next DTS
+    // until the final access unit can drain the remainder.
+    if s.count + 1 < s.copy_frames && a.times_ms[i] * 1000000 + s.reorder_ns >= until { return .None }
+    let stamp = (i * 1024 * 90000 + a.rate / 2) / a.rate
+    let ms = a.times_ms[i]
+    let near = (stamp + 45) / 90
+    let time = if ms <= near + 1 && near <= ms + 1 { stamp } else { ms * 90 }
+    .Some(time + ticks90(s.reorder_ns))
+}
+
+// Adds a picture and the sound up to its end to an HLS playlist of fragmented MP4 segments.
+priv fn Stream.push_fragment(mut s: Stream, g: Geometry, config: [u8], packet: [u8], audio: Option<mp4read.Audio>,
+    pts: u64, dts: u64, duration: u64)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError, hls.Error, mp4write.Error } {
+    let delay: u64 = if audio is .Some(a) { a.delay_ns } else { 0 }
+    if s.playlist.is_none() {
+        let tracks: Vec<hls.Track> = [hls.Track { kind: .Avc, config: config.to_vec(), width: g.w, height: g.h }]
+        if audio is .Some(a) {
+            tracks.push(hls.Track { kind: .Aac, config: a.config.clone(), rate: a.rate, channels: a.channels })
+        }
+        let options = s.hls.settings(s.segment)?
+        s.playlist = .Some(hls.Writer.fragmented(s.path, options, tracks, ticks90(delay + s.reorder_ns))?)
+    }
+    let .Some(w) = s.playlist.take() else { fail Problem { message: "missing playlist" } }
+    let key = mp4write.is_idr(config, packet)?
+    let from = ticks90(dts + delay)
+    let length = std.num.max(1, ticks90(dts + duration + delay) - from)
+    w.push_sample(hls.Sample { track: 0, pts: ticks90(pts + delay), dts: from, duration: length, key }, packet)?
+    if audio is .Some(a) {
+        let step = std.num.max(1, 1024 * 90000 / a.rate)
+        while s.sound_time(a, dts + duration + delay) is .Some(time) {
+            w.push_sample(hls.Sample { track: 1, pts: time, dts: time, duration: step, key: true }, a.packets[s.next_audio])?
+            s.next_audio += 1
+        }
+    }
+    s.playlist = .Some(move w)
 }
 
 fn Stream.push(mut s: Stream, g: Geometry, config: [u8], move packet: Vec<u8>, audio: Option<mp4read.Audio>,
@@ -95,11 +131,13 @@ fn Stream.push(mut s: Stream, g: Geometry, config: [u8], move packet: Vec<u8>, a
         if s.format == "h264" {
             let bytes = mp4write.annex_packet(config, move packet, s.count == 0)?
             s.write(bytes)?
+        } else if s.format == "hls" && s.hls.fmp4 {
+            s.push_fragment(g, config, packet, audio, pts, dts, duration)?
         } else {
             let data = s.chunk(g, config, packet, audio, pts, dts, duration)?
             if s.format == "hls" {
                 let key = mp4write.is_idr(config, packet)?
-                if s.playlist.is_none() { s.playlist = .Some(hls.Writer.new(s.path, s.segment)?) }
+                if s.playlist.is_none() { s.playlist = .Some(hls.Writer.with(s.path, s.hls.settings(s.segment)?)?) }
                 let .Some(w) = s.playlist.take() else { fail Problem { message: "missing playlist" } }
                 w.push(data, dts, key)?
                 s.playlist = .Some(move w)

@@ -37,3 +37,189 @@ test "ts_in unwraps the 33-bit clock" {
     // A small step back stays below the last stamp.
     assert ts_in_unwrap(.Some(first), 8589934592 - 20) == first - 10
 }
+
+/// A program map section of `extra` descriptor bytes with one H.264 stream on PID 0x100, with its checksum.
+priv fn ts_in_test_map(extra: u64) -> Vec<u8> {
+    let s: Vec<u8> = [2, 0xB0, (13 + extra + 5).to_u8(), 0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, extra.to_u8()]
+    if extra > 0 {
+        s.push(0x80)
+        s.push((extra - 2).to_u8())
+        for _ in 2..extra { s.push(7) }
+    }
+    s.push_bytes([0x1Bu8, 0xE1, 0, 0xF0, 0])
+    // A checksum over a section and its checksum is zero.
+    let sum = ts_in_crc(s)
+    s.push_u32_be(sum.to_u32())
+    s
+}
+
+priv fn ts_in_test_packet(start: bool, body: [u8]) -> Vec<u8> {
+    let p: Vec<u8> = [0x47, if start { 0x50 } else { 0x10 }, 0, 0x10]
+    p.push_bytes(body)
+    while p.len() < 188 { p.push(0xFF) }
+    p
+}
+
+test "ts_in reads a section that ends in front of the next one" {
+    let s = ts_in_test_map(220)
+    assert ts_in_crc(s) == 0
+    assert s.len() == 241
+    let first: Vec<u8> = [0]
+    first.push_bytes(s[0..183])
+    // The second packet has the rest of the section, and then the start of the same section.
+    let second: Vec<u8> = [58]
+    second.push_bytes(s[183..241])
+    second.push_bytes(s[0..125])
+    let t = TsInTables { programs: [], streams: [], done: Set.new(), open: Map.new(), associated: false }
+    assert ts_in_section(mut t, 0x1000, ts_in_test_packet(true, first)).is_empty()
+    assert ts_in_section(mut t, 0x1000, ts_in_test_packet(true, second)) == s
+    assert ts_in_section(mut t, 0x1000, ts_in_test_packet(false, s[125..241])) == s
+}
+
+test "ts_in refuses parameter sets that no record can hold" {
+    let sps: Vec<u8> = [0x67, 0x64, 0, 0x1E, 0xAC, 0xDA, 2, 0x90, 0xBF, 0x88, 0x91]
+    let info = ts_in_sps(sps)?
+    let long = Vec.from_fn<u8>(70000, { i => if i == 0 { 0x68 } else { 0x55 } })
+    assert try { let _ = ts_in_config([sps.clone()], [long], info)?; false } catch { Problem { .. } => true }
+    // High profile, one chroma plane format, and a luma depth of 8 + 511 bits.
+    let deep: Vec<u8> = [0x67, 100, 0, 30, 0xA0, 0x04, 1, 0x80, 0xFF, 0xFF, 0xFF, 0xFF]
+    assert try { let _ = ts_in_sps(deep)?; "read" } catch { Problem { message } => message } == "bad H.264 bit depth"
+}
+
+test "ts_in refuses sound stamps that go back" {
+    let adts: Vec<u8> = [0xFF, 0xF1, 0x4C, 0x80, 1, 0x3F, 0xFC, 1, 2]
+    let s = ts_in_test_sound([90000, 180000], adts)
+    assert ts_in_sound(s, 90000)?.starts.len() == 2
+    let back = ts_in_test_sound([180000, 90000], adts)
+    assert try { let _ = ts_in_sound(back, 180000)?; false } catch { Problem { .. } => true }
+}
+
+priv fn ts_in_test_sound(stamps: [u64], adts: [u8]) -> TsIn {
+    let audio: Vec<TsInUnit> = []
+    for t in stamps { audio.push(TsInUnit { pts: .Some(t), dts: .None, data: adts.to_vec() }) }
+    TsIn { video: [], audio, video_open: [], audio_open: [], video_bad: false, audio_bad: false, video_cc: 16, audio_cc: 16, dropped: 0 }
+}
+
+test "ts_in keeps sound frames that go on in the next PES packet" {
+    let adts: Vec<u8> = [0xFF, 0xF1, 0x4C, 0x80, 1, 0x3F, 0xFC, 1, 2]
+    let all: Vec<u8> = []
+    for _ in 0..4 { all.push_bytes(adts) }
+    // Frames start at 0, 9, 18 and 27, so the third packet has the end of one and then a whole one.
+    let s = ts_in_test_sound([90000, 180000, 270000], adts)
+    s.audio[0].data = all[0..12].to_vec()
+    s.audio[1].data = all[12..20].to_vec()
+    s.audio[2].data = all[20..36].to_vec()
+    let base = 90000 + 8589934592u64
+    let r = ts_in_sound(s, base)?
+    assert r.frames == [[1u8, 2], [1, 2], [1, 2], [1, 2]]
+    assert r.starts == [base, base, base + 90000, base + 180000]
+    assert r.nth == [0, 1, 0, 0]
+}
+
+test "ts_in finds the sound of a stream that starts inside a frame" {
+    let adts: Vec<u8> = [0xFF, 0xF1, 0x4C, 0x80, 1, 0x3F, 0xFC, 1, 2]
+    let s = ts_in_test_sound([90000, 180000], adts)
+    s.audio[0].data = adts[5..9].to_vec()
+    for _ in 0..3 { s.audio[0].data.push_bytes(adts) }
+    assert ts_in_sound(s, 90000)?.frames.len() == 4
+}
+
+test "ts_in refuses stamps that are weeks apart, which no sum has room for" {
+    let adts: Vec<u8> = [0xFF, 0xF1, 0x4C, 0x80, 1, 0x3F, 0xFC, 1, 2]
+    // Each stamp is just under half a turn of the clock after the one before.
+    let stamps: Vec<u64> = [i * 4294967295 % 8589934592 for i in 1..200u64]
+    let said = try {
+        let snd = ts_in_sound(ts_in_test_sound(stamps, adts), stamps[0] + 8589934592)?
+        let track = ts_in_sound_track(snd, snd.starts[0])
+        "${track.is_some()}"
+    } catch { Problem { message } => message }
+    assert said == "MPEG-TS time stamps are more than a week apart"
+}
+
+test "ts_in follows a counter jump that the stream announces" {
+    let s = ts_in_test_sound([], [])
+    for k in 0..3u64 {
+        let p: Vec<u8> = [0x47, 0x40, 0x50, 0x35, 1, if k == 1 { 0x80 } else { 0 }, 0, 0, 1, 0xC0, 0, 9, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, k.to_u8()]
+        // The announced packet repeats the count of the one before; the last one goes on from it.
+        if k == 2 { p[3] = 0x36 }
+        while p.len() < 188 { p.push(0xFF) }
+        ts_in_feed(mut s, p, true)?
+    }
+    ts_in_close(mut s, true)
+    assert s.dropped == 0
+    assert [u.data[0] for u in s.audio] == [0, 1, 2]
+}
+
+// Bytes from a string of bits, filled up with zeros.
+priv fn ts_in_test_bits(parts: [str]) -> Vec<u8> {
+    let bits: Vec<u8> = []
+    for p in parts { for i in 0..p.len() { bits.push(p.byte(i) - 48) } }
+    while bits.len() % 8 != 0 { bits.push(0) }
+    let out: Vec<u8> = []
+    for i in 0..bits.len() / 8 {
+        let b: u8 = 0
+        for k in 0..8u64 { b = b * 2 + bits[i * 8 + k] }
+        out.push(b)
+    }
+    out
+}
+
+test "ts_in reads how many pictures the parameter sets reorder" {
+    let ones = "11111111111111111111111111111111"
+    // Baseline, 160x96, with a VUI that has the frame rate and the limits on reordering.
+    let sps = ts_in_test_bits(["01100111", "01000010", "0000000000011110", "1", "1", "1", "1", "1", "0", "0001010", "00110", "1", "1", "0",
+        "1", "0", "0", "0", "0", "1", ones.clone(), ones.clone(), "1", "0", "0", "0", "1", "1", "1", "1", "1", "1", "011", "1", "1"])
+    let record = [1u8, 66, 0, 30, 255, 225, 0, sps.len().to_u8()].to_vec()
+    record.push_bytes(sps)
+    assert ts_in_config_reorder(record, false) == 2
+    // Cut off, or without a parameter set: not said.
+    let short = sps[0..sps.len() - 2].to_vec()
+    assert ts_in_sps(short)?.width == 160 && ts_in_sps(short)?.reorder == 0
+    for n in 0..record.len() { assert ts_in_config_reorder(record[0..n], false) == 0 }
+
+    let vps = ts_in_test_bits(["0100000000000001", "111111111111", "000", "11111111111111111", ones.clone(), ones.clone(), ones.clone(), "1", "00100", "011", "1", "1"])
+    let more: Vec<u8> = Vec.zeroed_u8(22)
+    more.push_bytes([1u8, 32, 0, 1, 0, vps.len().to_u8()])
+    more.push_bytes(vps)
+    assert ts_in_config_reorder(more, true) == 2
+    for n in 0..more.len() - 1 { assert ts_in_config_reorder(more[0..n], true) == 0 }
+}
+
+priv fn carry_test_box(kind: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be((body.len() + 8).to_u32())
+    for i in 0..4 { out.push(kind.byte(i)) }
+    out.push_bytes(body)
+    out
+}
+
+// The boxes of one track that say its kind and language.
+priv fn carry_test_trak(kind: str, version: u8, code: u16) -> Vec<u8> {
+    let head: Vec<u8> = Vec.zeroed_u8(if version == 1 { 32 } else { 20 })
+    head[0] = version
+    head.push_u16_be(code)
+    head.push_u16_be(0)
+    let name: Vec<u8> = Vec.zeroed_u8(8)
+    for i in 0..4 { name.push(kind.byte(i)) }
+    name.append_copy(Vec.zeroed_u8(13))
+    let media = carry_test_box("mdhd", head)
+    media.append_copy(carry_test_box("hdlr", name))
+    carry_test_box("trak", carry_test_box("mdia", media))
+}
+
+test "carry reads the language of the sound of an MP4 file" {
+    let tracks = carry_test_trak("vide", 0, 0x15C7)
+    tracks.append_copy(carry_test_trak("soun", 1, 0x10B5))
+    let file = carry_test_box("ftyp", [0u8; 8])
+    file.append_copy(carry_test_box("moov", tracks))
+    assert carry_mp4_language(file) == "deu"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", file.clone())?
+        assert carry_mp4_file_language("/a.mp4")? == "deu"
+        std.sys.Fs.write("/b.mp4", file[0..file.len() - 1].to_vec())?
+        assert carry_mp4_file_language("/b.mp4")? == ""
+    }
+    for n in 0..file.len() { assert carry_mp4_language(file[0..n]) == "" }
+    // English of old Macs, an unknown old code, "und" and letters that are none.
+    assert carry_letters(0) == "eng" && carry_letters(3) == "" && carry_letters(0x55C4) == "" && carry_letters(0x7FFF) == ""
+}
