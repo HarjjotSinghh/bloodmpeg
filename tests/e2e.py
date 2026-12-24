@@ -1,5 +1,8 @@
 """Exercise the installed CLI with FFmpeg available only to the test harness."""
+import array
 import json
+import math
+import struct
 import os
 import subprocess
 import sys
@@ -142,7 +145,12 @@ def mp4_errors():
     for name in ["constrained", "slices", "tracks", "alac", "broken"]:
         convert("-i", name + ".mp4", "bad.mkv", reject=True)
         assert not Path("bad.mkv").exists()
-    print("PASS unsupported prediction, slices, audio codecs, extra tracks and damaged video")
+    for source in ["alac.mp4", "tracks.mp4"]:
+        target = "video-" + source
+        convert("-i", source, "-an", "-c:v", "copy", target)
+        verify_copy(source, target, "v")
+        assert not packets(target, "a")
+    print("PASS unsupported prediction, slices, unwanted audio tracks and damaged video")
 
 
 def audio():
@@ -160,6 +168,151 @@ def audio():
         with wave.open(target, "rb") as f:
             assert f.getparams()[:4] == (channels, 2, 44100, 4410)
     print("PASS mono and stereo WAV to FLAC to WAV")
+
+
+
+def verify_copy(source, target, selector):
+    before, after = packets(source, selector), packets(target, selector)
+    assert before and [p["data_hash"] for p in before] == [p["data_hash"] for p in after], target
+    for a, b in zip(before, after):
+        assert abs(float(a["pts_time"]) - float(b["pts_time"])) <= .0011, (target, a, b)
+
+
+def mp4():
+    for i, (source, vf) in enumerate([
+        ("test input.y4m", ""), ("filtered.mp4", "hflip"), ("av1.mkv", "vflip"),
+        ("av2.mp4", "crop=302:160:8:4,hflip"), ("av4.mkv", ""),
+    ]):
+        output = f"encode{i}.mp4"
+        convert("-i", source, *(["-vf", vf] if vf else []), "-c:v", "h264", "-qp", "0", "-movflags", "+faststart", output)
+        data = Path(output).read_bytes()
+        assert 0 < data.index(b"moov") < data.index(b"mdat")
+        assert probe(output)[0][0]["codec_name"] == "h264"
+        frames = pixels(output)
+        assert frames == pixels(source, vf or "null"), output
+        if not source.endswith("y4m"):
+            before = sorted(float(p["pts_time"]) for p in packets(source, "v"))
+            after = [float(p["pts_time"]) for p in packets(output, "v")]
+            assert len(before) == len(after) and max(abs(a-b) for a, b in zip(before, after)) < .0011
+        # Decode our new bitstream in Blood too, including cropped macroblocks and IDR resets.
+        restored = f"decode{i}.mkv"
+        convert("-i", output, restored)
+        assert pixels(restored) == frames
+        if i >= 2:
+            verify_copy(source, output, "a")
+            verify_copy(output, restored, "a")
+    for source in ["av2.mp4", "filtered.mp4"]:
+        output = "copy-" + source
+        convert("-i", source, "-c", "copy", output)
+        verify_copy(source, output, "v")
+        assert pixels(source) == pixels(output)
+    verify_copy("av2.mp4", "copy-av2.mp4", "a")
+    convert("-i", "av2.mp4", "-c:v", "copy", "-an", "silent.mp4")
+    verify_copy("av2.mp4", "silent.mp4", "v")
+    assert not packets("silent.mp4", "a")
+    convert("-i", "silent.mp4", "-i", "av1.mp4", "-map", "0:v", "-map", "1:a", "-c", "copy", "joined.mp4")
+    verify_copy("silent.mp4", "joined.mp4", "v")
+    verify_copy("av1.mp4", "joined.mp4", "a")
+    convert("-i", "av2.mp4", "-c:v", "copy", "annex.h264")
+    assert pixels("annex.h264") == pixels("av2.mp4")
+    convert("-i", "test input.y4m", "-qp", "0", "lossless.h264")
+    assert pixels("lossless.h264") == pixels("test input.y4m")
+    print("PASS H.264 encoding, MP4 timing, dual-input muxing, Annex B and packet copy")
+
+
+def quantized():
+    original = pixels("test input.y4m")
+    results = []
+    for qp in (20, 23, 35):
+        output = f"q{qp}.mp4"
+        convert("-i", "test input.y4m", *([] if qp == 23 else ["-qp", str(qp)]), output)
+        decoded = pixels(output)
+        assert len(original) == len(decoded)
+        # Check every picture. Prediction drift can be invisible on the first frames.
+        stride = 160 * 96 * 3 // 2
+        errors = [sum((a-b)**2 for a, b in zip(original[i:i+stride], decoded[i:i+stride])) / stride
+                  for i in range(0, len(original), stride)]
+        assert max(errors) < (65 if qp <= 23 else 650), (qp, max(errors))
+        error = sum(errors) / len(errors)
+        psnr = 10 * math.log10(255**2 / error)
+        results.append((Path(output).stat().st_size, psnr))
+        convert("-i", output, output + ".mkv")
+        assert pixels(output + ".mkv") == decoded
+    assert results[2][0] < results[1][0] < results[0][0] < len(original), results
+    assert results[0][1] > results[1][1] > results[2][1] > 20 and results[0][1] > 30, results
+    print("PASS H.264 QP 20/23/35 size and PSNR", results)
+
+
+def aac():
+    for i in (1, 2):
+        source = f"av{i}.mp4"
+        m4a = f"track{i}.m4a"
+        convert("-i", source, "-vn", "-c:a", "copy", m4a)
+        verify_copy(source, m4a, "a")
+        for path in [source, m4a, f"av{i}.mkv"]:
+            convert("-i", path, "-vn", "-c:a", "pcm_s16le", path + ".wav")
+            with wave.open(path + ".wav", "rb") as wav:
+                rate = 44100 if i == 1 else 48000
+                assert wav.getparams()[:4] == (i, 2, rate, 2 * rate)
+                assert not any(wav.readframes(wav.getnframes()))
+    # Numeric test vectors with isolated impulses and unequal channel values exercise
+    # channel order, signs, transient windows and overlap. Never play the fixtures.
+    for channels, rate in [(1, 32000), (2, 48000), (2, 44100)]:
+        base = f"data{channels}-{rate}"
+        pcm = bytearray(rate * 2 * channels)
+        for pos in (500, 501, 1024, 4095, 4096, 8000, 17008, rate - 600):
+            for ch in range(channels):
+                struct.pack_into("<h", pcm, (pos * channels + ch) * 2, -12000 if ch else 18000)
+        Path(base + ".bin").write_bytes(pcm)
+        ffmpeg("-f", "s16le", "-ar", str(rate), "-ac", str(channels), "-i", base + ".bin",
+               "-c:a", "aac", "-aac_pns", "1" if rate == 44100 else "0", "-b:a", "96k", base + ".m4a")
+        convert("-i", base + ".m4a", "-c", "copy", base + ".aac")
+        convert("-i", base + ".aac", "-c:a", "copy", base + "-copy.m4a")
+        for source in [base + ".m4a", base + ".aac"]:
+            convert("-i", source, source + ".wav")
+            convert("-i", source, source + ".flac")
+            out = ffmpeg("-i", source + ".wav", "-f", "s16le", "-")
+            assert out == ffmpeg("-i", source + ".flac", "-f", "s16le", "-")
+            expected = ffmpeg("-i", source, "-f", "s16le", "-")
+            if source.endswith(".m4a"):
+                assert len(out) == len(pcm)
+                expected = expected[:len(pcm)]  # FFmpeg includes partial final frame padding.
+            else:
+                assert expected == ffmpeg("-i", base + "-copy.m4a", "-f", "s16le", "-")
+            assert len(out) == len(expected)
+            samples, reference = array.array("h", out), array.array("h", expected)
+            peak = max(abs(x-y) for x, y in zip(samples, reference))
+            assert max(reference) > 1000 and peak <= 2, (source, peak)
+    # A different video codec should not prevent extraction of a supported track.
+    ffmpeg("-i", "av2.mp4", "-c:v", "mpeg4", "-c:a", "copy", "other.mp4")
+    convert("-i", "other.mp4", "-vn", "other.wav")
+    assert Path("other.wav").read_bytes() == Path("av2.mp4.wav").read_bytes()
+    # Test AAC via both the new MP4 muxer and the FFV1/AAC Matroska path.
+    convert("-i", "av2.mp4", "-i", "data2-44100.m4a", "-c", "copy", "replace.mp4")
+    convert("-i", "replace.mp4", "-vf", "vflip", "with-audio.mkv")
+    convert("-i", "with-audio.mkv", "-qp", "23", "roundtrip.mp4")
+    for path in ["replace.mp4", "with-audio.mkv", "roundtrip.mp4"]:
+        verify_copy("data2-44100.m4a", path, "a")
+        convert("-i", path, "-map", "0:a", path + ".wav")
+        assert Path(path + ".wav").read_bytes() == Path("data2-44100.m4a.wav").read_bytes()
+    print("PASS AAC-LC extraction, trimmed WAV/FLAC, M4A and ADTS, sample error <= 2")
+
+
+def incompatible():
+    for args in [
+        ("-c:v", "copy", "bad.wav"), ("-map", "1:a", "bad.m4a"), ("-map", "0:v", "-vn", "bad.mp4"),
+        ("-vf", "vflip", "-c:v", "copy", "bad.mp4"), ("-qp", "52", "bad.mp4"),
+        ("-qp", "23", "bad.mkv"), ("-vn", "-an", "bad.wav"), ("-c", "copy", "bad.wav"),
+        ("-c:v", "hevc", "bad.mp4"), ("-c:a", "aac", "bad.mp4"), ("-vf", "hflip", "bad.m4a"),
+        ("-c", "copy", "bad.mkv"), ("-i", "av1.mp4", "-an", "bad.mp4"),
+    ]:
+        convert("-i", "av2.mp4", *args, reject=True)
+        assert not Path(args[-1]).exists()
+    convert("-i", "motion.mp4", "-vn", "bad.wav", reject=True)
+    Path("broken.aac").write_bytes(Path("data1-32000.aac").read_bytes()[:-1])
+    convert("-i", "broken.aac", "bad.wav", reject=True)
+    assert not Path("bad.wav").exists()
+    print("PASS invalid codec combinations, missing audio and damaged ADTS")
 
 
 def errors():
@@ -192,4 +345,8 @@ with tempfile.TemporaryDirectory() as tmp:
     advanced()
     audio()
     mp4_errors()
+    mp4()
+    quantized()
+    aac()
+    incompatible()
     errors()

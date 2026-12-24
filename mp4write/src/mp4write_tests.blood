@@ -1,0 +1,474 @@
+namespace mp4write_tests
+
+// FFmpeg makes the fixtures and checks the results. The module itself never runs it.
+
+const SOURCE: str = "-f lavfi -i testsrc2=size=64x48:rate=25"
+const SILENCE: str = "-f lavfi -i anullsrc=r=48000:cl=stereo"
+const X264: str = "-c:v libx264 -pix_fmt yuv420p"
+const BASELINE: str = "-c:v libx264 -profile:v baseline -pix_fmt yuv420p"
+
+/// Runs a tool with space-separated arguments inside `dir` and returns what it printed. A warning
+/// counts as a failure.
+fn tool(dir: str, program: str, args: str) -> str
+    needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed }
+{
+    let cmd = std.sys.command(program)
+    std.sys.in_dir(mut cmd, dir)
+    for a in "-v warning $args".split(" ") { std.sys.arg(mut cmd, a) }
+    let out = std.sys.run_bytes(cmd, 4000000)?
+    assert std.text.from_utf8(out.stderr)? == ""
+    std.text.from_utf8(out.stdout)?
+}
+
+/// Makes a file. The encoders may warn here.
+fn make(dir: str, args: str, name: str) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed }
+{
+    let _ = tool(dir, "ffmpeg", "-v error -nostdin -y $args $name")?
+    std.sys.Fs.read("$dir/$name")?
+}
+
+fn write(m: mp4read.Movie) -> Vec<u8> fails { mp4write.Error } {
+    mp4write.mux(m.width, m.height, m.config, m.packets, m.times_ms, m.frame_ns, m.audio)?
+}
+
+fn reason(m: mp4read.Movie) -> str {
+    try { let _ = write(m)?; "accepted" } catch { mp4write.Error { reason } => reason }
+}
+
+fn sound_reason(a: mp4read.Audio) -> str {
+    try { let _ = mp4write.audio_only(a)?; "accepted" } catch { mp4write.Error { reason } => reason }
+}
+
+fn find(d: [u8], name: str) -> u64 { std.bytes.find(d, 0, d.len(), std.bytes.of_str(name)) }
+
+fn be32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() * 16777216 + d[at + 1].to_u64() * 65536 + d[at + 2].to_u64() * 256 + d[at + 3].to_u64()
+}
+
+/// Asks FFmpeg the same thing about both files.
+fn same(dir: str, program: str, before: str, after: str, args: str)
+    needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed }
+{
+    let want = tool(dir, program, args.replace("FILE", before))?
+    assert want != ""
+    assert tool(dir, program, args.replace("FILE", after))? == want
+}
+
+fn same_sound(a: mp4read.Audio, b: mp4read.Audio) needs { std.test.Asserts } {
+    assert a.config == b.config
+    assert a.rate == b.rate
+    assert a.channels == b.channels
+    assert a.packets == b.packets
+    assert a.times_ms == b.times_ms
+    assert a.delay_ns == b.delay_ns
+    assert a.padding_ns == b.padding_ns
+}
+
+/// Every audio time, size, trimmed sample and decoded sample.
+fn sound_matches(dir: str, before: str, after: str)
+    needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed }
+{
+    same(dir, "ffprobe", before, after, "-select_streams a -of csv=p=0 -show_entries stream=codec_name,profile,sample_rate,channels,channel_layout,start_time FILE")?
+    same(dir, "ffprobe", before, after, "-select_streams a -of csv=p=0 -show_entries packet=pts,dts,duration,size,flags:packet_side_data=skip_samples,discard_padding FILE")?
+    same(dir, "ffmpeg", before, after, "-i FILE -map 0:a -c copy -f hash -")?
+    same(dir, "ffmpeg", before, after, "-i FILE -map 0:a -f hash -")?
+    same(dir, "ffprobe", before, after, "-select_streams a -of csv=p=0 -show_entries frame=pts,nb_samples FILE")?
+}
+
+/// Copies the file `name` through this module and compares the copy with it.
+fn remux(dir: str, name: str) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, mp4read.Error, mp4write.Error }
+{
+    let m = mp4read.parse(std.sys.Fs.read("$dir/$name")?)?
+    assert reason(m) == "accepted"
+    let made = write(m)?
+    let out = "ours-$name"
+    std.sys.Fs.write("$dir/$out", made)?
+    assert find(made, "moov") < find(made, "mdat")
+    let back = mp4read.parse(made)?
+    assert back.width == m.width
+    assert back.height == m.height
+    assert back.config == m.config
+    assert back.packets == m.packets
+    assert back.times_ms == m.times_ms
+    assert back.frame_ns == m.frame_ns
+    assert back.audio.is_some() == m.audio.is_some()
+
+    let v = "-select_streams v -of csv=p=0 FILE -show_entries"
+    same(dir, "ffprobe", name, out, "$v stream=codec_name,codec_tag_string,profile,width,height,has_b_frames,start_time,r_frame_rate")?
+    // K marks a sync sample, and D a frame that the edit list hides.
+    same(dir, "ffprobe", name, out, "$v packet=pts_time,size,flags")?
+    same(dir, "ffprobe", name, out, "$v frame=pts_time,pict_type,key_frame")?
+    same(dir, "ffmpeg", name, out, "-i FILE -map 0:v -c copy -f hash -")?
+    same(dir, "ffmpeg", name, out, "-i FILE -map 0:v -fps_mode passthrough -f hash -")?
+    if m.audio is .Some(a) {
+        let .Some(b) = back.audio else { return made }
+        same_sound(a, b)
+        sound_matches(dir, name, out)?
+    }
+    made
+}
+
+/// Encodes a clip, remuxes it, and also compares decode times and durations, which come back as
+/// they were for ordinary constant rates.
+fn exact(dir: str, name: str, args: str) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, mp4read.Error, mp4write.Error }
+{
+    let _ = make(dir, args, name)?
+    let made = remux(dir, name)?
+    same(dir, "ffprobe", name, "ours-$name", "-select_streams v -of csv=p=0 -show_entries packet=dts_time,duration_time FILE")?
+    same(dir, "ffprobe", name, "ours-$name", "-select_streams v -of csv=p=0 -show_entries stream=avg_frame_rate,time_base,duration FILE")?
+    made
+}
+
+test "constant rates come back exactly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for rate in ["24", "25", "30", "60", "15", "24000/1001", "30000/1001", "60000/1001", "25/2"] {
+            let name = "${rate.replace("/", "-")}.mp4"
+            let d = exact(dir, name, "$SOURCE $BASELINE -vf fps=$rate -g 20 -frames:v 90")?
+            // One run of equal durations, and no reordering.
+            assert be32(d, find(d, "stts") + 8) == 1
+            assert find(d, "ctts") == d.len()
+            // The frames that decoding can start from: 1, 21, 41, 61 and 81.
+            assert be32(d, find(d, "stss") + 8) == 5
+            assert be32(d, find(d, "stss") + 16) == 21
+        }
+        // One frame, and a file where every frame is a key.
+        let _ = exact(dir, "one.mp4", "$SOURCE $BASELINE -frames:v 1")?
+        let keys = exact(dir, "keys.mp4", "$SOURCE $BASELINE -g 1 -frames:v 30")?
+        assert find(keys, "stss") == keys.len()
+    }
+}
+
+test "reordered frames" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for rate in ["24", "30", "30000/1001"] {
+            let name = "b${rate.replace("/", "-")}.mp4"
+            let d = exact(dir, name, "$SOURCE $X264 -bf 3 -b_strategy 0 -g 40 -vf fps=$rate -frames:v 100")?
+            assert find(d, "ctts") < d.len()
+        }
+        let _ = exact(dir, "flat.mp4", "$SOURCE $X264 -bf 2 -b_strategy 0 -x264-params b-pyramid=none -frames:v 50")?
+        let _ = make(dir, "$SOURCE $X264 -frames:v 100", "default.mp4")?
+        let _ = remux(dir, "default.mp4")?
+        // Without an edit list the first frame shows late, and with an empty edit later still.
+        let _ = make(dir, "$SOURCE $X264 -bf 2 -frames:v 50 -use_editlist 0", "bare.mp4")?
+        let _ = remux(dir, "bare.mp4")?
+        let _ = make(dir, "$SOURCE $X264 -bf 2 -frames:v 50 -output_ts_offset 1.5", "late.mp4")?
+        let late = remux(dir, "late.mp4")?
+        assert be32(late, find(late, "elst") + 8) == 2
+    }
+}
+
+test "uneven times" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        // Dropped frames leave the others on a regular grid.
+        let drop = "-vf fps=30000/1001,select=not(eq(mod(n\\,5)\\,2)) -fps_mode vfr -frames:v 60"
+        let _ = make(dir, "$SOURCE $BASELINE $drop", "drop.mp4")?
+        let _ = remux(dir, "drop.mp4")?
+        let _ = make(dir, "$SOURCE $X264 -bf 3 -b_strategy 0 $drop", "dropb.mp4")?
+        let _ = remux(dir, "dropb.mp4")?
+
+        // Times on no grid at all.
+        let m = mp4read.parse(std.sys.Fs.read("$dir/drop.mp4")?)?
+        let times: Vec<u64> = []
+        for i in 0..m.packets.len() { times.push(i * 37 + i * i % 23) }
+        times[59] = 70000
+        m.times_ms = times
+        m.frame_ns = 41666666
+        let d = write(m)?
+        std.sys.Fs.write("$dir/free.mp4", d)?
+        assert mp4read.parse(d)?.times_ms == m.times_ms
+        let want = ""
+        for ms in m.times_ms { want.push("${ms / 1000}.${ms % 1000 / 100}${ms % 100 / 10}${ms % 10}000\n") }
+        assert tool(dir, "ffprobe", "-show_entries packet=pts_time -of csv=p=0 free.mp4")? == want
+        // The last frame shows for the nominal duration.
+        assert tool(dir, "ffprobe", "-show_entries stream=duration -of csv=p=0 free.mp4")? == "70.041667\n"
+        // Seven hours between two frames.
+        m.times_ms[59] = 25200000
+        assert mp4read.parse(write(m)?)?.times_ms == m.times_ms
+        // A whole number of frames, but too far apart for the 90 kHz clock.
+        m.frame_ns = 40000000
+        for i in 0..60 { m.times_ms[i] = i * 40 }
+        m.times_ms[59] = 2000000000
+        assert mp4read.parse(write(m)?)?.times_ms == m.times_ms
+    }
+}
+
+test "long runs do not drift" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let m = mp4read.parse(make(dir, "$SOURCE $BASELINE -frames:v 1", "one.mp4")?)?
+        let packet = m.packets[0].clone()
+        m.packets = [packet.clone() for _ in 0..100000]
+        for (num, den, rounded) in [(24000u64, 1001u64, 41708333u64), (30000, 1001, 33366667), (30, 1, 33333333), (24, 1, 41666667), (120, 1, 8333333)] {
+            m.times_ms = [(i * 1000 * den + num / 2) / num for i in 0..100000]
+            m.frame_ns = rounded
+            let d = write(m)?
+            // A single run whose duration is exactly den / num.
+            let stts = find(d, "stts")
+            assert be32(d, stts + 8) == 1
+            assert be32(d, stts + 12) == 100000
+            assert be32(d, stts + 16) * num == be32(d, find(d, "mdhd") + 16) * den
+            assert mp4read.parse(d)?.times_ms == m.times_ms
+        }
+    }
+}
+
+test "silent aac beside the video" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let d = exact(dir, "both.mp4", "$SOURCE $SILENCE -t 3 $X264 -bf 3 -b_strategy 0 -c:a aac")?
+        assert find(d, "avc1mp41") < find(d, "mp4a")
+        for (rate, layout) in [("44100", "mono"), ("22050", "stereo"), ("96000", "stereo"), ("8000", "mono"), ("48000", "5.1"), ("48000", "7.1")] {
+            let sound = "-f lavfi -i anullsrc=r=$rate:cl=$layout"
+            let name = "$rate$layout.mp4"
+            let _ = exact(dir, name, "$SOURCE $sound -t 2.345 $BASELINE -vf fps=30000/1001 -c:a aac")?
+        }
+        // Sound that goes on after the video, and the other way around.
+        let _ = make(dir, "-f lavfi -t 1 -i testsrc2=size=64x48:rate=25 $SILENCE -t 4 $BASELINE -c:a aac", "short.mp4")?
+        let _ = remux(dir, "short.mp4")?
+        let _ = make(dir, "$SOURCE -f lavfi -t 0.5 -i anullsrc=r=44100:cl=mono -t 3 $BASELINE -c:a aac", "long.mp4")?
+        let _ = remux(dir, "long.mp4")?
+    }
+}
+
+test "aac alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for (rate, ms) in [("48000", "2000"), ("44100", "1234"), ("16000", "10")] {
+            let sound = "-f lavfi -i anullsrc=r=$rate:cl=stereo"
+            let name = "$rate.mp4"
+            // The reader wants a video, so the audio comes from a file that has one.
+            let _ = make(dir, "$sound $SOURCE -t ${ms}ms -map 0 -map 1 -c:a aac $BASELINE", name)?
+            let .Some(a) = mp4read.parse(std.sys.Fs.read("$dir/$name")?)?.audio else { fail std.Malformed { at: 0 } }
+            let d = mp4write.audio_only(a)?
+            std.sys.Fs.write("$dir/$rate.m4a", d)?
+            assert find(d, "M4A ") == 8
+            assert find(d, "moov") < find(d, "mdat")
+            // Apple's players trim by the edit list only if a roll group covers every packet.
+            assert std.bytes.eq(d[find(d, "sgpd") + 8..find(d, "sgpd") + 22], b"roll\x00\x00\x00\x02\x00\x00\x00\x01\xff\xff")
+            assert be32(d, find(d, "sbgp") + 16) == a.packets.len()
+            assert tool(dir, "ffprobe", "-show_entries format=nb_streams -of csv=p=0 $rate.m4a")? == "1\n"
+            sound_matches(dir, name, "$rate.m4a")?
+        }
+    }
+}
+
+/// A frame and some audio to spoil.
+fn sample(dir: str) -> mp4read.Movie
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, mp4read.Error }
+{
+    mp4read.parse(make(dir, "$SOURCE $SILENCE -t 0.4 $X264 -profile:v high -bf 0 -c:a aac", "sample.mp4")?)?
+}
+
+test "gaps and trims in the audio" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let m = sample(t.path())?
+        let .Some(a) = move m.audio else { fail std.Malformed { at: 0 } }
+        let n = a.packets.len()
+        for (delay, padding) in [(0u64, 0u64), (1, 1023), (2112, 700), (1024, 0)] {
+            a.delay_ns = (delay * 1000000000 + 24000) / 48000
+            a.padding_ns = (padding * 1000000000 + 24000) / 48000
+            m.audio = .Some(a.clone())
+            let .Some(b) = mp4read.parse(write(m)?)?.audio else { fail std.Malformed { at: 0 } }
+            same_sound(a, b)
+        }
+        // Two pauses, the second after a packet that overlaps the one before it.
+        for i in 5..n { a.times_ms[i] += 777 }
+        for i in 9..n { a.times_ms[i] -= 13 }
+        m.audio = .Some(a.clone())
+        let .Some(b) = mp4read.parse(write(m)?)?.audio else { fail std.Malformed { at: 0 } }
+        same_sound(a, b)
+        a.times_ms[n - 1] = 2000000000
+        assert sound_reason(a) == "gap in the audio is too long"
+    }
+}
+
+/// The first and only difference from a good file is `value` at `byte`.
+struct Damage {
+    byte: u64
+    value: u8
+    why: str
+}
+
+test "video that cannot be written" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let good = sample(t.path())?
+        assert reason(good) == "accepted"
+        for (width, height) in [(0u64, 48u64), (64, 0), (65536, 48), (64, 65536)] {
+            assert reason(mp4read.Movie { width, height, ..good.clone() }) == "bad video size"
+        }
+        for frame_ns in [0u64, 10000000000001, 0xFFFFFFFFFFFFFFFF] {
+            assert reason(mp4read.Movie { frame_ns, ..good.clone() }) == "bad frame duration"
+        }
+        // Extreme durations that are fine.
+        for frame_ns in [1u64, 999, 1000000, 10000000000000] {
+            let m = mp4read.Movie { frame_ns, ..good.clone() }
+            assert mp4read.parse(write(m)?)?.times_ms == good.times_ms
+        }
+
+        let m = good.clone()
+        m.times_ms.push(1000)
+        assert reason(m) == "need one time for each frame"
+        m = good.clone()
+        m.times_ms[3] = m.times_ms[2]
+        assert reason(m) == "two frames at the same time"
+        m.times_ms[3] = 0x80000000
+        assert reason(m) == "video is too long"
+        m.times_ms[3] = 0xFFFFFFFFFFFFFFFF
+        assert reason(m) == "video is too long"
+        m.packets = []
+        m.times_ms = []
+        assert reason(m) == "no frames"
+
+        // The record of a High profile stream with one set of each kind.
+        let size = good.config.len()
+        let sps = good.config[7].to_u64()
+        let faults: Vec<Damage> = [
+            Damage { byte: 0, value: 2, why: "bad avcC record" },
+            Damage { byte: 1, value: 110, why: "H.264 profile is not Baseline, Main or High" },
+            Damage { byte: 4, value: 0xFE, why: "bad NAL length size" },
+            Damage { byte: 5, value: 0xE0, why: "no parameter sets" },
+            Damage { byte: 6, value: 0xFF, why: "bad avcC record" },
+            Damage { byte: 7, value: 0, why: "bad parameter set" },
+            Damage { byte: 8, value: 0x68, why: "bad parameter set" },
+            Damage { byte: 8 + sps, value: 0, why: "no parameter sets" },
+            Damage { byte: size - 4, value: 0xFE, why: "video is not 8-bit 4:2:0" },
+            Damage { byte: size - 3, value: 0xFA, why: "video is not 8-bit 4:2:0" },
+            Damage { byte: size - 1, value: 1, why: "extended parameter sets" },
+        ]
+        for f in faults {
+            m = good.clone()
+            m.config[f.byte] = f.value
+            assert reason(m) == f.why
+        }
+        for n in 0..size {
+            // The last four bytes may be left out together.
+            m = good.clone()
+            m.config.truncate(n)
+            assert (reason(m) == "accepted") == (n == size - 4)
+        }
+
+        // One access unit after another in place of the second.
+        let units: Vec<(Vec<u8>, str)> = [
+            ([], "empty frame"),
+            ([0, 0, 0], "NAL unit runs past its frame"),
+            ([0, 0, 0, 1], "NAL unit runs past its frame"),
+            ([0, 0, 0, 0, 0x41], "empty NAL unit"),
+            ([0, 0, 0, 3, 0x41, 1], "NAL unit runs past its frame"),
+            ([0xFF, 0xFF, 0xFF, 0xFF, 0x41, 1], "NAL unit runs past its frame"),
+            ([0, 0, 0, 1, 0x41, 9], "NAL unit runs past its frame"),
+            ([0, 0, 0, 2, 0x06, 1], "frame without a picture"),
+            ([0, 0, 0, 1, 0x41], "accepted"),
+        ]
+        for (unit, why) in units {
+            m = good.clone()
+            m.packets[1] = unit.clone()
+            assert reason(m) == why
+        }
+    }
+}
+
+test "shorter lengths in front of NAL units" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let m = sample(t.path())?
+        // The first frame has an SEI message in front, so give every frame one plain slice.
+        m.config[4] = 0xFD
+        m.packets = [[0u8, 3, if i % 4 == 0 { 0x65u8 } else { 0x41 }, 1, 2] for i in 0..m.packets.len()]
+        let d = write(m)?
+        assert mp4read.parse(d)?.packets == m.packets
+        assert be32(d, find(d, "stss") + 8) == 3
+        m.config[4] = 0xFC
+        m.packets = [[2u8, 0x41, 1, 1, 0x41] for _ in 0..m.packets.len()]
+        d = write(m)?
+        assert mp4read.parse(d)?.packets == m.packets
+        // Without an IDR picture there is an empty list, because no list means that all are.
+        assert be32(d, find(d, "stss") - 4) == 16
+        assert be32(d, find(d, "stss") + 8) == 0
+    }
+}
+
+test "audio that cannot be written" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let m = sample(t.path())?
+        let .Some(good) = move m.audio else { fail std.Malformed { at: 0 } }
+        assert sound_reason(good) == "accepted"
+        assert sound_reason(mp4read.Audio { rate: 44100, ..good.clone() }) == "bad audio sample rate"
+        assert sound_reason(mp4read.Audio { rate: 0, ..good.clone() }) == "bad audio sample rate"
+        assert sound_reason(mp4read.Audio { channels: 1, ..good.clone() }) == "bad audio channels"
+        let configs: Vec<(Vec<u8>, str)> = [
+            ([], "audio is not AAC-LC"),
+            ([0x11], "audio is not AAC-LC"),
+            // HE-AAC, then a note about it after a plain configuration.
+            ([0x29, 0x90], "audio is not AAC-LC"),
+            ([0x11, 0x90, 0x56, 0xE5, 0x80], "audio is not AAC-LC"),
+            ([0x16, 0x90], "bad audio sample rate"),
+            ([0x17, 0x80, 0x5D], "bad audio sample rate"),
+            ([0x17, 0x80, 0x5D, 0xC0], "unsupported AAC frames"),
+            ([0x11, 0x94], "unsupported AAC frames"),
+            ([0x11, 0x80], "bad audio channels"),
+            ([0x11, 0xC8], "bad audio channels"),
+            ([0x11, 0x90], "accepted"),
+            ([0x17, 0x80, 0x5D, 0xC0, 0x10], "accepted"),
+        ]
+        for (config, why) in configs {
+            assert sound_reason(mp4read.Audio { config: config.clone(), ..good.clone() }) == why
+        }
+
+        let second: u64 = 1000000000
+        for padding_ns in [second * 1024 / 48000, second, 0xFFFFFFFFFFFFFFFF] {
+            assert sound_reason(mp4read.Audio { padding_ns, ..good.clone() }) == "bad audio padding"
+        }
+        for delay_ns in [second, 0xFFFFFFFFFFFFFFFF] {
+            assert sound_reason(mp4read.Audio { delay_ns, ..good.clone() }) == "nothing left of the audio"
+        }
+
+        let a = good.clone()
+        a.packets[2] = []
+        assert sound_reason(a) == "empty audio packet"
+        a = good.clone()
+        a.times_ms.push(5000)
+        assert sound_reason(a) == "need one time for each audio packet"
+        a = good.clone()
+        a.times_ms[0] = 1
+        assert sound_reason(a) == "audio does not start at zero"
+        a = good.clone()
+        a.times_ms[4] = a.times_ms[2]
+        assert sound_reason(a) == "audio times do not increase"
+        a = good.clone()
+        a.times_ms[4] = 0xFFFFFFFFFFFFFFFF
+        assert sound_reason(a) == "audio is too long"
+        a.packets = []
+        a.times_ms = []
+        assert sound_reason(a) == "no audio packets"
+        // The same checks apply beside a video.
+        m.audio = .Some(a)
+        assert reason(m) == "no audio packets"
+    }
+}

@@ -1,8 +1,12 @@
 /// Reads ordinary (not fragmented) MP4 files that hold one H.264 video track in Baseline, Main or
 /// High profile and at most one AAC-LC audio track. Everything else is refused.
+///
+/// `extract_audio` takes only the AAC-LC track and does not care what the other tracks hold.
+/// `read_adts` and `write_adts` handle AAC-LC on its own in an .aac file.
 namespace mp4read
 
-/// Why a file was refused, and the byte offset where that was noticed.
+/// Why a file was refused, and the byte offset where that was noticed. For `write_adts` it is the
+/// offset in the output.
 @derive(Show)
 pub struct Error {
     pub at: u64
@@ -47,6 +51,10 @@ const MAX_FRAMES: u64 = 100000
 const MAX_SOUNDS: u64 = 500000
 /// Samples in an AAC-LC packet.
 const AAC_FRAME: u64 = 1024
+/// Bytes in an ADTS header without a checksum.
+const ADTS_HEAD: u64 = 7
+/// An ADTS frame counts its own bytes, header included, in 13 bits.
+const MAX_ADTS: u64 = 8191
 /// Times up to here can be multiplied by 1000 without overflow.
 const MAX_TICKS: u64 = 0x20000000000000
 /// Larger durations are negative numbers to some readers.
@@ -64,6 +72,8 @@ priv struct Atom {
 priv struct Format {
     rate: u64
     channels: u64
+    /// The channel configuration, which is zero for a layout that is spelled out.
+    number: u64
 }
 
 /// Decode times in ticks.
@@ -448,11 +458,16 @@ priv fn channel_layout(d: [u8], asc: Atom, from: u64, index: u64) -> (u64, u64) 
     (channels, p)
 }
 
+/// Samples per second for each index that AAC gives to a rate.
+priv fn sample_rates() -> Vec<u64> {
+    [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+}
+
 /// Sample rate and channel count from an AudioSpecificConfig.
 priv fn sound_format(d: [u8], asc: Atom) -> Format fails { Error } {
     let at = asc.at
     if bits(d, asc, 0, 5)? != 2 { fail Error { at, reason: "audio is not AAC-LC" } }
-    let rates: Vec<u64> = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    let rates = sample_rates()
     let index = bits(d, asc, 5, 4)?
     let p: u64 = 9
     let rate: u64 = 0
@@ -480,7 +495,7 @@ priv fn sound_format(d: [u8], asc: Atom) -> Format fails { Error } {
     if (asc.end - asc.start) * 8 >= p + 17 && bits(d, asc, p, 11)? == 0x2B7 && bits(d, asc, p + 16, 1)? != 0 {
         fail Error { at, reason: "audio is not AAC-LC" }
     }
-    Format { rate, channels }
+    Format { rate, channels, number }
 }
 
 /// The only entry of a sample description table.
@@ -490,7 +505,7 @@ priv fn description(d: [u8], stbl: Atom) -> Atom fails { Error } {
     atom(d, stsd.start + 8, stsd)?
 }
 
-priv fn read_audio(d: [u8], trak: Atom, mdat: Atom, movie_scale: u64, mut left: u64) -> Audio fails { Error } {
+priv fn read_audio(d: [u8], trak: Atom, moov: Atom, mdat: Atom, movie_scale: u64, mut left: u64) -> Audio fails { Error } {
     let mdia = need(d, trak, "mdia")?
     let stbl = need(d, need(d, mdia, "minf")?, "stbl")?
     let entry = description(d, stbl)?
@@ -499,7 +514,7 @@ priv fn read_audio(d: [u8], trak: Atom, mdat: Atom, movie_scale: u64, mut left: 
     if field(d, entry, 8, 2)? != 0 { fail Error { at: entry.at, reason: "unknown audio description" } }
     let .Some(esds) = find(d, entry, 28, "esds")? else { fail Error { at: entry.at, reason: "no esds box" } }
     let asc = sound_config(d, esds)?
-    let Format { rate, channels } = sound_format(d, asc)?
+    let Format { rate, channels, .. } = sound_format(d, asc)?
     let mdhd = need(d, mdia, "mdhd")?
     if timescale(d, mdhd)? != rate { fail Error { at: mdhd.at, reason: "audio clock is not its sample rate" } }
 
@@ -521,7 +536,7 @@ priv fn read_audio(d: [u8], trak: Atom, mdat: Atom, movie_scale: u64, mut left: 
     if edit.start > 0xFFFFFFFF { fail Error { at: edit.at, reason: "bad edit start" } }
     let times_ms: Vec<u64> = []
     for t in clock.ticks { times_ms.push(millis(t, rate)) }
-    Audio {
+    let audio = Audio {
         config: std.slice.to_vec(d[asc.start..asc.end]),
         rate,
         channels,
@@ -530,10 +545,19 @@ priv fn read_audio(d: [u8], trak: Atom, mdat: Atom, movie_scale: u64, mut left: 
         delay_ns: (edit.start * 1000000000 + rate / 2) / rate,
         padding_ns: ((last + AAC_FRAME - end) * 1000000000 + rate / 2) / rate,
     }
+    if edit.start != 0 || edit.length != 0 { return audio }
+    let found = try { read_gapless(d, moov)? } catch { Error { .. } => .None }
+    let .Some((start, end, kept)) = found else { return audio }
+    let total = audio.packets.len() * AAC_FRAME
+    if kept == 0 || kept > total || start + end != total - kept { return audio }
+    if end >= AAC_FRAME { fail Error { at: moov.at, reason: "gapless tag cuts off audio packets" } }
+    audio.delay_ns = (start * 1000000000 + audio.rate / 2) / audio.rate
+    audio.padding_ns = (end * 1000000000 + audio.rate / 2) / audio.rate
+    audio
 }
 
-/// Parses a whole MP4 file held in memory. The result owns copies of everything it needs.
-pub fn parse(data: [u8]) -> Movie fails { Error } {
+/// The moov and mdat boxes of a file that is not fragmented, and the ticks per second of its clock.
+priv fn open(data: [u8]) -> (Atom, Atom, u64) fails { Error } {
     let file = Atom { kind: 0, at: 0, start: 0, end: data.len() }
     if data.len() < 8 || field(data, file, 4, 4)? != tag("ftyp") {
         fail Error { at: 0, reason: "not an MP4 file" }
@@ -542,7 +566,26 @@ pub fn parse(data: [u8]) -> Movie fails { Error } {
     if find(data, moov, 0, "mvex")?.is_some() { fail Error { at: moov.at, reason: "fragmented file" } }
     let mdat = need(data, file, "mdat")?
     let movie_scale = timescale(data, need(data, moov, "mvhd")?)?
+    (moov, mdat, movie_scale)
+}
 
+/// What a track holds, such as "vide" or "soun".
+priv fn handler(data: [u8], trak: Atom) -> u64 fails { Error } {
+    field(data, need(data, need(data, trak, "mdia")?, "hdlr")?, 8, 4)?
+}
+
+/// Parses a whole MP4 file held in memory. The result owns copies of everything it needs.
+pub fn parse(data: [u8]) -> Movie fails { Error } {
+    read_movie(data, true)?
+}
+
+/// Read just the AVC track. Discarded audio and subtitle tracks need no codec support.
+pub fn video_only(data: [u8]) -> Movie fails { Error } {
+    read_movie(data, false)?
+}
+
+priv fn read_movie(data: [u8], keep_audio: bool) -> Movie fails { Error } {
+    let (moov, mdat, movie_scale) = open(data)?
     let video: Option<Atom> = .None
     let sound: Option<Atom> = .None
     let at = moov.start
@@ -550,11 +593,12 @@ pub fn parse(data: [u8]) -> Movie fails { Error } {
         let a = atom(data, at, moov)?
         at = a.end
         if a.kind != tag("trak") { continue }
-        let handler = field(data, need(data, need(data, a, "mdia")?, "hdlr")?, 8, 4)?
-        if handler == tag("vide") {
+        let holds = handler(data, a)?
+        if holds == tag("vide") {
             if video.is_some() { fail Error { at: a.at, reason: "more than one video track" } }
             video = .Some(a)
-        } else if handler == tag("soun") {
+        } else if !keep_audio { continue }
+        else if holds == tag("soun") {
             if sound.is_some() { fail Error { at: a.at, reason: "more than one audio track" } }
             sound = .Some(a)
         } else {
@@ -592,6 +636,159 @@ pub fn parse(data: [u8]) -> Movie fails { Error } {
     let edit = read_edit(data, trak, movie_scale, scale)?
     let times_ms = show_times(data, stbl, move ticks, edit, movie_scale, scale)?
     let audio: Option<Audio> = .None
-    if sound is .Some(track) { audio = .Some(read_audio(data, track, mdat, movie_scale, mut left)?) }
+    if sound is .Some(track) { audio = .Some(read_audio(data, track, moov, mdat, movie_scale, mut left)?) }
     Movie { width, height, config, packets, times_ms, frame_ns, audio }
+}
+
+/// Up to 16 hexadecimal digits of the atom's payload.
+priv fn hex_field(d: [u8], a: Atom, offset: u64, digits: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    for i in offset..offset + digits {
+        let c = field(d, a, i, 1)?
+        let n: u64 = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else {
+            fail Error { at: a.at, reason: "bad hexadecimal number" }
+        }
+        v = v * 16 + n
+    }
+    v
+}
+
+/// The iTunSMPB tag, where Apple's encoder says how many samples to drop at the start and at the
+/// end and how many are left in between.
+priv fn read_gapless(d: [u8], moov: Atom) -> Option<(u64, u64, u64)> fails { Error } {
+    let meta = need(d, need(d, moov, "udta")?, "meta")?
+    let .Some(list) = find(d, meta, 4, "ilst")? else { return .None }
+    let at = list.start
+    while at < list.end {
+        let item = atom(d, at, list)?
+        at = item.end
+        if item.kind != tag("----") { continue }
+        let name = need(d, item, "name")?
+        if d[name.start..name.end] != b"\x00\x00\x00\x00iTunSMPB" { continue }
+        // Four numbers after the value's type and language, each with a space in front.
+        let value = need(d, item, "data")?
+        return .Some((hex_field(d, value, 18, 8)?, hex_field(d, value, 27, 8)?, hex_field(d, value, 36, 16)?))
+    }
+    .None
+}
+
+/// The AAC-LC track of an M4A or MP4 file held in memory, as `parse` returns it. Video, cover art,
+/// subtitles and other tracks may hold anything and are not checked, but there must be exactly one
+/// audio track.
+///
+/// Without an edit list, the start and end to drop come from an iTunSMPB tag if there is one. A tag
+/// that does not add up to the length of the track is ignored.
+pub fn extract_audio(data: [u8]) -> Audio fails { Error } {
+    let (moov, mdat, movie_scale) = open(data)?
+    let sound: Option<Atom> = .None
+    let at = moov.start
+    while at < moov.end {
+        let a = atom(data, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") || handler(data, a)? != tag("soun") { continue }
+        if sound.is_some() { fail Error { at: a.at, reason: "more than one audio track" } }
+        sound = .Some(a)
+    }
+    let .Some(track) = sound else { fail Error { at: moov.at, reason: "no audio track" } }
+    let left = mdat.end - mdat.start
+    read_audio(data, track, moov, mdat, movie_scale, mut left)?
+}
+
+/// Reads a whole .aac file held in memory: ADTS frames of AAC-LC with one packet in each, back to
+/// back from the first byte to the last. Tags around them are refused. ADTS has no way to say how
+/// much sound to drop, so `delay_ns` and `padding_ns` are zero. Checksums are skipped, not checked.
+pub fn read_adts(data: [u8]) -> Audio fails { Error } {
+    if data.len() == 0 { fail Error { at: 0, reason: "no ADTS frames" } }
+    let config: Vec<u8> = []
+    let rate: u64 = 0
+    let channels: u64 = 0
+    let packets: Vec<Vec<u8>> = []
+    let times_ms: Vec<u64> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let left = data.len() - at
+        if left < ADTS_HEAD { fail Error { at, reason: "short ADTS header" } }
+        let head = Atom { kind: 0, at, start: at, end: at + ADTS_HEAD }
+        // The sync word, then the MPEG version, which makes no difference, and a layer of zero.
+        if bits(data, head, 0, 12)? != 0xFFF || bits(data, head, 13, 2)? != 0 {
+            fail Error { at, reason: "no ADTS frame here" }
+        }
+        // The profile is one less than the object type in an AudioSpecificConfig.
+        if bits(data, head, 16, 2)? != 1 { fail Error { at, reason: "audio is not AAC-LC" } }
+        let index = bits(data, head, 18, 4)?
+        if index >= sample_rates().len() { fail Error { at, reason: "bad audio sample rate" } }
+        // Zero says that the first packet holds the layout.
+        let number = bits(data, head, 23, 3)?
+        if number == 0 { fail Error { at, reason: "unsupported audio channels" } }
+        let size = bits(data, head, 30, 13)?
+        // Several packets in a frame cannot be told apart without decoding them.
+        if bits(data, head, 54, 2)? != 0 { fail Error { at, reason: "more than one packet in an ADTS frame" } }
+        // A checksum follows the header unless this bit is set.
+        let skip = if bits(data, head, 15, 1)? == 1 { ADTS_HEAD } else { ADTS_HEAD + 2 }
+        if size < skip { fail Error { at, reason: "bad ADTS frame size" } }
+        if size == skip { fail Error { at, reason: "empty frame" } }
+        if size > left { fail Error { at, reason: "ADTS frame runs past the file" } }
+        if packets.len() == MAX_SOUNDS { fail Error { at, reason: "too many frames" } }
+
+        let word = (2 << 11) | (index << 7) | (number << 3)
+        let own: Vec<u8> = [(word >> 8).to_u8(), (word & 255).to_u8()]
+        if packets.len() == 0 {
+            let format = sound_format(own, Atom { kind: 0, at, start: 0, end: 2 })?
+            rate = format.rate
+            channels = format.channels
+            config = own
+        } else if own != config {
+            fail Error { at, reason: "audio format changes" }
+        }
+        times_ms.push(millis(packets.len() * AAC_FRAME, rate))
+        packets.push(std.slice.to_vec(data[at + skip..at + size]))
+        at += size
+    }
+    Audio { config, rate, channels, packets, times_ms, delay_ns: 0, padding_ns: 0 }
+}
+
+/// Writes the packets of an AAC-LC track as an .aac file, one ADTS frame each.
+///
+/// ADTS holds neither times nor trimming. Packets that are not back to back, to within half a
+/// packet, are refused. `delay_ns` and `padding_ns` are left out, as FFmpeg does when it copies, so
+/// players also play the encoder's delay and the padding.
+pub fn write_adts(audio: Audio) -> Vec<u8> fails { Error } {
+    let asc = Atom { kind: 0, at: 0, start: 0, end: audio.config.len() }
+    let Format { rate, channels, number } = sound_format(audio.config, asc)?
+    if audio.rate != rate || audio.channels != channels {
+        fail Error { at: 0, reason: "audio does not match its configuration" }
+    }
+    // The configuration may spell a rate out, but ADTS only has room for an index.
+    let rates = sample_rates()
+    let index: u64 = 0
+    while index < rates.len() && rates[index] != rate { index += 1 }
+    if index == rates.len() { fail Error { at: 0, reason: "ADTS cannot hold this sample rate" } }
+    if number == 0 || number > 7 { fail Error { at: 0, reason: "ADTS cannot hold these audio channels" } }
+    let count = audio.packets.len()
+    if count == 0 { fail Error { at: 0, reason: "track has no packets" } }
+    if count > MAX_SOUNDS { fail Error { at: 0, reason: "too many frames" } }
+    if audio.times_ms.len() != count { fail Error { at: 0, reason: "packets and times differ in number" } }
+
+    let out: Vec<u8> = []
+    for i in 0..count {
+        let at = out.len()
+        let time = audio.times_ms[i]
+        let even = millis(i * AAC_FRAME, rate)
+        let off = if time > even { time - even } else { even - time }
+        if off > millis(AAC_FRAME / 2, rate) { fail Error { at, reason: "audio packets are not back to back" } }
+        let size = audio.packets[i].len()
+        if size == 0 { fail Error { at, reason: "empty frame" } }
+        if size > MAX_ADTS - ADTS_HEAD { fail Error { at, reason: "frame is too large for ADTS" } }
+        size += ADTS_HEAD
+        // Sync word, MPEG-4, no checksum, then AAC-LC.
+        out.push_bytes(b"\xFF\xF1")
+        out.push((0x40 | (index << 2) | (number >> 2)).to_u8())
+        out.push((((number & 3) << 6) | (size >> 11)).to_u8())
+        out.push(((size >> 3) & 255).to_u8())
+        // A buffer fullness of all ones means a variable bit rate. One packet is coded as zero.
+        out.push((((size & 7) << 5) | 31).to_u8())
+        out.push(0xFC)
+        out.push_bytes(audio.packets[i])
+    }
+    out
 }
