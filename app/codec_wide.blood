@@ -1,0 +1,130 @@
+namespace app
+
+// WAV and FLAC to WAV and FLAC in pieces, for sound that the in-memory path cannot hold: an input
+// file, its samples or the samples written of more than 256 MiB. Every sample coding and up to eight
+// channels go through, cut with -ss and -t, mixed with -ac 1 or 2, and converted as af_wide.blood
+// converts. -af and -ar need the whole sound in memory, so for such an input they stay refused.
+//
+// Memory in use: a few pieces of sound of 32768 samples per channel.
+
+/// Whether these options describe a job for `codec_wide_run`, whatever the size of the sound.
+priv fn codec_wide_job(o: Options) -> bool {
+    if !o.audio_only || o.mov || !o.mix.is_empty() || o.to_pipe() || !o.metadata.is_empty() { return false }
+    if !o.af.is_empty() || o.ar != 0 || o.input.is_empty() || o.output.is_empty() { return false }
+    if o.format != "wav" && o.format != "flac" { return false }
+    if netinput.is_url(o.input) { return false }
+    o.input.ends_with(".wav") || o.input.ends_with(".flac")
+}
+
+/// Whether the in-memory path has no room for the job. A small file that it can read is left to it
+/// even when it is damaged, so that each error has one wording.
+priv fn codec_wide_large(o: Options) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(o.input)?
+    if !(info.kind is .File) { return false }
+    if info.len > sound.WIDE_LIMIT { return true }
+    let src = try { sound.PcmSource.open_wide(o.input)? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        // The in-memory path refuses the file in its own words.
+        sound.Error.Unsupported | sound.Error.Malformed | sound.Error.Truncated => return false,
+        sound.Error.Empty | sound.Error.TooLarge | sound.Error.ChecksumMismatch => return false
+    }
+    let shape = src.shape()
+    let values = src.frames * shape.channels
+    sound.PcmSource.close(move src)
+    values > sound.WIDE_LIMIT / std.num.max(shape.coding.bytes(), af_target(o, shape).bytes())
+}
+
+/// A piece of sound in the coding and the channels of the output.
+priv fn codec_wide_piece(bytes: [u8], shape: sound.Shape, target: sound.Shape) -> Vec<u8> fails { sound.Error } {
+    let piece = sound.Wide {
+        rate: shape.rate, channels: shape.channels, mask: shape.mask, coding: shape.coding, bytes: bytes.to_vec(),
+    }
+    if target.channels != shape.channels { return piece.mixdown(target.channels, target.coding)?.bytes }
+    if target.coding == shape.coding { return piece.bytes }
+    piece.to(target.coding)?.bytes
+}
+
+/// Like `codec_wide_piece`, but 16-bit mono and stereo are mixed as `remix` mixes them, which rounds
+/// as FFmpeg rounds 16-bit samples. The gains of the wide mix differ from these by a step at times.
+priv fn codec_wide_mixed(bytes: [u8], shape: sound.Shape, target: sound.Shape) -> Vec<u8> fails { Problem, sound.Error } {
+    if target.channels == shape.channels || !af_plain(shape) || !(target.coding is .Int16) {
+        return codec_wide_piece(bytes, shape, target)?
+    }
+    let mixed = remix(write_wav(bytes, shape.rate, shape.channels)?, target.channels)?
+    sound.wav_pcm(mixed)?.bytes
+}
+
+/// Converts `o.input` to `o.output` and returns the size of the output. When it fails, no output
+/// file is left behind.
+priv fn codec_wide_run(o: Options) -> u64 needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let flac = o.input.ends_with(".flac")
+    if o.ac != 0 && o.ac != 1 && o.ac != 2 { fail Problem { message: "expected -ac 1 or 2" } }
+    let src = long_open_pcm(o.input, flac)?
+    let made = try { codec_wide_from(mut src, flac, o)? } catch {
+        Problem { message } => { sound.PcmSource.close(move src); fail Problem { message } },
+        std.sys.IoError { path, kind } => { sound.PcmSource.close(move src); fail std.sys.IoError { path, kind } },
+        e => { sound.PcmSource.close(move src); fail Problem { message: "audio conversion failed ($e)" } }
+    }
+    sound.PcmSource.close(move src)
+    made
+}
+
+priv fn codec_wide_from(mut src: sound.PcmSource, flac: bool, o: Options) -> u64
+    needs { std.sys.Fs } fails { Problem, sound.Error, std.sys.IoError } {
+    let shape = src.shape()
+    let whole: (u64, u64) = (0, src.frames)
+    let (from, to) = if o.trim() { sample_window(src.frames, shape.rate, o.start_ns, o.duration_ns)? } else { whole }
+    let mixed = o.ac != 0 && o.ac != shape.channels
+    let target = sound.Shape {
+        rate: shape.rate,
+        channels: if mixed { o.ac } else { shape.channels },
+        mask: if mixed { sound.default_mask(o.ac) } else { shape.mask },
+        coding: af_target(o, shape),
+    }
+    long_seek(mut src, from, flac)?
+    if o.format == "flac" { return codec_wide_flac(o.output, mut src, shape, target, to - from, flac)? }
+    let bytes = (to - from) * target.channels * target.coding.bytes()
+    let header = sound.wide_header(target, bytes)?
+    codec_wide_wav(o.output, header, mut src, shape, target, to - from, flac)?
+}
+
+priv fn codec_wide_wav(path: str, header: [u8], mut src: sound.PcmSource, shape: sound.Shape, target: sound.Shape, count: u64, flac: bool) -> u64
+    needs { std.sys.Fs } fails { Problem, sound.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let size: u64 = header.len()
+    try {
+        std.sys.Fs.write_all(fd, header)?
+        let buf = std.bytes.Bytes.with_capacity(LONG_PIECE * shape.channels * shape.coding.bytes())
+        let left = count
+        while left > 0 {
+            left -= long_read(mut src, left, flac, mut buf)?
+            let out = codec_wide_mixed(buf.view_of(), shape, target)?
+            std.sys.Fs.write_all(fd, out)?
+            size += out.len()
+        }
+        long_finish(mut src, flac)?
+        // A chunk of odd length has a zero byte after it.
+        if (size - header.len()) % 2 == 1 {
+            std.sys.Fs.write_all(fd, [0u8])?
+            size += 1
+        }
+    } catch { e => { std.sys.Fs.close_quiet(move fd); long_remove(path); fail e } }
+    try { std.sys.Fs.close(move fd)? } catch { e => { long_remove(path); fail e } }
+    size
+}
+
+priv fn codec_wide_flac(path: str, mut src: sound.PcmSource, shape: sound.Shape, target: sound.Shape, count: u64, flac: bool) -> u64
+    needs { std.sys.Fs } fails { Problem, sound.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let k = try { sound.FlacSink.start_wide(move fd, target)? } catch { e => { long_remove(path); fail e } }
+    try {
+        let buf = std.bytes.Bytes.with_capacity(LONG_PIECE * shape.channels * shape.coding.bytes())
+        let left = count
+        while left > 0 {
+            left -= long_read(mut src, left, flac, mut buf)?
+            k.push(codec_wide_mixed(buf.view_of(), shape, target)?)?
+        }
+        long_finish(mut src, flac)?
+    } catch { e => { sound.FlacSink.abort(move k); long_remove(path); fail e } }
+    try { sound.FlacSink.finish(move k)? } catch { e => { long_remove(path); fail e } }
+}

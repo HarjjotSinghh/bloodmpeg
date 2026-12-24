@@ -1,0 +1,217 @@
+namespace aac
+
+// Spectral band replication, the HE-AAC tool that rebuilds the upper half of the spectrum from the
+// lower one (ISO/IEC 14496-3, 4.6.18), for one single channel, channel pair or low frequency
+// element. As in FFmpeg, damaged replication data does not fail the packet: the element plays
+// without its high bands until a new header arrives.
+
+/// The replication data of one element: fill element bytes from the byte with the type on.
+struct SbrPayload { checked: bool, bytes: Vec<u8> }
+
+struct SbrElement {
+    /// The output rate, twice the core rate.
+    rate: u64
+    header: SbrHeader
+    spectrum: Option<SbrSpectrum>
+    bands: SbrBands
+    /// The first replicated band and their count in the frame before.
+    first_before: u64
+    count_before: u64
+    /// A header arrived since the last failure.
+    started: bool
+    coupled: bool
+    channels: Vec<SbrChannel>
+    /// Holds one state where a mono element may carry parametric stereo.
+    stereo: Vec<PsState>
+}
+
+fn SbrElement.new(rate: u64, channels: u64, stereo: bool) -> SbrElement {
+    SbrElement {
+        rate
+        header: SbrHeader { coarse: false, limiter_bands: 2, limiter_gain: 2, interpolate: true, smooth: false }
+        spectrum: .None
+        bands: SbrBands.empty()
+        first_before: 0
+        count_before: 0
+        started: false
+        coupled: false
+        channels: [SbrChannel.new() for _ in 0..channels]
+        stereo: if stereo { [PsState.new()] } else { [] }
+    }
+}
+
+/// Goes back to playing without high bands.
+fn SbrElement.stop(mut element: SbrElement) {
+    element.started = false
+    element.spectrum = .None
+    element.bands = SbrBands.empty()
+    for channel in mut element.channels {
+        channel.control.transient = .None
+        channel.control.carried = .None
+    }
+}
+
+/// Reads a header and makes the tables it asks for. True when they are new.
+fn SbrElement.read_setup(mut element: SbrElement, data: [u8], mut pos: u64) -> bool fails { Error } {
+    let (header, spectrum) = sbr_read_header(data, mut pos)?
+    let fresh = element.spectrum != .Some(spectrum)
+    let limits = header.limiter_bands != element.header.limiter_bands
+    element.started = true
+    if fresh {
+        element.bands = SbrBands.new(element.rate, spectrum, header.limiter_bands)?
+        element.spectrum = .Some(spectrum)
+    } else if limits {
+        element.bands.limit(header.limiter_bands)
+    }
+    element.header = header
+    fresh
+}
+
+/// Reads `sbr_single_channel_element`.
+fn SbrElement.read_one(mut element: SbrElement, data: [u8], mut pos: u64) fails { Error } {
+    if flag(data, mut pos)? { skip(data, mut pos, 4)? }
+    element.coupled = false
+    let control = element.channels[0].control.clone()
+    control.read_grid(data, mut pos, element.header.coarse)?
+    control.read_directions(data, mut pos)?
+    control.read_whitening(data, mut pos, element.bands.noise.len() - 1)?
+    control.read_levels(data, mut pos, element.bands, false)?
+    control.read_floors(data, mut pos, element.bands, false)?
+    control.read_tones(data, mut pos, element.bands)?
+    element.channels[0].control = control
+}
+
+/// Reads `sbr_channel_pair_element`.
+fn SbrElement.read_two(mut element: SbrElement, data: [u8], mut pos: u64) fails { Error } {
+    if flag(data, mut pos)? { skip(data, mut pos, 8)? }
+    let floors = element.bands.noise.len() - 1
+    let left = element.channels[0].control.clone()
+    let right = element.channels[1].control.clone()
+    let coupled = flag(data, mut pos)?
+    left.read_grid(data, mut pos, element.header.coarse)?
+    if coupled { right.follow(left) } else { right.read_grid(data, mut pos, element.header.coarse)? }
+    left.read_directions(data, mut pos)?
+    right.read_directions(data, mut pos)?
+    left.read_whitening(data, mut pos, floors)?
+    if coupled {
+        right.whitened = right.whiten.clone()
+        right.whiten = left.whiten.clone()
+        left.read_levels(data, mut pos, element.bands, false)?
+        left.read_floors(data, mut pos, element.bands, false)?
+        right.read_levels(data, mut pos, element.bands, true)?
+        right.read_floors(data, mut pos, element.bands, true)?
+    } else {
+        right.read_whitening(data, mut pos, floors)?
+        left.read_levels(data, mut pos, element.bands, false)?
+        right.read_levels(data, mut pos, element.bands, false)?
+        left.read_floors(data, mut pos, element.bands, false)?
+        right.read_floors(data, mut pos, element.bands, false)?
+    }
+    left.read_tones(data, mut pos, element.bands)?
+    right.read_tones(data, mut pos, element.bands)?
+    element.coupled = coupled
+    element.channels[0].control = left
+    element.channels[1].control = right
+}
+
+/// Reads the extensions after the channel data. Only parametric stereo is known.
+fn SbrElement.read_extensions(mut element: SbrElement, data: [u8], mut pos: u64) fails { Error } {
+    if !flag(data, mut pos)? { return }
+    let size = read(data, mut pos, 4)?
+    if size == 15 { size += read(data, mut pos, 8)? }
+    let end = pos + 8 * size
+    if end > data.len() * 8 { fail sbr_bad("an extension past its element") }
+    while pos + 7 < end {
+        if read(data, mut pos, 2)? != 2 { break }
+        if element.stereo.len() == 0 { break }
+        element.stereo[0].read(data, mut pos, end)
+    }
+    pos = end
+}
+
+/// Reads one frame of `sbr_extension_data`. True when the tables are new.
+fn SbrElement.read(mut element: SbrElement, payload: SbrPayload) -> bool fails { Error } {
+    let data = payload.bytes
+    let pos: u64 = 4
+    if payload.checked { skip(data, mut pos, 10)? }
+    let fresh = flag(data, mut pos)? && element.read_setup(data, mut pos)?
+    if !element.started { fail sbr_bad("data before a header") }
+    if element.channels.len() == 1 { element.read_one(data, mut pos)? } else { element.read_two(data, mut pos)? }
+    element.read_extensions(data, mut pos)?
+    fresh
+}
+
+/// Turns transmitted levels into energies and noise ratios.
+fn SbrElement.scale(mut element: SbrElement) {
+    for c in 0..element.channels.len() {
+        let control = element.channels[c].control
+        let unit = if element.channels[if element.coupled { 0 } else { c }].control.coarse { 1.0 } else { 0.5 }
+        let energies: Vec<Vec<f64>> = []
+        let ratios: Vec<Vec<f64>> = []
+        for e in 1..control.count + 1 {
+            energies.push([sbr_energy(control.levels[e][i].to_f64() * unit + 6.0) for i in 0..SBR_WIDE])
+        }
+        for e in 1..control.floor_times.len() {
+            ratios.push([std.f64.exp2(6.0 - control.floors[e][i].to_f64()) for i in 0..5u64])
+        }
+        element.channels[c].energies = energies
+        element.channels[c].ratios = ratios
+    }
+    if !element.coupled { return }
+    let unit = if element.channels[0].control.coarse { 1.0 } else { 0.5 }
+    for e in 0..element.channels[0].energies.len() {
+        for i in 0..SBR_WIDE {
+            let sum = sbr_energy(element.channels[0].control.levels[e + 1][i].to_f64() * unit + 7.0)
+            let share = std.f64.exp2(12.0 - element.channels[1].control.levels[e + 1][i].to_f64() * unit)
+            element.channels[0].energies[e][i] = sum / (1.0 + share)
+            element.channels[1].energies[e][i] = sum / (1.0 + share) * share
+        }
+    }
+    for e in 0..element.channels[0].ratios.len() {
+        for i in 0..5u64 {
+            let sum = 2.0 * element.channels[0].ratios[e][i]
+            let share = std.f64.exp2(12.0 - element.channels[1].control.floors[e + 1][i].to_f64())
+            element.channels[0].ratios[e][i] = sum / (1.0 + share)
+            element.channels[1].ratios[e][i] = sum / (1.0 + share) * share
+        }
+    }
+}
+
+/// The energy of a transmitted level, as a power of two. One beyond 1e20 is damage, and counts as 1.
+fn sbr_energy(level: f64) -> f64 {
+    let energy = std.f64.exp2(level)
+    if energy > 100000000000000000000.0 { 1.0 } else { energy }
+}
+
+/// Decodes the element's 1024 core samples per channel, with the replication data that came with
+/// them, into 2048 samples per channel, or 1024 with `half`. An element with parametric stereo
+/// gives two channels.
+fn SbrElement.run(mut element: SbrElement, core: [Vec<f64>], payload: Option<SbrPayload>, half: bool) -> Vec<Vec<f64>> {
+    if payload.is_none() { element.stop() }
+    element.first_before = element.bands.first
+    element.count_before = element.bands.count
+    let fresh = false
+    let present = false
+    if payload is .Some(frame) {
+        present = try {
+            fresh = element.read(frame)?
+            true
+        } catch { Error { .. } => false }
+    }
+    if !present { element.stop() }
+    if present { element.scale() }
+    let outputs: Vec<Vec<SbrPoint>> = []
+    for c in 0..element.channels.len() {
+        element.channels[c].take(core[c], element.bands.first, element.first_before)
+        if present { element.channels[c].build(element.bands, element.header, fresh) }
+        outputs.push(element.channels[c].join(element.bands, element.first_before, element.count_before))
+    }
+    if element.stereo.len() == 1 {
+        let right = element.stereo[0].run(mut outputs[0], element.bands.first + element.bands.count)
+        outputs.push(right)
+    }
+    let sound: Vec<Vec<f64>> = []
+    for c in 0..element.channels.len() { sound.push(element.channels[c].synthesis.run(outputs[c], half)) }
+    if element.stereo.len() == 1 { sound.push(element.stereo[0].synthesis.run(outputs[1], half)) }
+    sound
+}

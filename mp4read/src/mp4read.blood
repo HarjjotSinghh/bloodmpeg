@@ -501,10 +501,14 @@ priv fn sample_rates() -> Vec<u64> {
     [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
 }
 
-/// Sample rate and channel count from an AudioSpecificConfig.
+/// Sample rate and channel count from an AudioSpecificConfig. Those of HE-AAC are the ones of its
+/// AAC-LC core, which plays without the high frequencies, or in mono, where they are not decoded.
 priv fn sound_format(d: [u8], asc: Atom) -> Format fails { Error } {
     let at = asc.at
-    if bits(d, asc, 0, 5)? != 2 { fail Error { at, reason: "audio is not AAC-LC" } }
+    // HE-AAC may give its own type, 5 or 29, in front of its core's.
+    let kind = bits(d, asc, 0, 5)?
+    let layered = kind == 5 || kind == 29
+    if kind != 2 && !layered { fail Error { at, reason: "audio is not AAC-LC" } }
     let rates = sample_rates()
     let index = bits(d, asc, 5, 4)?
     let p: u64 = 9
@@ -516,23 +520,26 @@ priv fn sound_format(d: [u8], asc: Atom) -> Format fails { Error } {
         rate = rates[index]
     }
     if rate == 0 || rate > 96000 { fail Error { at, reason: "bad audio sample rate" } }
+    let layout = p
+    if layered {
+        // The rate with the high frequencies, then the core's type.
+        if (asc.end - asc.start) * 8 < p + 13 { fail Error { at, reason: "audio is not AAC-LC" } }
+        p += if bits(d, asc, p + 4, 4)? == 15 { 28 } else { 4 }
+        if bits(d, asc, p + 4, 5)? != 2 { fail Error { at, reason: "audio is not AAC-LC" } }
+        p += 5
+    }
     // 960-sample frames, a core coder, and an extension flag that AAC-LC does not have.
     if bits(d, asc, p + 4, 3)? != 0 { fail Error { at, reason: "unsupported AAC frames" } }
     // Zero stands for a layout that follows, 13 for 24 channels.
     let counts: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 8, 0]
-    let number = bits(d, asc, p, 4)?
+    let number = bits(d, asc, layout, 4)?
     let channels = counts[number]
     p += 7
     if number == 0 {
-        let (counted, end) = channel_layout(d, asc, p, index)?
+        let (counted, _) = channel_layout(d, asc, p, index)?
         channels = counted
-        p = end
     }
     if channels == 0 || channels > 8 { fail Error { at, reason: "unsupported audio channels" } }
-    // FFmpeg adds a note that says whether the high frequencies are coded apart, as in HE-AAC.
-    if (asc.end - asc.start) * 8 >= p + 17 && bits(d, asc, p, 11)? == 0x2B7 && bits(d, asc, p + 16, 1)? != 0 {
-        fail Error { at, reason: "audio is not AAC-LC" }
-    }
     Format { rate, channels, number }
 }
 
@@ -597,43 +604,46 @@ priv fn read_audio(d: [u8], trak: Atom, source: Source, mut left: u64) -> (Audio
     let asc = sound_config(d, esds)?
     let Format { rate, channels, .. } = sound_format(d, asc)?
     let mdhd = need(d, mdia, "mdhd")?
-    if timescale(d, mdhd)? != rate { fail Error { at: mdhd.at, reason: "audio clock is not its sample rate" } }
+    // HE-AAC is mostly timed by its output, which has twice the rate of its core.
+    let scale = timescale(d, mdhd)?
+    if scale != rate && scale != 2 * rate { fail Error { at: mdhd.at, reason: "audio clock is not its sample rate" } }
+    let frame = AAC_FRAME * (scale / rate)
 
-    let edit = read_edit(d, trak, movie_scale, rate)?
+    let edit = read_edit(d, trak, movie_scale, scale)?
     if edit.wait != 0 { fail Error { at: edit.at, reason: "audio starts late" } }
     let packets = locate(d, stbl, source, MAX_SOUNDS, mut left)?
     let clock = read_clock(d, need(d, stbl, "stts")?, packets.len())?
     let last = clock.ticks[packets.len() - 1]
     // The last packet is cut short by its own duration, by the edit, or by both.
-    let end = std.num.min(clock.total, last + AAC_FRAME)
+    let end = std.num.min(clock.total, last + frame)
     if edit.length != 0 {
         // Past the end of the track the exact length does not matter.
-        let seconds = std.num.min(edit.length / movie_scale, clock.total / rate + 1)
-        let rest = ((edit.length % movie_scale) * rate + movie_scale / 2) / movie_scale
-        end = std.num.min(end, edit.start + seconds * rate + rest)
+        let seconds = std.num.min(edit.length / movie_scale, clock.total / scale + 1)
+        let rest = ((edit.length % movie_scale) * scale + movie_scale / 2) / movie_scale
+        end = std.num.min(end, edit.start + seconds * scale + rest)
     }
     if end <= last || end <= edit.start { fail Error { at: edit.at, reason: "edit cuts off audio packets" } }
     // Nanoseconds of a longer delay would not fit.
     if edit.start > 0xFFFFFFFF { fail Error { at: edit.at, reason: "bad edit start" } }
     let times_ms: Vec<u64> = []
-    for t in clock.ticks { times_ms.push(millis(t, rate)) }
+    for t in clock.ticks { times_ms.push(millis(t, scale)) }
     let audio = Audio {
         config: std.slice.to_vec(d[asc.start..asc.end]),
         rate,
         channels,
         packets: [],
         times_ms,
-        delay_ns: (edit.start * 1000000000 + rate / 2) / rate,
-        padding_ns: ((last + AAC_FRAME - end) * 1000000000 + rate / 2) / rate,
+        delay_ns: (edit.start * 1000000000 + scale / 2) / scale,
+        padding_ns: ((last + frame - end) * 1000000000 + scale / 2) / scale,
     }
     if edit.start != 0 || edit.length != 0 { return (audio, packets) }
     let found = try { read_gapless(d, source.moov)? } catch { Error { .. } => .None }
     let .Some((start, end, kept)) = found else { return (audio, packets) }
-    let total = packets.len() * AAC_FRAME
+    let total = packets.len() * frame
     if kept == 0 || kept > total || start + end != total - kept { return (audio, packets) }
-    if end >= AAC_FRAME { fail Error { at: source.moov.at, reason: "gapless tag cuts off audio packets" } }
-    audio.delay_ns = (start * 1000000000 + audio.rate / 2) / audio.rate
-    audio.padding_ns = (end * 1000000000 + audio.rate / 2) / audio.rate
+    if end >= frame { fail Error { at: source.moov.at, reason: "gapless tag cuts off audio packets" } }
+    audio.delay_ns = (start * 1000000000 + scale / 2) / scale
+    audio.padding_ns = (end * 1000000000 + scale / 2) / scale
     (audio, packets)
 }
 

@@ -1,0 +1,316 @@
+namespace alac
+
+// Apple Lossless, as Apple's published reference describes it: linear prediction whose weights
+// adapt after each sample, and adaptive Rice codes for what is left.
+
+pub struct Error { pub reason: str }
+
+/// The most samples per channel in a packet that a description may allow. Encoders use 4096.
+pub const FRAME_LIMIT: u64 = 65536
+/// The predictor order that means plain differences.
+const DIFFERENCES: u64 = 31
+
+/// What the description in an `alac` box says.
+@derive(Copy, Show, Eq)
+pub struct Format {
+    /// The most samples per channel in a packet.
+    pub frame: u64
+    /// 16, 20, 24 or 32.
+    pub bits: u64
+    /// 1 to 8.
+    pub channels: u64
+    pub rate: u64
+    /// Constants of the Rice codes.
+    history_step: u64
+    history_start: u64
+    /// Zero when every packet holds plain samples.
+    longest: u64
+}
+
+/// Where each channel goes that a packet holds, which starts with the center, in the order of WAV.
+const PLACES: [[u64; 8]; 8] = [
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0, 0, 0, 0],
+    [2, 0, 1, 0, 0, 0, 0, 0],
+    [2, 0, 1, 3, 0, 0, 0, 0],
+    [2, 0, 1, 3, 4, 0, 0, 0],
+    [2, 0, 1, 4, 5, 3, 0, 0],
+    [2, 0, 1, 4, 5, 6, 3, 0],
+    [2, 6, 7, 0, 1, 4, 5, 3],
+]
+
+/// The WAV speaker mask of a number of channels, or 0 if ALAC has no layout for it.
+pub fn channel_mask(channels: u64) -> u64 {
+    match channels { 1 => 0x4, 2 => 0x3, 3 => 0x7, 4 => 0x107, 5 => 0x37, 6 => 0x3F, 7 => 0x13F, 8 => 0xFF, _ => 0 }
+}
+
+/// Reads the 24 bytes that follow the version in an `alac` box, or the whole box content: the four
+/// zero bytes of its version may come first.
+pub fn read_format(config: [u8]) -> Format fails { Error } {
+    let at: u64 = if config.len() >= 28 { 4 } else { 0 }
+    if config.len() < 24 { fail Error { reason: "the ALAC description is too short" } }
+    if at == 4 && be(config, 0, 4) != 0 { fail Error { reason: "unknown ALAC description version" } }
+    let frame = be(config, at, 4)
+    let bits = config[at + 5].to_u64()
+    let channels = config[at + 9].to_u64()
+    let rate = be(config, at + 20, 4)
+    if config[at + 4] != 0 { fail Error { reason: "unknown ALAC version ${config[at + 4]}" } }
+    if frame == 0 || frame > FRAME_LIMIT { fail Error { reason: "bad ALAC packet length $frame" } }
+    if bits != 16 && bits != 20 && bits != 24 && bits != 32 { fail Error { reason: "ALAC of $bits bits is not supported" } }
+    if channels == 0 || channels > 8 { fail Error { reason: "ALAC of $channels channels is not supported" } }
+    if rate == 0 || rate > 768000 { fail Error { reason: "bad ALAC sample rate $rate" } }
+    let longest = config[at + 8].to_u64()
+    if longest > 16 { fail Error { reason: "bad ALAC code length $longest" } }
+    Format {
+        frame, bits, channels, rate
+        history_step: config[at + 6].to_u64()
+        history_start: config[at + 7].to_u64()
+        longest
+    }
+}
+
+/// The 24 bytes of a description, with the largest packet and the mean bit rate, or zeros.
+priv fn write_format(f: Format, largest: u64, bitrate: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(24)
+    out.push_u32_be(f.frame.to_u32())
+    out.push(0)
+    out.push(f.bits.to_u8())
+    out.push(f.history_step.to_u8())
+    out.push(f.history_start.to_u8())
+    out.push(f.longest.to_u8())
+    out.push(f.channels.to_u8())
+    out.push_u16_be(255)
+    out.push_u32_be(largest.to_u32())
+    out.push_u32_be(std.num.min(bitrate, 0xFFFFFFFF).to_u32())
+    out.push_u32_be(f.rate.to_u32())
+    out
+}
+
+@inline
+priv fn be(d: [u8], at: u64, size: u64) -> u64 {
+    let value: u64 = 0
+    for i in at..at + size { value = value << 8 | d[i].to_u64() }
+    value
+}
+
+/// Reads bits, first bit highest.
+struct Reader { data: Vec<u8>, pos: u64, end: u64 }
+
+/// The next `count` bits, at most 32. Bits past the end are zeros, and move `pos` past `end`.
+@inline
+priv fn peek(r: Reader, count: u64) -> u64 {
+    let at = r.pos / 8
+    let word: u64 = 0
+    for i in at..at + 5 { word = word << 8 | (if i < r.data.len() { r.data[i].to_u64() } else { 0 }) }
+    (word >> (40 - r.pos % 8 - count)) & ((1u64 << count) - 1)
+}
+
+@inline
+priv fn take(mut r: Reader, count: u64) -> u64 {
+    let value = peek(r, count)
+    r.pos += count
+    value
+}
+
+/// The lowest `bits` bits of `x` as a signed number.
+@inline
+priv fn signed(x: i64, bits: u64) -> i64 {
+    let half = 1i64 << (bits - 1).to_i64()
+    ((x + half) & ((1i64 << bits.to_i64()) - 1)) - half
+}
+
+@inline
+priv fn log2(x: u64) -> u64 { 63 - x.leading_zeros() }
+
+/// One Rice code of parameter `k`. Values that need nine ones are sent plainly in `bits` bits.
+@inline
+priv fn read_rice(mut r: Reader, k: u64, bits: u64) -> u64 {
+    let top = peek(r, 9)
+    let ones: u64 = 0
+    while ones < 9 && top >> (8 - ones) & 1 == 1 { ones += 1 }
+    if ones == 9 {
+        r.pos += 9
+        return take(mut r, bits)
+    }
+    r.pos += ones + 1
+    if k == 1 { return ones }
+    let extra = peek(r, k)
+    let value = (ones << k) - ones
+    if extra > 1 {
+        r.pos += k
+        return value + extra - 1
+    }
+    r.pos += k - 1
+    value
+}
+
+/// Reads `out.len()` prediction errors of `bits` bits.
+priv fn read_errors(mut r: Reader, f: Format, scale: u64, bits: u64, mut out: [i64]) fails { Error } {
+    let step = f.history_step * scale / 4
+    let history = f.history_start
+    let odd: u64 = 0
+    let i: u64 = 0
+    while i < out.len() {
+        if r.pos >= r.end { fail Error { reason: "the ALAC packet is too short" } }
+        let k = std.num.min(log2((history >> 9) + 3), f.longest)
+        let x = read_rice(mut r, k, bits) + odd
+        odd = 0
+        out[i] = if x & 1 == 1 { -((x >> 1).to_i64()) - 1 } else { (x >> 1).to_i64() }
+        history = if x > 0xFFFF { 0xFFFF } else { history + x * step - (history * step >> 9) }
+        i += 1
+        if history < 128 && i < out.len() {
+            let k = 7 - (if history > 0 { log2(history) } else { 0 }) + (history + 16) / 64
+            let zeros = read_rice(mut r, std.num.min(k, f.longest), 16)
+            // A run past the end is damage, which the check of the packet's length may miss.
+            if zeros > out.len() - i { fail Error { reason: "an ALAC run of zeros is too long" } }
+            for j in i..i + zeros { out[j] = 0 }
+            i += zeros
+            odd = 1
+            history = 0
+        }
+    }
+}
+
+/// Undoes the prediction in place: `x` holds errors of `bits` bits and gets the samples. The
+/// weights, the one for the newest sample first, adapt after each sample.
+priv fn restore(mut x: [i64], bits: u64, mut weights: Vec<i64>, shift: u64) {
+    let order = weights.len()
+    for i in 1..std.num.min(order + 1, x.len()) { x[i] = signed(x[i - 1] + x[i], bits) }
+    let half = 1i64 << (shift - 1).to_i64()
+    if x.len() <= order { return }
+    for i in order + 1..x.len() {
+        let base = x[i - order - 1]
+        let sum: i64 = 0
+        for j in 0..order { sum += (x[i - 1 - j] - base) * weights[j] }
+        let error = x[i]
+        x[i] = signed((signed(sum, 32) + half >> shift.to_i64()) + base + error, bits)
+        adapt(x[i - order - 1..i], mut weights, shift, error)
+    }
+}
+
+/// Moves the weights after a prediction from `past`, its oldest sample first, was off by `error`.
+@inline
+priv fn adapt(past: [i64], mut weights: Vec<i64>, shift: u64, error: i64) {
+    if error == 0 { return }
+    let up: i64 = if error > 0 { 1 } else { -1 }
+    let left = error
+    let order = weights.len()
+    for j in 0..order {
+        // From the oldest sample to the newest.
+        let gap = past[0] - past[j + 1]
+        let way = if gap > 0 { up } else if gap < 0 { -up } else { 0 }
+        let at = order - 1 - j
+        weights[at] = signed(weights[at] - way, 16)
+        left -= (gap * way >> shift.to_i64()) * (j + 1).to_i64()
+        if left * up <= 0 { return }
+    }
+}
+
+/// Makes samples from differences, in place.
+priv fn sum_up(mut x: [i64], bits: u64) {
+    for i in 1..x.len() { x[i] = signed(x[i - 1] + x[i], bits) }
+}
+
+/// Decodes the packets of one track. Each stands on its own.
+pub struct Decoder { pub format: Format }
+
+/// Decodes a packet to interleaved samples in the order of WAV, of `format.bits` bits. Fails for a
+/// damaged packet, one with a layout other than the usual one, and one without samples.
+pub fn Decoder.decode(d: Decoder, packet: [u8]) -> Vec<i32> fails { Error } {
+    let r = Reader { data: packet.to_vec(), pos: 0, end: packet.len() * 8 }
+    let channels = d.format.channels
+    let out: Vec<i32> = []
+    let done: u64 = 0
+    let count: u64 = 0
+    loop {
+        if r.pos + 3 > r.end { fail Error { reason: "the ALAC packet has no end" } }
+        let kind = take(mut r, 3)
+        if kind == 7 { break }
+        if kind != 0 && kind != 1 && kind != 3 { fail Error { reason: "ALAC element $kind is not supported" } }
+        let width: u64 = if kind == 1 { 2 } else { 1 }
+        if done + width > channels || (width == 2 && PLACES[channels - 1][done] + 1 != PLACES[channels - 1][done + 1]) {
+            fail Error { reason: "unexpected ALAC channels" }
+        }
+        let parts = read_element(mut r, d.format, width)?
+        if done == 0 {
+            count = parts[0].len()
+            out = [0i32 for _ in 0..count * channels]
+        }
+        if parts[0].len() != count { fail Error { reason: "ALAC channels of unequal length" } }
+        for c in 0..width {
+            let place = PLACES[channels - 1][done + c]
+            for i in 0..count { out[i * channels + place] = parts[c][i].to_i32() }
+        }
+        done += width
+    }
+    if done != channels { fail Error { reason: "an ALAC packet with missing channels" } }
+    out
+}
+
+/// Reads one or two channels after their element's type.
+priv fn read_element(mut r: Reader, f: Format, width: u64) -> Vec<Vec<i64>> fails { Error } {
+    if take(mut r, 16) & 0xFFF != 0 { fail Error { reason: "bad ALAC element header" } }
+    let sized = take(mut r, 1) == 1
+    let low = take(mut r, 2) * 8
+    let plain = take(mut r, 1) == 1
+    let count = if sized { take(mut r, 32) } else { f.frame }
+    if count == 0 || count > f.frame { fail Error { reason: "bad ALAC packet length $count" } }
+    if low >= f.bits { fail Error { reason: "bad ALAC sample size" } }
+    let out = [[0i64 for _ in 0..count] for _ in 0..width]
+    if plain {
+        if count * width * f.bits > r.end - std.num.min(r.pos, r.end) { fail Error { reason: "the ALAC packet is too short" } }
+        for i in 0..count {
+            for c in 0..width { out[c][i] = signed(take(mut r, f.bits).to_i64(), f.bits) }
+        }
+        return out
+    }
+    if f.longest == 0 { fail Error { reason: "ALAC codes without a length" } }
+    let bits = f.bits - low + width - 1
+    if bits > 32 { fail Error { reason: "ALAC of 32 bits without a split is not supported" } }
+    let shift = take(mut r, 8)
+    let weight = signed(take(mut r, 8).to_i64(), 8)
+    if shift > 31 { fail Error { reason: "bad ALAC stereo weights" } }
+    let modes: Vec<u64> = []
+    let shifts: Vec<u64> = []
+    let scales: Vec<u64> = []
+    let weights: Vec<Vec<i64>> = []
+    for _ in 0..width {
+        modes.push(take(mut r, 4))
+        shifts.push(take(mut r, 4))
+        scales.push(take(mut r, 3))
+        let order = take(mut r, 5)
+        weights.push([signed(take(mut r, 16).to_i64(), 16) for _ in 0..order])
+    }
+    let split = r.pos
+    r.pos += low * count * width
+    if r.pos > r.end { fail Error { reason: "the ALAC packet is too short" } }
+    for c in 0..width {
+        read_errors(mut r, f, scales[c], bits, mut out[c][..])?
+        if modes[c] == 15 { sum_up(mut out[c][..], bits) } else if modes[c] != 0 { fail Error { reason: "unknown ALAC prediction ${modes[c]}" } }
+        if weights[c].len() == DIFFERENCES { sum_up(mut out[c][..], bits) }
+        else if weights[c].len() > 0 {
+            if shifts[c] == 0 { fail Error { reason: "bad ALAC prediction" } }
+            restore(mut out[c][..], bits, mut weights[c], shifts[c])
+        }
+    }
+    if r.pos > r.end { fail Error { reason: "the ALAC packet is too short" } }
+    if width == 2 && weight != 0 {
+        for i in 0..count {
+            let right = out[0][i] - (out[1][i] * weight >> shift.to_i64())
+            out[0][i] = out[1][i] + right
+            out[1][i] = right
+        }
+    }
+    if low > 0 {
+        let end = r.pos
+        r.pos = split
+        for i in 0..count {
+            for c in 0..width { out[c][i] = out[c][i] << low.to_i64() | take(mut r, low).to_i64() }
+        }
+        r.pos = end
+    }
+    for c in 0..width {
+        for i in 0..count { out[c][i] = signed(out[c][i], f.bits) }
+    }
+    out
+}

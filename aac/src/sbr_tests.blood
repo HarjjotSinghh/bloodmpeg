@@ -1,0 +1,123 @@
+namespace aac
+
+fn mono_open(config: [u8], first: str) -> str {
+    try {
+        let d = Decoder.open(22050, 1, config, pack(first))?
+        "${d.rate()} ${d.channels()} ${d.samples()}"
+    } catch { Error { reason } => reason }
+}
+
+/// A silent mono packet with a fill element of replication data, whose bits are `data`.
+fn with_fill(data: str) -> str {
+    let body = "1101 $data"
+    let count: u64 = 0
+    for i in 0..body.len() { if body.byte(i) != ' ' { count += 1 } }
+    let pad = (8 - count % 8) % 8
+    let bytes = (count + pad) / 8
+    let size = if bytes < 15 { b(bytes, 4) } else { "1111 ${b(bytes - 14, 8)}" }
+    "$SCE ${silence()} 110 $size $body ${b(0, pad)} $END"
+}
+
+test "the header and the first packet say what comes out" {
+    let plain = "$SCE ${silence()} $END"
+    let layered = with_fill("0000")
+    // Object type 2 at 22050 Hz in mono says nothing of replication, so the packet decides.
+    let core = pack("00010 0111 0001 000")
+    assert mono_open(core, plain) == "22050 1 1024"
+    assert mono_open(core, layered) == "44100 2 2048"
+    assert mono_open([], layered) == "44100 2 2048"
+    // Types 5 and 29 name the output rate before the type of the core.
+    assert mono_open(pack("00101 0111 0001 0100 00010 000"), plain) == "44100 2 2048"
+    assert mono_open(pack("11101 0111 0001 0100 00010 000"), plain) == "44100 2 2048"
+    assert mono_open(pack("00101 0111 0001 0111 00010 000"), plain) == "22050 2 1024"
+    assert mono_open(pack("00101 0111 0001 0011 00010 000"), plain) == "unsupported AAC: core rate 22050 for an output rate of 48000"
+    // The note after the core's fields: no replication, replication, and the same without stereo.
+    let note = "00010 0111 0001 000 ${b(0x2B7, 11)} 00101"
+    assert mono_open(pack("$note 0"), layered) == "22050 1 1024"
+    assert mono_open(pack("$note 1 0100"), plain) == "44100 2 2048"
+    assert mono_open(pack("$note 1 0100 ${b(0x548, 11)} 1"), plain) == "44100 2 2048"
+    assert mono_open(pack("$note 1 0100 ${b(0x548, 11)} 0"), plain) == "44100 1 2048"
+}
+
+test "core rates above 48 kHz cannot be replicated" {
+    let why = try { let _ = Decoder.open(64000, 1, pack("00101 0010 0001 0010 00010 000"), [])?; "accepted" } catch { Error { reason } => reason }
+    assert why == "unsupported AAC: spectral band replication at a core rate of 64000"
+}
+
+test "frequency tables rise and cover the replicated range" (seed: u64) {
+    let rates: [u64; 9] = [16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000]
+    let good: u64 = 0
+    for i in 0..400u64 {
+        let s = (seed % 1000003 + i * 7919) * 2654435761 >> 7
+        let spectrum = SbrSpectrum { start: s & 15, stop: s >> 4 & 15, xover: s >> 8 & 7, scale: s >> 11 & 3, alter: s >> 13 & 1, noise: s >> 14 & 3 }
+        let bands = try { SbrBands.new(rates[i % 9], spectrum, s >> 16 & 3)? } catch { Error { .. } => continue }
+        good += 1
+        let end = bands.first + bands.count
+        for table in [bands.high.clone(), bands.low.clone(), bands.noise.clone()] {
+            assert table[0] == bands.first && table[table.len() - 1] == end
+            for k in 1..table.len() { assert table[k] >= table[k - 1] }
+        }
+        // A noise band may be empty, where there are more of them than bands to share.
+        for k in 1..bands.high.len() { assert bands.high[k] > bands.high[k - 1] }
+        for k in 1..bands.low.len() { assert bands.low[k] > bands.low[k - 1] }
+        for k in 1..bands.limiter.len() { assert bands.limiter[k] > bands.limiter[k - 1] }
+        let copied: u64 = 0
+        for patch in bands.patches {
+            assert patch.start + patch.count <= bands.base && patch.count > 0
+            copied += patch.count
+        }
+        assert copied <= bands.count && bands.count - copied < 3
+    }
+    assert good > 40
+}
+
+test "the filter banks give back what goes in, later" {
+    let split = SbrAnalysis.new()
+    let join = SbrSynthesis.new()
+    let sound = [((i * 7919 + i * i % 613) % 2003).to_f64() - 1001.0 for i in 0..4096u64]
+    let heard: Vec<f64> = []
+    for frame in 0..4u64 {
+        let narrow = sbr_points(1024)
+        split.run(sound[frame * 1024..frame * 1024 + 1024], mut narrow)
+        let wide = sbr_points(SBR_REACH * SBR_BANDS)
+        for slot in 0..SBR_SLOTS { for k in 0..32u64 { wide[slot * SBR_BANDS + k] = narrow[slot * 32 + k] } }
+        for v in join.run(wide, true) { heard.push(v) }
+    }
+    assert heard.len() == 4096
+    let worst = 0.0
+    for i in SBR_DELAY..4096u64 { worst = std.f64.max(worst, (heard[i] - sound[i - SBR_DELAY]).abs()) }
+    // The banks are only nearly exact: this is 50 dB below the sound.
+    assert worst < 3.2
+}
+
+/// Core samples by which the two filter banks together hold a sound back.
+const SBR_DELAY: u64 = 289
+
+test "damaged replication data leaves the core playing" (seed: u64) {
+    let state = seed % 1000000007 * 7919 + 1
+    let d = Decoder.open(22050, 1, [], pack(with_fill("0000")))?
+    for _ in 0..200u64 {
+        let bits = ""
+        for _ in 0..100u64 {
+            state = state * 48271 % 2147483647
+            bits.push(if state >> 9 & 1 == 1 { "1" } else { "0" })
+        }
+        // A header that can be used, then noise.
+        let head = if state % 3 == 0 { "1 0 0101 1001 000 00 0 0" } else { "" }
+        assert d.decode(pack(with_fill("$head $bits")))?.len() == 4096
+    }
+}
+
+test "parametric stereo gains keep the energy of the sound" {
+    for likeness in 0..8u64 {
+        for level in 0..8u64 {
+            let g = ps_gains(level.to_i64() - 7, false, likeness, false)
+            let r = ps_gains(level.to_i64() - 7, false, likeness, true)
+            assert close(g[0] * g[0] + g[1] * g[1] + g[2] * g[2] + g[3] * g[3], 2.0)
+            assert close(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3], 2.0)
+        }
+    }
+    // Even levels and full likeness give the same sound twice.
+    let even = ps_gains(0, false, 0, true)
+    assert close(even[0], 1.0) && close(even[1], 1.0) && close(even[2], 0.0) && close(even[3], 0.0)
+}
