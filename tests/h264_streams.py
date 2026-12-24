@@ -12,11 +12,13 @@ refused by bmpeg with a clean `bmpeg:` error.
 """
 import hashlib
 import os
-import re
+import random
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from h264_rewrite import Movie, Rewriter
 
 binary = Path(sys.argv[1]).resolve()
 only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
@@ -26,12 +28,16 @@ WIDTH, HEIGHT, FRAMES = 192, 112, 30
 
 # Cases bmpeg refuses on purpose. Keep this list short; each entry is a limit.
 REFUSED = {
-    "lossless": "profile is not Baseline, Main or High",
     "interlaced ildct": "macroblock-adaptive frame and field coding is not supported",
     "interlaced mbaff": "macroblock-adaptive frame and field coding is not supported",
     "high 10": "profile is not Baseline, Main or High",
     "high 422": "profile is not Baseline, Main or High",
-    "high 444": "profile is not Baseline, Main or High",
+    "high 444": "only 4:2:0 chroma is supported",
+    "lossless 444": "only 4:2:0 chroma is supported",
+    # FFmpeg conceals these. They are damaged, and bmpeg says where.
+    "damaged list names a missing picture": "reference picture 15 is missing",
+    "damaged list names a missing long-term picture": "long-term reference picture 3 is missing",
+    "damaged marking of a missing picture": "reference picture 15 is missing",
 }
 
 
@@ -43,7 +49,7 @@ def run(*args, check=True, env=None, timeout=300):
 
 
 def ffmpeg(*args):
-    return run("ffmpeg", "-nostdin", "-v", "error", "-xerror", *args).stdout
+    return run("ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror", *args).stdout
 
 
 def frame_md5(path):
@@ -58,7 +64,7 @@ def frame_md5(path):
 
 def make_source(directory, width=WIDTH, height=HEIGHT, frames=FRAMES, name="source"):
     """Moving test pattern with noise so that residuals and motion are rich."""
-    path = directory / f"{name}_{width}x{height}.y4m"
+    path = directory / f"{name}_{width}x{height}_{frames}.y4m"
     if not path.exists():
         ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate=30000/1001",
                "-vf", "noise=alls=9:allf=t:all_seed=3,format=yuv420p",
@@ -168,7 +174,18 @@ def cases():
     yield "cqm custom no 8x8", dict(x264="8x8dct=0:bframes=0:threads=1", cqm=lambda k: [8 + (i * 7 + k) % 90 for i in range(64)])
     yield "chroma qp offset", dict(x264="chroma-qp-offset=4:threads=1")
     yield "chroma qp offset negative", dict(x264="chroma-qp-offset=-5:threads=1")
+    # Noise at a low QP makes x264 store samples as they are. After CABAC data it leaves bits that
+    # are not 0 before them.
+    yield "stored samples", dict(x264="qp=1:psy=0:threads=1", noise=True)
+    yield "stored samples cavlc", dict(x264="qp=1:psy=0:cabac=0:slices=3:threads=1", noise=True)
     yield "lossless", dict(x264="qp=0:threads=1")
+    yield "lossless cavlc slices", dict(x264="qp=0:cabac=0:slices=3:bframes=3:threads=1")
+    yield "lossless 8x8", dict(x264="qp=0:8x8dct=1:partitions=all:bframes=2:threads=1", extra=["-preset", "veryslow"])
+    yield "lossless no 8x8", dict(x264="qp=0:8x8dct=0:threads=1")
+    yield "lossless intra", dict(x264="qp=0:keyint=1:threads=1")
+    yield "lossless intra cavlc", dict(x264="qp=0:keyint=1:cabac=0:threads=1")
+    yield "lossless flat", dict(x264="qp=0:threads=1", plain=True)
+    yield "lossless 444", dict(extra=["-pix_fmt", "yuv444p", "-x264-params", "qp=0:threads=1"])
     yield "crop right bottom", dict(size=(190, 110), x264="threads=1")
     yield "crop odd", dict(size=(186, 106), x264="threads=1", extra=["-preset", "fast"])
     yield "crop left top", dict(size=(192, 112), x264="bframes=0:threads=1", bsf="h264_metadata=crop_left=8:crop_top=6:crop_right=2:crop_bottom=4")
@@ -181,6 +198,48 @@ def cases():
     yield "slice per row", dict(size=(176, 144), x264="slice-max-mbs=11:threads=1")
     yield "sps change at idr", dict(kind="spschange")
     yield "pps change at idr", dict(kind="ppschange")
+    # x264 uses none of these, so the headers of its streams are rewritten.
+    plain = "bframes=0:ref=3:weightp=0:keyint=infinite:threads=1"
+    reordered = "bframes=3:b-adapt=0:ref=3:weightp=0:keyint=infinite:threads=1"
+    for seed in range(4):
+        yield f"long-term {seed}", dict(x264=plain, frames=48, rewrite=dict(marks=0.6, lists=0.5), seed=seed)
+        yield f"long-term reset {seed}", dict(x264=plain, frames=48, rewrite=dict(marks=0.7, lists=0.5, reset=True), seed=seed)
+        yield f"long-term bframes {seed}", dict(x264=reordered + ":direct=spatial", frames=48,
+                                                rewrite=dict(marks=0.6, lists=0.4), seed=seed)
+    yield "long-term slices", dict(x264=plain + ":slices=3", frames=48, rewrite=dict(marks=0.6, lists=0.7, reset=True), seed=5)
+    yield "long-term cavlc", dict(x264=plain + ":cabac=0", frames=48, rewrite=dict(marks=0.6, lists=1.0, reset=True), seed=6)
+    yield "long-term cavlc bframes", dict(x264=reordered + ":cabac=0:direct=spatial:slices=2", frames=48,
+                                          rewrite=dict(marks=0.6, lists=1.0), seed=7)
+    yield "long-term pyramid", dict(x264=reordered + ":b-pyramid=normal:direct=spatial", frames=48,
+                                    rewrite=dict(marks=0.5, lists=0.5), seed=8)
+    yield "long-term temporal", dict(x264="bframes=1:b-adapt=0:ref=1:weightp=0:b-pyramid=none:direct=temporal:keyint=infinite:threads=1", frames=48,
+                                     rewrite=dict(marks=0.6), seed=9)
+    yield "long-term implicit weights", dict(x264=reordered + ":weightb=1:direct=spatial", frames=48,
+                                             rewrite=dict(marks=0.6, lists=0.8), seed=10)
+    yield "long-term explicit weights", dict(x264="weightp=2:bframes=0:ref=3:keyint=infinite:threads=1", fade=True,
+                                             rewrite=dict(marks=0.6, lists=0.8), seed=11)
+    yield "long-term idr", dict(x264="bframes=2:ref=3:keyint=12:weightp=0:direct=spatial:threads=1", frames=40,
+                                rewrite=dict(marks=0.5, lists=0.5, long_idr=True), seed=12)
+    yield "long-term sixteen", dict(x264=reordered + ":direct=spatial", frames=60,
+                                    rewrite=dict(marks=0.5, lists=0.5, capacity=16), seed=13)
+    yield "references past the end", dict(x264=reordered + ":direct=spatial", rewrite=dict(spare=3), seed=14)
+    for order in (0, 1):
+        yield f"order type {order}", dict(x264=plain, frames=48, rewrite=dict(order=order, marks=0.5, lists=0.3, reset=True), seed=15)
+        yield f"order type {order} temporal", dict(x264="bframes=3:b-adapt=0:b-pyramid=none:weightp=0:direct=temporal:keyint=20:threads=1", frames=48,
+                                                   rewrite=dict(order=order), seed=16)
+        yield f"order type {order} weights", dict(x264="bframes=3:b-pyramid=normal:weightb=1:direct=spatial:threads=1", frames=48,
+                                                  rewrite=dict(order=order), seed=17)
+    for seed in range(3):
+        yield f"gaps {seed}", dict(x264=plain, frames=48, rewrite=dict(gaps=0.3, lists=0.5), seed=seed)
+        yield f"gaps bframes {seed}", dict(x264=reordered + ":direct=spatial", frames=48,
+                                           rewrite=dict(gaps=0.3, lists=0.5, marks=0.4), seed=seed)
+    # Not together with command 5: FFmpeg drops pictures at a gap after it.
+    yield "gaps order type 1", dict(x264=plain, frames=48, rewrite=dict(gaps=0.3, marks=0.5, order=1), seed=20)
+    yield "damaged list names a missing picture", dict(x264=plain, damage="list")
+    yield "damaged list names a missing long-term picture", dict(x264=plain, damage="long")
+    yield "damaged marking of a missing picture", dict(x264=plain, damage="mark")
+    # FFmpeg fills these gaps too, although the stream says that it has none.
+    yield "lost pictures", dict(x264=plain, damage="lost")
     yield "interlaced ildct", dict(extra=["-flags", "+ildct+ilme", "-x264-params", "tff=1:threads=1"], interlaced="paff")
     yield "interlaced mbaff", dict(x264="tff=1:interlaced=1:threads=1")
     yield "interlaced fake", dict(x264="fake-interlaced=1:threads=1")
@@ -204,6 +263,14 @@ def build(directory, spec):
         source = faded
     extra = list(spec.get("extra", []))
     x264 = spec.get("x264")
+    if spec.get("plain"):
+        ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={size[0]}x{size[1]}:rate=30000/1001", "-frames:v", str(FRAMES),
+               "-pix_fmt", "yuv420p", "-y", str(directory / "plain.y4m"))
+        source = directory / "plain.y4m"
+    if spec.get("noise"):
+        noisy = directory / "noisy.y4m"
+        ffmpeg("-i", str(source), "-vf", "noise=alls=100:allf=t:all_seed=7,format=yuv420p", str(noisy))
+        source = noisy
     if spec.get("cqm"):
         x264 = write_cqm(directory, spec["cqm"], x264)
     if x264:
@@ -220,8 +287,53 @@ def build(directory, spec):
     if not any("keyint" in m for m in merged):
         merged.insert(0, "keyint=15")
     kept += ["-x264-params", ":".join(merged)]
+    if "rewrite" in spec or "damage" in spec:
+        return build_rewritten(directory, source, kept, spec)
     encode(source, target, kept, spec.get("bsf"))
     return target
+
+
+def build_rewritten(directory, source, options, spec):
+    """A stream whose headers `h264_rewrite` changes."""
+    original, target = directory / "original.mp4", directory / "case.mp4"
+    original.unlink(missing_ok=True)
+    ffmpeg("-i", str(source), "-c:v", "libx264", *options, "-an", str(original))
+    movie = Movie(original)
+    if "damage" in spec:
+        pictures = list(movie.pictures())
+        if spec["damage"] == "lost":
+            lose(pictures)
+        else:
+            damage(spec["damage"], pictures[8][1])
+    else:
+        rewriter = Rewriter(movie, random.Random(spec["seed"]), **spec["rewrite"])
+        pictures = rewriter.run()
+        # The options must have had an effect, or the case would test nothing.
+        for option, effect in [("marks", "long"), ("reset", "reset"), ("gaps", "filler"), ("lists", "list"), ("spare", "past end")]:
+            if spec["rewrite"].get(option) and not rewriter.seen[effect]:
+                raise RuntimeError(f"no {effect} in the rewritten stream")
+    movie.write(target, pictures)
+    return target
+
+
+def damage(kind, slices):
+    """Damages picture 8 of a stream where every picture is a reference and no more than 3 are kept."""
+    for s in slices:
+        if kind == "list":
+            s.mods[0] = [(0, 8)]
+        elif kind == "long":
+            s.mods[0] = [(2, 3)]
+        elif kind == "mark":
+            s.marks = [(1, 8)]
+
+
+def lose(pictures):
+    """Counts the pictures from number 8 to the next IDR picture as if two were lost before them."""
+    for _, slices in pictures[8:]:
+        if slices[0].idr:
+            break
+        for s in slices:
+            s.frame_num = (s.frame_num + 2) % 16
 
 
 CQM_LISTS = ["INTRA4X4_LUMA", "INTRA4X4_CHROMA", "INTER4X4_LUMA", "INTER4X4_CHROMA",
@@ -265,6 +377,9 @@ def build_changed(directory, source, kind):
 
 def main():
     results = []
+    if not any(only in name for name, _ in cases()):
+        print(f"FAIL no case is named {only}")
+        return 1
     with tempfile.TemporaryDirectory() as raw:
         directory = Path(raw)
         for name, spec in cases():
