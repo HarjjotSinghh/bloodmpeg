@@ -97,6 +97,9 @@ CASES = [
     ("crop=w=16:h=16:x=2:y=2", None, 0, 0),
     ("crop=iw/2:ih/2:(iw-ow)/2:(ih-oh)/2", None, 0, 0),
     ("crop=iw-3:ih-3", None, 0, 0),
+    ("crop=2^2^3/4:16", None, 0, 0),
+    ("crop='if(0,1/0,32)':'if(1,16)'", None, 0, 0),
+    ("crop='32+4*mod(-7,4)':'16*between(3,1,3)'", None, 0, 0),
     ("drawbox=4:2:16:8:red:2", None, 0, 0),
     ("drawbox=x=4:y=2:w=iw-8:h=ih-4:color=0x00ff00:t=fill", None, 0, 0),
     ("drawbox=-4:-2:20:10:blue:3", None, 0, 0),
@@ -184,7 +187,7 @@ CASES = [
 ]
 
 REFUSALS = [
-    "dance", "scale=64:32:bogus=1", "scale=64:32:flags=sinc", "scale=0:0:0:0:0:0:0:0:0",
+    "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=64:32:flags=sinc", "scale=0:0:0:0:0:0:0:0:0",
     "scale=iw*0.75:ih*0.75", "scale=64:32:force_original_aspect_ratio=maybe", "scale=1/0:32",
     "pad=iw-2:ih", "pad=iw+4:ih:0:0:color=nosuchcolour",
     "transpose=4", "transpose=sideways", "crop=iw+2:ih", "crop=16:16:1:0", "crop=16:16:500:0",
