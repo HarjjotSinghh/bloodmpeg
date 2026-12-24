@@ -142,6 +142,11 @@ def exact_cases():
         (mono, "atrim=start_sample=5"), (stereo, "atrim=start=1.9999"), (stereo, "atrim=durationi=0.01"),
         # An empty selection that a later filter pads is not empty any more.
         (stereo, "atrim=start=5,adelay=10"),
+        # The earliest start and the latest end count, a duration runs from the first sample kept, and
+        # positional values skip the aliases.
+        (stereo, "atrim=start=0.5:start_sample=100"), (stereo, "atrim=end=0.3:end_sample=30000"),
+        (stereo, "atrim=end=0.5:duration=1"), (stereo, "atrim=start_sample=1000:duration=0.5"),
+        (stereo, "atrim=start=0.5:duration=0.5:end=0.7"), (mono, "atrim=0.2:0.4"),
         # asetpts changes timestamps only.
         (stereo, "asetpts=PTS-STARTPTS"), (stereo, "asetpts=N/SR/TB"), (stereo, "asetpts=PTS"),
         # pan: routing, mixing and normalising gains with the resampler's Q15 rounding.
