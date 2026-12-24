@@ -612,6 +612,37 @@ def check_name_patterns(work):
     assert not list(folder.iterdir()), list(folder.iterdir())
 
 
+def check_option_sides(work):
+    """`-start_number` and `-loop` mean the input before `-i` and the output after it."""
+    src = work / "sides"
+    src.mkdir()
+    for n in range(7, 10):
+        (src / f"{n:03d}.png").write_bytes(make_png(34, 18, 2, 8, False))
+    pattern = str(src / "%03d.png")
+    for after, first in (([], 1), (["-start_number", "3"], 3), (["-start_number", "0"], 0)):
+        out = work / f"sides_{first}"
+        out.mkdir()
+        bmpeg("-start_number", "7", "-i", pattern, *after, str(out / "%03d.png"))
+        made = sorted(p.name for p in out.iterdir())
+        assert made == [f"{n:03d}.png" for n in range(first, first + 3)], (after, made)
+    video, still = str(work / "test.mp4"), str(src / "007.png")
+    bad = work / "sides_bad"
+    bad.mkdir()
+    # Options that would do nothing on the side they stand.
+    bmpeg("-start_number", "7", "-i", video, "-frames:v", "2", str(bad / "%03d.png"), reject=True)
+    bmpeg("-start_number", "7", "-i", pattern, "-start_number", "7", str(bad / "a.mp4"), reject=True)
+    bmpeg("-loop", "1", "-i", video, "-t", "1", str(bad / "b.gif"), reject=True)
+    bmpeg("-i", video, "-t", "1", "-loop", "1", str(bad / "c.gif"), reject=True)
+    bmpeg("-i", still, "-loop", "1", "-t", "1", str(bad / "d.mp4"), reject=True)
+    bmpeg("-framerate", "10", "-i", video, "-frames:v", "2", str(bad / "%03d.png"), reject=True)
+    bmpeg("-start_number", "7", "-i", pattern, "-framerate", "10", str(bad / "e.mp4"), reject=True)
+    assert not list(bad.iterdir()), list(bad.iterdir())
+    # The usual way to write "repeat for ever", next to a held picture.
+    held = work / "sides.gif"
+    bmpeg("-loop", "1", "-framerate", "10", "-i", still, "-t", "2", "-loop", "0", str(held))
+    assert gif_delays(held) == [200], gif_delays(held)
+
+
 def check_still(work):
     video = work / "test.mp4"
     still = work / "still.png"
@@ -964,6 +995,7 @@ def main():
         check_jpeg_input(work)
         check_sequences(work)
         check_name_patterns(work)
+        check_option_sides(work)
         check_still(work)
         check_input_refusals(work)
         check_bmp_ppm_output(work)
