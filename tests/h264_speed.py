@@ -63,6 +63,7 @@ def main():
     native = {**os.environ, "PATH": "/nonexistent"}
     print(f"{'size':>10} {'frames':>6} {'bmpeg ms':>9} {'ffmpeg -threads 1':>18} {'ffmpeg default':>15} {'vs 1 thread':>11} {'vs default':>10}  output")
     failed = False
+    compared = 0
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         for width, height, frames, extra in SIZES:
@@ -78,11 +79,15 @@ def main():
             t_many = best(["ffmpeg", "-nostdin", "-v", "error", "-y",
                            "-i", str(clip), "-f", "yuv4mpegpipe", str(many)])
             # The Y4M header may differ in tags; the frame data must not.
-            same = frame_data(ours) == frame_data(one)
+            # Every frame has a FRAME line of at least six bytes and 4:2:0 pixels.
+            same = frame_data(ours) == frame_data(one) and len(frame_data(one)) >= frames * (width * height * 3 // 2 + 6)
+            compared += 1
             failed |= not same
             print(f"{label:>10} {frames:>6} {t_ours * 1000:>9.0f} {t_one * 1000:>18.0f} {t_many * 1000:>15.0f} "
                   f"{t_one / t_ours:>10.2f}x {t_many / t_ours:>9.2f}x  {'identical' if same else 'DIFFERENT'}")
-    sys.exit(1 if failed else 0)
+    if not compared:
+        print("no size matches --only", only)
+    sys.exit(1 if failed or not compared else 0)
 
 
 def frame_data(path):
