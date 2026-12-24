@@ -1,6 +1,8 @@
-# bloodmpeg
+# BloodMPEG
 
-A small Blood command-line converter for lossless video and audio. The executable reads and writes local files. It uses the Blood project's FFV1 and FLAC codecs. The Matroska reader and writer, Y4M reader, WAV handling, filter chain and command line live here.
+BloodMPEG (BMPEG) is an independent project to reimplement FFmpeg workflows in [Blood](https://github.com/anomalyco/blood). Its command is `bmpeg`.
+
+This early prototype converts lossless video and audio. The executable reads and writes local files. It uses the Blood project's FFV1 and FLAC codecs. The Matroska reader and writer, Y4M reader, WAV handling, filter chain and command line live here.
 
 ## Build and test
 
@@ -8,7 +10,8 @@ Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) with
 
 ```sh
 make build
-out/bloodmpeg --help
+export PATH="$PWD/out:$PATH"
+bmpeg --help
 make test
 ```
 
@@ -20,16 +23,16 @@ Use a fresh output name each time. These examples start with a test pattern gene
 
 ```sh
 ffmpeg -n -f lavfi -i testsrc2=size=320x180:rate=24:duration=3 -pix_fmt yuv420p out/source.y4m
-out/bloodmpeg -i out/source.y4m -vf hflip out/flipped.mkv
-out/bloodmpeg -i out/flipped.mkv -vf crop=256:144:20:10,vflip,scale=512:288 out/zoom.mkv
+bmpeg -i out/source.y4m -vf hflip out/flipped.mkv
+bmpeg -i out/flipped.mkv -vf crop=256:144:20:10,vflip,scale=512:288 out/zoom.mkv
 ffplay -autoexit out/zoom.mkv
 ```
 
 For audio, supply a mono or stereo PCM16 WAV file.
 
 ```sh
-out/bloodmpeg -i voice.wav out/voice.flac
-out/bloodmpeg -i out/voice.flac out/restored.wav
+bmpeg -i voice.wav out/voice.flac
+bmpeg -i out/voice.flac out/restored.wav
 ```
 
 ## Supported inputs
