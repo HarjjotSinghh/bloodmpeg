@@ -93,10 +93,11 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
 | `-ss`, `-t`, `-map`, `-c copy`, `-metadata`, `-af`, `-vf` | done | `e2e.py`, `timeline.py`, `workflows.py` | |
-| `-crf`, `-preset`, `-profile:v`, `-r`, `-frames:v`, `-q:v` | partial | `h264_encode.py`, `timing_filters.py`, `images.py` | `-frames:v` for pictures and for video made from pictures. `-q:v` for pictures only |
-| `-to`, `-y`, `-n`, `-s`, `-loglevel` | missing | | |
-| Several outputs from one command | missing | | |
-| ffprobe style output | partial | `timeline.py` | `--probe` prints its own JSON |
+| `-crf`, `-preset`, `-profile:v`, `-r`, `-q:v` | partial | `h264_encode.py`, `timing_filters.py`, `images.py`, `mjpeg.py` | `-q:v` for pictures and Motion JPEG only |
+| `-frames:v`, `-shortest` | partial | `cli_options.py`, `images.py` | Copying packets: only MP4 or MOV to MP4, uncut. WebM needs `-an` |
+| `-to`, `-sseof`, `-y`, `-n`, `-s`, `-loglevel` | done | `cli_options.py` | `-s` before `-i` is refused |
+| Several outputs from one command | done | `cli_options.py` | A `-filter_complex` graph runs again for each output |
+| ffprobe style output | done | `ffprobe_output.py` | Streams, format and packets as JSON, CSV or default text. HLS input is refused |
 | SRT and WebVTT | done | `workflows.py` | |
 | Standalone ASS files | done | `ass_subtitles.py` | To and from SRT and WebVTT. SSA v4 styles are refused |
 | Embedded subtitles | missing | | |

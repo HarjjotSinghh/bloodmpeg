@@ -52,6 +52,20 @@ bmpeg -i archive.mkv -c copy backup.mkv
 bmpeg -i archive.mkv -ss 90 -t 2 excerpt.y4m
 ```
 
+### Everyday options and several outputs
+
+```sh
+bmpeg -y -i clip.mp4 -ss 1 -to 4 -s 640x360 small.mp4
+bmpeg -sseof -3 -i clip.mp4 ending.mp4
+bmpeg -i clip.mp4 -i music.m4a -map 0:v -map 1:a -c:a aac -shortest scored.mp4
+bmpeg -i clip.mp4 -frames:v 100 start.mp4 -vn sound.wav -ss 2 -frames:v 1 poster.png
+bmpeg -v quiet -show_streams -show_format -of json clip.mp4
+```
+
+Time options before `-i` cut that input, and after the inputs they cut the output, as in FFmpeg. An existing output file is an error unless you give `-y`. Options between two outputs belong to the second one. The filters run again for each output. When packets are copied, `-frames:v` and `-shortest` work only from MP4 or MOV to MP4 without a cut. WebM output takes them only with `-an`.
+
+`-show_streams`, `-show_format` and `-show_packets` print what ffprobe prints, as `json`, `csv` or `default`. `-select_streams` and `-show_entries` narrow the output. Cover art and HLS input are left out.
+
 ### Use MOV, MKV and MPEG-TS
 
 ```sh
