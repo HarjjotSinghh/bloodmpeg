@@ -6,13 +6,15 @@ const HLS_MAX_SEGMENT: u64 = 64 * 1024 * 1024
 const HLS_MAX_SEGMENTS: u64 = 10000
 /// Playlists above version 7 may use variables or leave segments out.
 const HLS_MAX_VERSION: u64 = 7
+/// Leaves room to add the number of segments.
+const HLS_MAX_SEQUENCE: u64 = 0x3FFFFFFFFFFFFFFF
 const HLS_PIDS: u64 = 8192
 const HLS_NO_PID: u64 = 8191
 /// Clock samples are 33-bit counts of 1/90000 second. A longer step than an hour is a break.
 const HLS_CLOCK_MASK: u64 = 0x1FFFFFFFF
 const HLS_MAX_STEP: u64 = 3600 * 90000
 
-/// Tags that change what a segment holds, or that belong to a live or a multivariant playlist.
+/// Tags that change what a segment holds, or that belong to a low-latency or a multivariant playlist.
 /// Other unknown tags have to be ignored (RFC 8216 section 6.3.1).
 const HLS_REFUSED: [str; 19] = [
     "MAP", "BYTERANGE", "DISCONTINUITY", "DISCONTINUITY-SEQUENCE", "GAP", "I-FRAMES-ONLY", "SESSION-KEY",
@@ -22,27 +24,6 @@ const HLS_REFUSED: [str; 19] = [
 
 fn hls_need(ok: bool, message: str) -> () fails { Problem } {
     if !ok { fail Problem { message: message.clone() } }
-}
-
-/// Downloads a finished HLS playlist and joins its segments into one transport stream.
-fn playlist(url: str) -> Vec<u8> needs { netinput.Native } fails { Problem } {
-    let folder = playlist_folder(url)?
-    let names = playlist_segments(download(url, HLS_MAX_PLAYLIST)?)?
-    let join = TsJoin.new()
-    for name in names {
-        let data = download("$folder$name", join.room()?)?
-        try { join.add(data)? } catch {
-            Problem { message } => fail Problem { message: "HLS segment $name: $message" }
-        }
-    }
-    join.finish()
-}
-
-/// `netinput` follows no redirect, so the answer comes from the origin in the URL.
-priv fn download(url: str, limit: u64) -> Vec<u8> needs { netinput.Native } fails { Problem } {
-    try { netinput.fetch_within(url, limit, netinput.MAX_MS)? } catch {
-        netinput.Error { reason } => fail Problem { message: "$url: $reason" }
-    }
 }
 
 /// The URL up to the last slash of its path. Segment names are added to it, so they keep its origin.
@@ -104,13 +85,50 @@ priv fn is_duration(text: str) -> bool {
     positive && dots <= 1 && text.len() <= 32 && !text.ends_with(".")
 }
 
-/// The segment names of a playlist that has ended.
-fn playlist_segments(data: [u8]) -> Vec<str> fails { Problem } {
+/// A valid duration in nanoseconds. Whole seconds stop growing past seven digits.
+priv fn duration_ns_of(text: str) -> u64 {
+    let ns: u64 = 0
+    let whole: u64 = 0
+    let place: u64 = 1000000000
+    let fraction = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' { fraction = true; continue }
+        let digit = (c - 48).to_u64()
+        if fraction {
+            place /= 10
+            ns += digit * place
+        } else if whole < 1000000 { whole = whole * 10 + digit }
+    }
+    whole * 1000000000 + ns
+}
+
+/// What a media playlist lists at one moment.
+struct HlsWindow {
+    names: Vec<str>
+    /// Segment durations in nanoseconds, one for each name.
+    lengths: Vec<u64>
+    /// Media sequence number of the first segment.
+    first: u64
+    /// Target duration in seconds.
+    target: u64
+    /// The playlist says that it never changes.
+    vod: bool
+    /// No more segments follow.
+    ended: bool
+}
+
+/// Reads a media playlist, which may be live and may have no segments yet.
+fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
     for b in data { hls_need(b >= 32 && b != 127 || b == 9 || b == 10 || b == 13, "HLS playlist is not plain text")? }
     let text = try { std.text.from_utf8_slice(data)? } catch {
         std.Malformed { .. } => fail Problem { message: "HLS playlist is not UTF-8" }
     }
     let names = Vec.new<str>()
+    let lengths: Vec<u64> = []
+    let sequence: u64 = 0
+    let target: u64 = 0
+    let vod = false
     let known = Set.new<str>()
     let once = Set.new<str>()
     let timed = false
@@ -137,6 +155,7 @@ fn playlist_segments(data: [u8]) -> Vec<str> fails { Problem } {
             hls_need(!timed, "HLS EXTINF has no segment")?
             let comma = line.find(",") ?? line.len()
             hls_need(is_duration(line[8..comma]), "invalid HLS EXTINF duration")?
+            lengths.push(duration_ns_of(line[8..comma]))
             timed = true
             continue
         }
@@ -153,18 +172,21 @@ fn playlist_segments(data: [u8]) -> Vec<str> fails { Problem } {
             let n = number(value)?
             hls_need(tag != "VERSION" || n >= 1 && n <= HLS_MAX_VERSION, "unsupported HLS version $value")?
             hls_need(tag != "TARGETDURATION" || n > 0, "invalid HLS target duration")?
+            hls_need(tag != "MEDIA-SEQUENCE" || n <= HLS_MAX_SEQUENCE, "invalid HLS media sequence")?
+            if tag == "TARGETDURATION" { target = n } else if tag == "MEDIA-SEQUENCE" { sequence = n }
         } else if tag == "PLAYLIST-TYPE" {
             hls_need(once.insert(tag.clone()), "HLS playlist repeats EXT-X-PLAYLIST-TYPE")?
             hls_need(value == "VOD" || value == "EVENT", "unknown HLS playlist type")?
+            vod = value == "VOD"
         } else if tag == "ENDLIST" {
             hls_need(value.is_empty() && once.insert(tag.clone()), "invalid HLS EXT-X-ENDLIST")?
         }
     }
     hls_need(!timed, "HLS EXTINF has no segment")?
     hls_need(once.contains("TARGETDURATION"), "HLS playlist has no target duration")?
-    hls_need(once.contains("ENDLIST"), "live HLS is not supported, the playlist has not ended")?
-    hls_need(!names.is_empty(), "HLS playlist has no segments")?
-    names
+    let ended = once.contains("ENDLIST")
+    hls_need(!ended || !names.is_empty(), "HLS playlist has no segments")?
+    HlsWindow { names: move names, lengths: move lengths, first: sequence, target, vod, ended }
 }
 
 /// What the packets of one PID are counted by.
@@ -200,7 +222,11 @@ fn TsJoin.new() -> TsJoin {
     }
 }
 
-fn TsJoin.finish(move j: TsJoin) -> Vec<u8> { j.out }
+/// The bytes joined since the last call. The next segment still has to follow them.
+fn TsJoin.take(mut j: TsJoin) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    std.mem.replace(mut j.out, move empty)
+}
 
 /// The most bytes that the next segment may have.
 fn TsJoin.room(j: TsJoin) -> u64 fails { Problem } {

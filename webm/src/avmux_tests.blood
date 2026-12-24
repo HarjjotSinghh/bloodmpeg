@@ -1,0 +1,245 @@
+namespace webm
+
+/// An Ogg page of packets that are shorter than 255 bytes.
+priv fn ogg_page(flags: u8, granule: u64, sequence: u32, packets: [Vec<u8>]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("OggS")
+    b.push_byte(0)
+    b.push_byte(flags)
+    b.push_u64_le(granule)
+    b.push_u32_le(7)
+    b.push_u32_le(sequence)
+    b.push_u32_le(0)
+    b.push_byte(packets.len().to_u8())
+    for p in packets { b.push_byte(p.len().to_u8()) }
+    for p in packets { b.push_bytes(p) }
+    let out = std.bytes.Bytes.into_vec(move b)
+    let sum: u32 = 0
+    for i in 0..out.len() {
+        sum = sum ^ (out[i].to_u32() << 24)
+        for _ in 0..8 {
+            sum = if sum >> 31 == 1 { ((sum & 0x7FFFFFFF) << 1) ^ 0x04C11DB7 } else { sum << 1 }
+        }
+    }
+    out[22] = (sum & 255).to_u8()
+    out[23] = ((sum >> 8) & 255).to_u8()
+    out[24] = ((sum >> 16) & 255).to_u8()
+    out[25] = (sum >> 24).to_u8()
+    out
+}
+
+/// The OpusHead packet of a stereo file.
+priv fn opus_head(skip: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("OpusHead")
+    b.push_byte(1)
+    b.push_byte(2)
+    b.push_u16_le(skip.to_u16())
+    b.push_u32_le(48000)
+    b.push_u16_le(0)
+    b.push_byte(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// `count` packets that begin with `start`, of which `end` samples count. At most 255 packets.
+priv fn ogg_file(start: [u8], count: u64, skip: u64, end: u64) -> Vec<u8> {
+    let packets: Vec<Vec<u8>> = []
+    for i in 0..count {
+        let p = std.slice.to_vec(start)
+        p.push(i.to_u8())
+        packets.push(p)
+    }
+    let out = ogg_page(2, 0, 0, [opus_head(skip)])
+    out.push_bytes(ogg_page(0, 0, 1, [std.bytes.of_str("OpusTags\0\0\0\0\0\0\0\0")]))
+    out.push_bytes(ogg_page(4, end, 2, packets))
+    out
+}
+
+/// What the Ogg reader finds in a file.
+priv fn ogg_parts(ogg: [u8]) -> opus.Packets fails { Error } {
+    try { opus.demux(ogg)? } catch { opus.Error { reason } => fail Error { reason } }
+}
+
+/// Stereo packets of 20 ms and of 120 ms.
+const SHORT: [u8; 1] = [0xFC]
+const LONG: [u8; 2] = [0xFF, 6]
+
+/// A block as it is in the file. `cluster` is the time of its cluster.
+priv struct Seen { track: u64, at: u64, flags: u8, discard: u64, cluster: u64, data: Vec<u8> }
+
+priv fn segment_of(d: [u8]) -> Element fails { Error } {
+    let head = child(d, 0, d.len())?
+    child(d, head.end, d.len())?
+}
+
+/// The only element `id` in `parent`.
+priv fn only(d: [u8], parent: Element, id: u64) -> Element fails { Error } {
+    let found: Option<Element> = .None
+    for e in children(d, parent)? {
+        if e.id == id {
+            check(found.is_none(), "element is there twice")?
+            found = .Some(e)
+        }
+    }
+    let .Some(e) = found else { fail Error { reason: "element is missing" } }
+    e
+}
+
+priv fn seen_block(d: [u8], e: Element, cluster: u64, discard: u64) -> Seen {
+    Seen {
+        track: d[e.start].to_u64() - 0x80,
+        at: cluster + d[e.start + 1].to_u64() * 256 + d[e.start + 2].to_u64(),
+        flags: d[e.start + 3],
+        discard,
+        cluster,
+        data: std.slice.to_vec(d[e.start + 4..e.end]),
+    }
+}
+
+priv fn seen(d: [u8]) -> Vec<Seen> fails { Error } {
+    let out: Vec<Seen> = []
+    for e in children(d, segment_of(d)?)? {
+        if e.id != CLUSTER { continue }
+        let base = uint(d, only(d, e, 0xE7)?)?
+        for b in children(d, e)? {
+            if b.id == 0xA3 { out.push(seen_block(d, b, base, 0)) }
+            if b.id == 0xA0 {
+                let discard = uint(d, only(d, b, 0x75A2)?)?
+                out.push(seen_block(d, only(d, b, 0xA1)?, base, discard))
+            }
+        }
+    }
+    out
+}
+
+/// Each cue's time and the time of the cluster that it leads to.
+priv fn cues_of(d: [u8]) -> Vec<(u64, u64)> fails { Error } {
+    let out: Vec<(u64, u64)> = []
+    let segment = segment_of(d)?
+    for point in children(d, only(d, segment, 0x1C53BB6B)?)? {
+        let place = only(d, point, 0xB7)?
+        let cluster = child(d, segment.start + uint(d, only(d, place, 0xF1)?)?, segment.end)?
+        check(cluster.id == CLUSTER, "cue leads elsewhere")?
+        out.push((uint(d, only(d, point, 0xB3)?)?, uint(d, only(d, cluster, 0xE7)?)?))
+    }
+    out
+}
+
+test "Opus and video share one clock" {
+    // Seven packets of 960 samples, of which the last 220 samples are padding.
+    let source = vp9(25, 1, [0, 1, 2])
+    let made = mux_opus(source, ogg_file(SHORT, 7, 312, 6500))?
+    let got = seen(made)?
+    let order: Vec<(u64, u64)> = []
+    for b in got { order.push((b.track, b.at)) }
+    let want: Vec<(u64, u64)> = [
+        (2, 0), (1, 0), (2, 20), (2, 40), (1, 40), (2, 60), (2, 80), (1, 80), (2, 100), (2, 120),
+    ]
+    assert order == want
+    assert got[1].flags == 0x80 && got[4].flags == 0
+    assert got[0].flags == 0x80 && got[0].data == [0xFCu8, 0]
+    for i in 0..9 { assert got[i].discard == 0 }
+    assert got[9].discard == 4583333 && got[9].flags == 0 && got[9].data == [0xFCu8, 6]
+
+    // The sound is longer than the video here: 6500 - 312 samples.
+    let info = only(made, segment_of(made)?, INFO)?
+    let seconds: f64 = 6188.0 / 48000.0
+    assert uint(made, only(made, info, 0x4489)?)? == (seconds * 1000.0).to_bits()
+    let short = mux_opus(source, ogg_file(SHORT, 2, 312, 1900))?
+    let without = from_ivf(source)?
+    let a = only(short, only(short, segment_of(short)?, INFO)?, 0x4489)?
+    let b = only(without, only(without, segment_of(without)?, INFO)?, 0x4489)?
+    assert uint(short, a)? == uint(without, b)?
+}
+
+test "the video is the same with and without Opus" {
+    let av1: Vec<u8> = [0x12, 0]
+    av1.push_bytes(SEQUENCE)
+    av1.push_bytes([0x32, 2, 0x10, 0])
+    let sources = [vp9(30000, 1001, [0, 1, 2]), ivf("AV01", 64, 64, 25, 1, [av1], [0])]
+    for source in sources {
+        let made = mux_opus(source, ogg_file(SHORT, 7, 312, 6500))?
+        assert to_ivf_without_audio(made)? == to_ivf(from_ivf(source)?)?
+        assert why(try to_ivf(made)) == "file has an audio track, use -an to drop it"
+    }
+}
+
+test "the Opus track says how to start" {
+    let made = mux_opus(vp9(25, 1, [0, 1, 2]), ogg_file(SHORT, 7, 312, 6500))?
+    let entries = children(made, only(made, segment_of(made)?, TRACKS)?)?
+    assert entries.len() == 2
+    let e = entries[1]
+    assert uint(made, only(made, e, 0xD7)?)? == 2
+    assert uint(made, only(made, e, 0x83)?)? == 2
+    assert text_is(made, only(made, e, 0x86)?, b"A_OPUS")
+    assert text_is(made, only(made, e, 0x22B59C)?, b"und")
+    let private = only(made, e, 0x63A2)?
+    assert made[private.start..private.end] == opus_head(312)[..]
+    assert uint(made, only(made, e, 0x56AA)?)? == 6500000
+    assert uint(made, only(made, e, 0x56BB)?)? == 80000000
+    let audio = only(made, e, 0xE1)?
+    let rate: f64 = 48000.0
+    assert uint(made, only(made, audio, 0xB5)?)? == rate.to_bits()
+    assert uint(made, only(made, audio, 0x9F)?)? == 2
+}
+
+test "the Opus track comes back out" {
+    let source = ogg_file(SHORT, 7, 312, 6500)
+    let want = ogg_parts(source)?
+    let got = ogg_parts(extract_opus(mux_opus(vp9(25, 1, [0, 1, 2]), source)?)?)?
+    assert got.head == want.head && got.packets == want.packets && got.samples == want.samples
+    assert got.skip == 312 && got.padding == 220
+}
+
+test "padding stays within the last packet" {
+    let source = vp9(25, 1, [0, 1, 2])
+    // End, packets that remain, and nanoseconds to drop from the last one.
+    let cases: Vec<(u64, u64, u64)> = [
+        (4800, 5, 0), (4799, 5, 20833), (3841, 5, 19979167), (3840, 4, 0), (1000, 2, 19166667), (313, 1, 13479167),
+    ]
+    for (end, count, discard) in cases {
+        let sound: Vec<u64> = []
+        for b in seen(mux_opus(source, ogg_file(SHORT, 5, 312, end))?)? {
+            if b.track == 2 { sound.push(b.discard) }
+        }
+        assert sound.len() == count
+        for i in 0..count { assert sound[i] == (if i + 1 == count { discard } else { 0 }) }
+    }
+}
+
+test "a cluster takes the sound of its keyframe along" {
+    // Seven frames a second with a keyframe every ten. The second one is at 1429 ms, inside the
+    // packet that starts at 1420 ms.
+    let packets: Vec<Vec<u8>> = []
+    for i in 0..20 { packets.push(if i % 10 == 0 { std.slice.to_vec(KEY) } else { std.slice.to_vec(NEXT) }) }
+    let source = ivf("VP90", 64, 48, 7, 1, packets, Vec.from_fn<u64>(20, { i => i }))
+    let made = mux_opus(source, ogg_file(SHORT, 150, 312, 144000))?
+    let got = seen(made)?
+    assert got.len() == 170
+    for i in 1..got.len() { assert got[i].at >= got[i - 1].at }
+    let want: Vec<(u64, u64)> = [(0, 0), (1429, 1420)]
+    assert cues_of(made)? == want
+    for b in got { assert b.cluster == (if b.at < 1420 { 0 } else { 1420 }) }
+}
+
+test "sound goes on after the video" {
+    // 60 packets of 120 ms and three frames.
+    let made = mux_opus(vp9(25, 1, [0, 1, 2]), ogg_file(LONG, 60, 312, 345600))?
+    let got = seen(made)?
+    assert got.len() == 63 && got[62].at == 7080
+    for b in got { assert b.cluster == (if b.at < 5040 { 0 } else { 5040 }) }
+    // Nothing in the second cluster can start the video.
+    let want: Vec<(u64, u64)> = [(0, 0)]
+    assert cues_of(made)? == want
+}
+
+test "bad input for either track is refused" {
+    let video = vp9(25, 1, [0, 1, 2])
+    let audio = ogg_file(SHORT, 3, 312, 2880)
+    assert (try mux_opus(video, audio)).is_ok()
+    assert why(try mux_opus(video, [])).starts_with("Opus: ")
+    assert why(try mux_opus(video, video)).starts_with("Opus: ")
+    assert why(try mux_opus(audio, audio)) == "not an IVF file"
+    assert why(try mux_opus(vp9(30, 1, [0, 1, 3]), audio)) == "frame rate is not constant"
+    for n in 0..audio.len() { assert (try mux_opus(video, audio[..n])).is_err() }
+}

@@ -2,6 +2,17 @@
 // first request, so the program neither links to it nor needs it for local files.
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <errno.h>
+#include <time.h>
+
+void bmpeg_net_pause(uint64_t ms) {
+    struct timespec remaining = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000 };
+    while (nanosleep(&remaining, &remaining) && errno == EINTR) {}
+}
+#else
+void bmpeg_net_pause(uint64_t ms) { (void)ms; }
+#endif
 
 // Result codes shared with src/netinput.blood.
 enum {

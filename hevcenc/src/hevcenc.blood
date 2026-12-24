@@ -1,0 +1,228 @@
+/// HEVC Main encoding of 8-bit 4:2:0 Y4M to an Annex B stream, through Apple's VideoToolbox.
+/// Pictures come out in display order, one access unit for each. On systems other than macOS every
+/// valid request fails with an error.
+namespace hevcenc
+
+/// Why the input or the encoder was refused.
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+const MIN_SIDE: u64 = 16
+const MAX_SIDE: u64 = 8192
+const MAX_FRAMES: u64 = 100000
+/// Largest file taken or made, 4 GiB.
+const MAX_BYTES: u64 = 0x100000000
+/// Highest bitrate, 1 Gbit/s.
+const MAX_BITRATE: u64 = 1000000000
+const MAX_LINE: u64 = 4096
+
+// What `Native.text` copies.
+const SETS: u32 = 0
+const PACKET: u32 = 1
+const ERROR: u32 = 2
+
+// Bits for NAL unit types, as `annex_b` returns them.
+const PARAMETER_SETS: u64 = 0x700000000
+/// Types 16 to 21, where decoding can start.
+const RANDOM_ACCESS: u64 = 0x3F0000
+/// Types 6 to 9, pictures shown before the random access picture they follow.
+const LEADING: u64 = 0x3C0
+const DELIMITER: u64 = 35
+
+/// The C side, native/hevcenc.c. Blood lets only a program's root supply C code, so `main` or a test
+/// wraps its work in `provide { hevcenc.Native } { .. }` and functions in between declare the need.
+/// Go through `encode`: the operations here trust their handle.
+pub extern service Native {
+    fn open(width: u64, height: u64, num: u64, den: u64, bitrate: u64, gop: u64, full: u32) -> u64 = "bmpeg_hevcenc_open";
+    fn encode(handle: u64, samples: [u8], index: u64, key: u32) -> i32 = "bmpeg_hevcenc_encode";
+    fn text(handle: u64, which: u32, mut out: [u8]) -> u64 = "bmpeg_hevcenc_text";
+    fn close(handle: u64) -> () = "bmpeg_hevcenc_close";
+}
+
+/// An open encoder. It is linear, so every path closes it.
+linear struct Codec { handle: u64 }
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+fn Codec.open(handle: u64) -> Codec needs { Native } fails { Error } {
+    refuse(handle == 0, "out of memory")?
+    let problem = text(handle, ERROR)
+    if !problem.is_empty() {
+        Native.close(handle)
+        fail Error { reason: message(problem) }
+    }
+    Codec { handle }
+}
+
+fn Codec.close(move c: Codec) needs { Native } {
+    let Codec { handle } = move c
+    Native.close(handle)
+}
+
+/// Copies one of the C encoder's byte strings.
+fn text(handle: u64, which: u32) -> Vec<u8> needs { Native } {
+    let none: Vec<u8> = []
+    let out: Vec<u8> = Vec.zeroed_u8(Native.text(handle, which, mut none))
+    let _ = Native.text(handle, which, mut out)
+    move out
+}
+
+fn message(bytes: [u8]) -> str {
+    let said = std.text.from_utf8_slice(bytes) ?? ""
+    if said.is_empty() { "the HEVC encoder failed" } else { move said }
+}
+
+// ---- Y4M ----
+
+@derive(Copy, Show, Eq)
+struct Rate { num: u64, den: u64 }
+
+fn Rate.reduced(r: Rate) -> Rate {
+    let a = r.num
+    let b = r.den
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    Rate { num: r.num / a, den: r.den / a }
+}
+
+fn rate_ok(num: u64, den: u64) -> bool {
+    num > 0 && den > 0 && num <= 1000000 && den <= 1000000 && num <= 1000 * den && num >= den
+}
+
+/// `first` is where the first FRAME line starts.
+@derive(Copy)
+struct Y4m { w: u64, h: u64, rate: Rate, full: bool, first: u64 }
+
+fn number(text: str) -> u64 fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    refuse(bytes.is_empty() || bytes.len() > 9, "invalid number in the Y4M header")?
+    let v: u64 = 0
+    for b in bytes {
+        refuse(b < 0x30 || b > 0x39, "invalid number in the Y4M header")?
+        v = v * 10 + (b - 0x30).to_u64()
+    }
+    v
+}
+
+fn read_y4m(d: [u8]) -> Y4m fails { Error } {
+    refuse(d.len() > MAX_BYTES, "the Y4M file is too large")?
+    let end = d.find_byte(0, std.num.min(d.len(), MAX_LINE + 1), '\n')
+    refuse(end > MAX_LINE || end == d.len(), "missing Y4M header")?
+    let line = std.text.from_utf8_slice(d[..end]) ?? ""
+    refuse(!line.starts_with("YUV4MPEG2 "), "expected YUV4MPEG2")?
+    let y = Y4m { w: 0, h: 0, rate: Rate { num: 0, den: 0 }, full: false, first: end + 1 }
+    for field in line.split(" ") {
+        if field.starts_with("W") { y.w = number(field[1..])? }
+        if field.starts_with("H") { y.h = number(field[1..])? }
+        if field.starts_with("F") {
+            let rate = field.split(":")
+            refuse(rate.len() != 2, "invalid Y4M rate")?
+            y.rate = Rate { num: number(rate[0][1..])?, den: number(rate[1])? }
+        }
+        refuse(field.starts_with("C") && field != "C420" && field != "C420jpeg" && field != "C420mpeg2" && field != "C420paldv",
+            "expected 8-bit YUV420")?
+        refuse(field.starts_with("I") && field != "Ip" && field != "I?", "only progressive frames are supported")?
+        if field == "XCOLORRANGE=FULL" { y.full = true }
+    }
+    refuse(y.w < MIN_SIDE || y.h < MIN_SIDE || y.w > MAX_SIDE || y.h > MAX_SIDE || y.w % 2 != 0 || y.h % 2 != 0,
+        "HEVC dimensions must be even and between 16 and 8192")?
+    refuse(!rate_ok(y.rate.num, y.rate.den), "expected a frame rate between 1 and 1000 fps")?
+    y.rate = y.rate.reduced()
+    y
+}
+
+/// Finds where the samples of each picture start.
+fn read_pictures(d: [u8], first: u64, size: u64) -> Vec<u64> fails { Error } {
+    let starts: Vec<u64> = []
+    let at = first
+    while at < d.len() {
+        let stop = std.num.min(d.len(), at + MAX_LINE)
+        let end = d.find_byte(at, stop, '\n')
+        refuse(end >= stop || end - at < 5 || !std.bytes.eq(d[at..at + 5], std.bytes.of_str("FRAME")), "invalid Y4M frame")?
+        refuse(end - at > 5 && d[at + 5] != ' ', "invalid Y4M frame")?
+        refuse(size > d.len() - end - 1, "truncated Y4M frame")?
+        refuse(starts.len() == MAX_FRAMES, "too many Y4M frames")?
+        starts.push(end + 1)
+        at = end + 1 + size
+    }
+    refuse(starts.is_empty(), "the Y4M file has no frames")?
+    move starts
+}
+
+// ---- encoding ----
+
+/// Appends NAL units that each follow a 4-byte length, with start codes instead. Access unit
+/// delimiters are left out, since they may not follow the parameter sets. Returns one bit for each
+/// NAL unit type seen, and the number of pictures that start.
+fn annex_b(d: [u8], mut out: Vec<u8>) -> (u64, u64) fails { Error } {
+    let kinds: u64 = 0
+    let pictures: u64 = 0
+    let p: u64 = 0
+    while p < d.len() {
+        refuse(d.len() - p < 7, "the encoder gave a damaged packet")?
+        let n = d[p].to_u64() << 24 | d[p + 1].to_u64() << 16 | d[p + 2].to_u64() << 8 | d[p + 3].to_u64()
+        let from = p + 4
+        refuse(n < 3 || n > d.len() - from, "the encoder gave a damaged packet")?
+        refuse(d[from] & 0x80 != 0 || d[from + 1] & 7 == 0, "the encoder gave a damaged packet")?
+        let kind = (d[from] >> 1 & 63).to_u64()
+        kinds = kinds | 1u64 << kind
+        // The first bit after the NAL unit header marks the first slice of a picture.
+        if kind < 32 && d[from + 2] & 0x80 != 0 { pictures += 1 }
+        if kind != DELIMITER {
+            refuse(n + 4 > MAX_BYTES - out.len(), "the HEVC stream is too large")?
+            out.push_bytes([0u8, 0, 0, 1])
+            out.push_bytes(d[from..from + n])
+        }
+        p = from + n
+    }
+    (kinds, pictures)
+}
+
+/// Appends one encoded picture and checks that a decoder can use it in this place.
+fn add_picture(packet: [u8], key: bool, mut out: Vec<u8>) fails { Error } {
+    let (kinds, pictures) = annex_b(packet, mut out)?
+    refuse(pictures != 1, "the encoder did not give one picture in a packet")?
+    refuse(kinds & LEADING != 0, "the encoder reordered the pictures")?
+    refuse(key && kinds & RANDOM_ACCESS == 0, "the encoder did not give a keyframe")?
+}
+
+/// The rate used for bitrate 0: a tenth of a bit for each sample, from 100 kbit/s to 100 Mbit/s.
+fn default_bitrate(w: u64, h: u64, rate: Rate) -> u64 {
+    std.num.min(std.num.max(w * h * rate.num / rate.den / 10, 100000), 100000000)
+}
+
+/// Encodes progressive 8-bit 4:2:0 Y4M as an HEVC Main Annex B stream. `bitrate` is an average in
+/// bits per second. 0 picks one from the size and frame rate.
+///
+/// The stream starts with its VPS, SPS and PPS, which hold for all of it. There are no B-frames that
+/// need reordering, so the decode order is the display order. The stream does not state its frame
+/// rate: whoever puts it in a container has to take that from the Y4M header.
+pub fn encode(y4m: [u8], bitrate: u64) -> Vec<u8> needs { Native } fails { Error } {
+    refuse(bitrate > MAX_BITRATE, "HEVC bitrate must be at most 1000000000")?
+    let y = read_y4m(y4m)?
+    let size = y.w * y.h * 3 / 2
+    let starts = read_pictures(y4m, y.first, size)?
+    let target = if bitrate == 0 { default_bitrate(y.w, y.h, y.rate) } else { bitrate }
+    // A keyframe at least every 5 seconds, for seeking.
+    let gop = std.num.max(y.rate.num * 5 / y.rate.den, 1)
+    let codec = Codec.open(Native.open(y.w, y.h, y.rate.num, y.rate.den, target, gop, if y.full { 1u32 } else { 0u32 }))?
+    defer Codec.close(move codec)
+    let out: Vec<u8> = []
+    for i in 0..starts.len() {
+        let key = i % gop == 0
+        if Native.encode(codec.handle, y4m[starts[i]..starts[i] + size], i, if key { 1u32 } else { 0u32 }) != 0 {
+            fail Error { reason: message(text(codec.handle, ERROR)) }
+        }
+        if i == 0 {
+            let (kinds, _) = annex_b(text(codec.handle, SETS), mut out)?
+            refuse(kinds & PARAMETER_SETS != PARAMETER_SETS, "the encoder gave no VPS, SPS or PPS")?
+        }
+        add_picture(text(codec.handle, PACKET), key, mut out)?
+    }
+    move out
+}

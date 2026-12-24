@@ -1,0 +1,189 @@
+namespace app
+
+const AMIX_MAX: u64 = 16
+// Fades after an input ends move in steps of this many frames, as they do per FFmpeg audio frame.
+const AMIX_STEP: u64 = 1024
+
+@derive(Copy)
+enum AmixEnd { Longest, Shortest, First }
+
+priv struct AmixPlan {
+    end: AmixEnd
+    // Seconds.
+    dropout: f32
+    // One per input.
+    weights: Vec<f32>
+    normalize: bool
+}
+
+priv fn amix_magnitude(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+// Weights are separated by spaces or `|`. The last one covers the remaining inputs, and extra ones
+// are ignored.
+priv fn amix_weights(text: str, inputs: u64) -> Vec<f32> fails { Problem } {
+    let weights = Vec.with_capacity<f32>(inputs)
+    let last: f32 = 1.0
+    for part in text.replace("|", " ").split(" ") {
+        if part.is_empty() { continue }
+        let negative = part.starts_with("-")
+        let body = if negative || part.starts_with("+") { part[1..part.len()].clone() } else { part.clone() }
+        let size = decimal("amix", body)?.to_f32()
+        last = if negative { -size } else { size }
+        if weights.len() < inputs { weights.push(last) }
+    }
+    if weights.is_empty() { fail Problem { message: "amix: empty weights" } }
+    last = weights[weights.len() - 1]
+    for _ in weights.len()..inputs { weights.push(last) }
+    weights
+}
+
+priv fn amix_plan(spec: str, inputs: u64) -> AmixPlan fails { Problem } {
+    if inputs < 2 || inputs > AMIX_MAX { fail Problem { message: "amix: expected 2 to $AMIX_MAX inputs, got $inputs" } }
+    // Declaration order in FFmpeg, which is also the positional order.
+    let names = ["inputs", "duration", "dropout_transition", "weights", "normalize"]
+    let values: Vec<str> = ["2", "longest", "2", "1 1", "1"]
+    let seen: Vec<bool> = [false for _ in 0..names.len()]
+    if spec != "amix" {
+        if !spec.starts_with("amix=") { fail Problem { message: "amix: unexpected filter '$spec'" } }
+        let named = false
+        let tail = spec[5..spec.len()].clone()
+        let items = tail.split(":")
+        for i in 0..items.len() {
+            let pair = items[i].split("=")
+            if pair.len() > 2 { fail Problem { message: "amix: invalid option '${items[i]}'" } }
+            let slot = names.len()
+            if pair.len() == 2 {
+                named = true
+                for j in 0..names.len() { if pair[0] == names[j] { slot = j } }
+            } else {
+                if named { fail Problem { message: "amix: positional value '${items[i]}' after a named option" } }
+                if i < names.len() { slot = i }
+            }
+            if slot == names.len() { fail Problem { message: "amix: unsupported option '${items[i]}'" } }
+            if seen[slot] { fail Problem { message: "amix: repeated option '${items[i]}'" } }
+            let value = pair[pair.len() - 1].clone()
+            if value.len() >= 2 && value.starts_with("'") && value.ends_with("'") {
+                value = value[1..value.len() - 1].clone()
+            }
+            if value.is_empty() { fail Problem { message: "amix: empty value in '$spec'" } }
+            seen[slot] = true
+            values[slot] = value
+        }
+    }
+
+    let count = number(values[0])?
+    if count != inputs { fail Problem { message: "amix: inputs=$count but $inputs were given" } }
+    let end: AmixEnd = .Longest
+    if values[1] == "shortest" || values[1] == "1" { end = .Shortest }
+    else if values[1] == "first" || values[1] == "2" { end = .First }
+    else if values[1] != "longest" && values[1] != "0" {
+        fail Problem { message: "amix: expected duration longest, shortest or first" }
+    }
+    let dropout = decimal("amix", values[2])?
+    if dropout > 2147483647.0 { fail Problem { message: "amix: dropout_transition is too large" } }
+    let normalize = values[4] == "1" || values[4] == "true"
+    if !normalize && values[4] != "0" && values[4] != "false" {
+        fail Problem { message: "amix: expected normalize 0 or 1" }
+    }
+    let weights = amix_weights(values[3], inputs)?
+    let sum: f32 = 0.0
+    for w in weights { sum += amix_magnitude(w) }
+    // FFmpeg would divide by zero here.
+    if normalize && sum == 0.0 { fail Problem { message: "amix: every weight is zero" } }
+    AmixPlan { end, dropout: dropout.to_f32(), weights, normalize }
+}
+
+/// Mixes 2 to 16 mono or stereo PCM16 WAV files that start together, like FFmpeg's amix. `spec` is
+/// the filter without its labels, such as `amix=inputs=2:duration=first`. The result has the first
+/// input's rate, and is stereo if any input is.
+///
+/// Normalizing divides by the total weight of the inputs still playing. When one ends, the others
+/// rise to their new level over `dropout_transition` seconds. As in FFmpeg, `normalize=0` ignores
+/// the sign of a weight.
+fn amix(inputs: [Vec<u8>], spec: str) -> Vec<u8> fails { Problem } {
+    let plan = amix_plan(spec, inputs.len())?
+    let tracks: Vec<sound.Pcm> = []
+    let channels: u64 = 1
+    for i in 0..inputs.len() {
+        let pcm = read_wav(inputs[i])?
+        channels = std.num.max(channels, pcm.channels)
+        tracks.push(move pcm)
+    }
+    let rate = tracks[0].rate
+    for i in 0..tracks.len() {
+        if tracks[i].rate != rate {
+            let converted = read_wav(resample(inputs[i], rate)?)?
+            tracks[i] = move converted
+        }
+        if tracks[i].channels != channels {
+            let narrow = write_wav(tracks[i].bytes, rate, tracks[i].channels)?
+            let wide = read_wav(remix(narrow, channels)?)?
+            tracks[i] = move wide
+        }
+    }
+
+    let frames: Vec<u64> = [tracks[i].bytes.len() / (channels * 2) for i in 0..tracks.len()]
+    let total = frames[0]
+    for n in frames {
+        match plan.end {
+            .Longest => { total = std.num.max(total, n) }
+            .Shortest => { total = std.num.min(total, n) }
+            .First => {}
+        }
+    }
+    if total > (LIMIT - 44) / (channels * 2) { fail Problem { message: "mixed PCM exceeds 256 MiB" } }
+
+    let weight_sum: f32 = 0.0
+    for w in plan.weights { weight_sum += amix_magnitude(w) }
+    // Each input's divisor. A zero weight has none and stays silent.
+    let norms = Vec.with_capacity<f32>(tracks.len())
+    for w in plan.weights { norms.push(if w == 0.0 { 0.0 } else { weight_sum / amix_magnitude(w) }) }
+
+    let mixed: Vec<f32> = [0.0 for _ in 0..AMIX_STEP * channels]
+    let out = Vec.with_capacity<u8>(total * channels * 2)
+    let at: u64 = 0
+    while at < total {
+        // A block ends at a step boundary or where an input ends, so its inputs all cover it.
+        let next = std.num.min(total, (at / AMIX_STEP + 1) * AMIX_STEP)
+        let active: f32 = 0.0
+        for i in 0..frames.len() {
+            if frames[i] > at {
+                next = std.num.min(next, frames[i])
+                active += amix_magnitude(plan.weights[i])
+            }
+        }
+        let count = (next - at) * channels
+        for j in 0..count { mixed[j] = 0.0 }
+        for i in 0..frames.len() {
+            let weight = plan.weights[i]
+            if frames[i] <= at || weight == 0.0 { continue }
+            let size = amix_magnitude(weight)
+            let gain = size
+            if plan.normalize {
+                let target = active / size
+                if norms[i] > target {
+                    if plan.dropout == 0.0 {
+                        norms[i] = target
+                    } else {
+                        let step = weight_sum / size / frames.len().to_f32() * (next - at).to_f32() /
+                            (plan.dropout * rate.to_f32())
+                        let lowered = norms[i] - step
+                        norms[i] = if lowered < target { target } else { lowered }
+                    }
+                }
+                gain = 1.0 / norms[i]
+                if weight < 0.0 { gain = -gain }
+            }
+            let base = at * channels
+            for j in 0..count {
+                mixed[j] = mixed[j] + std.bytes.load_i16_le(tracks[i].bytes, (base + j) * 2).to_f32() * gain
+            }
+        }
+        for j in 0..count {
+            let v = std.f64.clamp(std.f64.round_ties_even(mixed[j].to_f64()), -32768.0, 32767.0)
+            out.push_u16_le(v.to_i64().to_u16())
+        }
+        at = next
+    }
+    write_wav(out, rate, channels)?
+}

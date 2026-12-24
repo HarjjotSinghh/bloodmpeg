@@ -1,0 +1,220 @@
+/// AV1 encoding from 8-bit 4:2:0 Y4M to IVF. The compression itself is done by SVT-AV1 if it is
+/// installed. File formats, limits and packet checks are here.
+namespace av1enc
+
+/// Why the input or SVT-AV1 was refused.
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// SVT-AV1 documents 64 as its smallest side.
+const MIN_SIDE: u64 = 64
+const MAX_SIDE: u64 = 4096
+const MAX_FRAMES: u64 = 100000
+/// Largest file taken or made, 4 GiB.
+const MAX_BYTES: u64 = 0x100000000
+/// Highest bitrate and frame rate that SVT-AV1 takes.
+const MAX_BITRATE: u64 = 100000000
+const MAX_FPS: u64 = 240
+const MAX_LINE: u64 = 4096
+
+/// The C side, native/svtav1.c. Blood lets only a program's root supply C code, so `main` or a test
+/// wraps its work in `provide { av1enc.Native } { .. }` and functions in between declare the need.
+/// Go through `encode`: the operations here trust their handle.
+pub extern service Native {
+    fn open(width: u64, height: u64, num: u64, den: u64, bitrate: u64, gop: u64, full: u32) -> u64 = "bmpeg_svtav1_open";
+    fn encode(handle: u64, samples: [u8], index: u64) -> i32 = "bmpeg_svtav1_encode";
+    fn finish(handle: u64) -> i32 = "bmpeg_svtav1_finish";
+    fn next(handle: u64, mut info: [u64]) -> i32 = "bmpeg_svtav1_next";
+    fn copy(handle: u64, mut out: [u8]) -> i32 = "bmpeg_svtav1_copy";
+    fn error(handle: u64, mut out: [u8]) -> u64 = "bmpeg_svtav1_error";
+    fn close(handle: u64) -> () = "bmpeg_svtav1_close";
+}
+
+/// An open encoder. It is linear, so every path closes it.
+linear struct Codec { handle: u64 }
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+fn Codec.open(handle: u64) -> Codec needs { Native } fails { Error } {
+    refuse(handle == 0, "out of memory")?
+    let problem = message(handle)
+    if !problem.is_empty() {
+        Native.close(handle)
+        fail Error { reason: move problem }
+    }
+    Codec { handle }
+}
+
+fn Codec.close(move c: Codec) needs { Native } {
+    let Codec { handle } = move c
+    Native.close(handle)
+}
+
+fn message(handle: u64) -> str needs { Native } {
+    let none: Vec<u8> = []
+    let text: Vec<u8> = Vec.zeroed_u8(Native.error(handle, mut none))
+    let _ = Native.error(handle, mut text)
+    std.text.from_utf8_slice(text) ?? "SVT-AV1 failed"
+}
+
+fn Codec.check(c: Codec, result: i32) needs { Native } fails { Error } {
+    if result < 0 { fail Error { reason: message(c.handle) } }
+}
+
+fn put(mut out: Vec<u8>, value: u64, bytes: u64) {
+    for i in 0..bytes { out.push((value >> (i * 8) & 255).to_u8()) }
+}
+
+fn check_size(w: u64, h: u64) fails { Error } {
+    refuse(w < MIN_SIDE || h < MIN_SIDE || w > MAX_SIDE || h > MAX_SIDE || w % 2 != 0 || h % 2 != 0,
+        "AV1 dimensions must be even and between 64 and 4096")?
+}
+
+fn rate_ok(num: u64, den: u64) -> bool {
+    num > 0 && den > 0 && num <= 1000000 && den <= 1000000 && num <= MAX_FPS * den && num >= den
+}
+
+@derive(Copy, Show, Eq)
+struct Rate { num: u64, den: u64 }
+
+fn Rate.reduced(r: Rate) -> Rate {
+    let a = r.num
+    let b = r.den
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    Rate { num: r.num / a, den: r.den / a }
+}
+
+// ---- Y4M ----
+
+@derive(Copy)
+struct Y4m { w: u64, h: u64, rate: Rate, full: bool, first: u64 }
+
+fn number(text: str) -> u64 fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    refuse(bytes.is_empty() || bytes.len() > 9, "invalid number in the Y4M header")?
+    let v: u64 = 0
+    for b in bytes {
+        refuse(b < 0x30 || b > 0x39, "invalid number in the Y4M header")?
+        v = v * 10 + (b - 0x30).to_u64()
+    }
+    v
+}
+
+fn read_y4m(d: [u8]) -> Y4m fails { Error } {
+    refuse(d.len() > MAX_BYTES, "the Y4M file is too large")?
+    let end = d.find_byte(0, std.num.min(d.len(), MAX_LINE + 1), '\n')
+    refuse(end > MAX_LINE || end == d.len(), "missing Y4M header")?
+    let line = std.text.from_utf8_slice(d[..end]) ?? ""
+    refuse(!line.starts_with("YUV4MPEG2 "), "expected YUV4MPEG2")?
+    let y = Y4m { w: 0, h: 0, rate: Rate { num: 0, den: 0 }, full: false, first: end + 1 }
+    for field in line.split(" ") {
+        if field.starts_with("W") { y.w = number(field[1..])? }
+        if field.starts_with("H") { y.h = number(field[1..])? }
+        if field.starts_with("F") {
+            let rate = field.split(":")
+            refuse(rate.len() != 2, "invalid Y4M rate")?
+            y.rate = Rate { num: number(rate[0][1..])?, den: number(rate[1])? }
+        }
+        refuse(field.starts_with("C") && field != "C420" && field != "C420jpeg" && field != "C420mpeg2" && field != "C420paldv",
+            "expected 8-bit YUV420")?
+        refuse(field.starts_with("I") && field != "Ip" && field != "I?", "only progressive frames are supported")?
+        if field == "XCOLORRANGE=FULL" { y.full = true }
+    }
+    check_size(y.w, y.h)?
+    refuse(!rate_ok(y.rate.num, y.rate.den), "expected a frame rate between 1 and 240 fps")?
+    y.rate = y.rate.reduced()
+    y
+}
+
+/// Finds where the samples of each picture start.
+fn read_pictures(d: [u8], first: u64, size: u64) -> Vec<u64> fails { Error } {
+    let starts: Vec<u64> = []
+    let at = first
+    while at < d.len() {
+        let stop = std.num.min(d.len(), at + MAX_LINE)
+        let end = d.find_byte(at, stop, '\n')
+        refuse(end >= stop || end - at < 5 || !std.bytes.eq(d[at..at + 5], std.bytes.of_str("FRAME")), "invalid Y4M frame")?
+        refuse(end - at > 5 && d[at + 5] != ' ', "invalid Y4M frame")?
+        refuse(size > d.len() - end - 1, "truncated Y4M frame")?
+        refuse(starts.len() == MAX_FRAMES, "too many Y4M frames")?
+        starts.push(end + 1)
+        at = end + 1 + size
+    }
+    refuse(starts.is_empty(), "the Y4M file has no frames")?
+    move starts
+}
+
+// ---- encoding ----
+
+fn ivf_header(w: u64, h: u64, rate: Rate, frames: u64) -> Vec<u8> {
+    // "DKIF", version 0, a header of 32 bytes, "AV01".
+    let out: Vec<u8> = [0x44u8, 0x4B, 0x49, 0x46, 0, 0, 32, 0, 0x41, 0x56, 0x30, 0x31]
+    put(mut out, w, 2)
+    put(mut out, h, 2)
+    put(mut out, rate.num, 4)
+    put(mut out, rate.den, 4)
+    put(mut out, frames, 4)
+    put(mut out, 0, 4)
+    move out
+}
+
+/// The bitrate given to the encoder, in whole kbit/s. 0 asks for a sixteenth of a bit for each
+/// sample, from 100 kbit/s to 100 Mbit/s.
+fn target_bitrate(asked: u64, w: u64, h: u64, rate: Rate) -> u64 {
+    let bits = if asked == 0 {
+        std.num.min(std.num.max(w * h * rate.num / rate.den / 16, 100000), MAX_BITRATE)
+    } else { asked }
+    (bits + 999) / 1000 * 1000
+}
+
+/// Adds the packets that are ready to an IVF file. `done` is how many it already has. Gives the new
+/// number.
+fn Codec.collect(c: Codec, done: u64, pictures: u64, mut out: Vec<u8>) -> u64 needs { Native } fails { Error } {
+    let count = done
+    loop {
+        let info = [0u64, 0]
+        let more = Native.next(c.handle, mut info)
+        c.check(more)?
+        if more == 0 { return count }
+        // Each packet is a temporal unit that shows the next picture, as IVF and WebM need.
+        refuse(info[1] != count || count == pictures, "SVT-AV1 gave its pictures out of order")?
+        refuse(info[0] + 12 > MAX_BYTES - out.len(), "the encoded AV1 video is too large")?
+        let packet: Vec<u8> = Vec.zeroed_u8(info[0])
+        c.check(Native.copy(c.handle, mut packet))?
+        put(mut out, info[0], 4)
+        put(mut out, info[1], 8)
+        out.append_copy(packet)
+        count += 1
+    }
+}
+
+/// Encodes progressive 8-bit 4:2:0 Y4M as AV1 Main profile in an IVF file. `bitrate` is an average in
+/// bits per second. 0 picks one from the size and frame rate. IVF times count pictures, so the exact
+/// frame rate is in the IVF time base.
+pub fn encode(y4m: [u8], bitrate: u64) -> Vec<u8> needs { Native } fails { Error } {
+    refuse(bitrate > MAX_BITRATE, "AV1 bitrate must be at most 100000000")?
+    let y = read_y4m(y4m)?
+    let size = y.w * y.h * 3 / 2
+    let starts = read_pictures(y4m, y.first, size)?
+    // A keyframe at least every 5 seconds, for seeking.
+    let gop = y.rate.num * 5 / y.rate.den
+    let codec = Codec.open(Native.open(y.w, y.h, y.rate.num, y.rate.den, target_bitrate(bitrate, y.w, y.h, y.rate), gop,
+        if y.full { 1u32 } else { 0u32 }))?
+    defer Codec.close(move codec)
+    let out = ivf_header(y.w, y.h, y.rate, starts.len())
+    let packets: u64 = 0
+    for i in 0..starts.len() {
+        codec.check(Native.encode(codec.handle, y4m[starts[i]..starts[i] + size], i))?
+        packets = codec.collect(packets, starts.len(), mut out)?
+    }
+    codec.check(Native.finish(codec.handle))?
+    packets = codec.collect(packets, starts.len(), mut out)?
+    refuse(packets != starts.len(), "SVT-AV1 did not give one packet for each picture")?
+    move out
+}

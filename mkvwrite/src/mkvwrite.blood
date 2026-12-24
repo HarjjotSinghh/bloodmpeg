@@ -15,6 +15,8 @@ pub enum Error {
     /// `packets` and `times_ms` differ in length.
     TimestampCount { packets: u64, times: u64 },
     EmptyPacket { index: u64 },
+    /// `stream` read this packet twice and got two different lengths.
+    PacketChanged { index: u64 },
     /// This timestamp is earlier than the one before it.
     TimestampOrder { index: u64 },
     /// The AudioSpecificConfig is not AAC-LC with channel configuration 1 to 7, or it disagrees with
@@ -109,11 +111,31 @@ pub fn mux_audio(width: u64, height: u64, config: [u8], packets: [Vec<u8>], time
     push_video_track(mut tracks, width, height, config, frame_ns)
     push_audio_track(mut tracks, audio, samples)
     let video_end = video_end_ms(times_ms, frame_ns)
-    let audio_end = (audio_end_ns(audio, samples) - audio.delay_ns - audio.padding_ns).to_f64() / NS_PER_MS.to_f64()
+    let audio_end = audible_end_ms(audio, samples)
     write_file(tracks, blocks, packets, audio.packets, if audio_end > video_end { audio_end } else { video_end })
 }
 
 priv fn write_file(tracks: [u8], blocks: [Block], video: [Vec<u8>], audio: [Vec<u8>], duration_ms: f64) -> Vec<u8> {
+    let plan = lay_out(tracks, blocks, duration_ms)
+    let out = std.bytes.Bytes.with_capacity(plan.size)
+    out.push_bytes(plan.head.view_of())
+    for c in plan.clusters {
+        push_cluster_head(mut out, blocks, c)
+        for i in c.first..c.end {
+            let b = blocks[i]
+            let data = if b.track == VIDEO { video[b.index].view_of() } else { audio[b.index].view_of() }
+            push_block(mut out, b, blocks[c.first].time_ms, data)
+        }
+    }
+    out.push_bytes(plan.tail.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A file of `size` bytes: `head`, then the clusters, then `tail`, which holds the cues.
+priv struct Layout { head: Vec<u8>, clusters: Vec<Cluster>, tail: Vec<u8>, size: u64 }
+
+/// Works out everything but the clusters' contents. It needs the packets' lengths only.
+priv fn lay_out(tracks: [u8], blocks: [Block], duration_ms: f64) -> Layout {
     let info = info_payload(duration_ms)
     let clusters = plan_clusters(blocks)
 
@@ -127,48 +149,59 @@ priv fn write_file(tracks: [u8], blocks: [Block], video: [Vec<u8>], audio: [Vec<
         push_cue(mut cues, cue_block(blocks, c), cues_at)
         cues_at += element_len(4, c.size)
     }
-    let segment_len = cues_at + element_len(4, cues.len())
 
-    let out = std.bytes.Bytes.with_capacity(segment_len + 64)
+    let out = std.bytes.Bytes.new()
     push_ebml_header(mut out)
-    push_header(mut out, 0x18538067, segment_len)
+    push_header(mut out, 0x18538067, cues_at + element_len(4, cues.len()))
     push_seek_head(mut out, info_at, tracks_at, cues_at)
     push_binary(mut out, 0x1549A966, info)
     push_binary(mut out, 0x1654AE6B, tracks)
-    for c in clusters {
-        push_header(mut out, 0x1F43B675, c.size)
-        push_uint(mut out, 0xE7, blocks[c.first].time_ms)
-        for i in c.first..c.end {
-            let b = blocks[i]
-            let data = if b.track == VIDEO { video[b.index].view_of() } else { audio[b.index].view_of() }
-            push_block(mut out, b, blocks[c.first].time_ms, data)
-        }
-    }
-    push_binary(mut out, 0x1C53BB6B, cues)
-    std.bytes.Bytes.into_vec(move out)
+    let end = std.bytes.Bytes.new()
+    push_binary(mut end, 0x1C53BB6B, cues)
+    let size = out.len() + (cues_at - clusters_at) + end.len()
+    Layout { head: std.bytes.Bytes.into_vec(move out), clusters, tail: std.bytes.Bytes.into_vec(move end), size }
+}
+
+/// Starts cluster `c`. Its blocks must follow.
+priv fn push_cluster_head(mut out: std.bytes.Bytes, blocks: [Block], c: Cluster) {
+    push_header(mut out, 0x1F43B675, c.size)
+    push_uint(mut out, 0xE7, blocks[c.first].time_ms)
 }
 
 priv fn validate(width: u64, height: u64, config: [u8], packets: [Vec<u8>], times_ms: [u64], frame_ns: u64) fails { Error } {
+    validate_head(width, height, config, packets.len(), times_ms.len())?
+    for i in 0..packets.len() {
+        if packets[i].is_empty() {
+            fail Error.EmptyPacket { index: i }
+        }
+        validate_time(times_ms, i)?
+    }
+    validate_end(times_ms, frame_ns)?
+}
+
+priv fn validate_head(width: u64, height: u64, config: [u8], packets: u64, times: u64) fails { Error } {
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
         fail Error.BadDimensions
     }
     if config.len() <= 4 {
         fail Error.BadConfig
     }
-    if packets.len() == 0 {
+    if packets == 0 {
         fail Error.NoPackets
     }
-    if packets.len() != times_ms.len() {
-        fail Error.TimestampCount { packets: packets.len(), times: times_ms.len() }
+    if packets != times {
+        fail Error.TimestampCount { packets, times }
     }
-    for i in 0..packets.len() {
-        if packets[i].is_empty() {
-            fail Error.EmptyPacket { index: i }
-        }
-        if i > 0 && times_ms[i] < times_ms[i - 1] {
-            fail Error.TimestampOrder { index: i }
-        }
+}
+
+priv fn validate_time(times_ms: [u64], i: u64) fails { Error } {
+    if i > 0 && times_ms[i] < times_ms[i - 1] {
+        fail Error.TimestampOrder { index: i }
     }
+}
+
+/// `times_ms` must not be empty.
+priv fn validate_end(times_ms: [u64], frame_ns: u64) fails { Error } {
     if frame_ns == 0 || frame_ns > MAX_NS || times_ms[times_ms.len() - 1] > (MAX_NS - frame_ns) / NS_PER_MS {
         fail Error.BadDuration
     }
@@ -254,6 +287,11 @@ priv fn audio_end_ns(audio: Audio, samples: u64) -> u64 {
     audio.times_ms[audio.times_ms.len() - 1] * NS_PER_MS + packet_ns(audio, samples)
 }
 
+/// Where the audio ends on the video's clock, after trimming.
+priv fn audible_end_ms(audio: Audio, samples: u64) -> f64 {
+    (audio_end_ns(audio, samples) - audio.delay_ns - audio.padding_ns).to_f64() / NS_PER_MS.to_f64()
+}
+
 priv fn video_end_ms(times_ms: [u64], frame_ns: u64) -> f64 {
     times_ms[times_ms.len() - 1].to_f64() + frame_ns.to_f64() / NS_PER_MS.to_f64()
 }
@@ -261,9 +299,13 @@ priv fn video_end_ms(times_ms: [u64], frame_ns: u64) -> f64 {
 priv fn video_blocks(packets: [Vec<u8>], times_ms: [u64]) -> Vec<Block> {
     let out: Vec<Block> = []
     for i in 0..packets.len() {
-        out.push(Block { track: VIDEO, index: i, time_ms: times_ms[i], len: packets[i].len(), discard_ns: 0, play_ms: 0 })
+        out.push(video_block(i, times_ms[i], packets[i].len()))
     }
     out
+}
+
+priv fn video_block(index: u64, time_ms: u64, len: u64) -> Block {
+    Block { track: VIDEO, index, time_ms, len, discard_ns: 0, play_ms: 0 }
 }
 
 priv fn audio_blocks(audio: Audio, samples: u64) -> Vec<Block> {

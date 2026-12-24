@@ -1,11 +1,13 @@
 #!/bin/sh
 # Encodes test patterns with FFmpeg, converts them both ways with convert.blood, then compares what
-# FFmpeg reads from the results with the sources. FFmpeg is used here only, never by the module.
+# FFmpeg reads from the results with the sources. Then it adds Opus to VP9 and AV1. FFmpeg is used
+# here only, never by the module, and needs libvpx, SVT-AV1 and libopus.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 f=$(mktemp -d "${TMPDIR:-/tmp}/webm.XXXXXXXX")
 trap 'rm -rf "$f"' EXIT
-blood=${BLOOD:-$here/../.tools/blood}
+root=$(cd "$here/.." && pwd)
+blood=${BLOOD:-$root/.tools/blood}
 
 export SVT_LOG=1 # errors only
 ff() { ffmpeg -v error -nostdin -y "$@"; }
@@ -37,13 +39,38 @@ refuse() {
 }
 
 w="$f/work"
-mkdir -p "$w/webm/src" "$w/convert"
+mkdir -p "$w/webm/src" "$w/opus" "$w/convert" "$w/avconvert"
 cp "$here/package.blood" "$w/webm/"
-for s in webm rate ivf codec demux mux; do cp "$here/src/$s.blood" "$w/webm/src/"; done
+for s in webm rate ivf codec demux mux opustrack avmux; do cp "$here/src/$s.blood" "$w/webm/src/"; done
 cp "$here/tests/convert.blood" "$w/convert/"
-echo 'Workspace { toolchain: "0.0.21", members: ["webm", "convert"] }' > "$w/workspace.blood"
-echo 'Package { name: "convert", entry: "convert.main", deps: [Dep { name: "webm" }] }' > "$w/convert/package.blood"
-(cd "$w" && "$blood" build convert.main --release -o "$f/convert")
+# The webm package reads Ogg with the opus package, which needs sound and the locked packages.
+cp -R "$root/opus/package.blood" "$root/opus/src" "$root/opus/c" "$w/opus/"
+mkdir -p "$w/sound"
+cp -R "$root/sound/package.blood" "$root/sound/src" "$w/sound/"
+cp "$root/package.lock" "$w/"
+cat > "$w/avconvert/avconvert.blood" <<'EOF'
+// Joins two files: avconvert IVF OGG OUTPUT
+namespace avconvert
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let a = std.os.args()
+    try {
+        let video = std.sys.Fs.read(a[0])?
+        let audio = std.sys.Fs.read(a[1])?
+        std.sys.Fs.write(a[2], webm.mux_opus(video, audio)?)?
+        0
+    } catch {
+        webm.Error { reason } => { std.sys.Stdio.eprintln("$reason"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("avconvert: $path: $kind"); 2 }
+    }
+}
+EOF
+echo 'Workspace { toolchain: "0.0.21", members: ["webm", "opus", "sound", "convert", "avconvert"] }' > "$w/workspace.blood"
+for p in convert avconvert; do
+    echo "Package { name: \"$p\", entry: \"$p.main\", deps: [Dep { name: \"webm\", allow_ffi: true }] }" > "$w/$p/package.blood"
+done
+(cd "$w" && "$blood" pkg fetch && "$blood" build convert.main --release -o "$f/convert" &&
+    "$blood" build avconvert.main --release -o "$f/avconvert")
 
 vp9="-c:v libvpx-vp9 -deadline realtime -cpu-used 8"
 av1="-c:v libsvtav1 -preset 12"
@@ -117,3 +144,44 @@ ff -i "$f/gap.webm" -c copy "$f/gap.ivf"
 refuse "a dropped frame in IVF" from_ivf "$f/gap.ivf" "frame rate is not constant"
 ff -f lavfi -i testsrc2=size=64x48:rate=25 -frames:v 5 -c:v libvpx "$f/vp8.webm"
 refuse "VP8" to_ivf "$f/vp8.webm" "codec is not VP9 or AV1"
+
+# Opus next to VP9 and AV1.
+sounds() { ffprobe -v error -select_streams a -show_data_hash md5 -show_entries packet=data_hash -of csv=p=0 "$1"; }
+starts() { ffprobe -v error -select_streams "$2" -show_entries packet=pts_time -of csv=p=0 "$1" | sed -n '1s/,//g;1p'; }
+# NAME SOURCE CHANNELS SAMPLES PACKET_MS: the sound is shorter or longer than the 2 s of video.
+while read -r name source channels count ms; do
+    d="$f/av-$name"
+    ff -f lavfi -i "sine=frequency=440:sample_rate=48000" -af "atrim=end_sample=$count" -ac "$channels" \
+        -c:a libopus -frame_duration "$ms" "$d.opus"
+    "$f/avconvert" "$f/$source.ivf" "$d.opus" "$d.webm" || die "refused"
+    quiet "$d.webm"
+    for kind in packets times; do
+        "$kind" "$f/$source.made.webm" > "$f/want"
+        "$kind" "$d.webm" > "$f/got"
+        cmp "$f/want" "$f/got" || die "video $kind differ"
+    done
+    sounds "$d.opus" > "$f/want"
+    sounds "$d.webm" > "$f/got"
+    [ -s "$f/want" ] || die "no Opus packets"
+    cmp "$f/want" "$f/got" || die "Opus packets differ"
+    # The pre-skip and the padding are gone, to the sample.
+    ff -i "$d.opus" -map 0:a -f s16le -c:a pcm_s16le "$f/want"
+    ff -i "$d.webm" -map 0:a -f s16le -c:a pcm_s16le "$f/got"
+    [ "$(wc -c < "$f/got")" -eq $((count * channels * 2)) ] || die "wrong length of sound"
+    cmp "$f/want" "$f/got" || die "sound differs"
+    # The 6.5 ms of pre-skip come before zero. The video starts at zero.
+    awk -v v="$(starts "$d.webm" v)" -v a="$(starts "$d.webm" a)" \
+        'BEGIN { exit !(v == 0 && a < -0.0055 && a > -0.0075) }' || die "video and sound do not start together"
+    echo "ok: Opus with $name"
+done <<END
+vp9 vp9 2 60123 20
+vp9mono vp9 1 124345 60
+av1 av1 2 124345 20
+END
+
+name="damaged Opus"
+head -c "$(($(wc -c < "$f/av-vp9.opus") / 2))" "$f/av-vp9.opus" > "$f/cut.opus"
+if "$f/avconvert" "$f/vp9.ivf" "$f/cut.opus" "$f/joined" 2> "$f/log"; then die "accepted"; fi
+grep -q '^Opus: ' "$f/log" || die "refused with: $(cat "$f/log")"
+[ ! -e "$f/joined" ] || die "left an output file"
+echo "ok: $name is refused"

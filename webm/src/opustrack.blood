@@ -1,0 +1,255 @@
+// Takes the Opus track out of a WebM file without decoding it.
+namespace webm
+
+const OPUS_RATE: u64 = 48000
+const OPUS_MOST: u64 = 5760
+const OPUS_MOST_NS: u64 = 120000000
+/// The pre-skip of an Ogg Opus header is a 16-bit number of samples. This is the most, in ns.
+const SKIP_MOST_NS: u64 = 1365312500
+/// Timestamps may be off by this much. Rounding to milliseconds costs 1 ms, and older versions of
+/// FFmpeg start the video 7 ms late to make room for the encoder delay.
+const SLACK_NS: u64 = 10000000
+/// Keeps timestamps in ns within 64 bits.
+const MOST_NS: u64 = 9000000000000000000
+
+priv struct OpusTrack {
+    number: u64
+    /// The other tracks, whose blocks are passed over.
+    videos: Vec<u64>
+    others: Vec<u64>
+    /// The CodecPrivate, which is an OpusHead packet.
+    head: Vec<u8>
+    /// Samples to drop at the start.
+    skip: u64
+    packets: Vec<Vec<u8>>
+    /// In timestamp units, one for each packet.
+    times: Vec<u64>
+    /// Nanoseconds to drop at the end of the last packet.
+    padding_ns: u64
+    /// The earliest video timestamp.
+    video_start: Option<u64>
+}
+
+/// Whether the file lists an audio track, of any codec.
+pub fn has_audio(data: [u8]) -> bool fails { Error } {
+    let segment = open_segment(data)?
+    let at = segment.start
+    while at < segment.end {
+        let e = element(data, at, segment.end)?
+        check(e.id != CLUSTER, "cluster before tracks")?
+        check(!e.unknown, "unexpected unknown size")?
+        if e.id == TRACKS {
+            for entry in children(data, e)? {
+                if entry.id != 0xAE { continue }
+                for c in children(data, entry)? {
+                    if c.id == 0x83 && uint(data, c)? == 2 { return true }
+                }
+            }
+            return false
+        }
+        at = e.end
+    }
+    fail Error { reason: "no track list" }
+}
+
+/// Copies the only audio track, which has to be Opus, to an Ogg Opus file. Other tracks are left
+/// out. Audio with gaps, or that does not start together with the video, is refused, because the
+/// result could not show it.
+pub fn extract_opus(data: [u8]) -> Vec<u8> fails { Error } {
+    let segment = open_segment(data)?
+    let scale: u64 = 1000000
+    let t = OpusTrack { number: 0, videos: [], others: [], head: [], skip: 0, packets: [], times: [], padding_ns: 0, video_start: .None }
+    let at = segment.start
+    while at < segment.end {
+        let e = element(data, at, segment.end)?
+        check(!e.unknown || e.id == CLUSTER, "unexpected unknown size")?
+        at = e.end
+        if e.id == INFO {
+            for c in children(data, e)? {
+                if c.id == 0x2AD7B1 { scale = uint(data, c)? }
+            }
+            check(scale != 0 && scale <= NS_PER_S, "bad WebM time scale")?
+        } else if e.id == TRACKS {
+            check(t.number == 0, "second track list")?
+            t = opus_tracks(data, e)?
+        } else if e.id == CLUSTER {
+            check(t.number != 0, "cluster before tracks")?
+            at = opus_cluster(data, e, mut t)?
+        }
+    }
+    check(t.number != 0, "no audio track")?
+    check(!t.packets.is_empty(), "no audio packets")?
+    check_opus_times(t, scale)?
+    let padding = opus_samples(t.padding_ns)
+    check(padding < opus_length(t.packets[t.packets.len() - 1])?, "padding covers a whole audio packet")?
+    try {
+        opus.remux(opus.Packets { head: t.head, packets: t.packets, samples: [], skip: t.skip, padding })?
+    } catch { opus.Error { reason } => fail Error { reason } }
+}
+
+/// Nanoseconds in samples, to the nearest one. `ns` is at most `SKIP_MOST_NS`.
+priv fn opus_samples(ns: u64) -> u64 { (ns * OPUS_RATE + NS_PER_S / 2) / NS_PER_S }
+
+priv fn opus_tracks(d: [u8], tracks: Element) -> OpusTrack fails { Error } {
+    let found: Option<Element> = .None
+    let own: u64 = 0
+    let videos: Vec<u64> = []
+    let others: Vec<u64> = []
+    for entry in children(d, tracks)? {
+        if entry.id != 0xAE { continue }
+        let kind: u64 = 0
+        let id: u64 = 0
+        for e in children(d, entry)? {
+            if e.id == 0x83 { kind = uint(d, e)? }
+            if e.id == 0xD7 { id = uint(d, e)? }
+        }
+        check(id != 0, "no track number")?
+        check(id != own && !holds(videos, id) && !holds(others, id), "two tracks share a number")?
+        if kind == 2 {
+            check(found.is_none(), "more than one audio track")?
+            found = .Some(entry)
+            own = id
+        } else if kind == 1 {
+            videos.push(id)
+        } else {
+            others.push(id)
+        }
+    }
+    let .Some(entry) = found else { fail Error { reason: "no audio track" } }
+
+    let codec = false
+    let head: Vec<u8> = []
+    let delay: Option<u64> = .None
+    for e in children(d, entry)? {
+        if e.id == 0x86 {
+            codec = text_is(d, e, b"A_OPUS")
+        } else if e.id == 0x63A2 {
+            head = std.slice.to_vec(d[e.start..e.end])
+        } else if e.id == 0x56AA {
+            delay = .Some(uint(d, e)?)
+        } else if e.id == 0x6D80 {
+            fail Error { reason: "compressed or encrypted track" }
+        } else if e.id == 0x23314F {
+            let bits = uint(d, e)?
+            let one = if e.end - e.start == 4 { 0x3F800000 } else { 0x3FF0000000000000 }
+            check(bits == one, "track has its own time scale")?
+        }
+    }
+    check(codec, "audio codec is not Opus")?
+    check(head.len() >= 19 && head[0..8] == b"OpusHead", "invalid Opus configuration")?
+    // CodecDelay repeats the pre-skip of the header. Some writers leave it out.
+    let skip = head[10].to_u64() + head[11].to_u64() * 256
+    if delay is .Some(ns) {
+        check(ns <= SKIP_MOST_NS, "audio delay is too long")?
+        skip = opus_samples(ns)
+        head[10] = (skip & 255).to_u8()
+        head[11] = (skip >> 8).to_u8()
+    }
+    OpusTrack { number: own, videos, others, head, skip, packets: [], times: [], padding_ns: 0, video_start: .None }
+}
+
+/// Reads a cluster's audio packets and returns where the cluster ends.
+priv fn opus_cluster(d: [u8], cluster: Element, mut t: OpusTrack) -> u64 fails { Error } {
+    let base: Option<u64> = .None
+    let at = cluster.start
+    while at < cluster.end {
+        let e = element(d, at, cluster.end)?
+        // A cluster of unknown size ends at the next top-level element. Those ids take 4 bytes.
+        if cluster.unknown && e.id >= 0x10000000 { return at }
+        check(!e.unknown, "unexpected unknown size")?
+        if e.id == 0xE7 {
+            let time = uint(d, e)?
+            check(time <= MAX_TIME, "timestamp is too large")?
+            base = .Some(time)
+        } else if e.id == 0xA3 {
+            opus_block(d, e, base, 0, mut t)?
+        } else if e.id == 0xA0 {
+            opus_group(d, e, base, mut t)?
+        } else if e.id == 0xAF {
+            fail Error { reason: "encrypted block" }
+        }
+        at = e.end
+    }
+    cluster.end
+}
+
+/// Reads a BlockGroup, in which FFmpeg puts an audio packet that is cut short.
+priv fn opus_group(d: [u8], group: Element, base: Option<u64>, mut t: OpusTrack) -> () fails { Error } {
+    let block: Option<Element> = .None
+    let padding: Option<Element> = .None
+    for c in children(d, group)? {
+        if c.id == 0xA1 {
+            check(block.is_none(), "second block in a group")?
+            block = .Some(c)
+        } else if c.id == 0x75A2 {
+            check(padding.is_none(), "second padding in a group")?
+            padding = .Some(c)
+        }
+    }
+    let .Some(b) = block else { fail Error { reason: "no block in a group" } }
+    let ns: u64 = 0
+    if padding is .Some(p) {
+        // A signed number. Negative padding would cut the start of the packet.
+        check(p.end == p.start || d[p.start] < 0x80, "negative audio padding")?
+        ns = uint(d, p)?
+    }
+    opus_block(d, b, base, ns, mut t)?
+}
+
+/// Appends the packet in the SimpleBlock or Block `e` if it is audio. The last `padding_ns` of it
+/// are not to be played.
+priv fn opus_block(d: [u8], e: Element, base: Option<u64>, padding_ns: u64, mut t: OpusTrack) -> () fails { Error } {
+    let .Some(from) = base else { fail Error { reason: "block before cluster time" } }
+    let track = vint(d, e.start, e.end)?
+    let p = track.next
+    if holds(t.others, track.value) { return }
+    let video = holds(t.videos, track.value)
+    check(video || track.value == t.number, "block of an unknown track")?
+    check(e.end - p > 3, "empty block")?
+    let time = block_time(d, p, from)?
+    if video {
+        t.video_start = .Some(std.num.min(t.video_start ?? time, time))
+        return
+    }
+    check(d[p + 2] & 0x06 == 0, "laced audio")?
+    check(t.packets.len() < MAX_FRAMES, "too many audio packets")?
+    check(t.padding_ns == 0, "audio padding before the last packet")?
+    check(padding_ns < OPUS_MOST_NS, "padding covers a whole audio packet")?
+    t.packets.push(std.slice.to_vec(d[p + 3..e.end]))
+    t.times.push(time)
+    t.padding_ns = padding_ns
+}
+
+/// How many samples a packet holds, from its first one or two bytes (RFC 6716, section 3).
+priv fn opus_length(p: [u8]) -> u64 fails { Error } {
+    check(!p.is_empty(), "empty audio packet")?
+    let config = p[0].to_u64() >> 3
+    let frame: u64 = if config < 12 { [480u64, 960, 1920, 2880][config % 4] }
+        else if config < 16 { [480u64, 960][config % 2] }
+        else { [120u64, 240, 480, 960][config % 4] }
+    let code = p[0] & 3
+    check(code != 3 || p.len() >= 2, "truncated Opus packet")?
+    let count: u64 = if code == 0 { 1 } else if code < 3 { 2 } else { (p[1] & 63).to_u64() }
+    check(count != 0 && count * frame <= OPUS_MOST, "invalid Opus packet length")?
+    count * frame
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { std.num.max(a, b) - std.num.min(a, b) }
+
+/// Ogg keeps no timestamps, so each packet has to start where the one before it ends.
+priv fn check_opus_times(t: OpusTrack, scale: u64) -> () fails { Error } {
+    let first = t.times[0]
+    if t.video_start is .Some(video) {
+        let off = apart(first, video)
+        check(off <= MOST_NS / scale && off * scale <= SLACK_NS, "audio and video do not start together")?
+    }
+    let total: u64 = 0
+    for i in 0..t.packets.len() {
+        check(t.times[i] >= first, "audio timestamps go backwards")?
+        let since = t.times[i] - first
+        check(since <= MOST_NS / scale, "gap in the audio")?
+        // At most 10^6 packets of 5760 samples times 10^9, which stays below 2^63.
+        check(apart(since * scale, total * NS_PER_S / OPUS_RATE) <= SLACK_NS, "gap in the audio")?
+        total += opus_length(t.packets[i])?
+    }
+}

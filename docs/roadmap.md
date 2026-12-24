@@ -4,15 +4,15 @@
 
 ## What you can use today
 
-Inspect and trim H.264 MP4 recordings, copy large MP4s, filter or resample audio, and combine video branches. Optional libraries add MP3, Opus, VP9 and AV1 support. The [user guide](guide.md) lists examples, dependencies and limits.
+Inspect and trim H.264 MP4 recordings, copy large MP4 and FFV1 MKV files, follow live HLS and mix audio tracks. Optional libraries add MP3, Opus, VP9 and AV1 support. The [user guide](guide.md) lists examples, dependencies and limits.
 
 ## Next milestone
 
-1. Extend keyframe seeking to more input formats and support large MP4 cuts without re-encoding.
-2. Stream AAC packets and regular file output to bound memory as recordings grow. Extend indexed reading to MKV.
-3. Mux Opus with VP9 in WebM and check audio sync after cuts.
-4. Add HEVC and AV1 encoding and broaden the decoder fixtures.
-5. Read live HLS and combine video from separate inputs.
+1. Cut large MP4 and MKV files without re-encoding.
+2. Read long audio tracks in chunks and stream encoded packets to disk.
+3. Write HEVC video into MP4 and add AV1 output to more containers.
+4. Read HLS master playlists and handle stream discontinuities.
+5. Combine video from separate inputs and mix their sound.
 
 ## How to read the dashboard
 

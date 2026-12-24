@@ -1,0 +1,293 @@
+namespace mkvread_tests
+
+const MIB: u64 = 1024 * 1024
+
+/// What `parse` says about a file, including where. "accepted" stands for no complaint.
+fn parsed(d: [u8]) -> (str, u64) {
+    try { let _ = mkvread.parse(d)?; ("accepted", 0) } catch { mkvread.Error { at, reason } => (reason, at) }
+}
+
+/// The same from `open_index` and then from reading every packet.
+fn indexed(path: str) -> (str, u64) needs { std.sys.Fs } {
+    try {
+        let idx = mkvread.open_index(path)?
+        for i in 0..idx.packets.len() { let _ = idx.packet(i)? }
+        ("accepted", 0)
+    } catch {
+        mkvread.Error { at, reason } => (reason, at),
+        std.sys.IoError { .. } => ("i/o error", 0),
+    }
+}
+
+/// The index of the file at `path` holds everything that `parse` finds in `d`.
+fn same_movie(path: str, d: [u8]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, mkvread.Error } {
+    let idx = mkvread.open_index(path)?
+    let m = mkvread.parse(d)?
+    assert idx.width == m.width
+    assert idx.height == m.height
+    assert idx.config == m.config
+    assert idx.times_ms == m.times_ms
+    assert idx.frame_ns == m.frame_ns
+    assert idx.packets.len() == m.packets.len()
+    // Packets can be read in any order.
+    for k in 0..m.packets.len() {
+        let i = m.packets.len() - 1 - k
+        assert idx.packets[i].size == m.packets[i].len()
+        assert std.bytes.eq(idx.packet(i)?, m.packets[i])
+    }
+    assert idx.audio.is_some() == m.audio.is_some()
+    if idx.audio is .Some(a) {
+        if m.audio is .Some(b) {
+            assert a.config == b.config
+            assert a.rate == b.rate
+            assert a.channels == b.channels
+            assert a.packets == b.packets
+            assert a.times_ms == b.times_ms
+            assert a.delay_ns == b.delay_ns
+            assert a.padding_ns == b.padding_ns
+        }
+    }
+}
+
+/// The id and size of an element whose body is written elsewhere.
+fn opening(id: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put(mut out, id, b"")
+    let first = out.len() - 8
+    let bytes = number(0x0100000000000000 + size)
+    for i in 0..bytes.len() { out[first + i] = bytes[i] }
+    out
+}
+
+/// The EBML header and the opening of a segment with a body of `size` bytes.
+fn preamble(size: u64) -> Vec<u8> {
+    let head: Vec<u8> = []
+    put(mut head, 0x4282, b"matroska")
+    let out: Vec<u8> = []
+    put(mut out, 0x1A45DFA3, head)
+    out.push_bytes(opening(0x18538067, size))
+    out
+}
+
+/// The Info and Tracks elements for `m`'s video as track 1 and stereo AAC as track 2.
+fn front(m: mkvread.Movie) -> Vec<u8> {
+    let info: Vec<u8> = []
+    put(mut info, 0x2AD7B1, number(1000000))
+    let tracks: Vec<u8> = []
+    put(mut tracks, 0xAE, video_entry(m, b"V_FFV1", m.config))
+    put(mut tracks, 0xAE, sound_entry(2, STEREO, 48000, 2))
+    let out: Vec<u8> = []
+    put(mut out, 0x1549A966, info)
+    put(mut out, 0x1654AE6B, tracks)
+    out
+}
+
+/// A cluster with video packet `i` of `m` and one audio packet. The last one has padding.
+fn cluster_of(m: mkvread.Movie, i: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    put(mut body, 0xE7, number(m.times_ms[i]))
+    put(mut body, 0xA3, block(1, 0, m.packets[i]))
+    if i + 1 < m.packets.len() {
+        put(mut body, 0xA3, block(2, 0, b"sound"))
+    } else {
+        body.push_bytes(group(block(2, 0, b"last"), 0x75A2, number(1000)))
+    }
+    let out: Vec<u8> = []
+    put(mut out, 0x1F43B675, body)
+    out
+}
+
+/// Writes a file whose segment holds `before`, a hole of `gap` bytes, and `after`.
+fn write_holed(path: str, before: [u8], gap: u64, after: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = preamble(before.len() + gap + after.len())
+    start.push_bytes(before)
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, start.len() + gap + after.len())?
+    let _ = std.sys.Fs.write_at(fd, 0, start)?
+    if !after.is_empty() { let _ = std.sys.Fs.write_at(fd, start.len() + gap, after)? }
+}
+
+/// Writes a file without audio in which each frame has its own cluster, 40 ms after the last one, and
+/// is `size` bytes long: zeros, then the frame's number.
+fn write_heavy(path: str, m: mkvread.Movie, frames: u64, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tracks: Vec<u8> = []
+    put(mut tracks, 0xAE, video_entry(m, b"V_FFV1", m.config))
+    let start: Vec<u8> = []
+    put(mut start, 0x1654AE6B, tracks)
+    // What comes before the zeros in a cluster never changes in length.
+    let time: Vec<u8> = []
+    put(mut time, 0xE7, number(0))
+    let body = time.len() + opening(0xA3, 0).len() + 4 + size
+    let cluster_len = opening(0x1F43B675, 0).len() + body
+    let head = preamble(start.len() + frames * cluster_len)
+    head.push_bytes(start)
+
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, head)?
+    for i in 0..frames {
+        let c = opening(0x1F43B675, body)
+        put(mut c, 0xE7, number(i * 40))
+        c.push_bytes(opening(0xA3, 4 + size))
+        c.push_bytes(block(1, 0, b""))
+        let at = head.len() + i * cluster_len
+        let mark: Vec<u8> = [i.to_u8()]
+        let _ = std.sys.Fs.write_at(fd, at, c)?
+        let _ = std.sys.Fs.write_at(fd, at + cluster_len - 1, mark)?
+    }
+}
+
+test "an index says what parse says" {
+    provide { std.sys.Host } {
+        for name in ["real.mkv", "clusters.mkv", "live.mkv", "sound.mkv"] {
+            let d = load(name)?
+            same_movie(std.path.join(fixtures(), name), d)?
+        }
+    }
+}
+
+test "clusters past 256 MiB and past 4 GiB" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mkvread")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/far.mkv"
+        let m = mkvread.parse(load("real.mkv")?)?
+        let before = front(m)
+        before.push_bytes(cluster_of(m, 0))
+        let after: Vec<u8> = []
+        for i in 1..m.packets.len() { after.push_bytes(cluster_of(m, i)) }
+        let near = preamble(before.len() + after.len())
+        near.push_bytes(before)
+        near.push_bytes(after)
+        for gap in [300 * MIB, 5 * 1024 * MIB] {
+            // A Void element fills the space between the first two clusters.
+            let holed = before.clone()
+            holed.push_bytes(opening(0xEC, gap))
+            write_holed(path, holed, gap, after)?
+            same_movie(path, near)?
+            let idx = mkvread.open_index(path)?
+            assert idx.packets[0].at < MIB
+            assert idx.packets[1].at > gap
+            assert idx.audio.is_some()
+        }
+    }
+}
+
+test "more than 256 MiB of video in several clusters" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mkvread")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/heavy.mkv"
+        let m = mkvread.parse(load("real.mkv")?)?
+        let size = 30 * MIB
+        write_heavy(path, m, 10, size)?
+        let idx = mkvread.open_index(path)?
+        assert idx.packets.len() == 10
+        assert idx.audio.is_none()
+        assert idx.packets[9].at > 256 * MIB
+        for i in [9u64, 0, 4] {
+            assert idx.times_ms[i] == i * 40
+            let p = idx.packet(i)?
+            assert p.len() == size
+            assert p[0] == 0
+            assert p[size - 1] == i.to_u8()
+        }
+    }
+}
+
+test "an index refuses what parse refuses" {
+    provide { std.sys.Host } {
+        for name in ["real.mkv", "live.mkv", "sound.mkv"] {
+            let d = load(name)?
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("/e.mkv", d)?
+                let idx = mkvread.open_index("/e.mkv")?
+                // Every byte outside the video packets.
+                let n: u64 = 0
+                for i in 0..d.len() {
+                    while n < idx.packets.len() && i >= idx.packets[n].at + idx.packets[n].size { n += 1 }
+                    if n < idx.packets.len() && i >= idx.packets[n].at { continue }
+                    let good = d[i]
+                    for flip in [0x01u8, 0x80, 0xFF] {
+                        d[i] = good ^ flip
+                        std.sys.Fs.write("/e.mkv", d)?
+                        assert indexed("/e.mkv") == parsed(d)
+                    }
+                    d[i] = good
+                }
+                let cut: u64 = 0
+                while cut < d.len() {
+                    let short = std.slice.to_vec(d[0..cut])
+                    std.sys.Fs.write("/e.mkv", short)?
+                    assert indexed("/e.mkv") == parsed(short)
+                    cut += 7
+                }
+            }
+        }
+    }
+}
+
+test "an index has limits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mkvread")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let path = "$dir/e.mkv"
+        assert indexed(path).0 == "i/o error"
+        assert indexed(dir).0 == "not a regular file"
+
+        let m = mkvread.parse(load("real.mkv")?)?
+        // A block of video, one of audio, and a group, each a little too long.
+        for (id, track, room, why) in [
+            (0xA3u64, 1u64, 256 * MIB, "frame is too large"),
+            (0xA3u64, 2u64, 256 * MIB, "too much audio"),
+            (0xA0u64, 2u64, MIB, "block group is too large"),
+        ] {
+            let size = room + 1
+            let body: Vec<u8> = []
+            put(mut body, 0xE7, number(0))
+            body.push_bytes(opening(id, 4 + size))
+            body.push_bytes(block(track, 0, b""))
+            let before = front(m)
+            before.push_bytes(opening(0x1F43B675, body.len() + size))
+            before.push_bytes(body)
+            write_holed(path, before, size, b"")?
+            assert indexed(path).0 == why
+        }
+        let size = 16 * MIB
+        write_holed(path, opening(0x1654AE6B, size), size, b"")?
+        assert indexed(path) == ("header is too large", preamble(0).len())
+    }
+}
+
+fn packet_reason(idx: mkvread.Index, i: u64) -> str needs { std.sys.Fs } {
+    try { let _ = idx.packet(i)?; "accepted" } catch {
+        mkvread.Error { reason, .. } => reason,
+        std.sys.IoError { .. } => "i/o error",
+    }
+}
+
+test "packets come only from the file that was indexed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mkvread")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let path = "$dir/made.mkv"
+        let d = load("real.mkv")?
+        std.sys.Fs.write(path, d)?
+        let idx = mkvread.open_index(path)?
+        assert packet_reason(idx, 4) == "accepted"
+        assert packet_reason(idx, 5) == "no such packet"
+        // The same bytes in another file, then a file that lost its end.
+        std.sys.Fs.write("$dir/other.mkv", d)?
+        std.sys.Fs.rename("$dir/other.mkv", path)?
+        assert packet_reason(idx, 0) == "file changed after it was opened"
+        let again = mkvread.open_index(path)?
+        assert packet_reason(again, 0) == "accepted"
+        std.sys.Fs.write(path, std.slice.to_vec(d[0..d.len() - 1]))?
+        assert packet_reason(again, 0) == "file changed after it was opened"
+        std.sys.Fs.remove(path)?
+        assert packet_reason(again, 0) == "i/o error"
+    }
+}
