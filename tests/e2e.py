@@ -62,6 +62,47 @@ def video():
     print("PASS 5 video pipelines, 75 frames each, every plane and timestamp")
 
 
+def h264():
+    for name, size, params, options, spec in [
+        ("intra", "160x96", "keyint=1:no-deblock=1", [], ""),
+        ("motion", "318x174", "keyint=12:deblock=-3,2", ["-movflags", "+faststart"], ""),
+        ("filtered", "160x90", "keyint=8:aud=1", ["-vf", r"select=not(eq(mod(n\,5)\,2))",
+                                                "-fps_mode", "vfr"], "hflip,vflip"),
+    ]:
+        source, target = name + ".mp4", name + ".mkv"
+        ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30000/1001",
+               "-frames:v", "36", "-c:v", "libx264", "-profile:v", "baseline",
+               "-x264-params", "ref=1:threads=1:" + params, *options, source)
+        types = command("ffprobe", "-v", "error", "-show_entries", "frame=pict_type",
+                        "-of", "csv=p=0", source).splitlines()
+        assert (b"P" in types) == (name != "intra"), name
+        convert("-i", source, *(["-vf", spec] if spec else []), target)
+        streams, pts = probe(target)
+        w, h = map(int, size.split("x"))
+        assert streams == [dict(width=w, height=h, pix_fmt="yuv420p", codec_name="ffv1")]
+        _, original = probe(source)
+        assert len(pts) == len(original) == 36
+        assert all(abs(float(a) - float(b)) <= .000501 for a, b in zip(pts, original)), name
+        assert pixels(target) == pixels(source, spec or "null"), name
+    print("PASS 108 H.264 frames including I/P, coded padding, filters and variable timestamps")
+
+
+def mp4_errors():
+    for name, profile, params in [("high", "high", "ref=1"), ("refs", "baseline", "ref=3"),
+                                  ("slices", "baseline", "ref=1:slices=2")]:
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25", "-frames:v", "8",
+               "-c:v", "libx264", "-profile:v", profile, "-x264-params", params, name + ".mp4")
+    ffmpeg("-i", "motion.mp4", "-i", "1.wav", "-c:v", "copy", "-c:a", "aac", "tracks.mp4")
+    # Keep every container byte intact except the end of the final slice in faststart mdat.
+    data = bytearray(Path("motion.mp4").read_bytes())
+    data[-12:] = bytes(12)
+    Path("broken.mp4").write_bytes(data)
+    for name in ["high", "refs", "slices", "tracks", "broken"]:
+        convert("-i", name + ".mp4", "bad.mkv", reject=True)
+        assert not Path("bad.mkv").exists()
+    print("PASS unsupported MP4 profiles, references, slices, extra tracks and damaged video")
+
+
 def audio():
     for channels in [1, 2]:
         source = f"{channels}.wav"
@@ -85,7 +126,7 @@ def errors():
     convert("-i", "reference.mkv", sentinel, reject=True)
     assert sentinel.read_bytes() == b"existing"
     for source, target in [("reference.mkv", "bad.mkv"), ("test input.y4m", "bad.mkv"),
-                           ("1.wav", "bad.flac"), ("2.flac", "bad.wav")]:
+                           ("intra.mp4", "bad.mkv"), ("1.wav", "bad.flac"), ("2.flac", "bad.wav")]:
         broken = Path("short" + Path(source).suffix)
         broken.write_bytes(Path(source).read_bytes()[:-1])
         convert("-i", broken, target, reject=True)
@@ -105,5 +146,7 @@ def errors():
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
+    h264()
     audio()
+    mp4_errors()
     errors()

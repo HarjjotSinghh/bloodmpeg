@@ -1,0 +1,289 @@
+/// Reads H.264 headers as MP4 and Matroska store them: the avcC record, then length-prefixed NAL
+/// units. It accepts what x264 writes for Baseline: 8-bit progressive 4:2:0, CAVLC, one slice per
+/// picture and one active reference, always the picture before. Everything else is refused.
+namespace avchead
+
+/// Why the input was refused.
+@derive(Show)
+pub struct Error {
+    pub reason: str
+}
+
+pub struct Config {
+    /// The size to show. The decoded picture is cropped on the right and at the bottom only.
+    pub width: u64
+    pub height: u64
+    /// The decoded size, in whole macroblocks.
+    pub coded_w: u64
+    pub coded_h: u64
+    /// Added to luma QP before the chroma QP table (chroma_qp_index_offset).
+    pub chroma_offset: i64
+    priv length_size: u64
+    priv sps: Vec<u8>
+    priv pps: Vec<u8>
+    priv sps_id: u64
+    priv pps_id: u64
+    priv frame_num_bits: u64
+    /// Zero when the stream has no picture order count fields (type 2).
+    priv poc_bits: u64
+    priv poc_delta: bool
+    priv max_refs: u64
+    /// References used when a slice does not say.
+    priv refs: u64
+    priv qp: i64
+    priv deblock_control: bool
+}
+
+pub struct Slice {
+    /// The slice without its NAL header or emulation prevention bytes.
+    pub data: Vec<u8>
+    /// Bit offset in `data` of the first macroblock.
+    pub pos: u64
+    /// Luma QP before the first macroblock's mb_qp_delta.
+    pub qp: i64
+    pub is_p: bool
+    pub deblock: bool
+    /// FilterOffsetA and FilterOffsetB, already doubled. Zero when `deblock` is false.
+    pub alpha: i64
+    pub beta: i64
+}
+
+/// Largest picture of any H.264 level, in macroblocks, and the longest side that level allows.
+const MAX_MBS: u64 = 139264
+const MAX_SIDE_MBS: u64 = 1055
+
+priv struct Bits {
+    data: Vec<u8>
+    pos: u64
+    /// Where the stop bit is. Nothing at or past it is syntax.
+    end: u64
+}
+
+priv fn Bits.take(mut r: Bits, n: u64) -> u64 fails { Error } {
+    if n > r.end - r.pos { fail Error { reason: "truncated header" } }
+    let v: u64 = 0
+    for i in 0..n {
+        let at = r.pos + i
+        v = (v << 1) | ((r.data[at / 8].to_u64() >> (7 - at % 8)) & 1)
+    }
+    r.pos += n
+    v
+}
+
+priv fn Bits.flag(mut r: Bits) -> bool fails { Error } { r.take(1)? == 1 }
+
+/// An unsigned Exp-Golomb number that may not exceed `most`.
+priv fn Bits.ue(mut r: Bits, most: u64) -> u64 fails { Error } {
+    let zeros: u64 = 0
+    while !r.flag()? {
+        zeros += 1
+        if zeros > 31 { fail Error { reason: "bad Exp-Golomb number" } }
+    }
+    let v = (1u64 << zeros) - 1 + r.take(zeros)?
+    if v > most { fail Error { reason: "header value out of range" } }
+    v
+}
+
+/// A signed Exp-Golomb number between `least` and `most`.
+priv fn Bits.se(mut r: Bits, least: i64, most: i64) -> i64 fails { Error } {
+    let k = r.ue(4294967294)?.to_i64()
+    let v = if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) }
+    if v < least || v > most { fail Error { reason: "header value out of range" } }
+    v
+}
+
+priv fn refuse(when: bool, reason: str) -> () fails { Error } {
+    if when { fail Error { reason: reason.clone() } }
+}
+
+/// The payload of a NAL unit, with its header byte and emulation prevention bytes removed.
+priv fn unescape(nal: [u8]) -> Bits fails { Error } {
+    let data: Vec<u8> = Vec.with_capacity(nal.len())
+    let zeros: u64 = 0
+    for i in 1..nal.len() {
+        let b = nal[i]
+        if zeros == 2 && b <= 3 {
+            refuse(b < 3 || (i + 1 < nal.len() && nal[i + 1] > 3), "bad emulation prevention")?
+            zeros = 0
+            continue
+        }
+        data.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    refuse(data.is_empty() || data[data.len() - 1] == 0, "NAL unit has no stop bit")?
+    let last = data[data.len() - 1]
+    let end = data.len() * 8 - 1
+    while last & 1 == 0 {
+        last = last >> 1
+        end -= 1
+    }
+    Bits { data, pos: 0, end }
+}
+
+priv fn big_endian(d: [u8], at: u64, n: u64) -> u64 fails { Error } {
+    refuse(d.len() - at < n, "truncated length")?
+    let v: u64 = 0
+    for i in at..at + n { v = (v << 8) | d[i].to_u64() }
+    v
+}
+
+/// Moves `at` past the NAL unit there, which has an `n`-byte length, and returns where it starts.
+priv fn next_nal(d: [u8], mut at: u64, n: u64) -> u64 fails { Error } {
+    let size = big_endian(d, at, n)?
+    let start = at + n
+    refuse(size > d.len() - start, "NAL unit runs past its container")?
+    refuse(size == 0, "empty NAL unit")?
+    refuse(d[start] & 0x80 != 0, "damaged NAL header")?
+    at = start + size
+    start
+}
+
+priv fn only_set(d: [u8], mut at: u64, mask: u8, kind: u8) -> Vec<u8> fails { Error } {
+    refuse(at >= d.len(), "truncated avcC")?
+    refuse(d[at] & mask != 1, "avcC needs exactly one SPS and one PPS")?
+    at += 1
+    let start = next_nal(d, mut at, 2)?
+    refuse(d[start] & 31 != kind, "wrong parameter set type in avcC")?
+    std.slice.to_vec(d[start..at])
+}
+
+/// Parses the payload of an avcC box, or a Matroska V_MPEG4/ISO/AVC CodecPrivate.
+/// VUI is not read, so colour and timing must come from the container.
+pub fn parse(config: [u8]) -> Config fails { Error } {
+    refuse(config.len() < 7, "truncated avcC")?
+    refuse(config[0] != 1, "unknown avcC version")?
+    let length_size = (config[4] & 3).to_u64() + 1
+    refuse(length_size == 3, "bad NAL length size")?
+    let at: u64 = 5
+    let sps = only_set(config, mut at, 0x1F, 7)?
+    let pps = only_set(config, mut at, 0xFF, 8)?
+
+    let r = unescape(sps)?
+    refuse(r.take(8)? != 66, "only the Baseline profile is supported")?
+    let _ = r.take(16)?
+    let sps_id = r.ue(31)?
+    let frame_num_bits = r.ue(12)? + 4
+    let poc_type = r.ue(2)?
+    refuse(poc_type == 1, "picture order count type 1 is not supported")?
+    let poc_bits = if poc_type == 0 { r.ue(12)? + 4 } else { 0 }
+    let max_refs = r.ue(16)?
+    refuse(r.flag()?, "frame number gaps are not supported")?
+    let mbs_w = r.ue(MAX_SIDE_MBS - 1)? + 1
+    let mbs_h = r.ue(MAX_SIDE_MBS - 1)? + 1
+    refuse(mbs_w * mbs_h > MAX_MBS, "picture is too large")?
+    refuse(!r.flag()?, "interlaced video is not supported")?
+    let _ = r.flag()?
+    let coded_w = mbs_w * 16
+    let coded_h = mbs_h * 16
+    let width = coded_w
+    let height = coded_h
+    if r.flag()? {
+        // Offsets count chroma samples, so two luma samples each.
+        let left = r.ue(coded_w)?
+        let right = r.ue(coded_w)?
+        let top = r.ue(coded_h)?
+        let bottom = r.ue(coded_h)?
+        refuse(left != 0 || top != 0, "cropping at the left or top is not supported")?
+        refuse(right * 2 >= coded_w || bottom * 2 >= coded_h, "cropping removes the whole picture")?
+        width = coded_w - right * 2
+        height = coded_h - bottom * 2
+    }
+    if !r.flag()? { refuse(r.pos != r.end, "data after the SPS")? }
+
+    let p = unescape(pps)?
+    let pps_id = p.ue(255)?
+    refuse(p.ue(31)? != sps_id, "PPS names a missing SPS")?
+    refuse(p.flag()?, "CABAC is not supported")?
+    let poc_delta = p.flag()?
+    refuse(p.ue(7)? != 0, "slice groups are not supported")?
+    let refs = p.ue(31)? + 1
+    let _ = p.ue(31)?
+    refuse(p.flag()?, "weighted prediction is not supported")?
+    // Bi-prediction weights apply to B slices, which are refused.
+    let _ = p.take(2)?
+    let qp = 26 + p.se(-26, 25)?
+    let _ = p.se(-26, 25)?
+    let chroma_offset = p.se(-12, 12)?
+    let deblock_control = p.flag()?
+    refuse(p.flag()?, "constrained intra prediction is not supported")?
+    refuse(p.flag()?, "redundant pictures are not supported")?
+    refuse(p.pos != p.end, "PPS extensions are not supported")?
+
+    Config {
+        width, height, coded_w, coded_h, chroma_offset, length_size, sps, pps, sps_id, pps_id,
+        frame_num_bits, poc_bits, poc_delta, max_refs, refs, qp, deblock_control
+    }
+}
+
+/// Finds the one slice in a sample and reads its header. Every accepted slice covers a whole
+/// picture that the next P slice refers to. Parameter sets may be repeated but not changed.
+pub fn slice(c: Config, sample: [u8]) -> Slice fails { Error } {
+    let found: Option<Slice> = .None
+    let at: u64 = 0
+    while at < sample.len() {
+        let start = next_nal(sample, mut at, c.length_size)?
+        let nal = sample[start..at]
+        let kind = nal[0] & 31
+        if kind == 1 || kind == 5 {
+            refuse(found.is_some(), "more than one slice in a picture")?
+            found = .Some(header(c, nal)?)
+        } else if kind == 7 {
+            refuse(!std.bytes.eq(nal, c.sps), "SPS changes inside the stream")?
+        } else if kind == 8 {
+            refuse(!std.bytes.eq(nal, c.pps), "PPS changes inside the stream")?
+        } else {
+            // SEI, access unit delimiter, end of sequence, end of stream and filler.
+            refuse(kind != 6 && (kind < 9 || kind > 12), "unsupported NAL unit type")?
+        }
+    }
+    let .Some(s) = found else { fail Error { reason: "no slice in the sample" } }
+    s
+}
+
+priv fn header(c: Config, nal: [u8]) -> Slice fails { Error } {
+    let idr = nal[0] & 31 == 5
+    refuse(nal[0] & 0x60 == 0, "pictures that are not references are not supported")?
+    let r = unescape(nal)?
+    refuse(r.ue(MAX_MBS)? != 0, "slice does not start at the first macroblock")?
+    let kind = r.ue(9)? % 5
+    refuse(kind != 0 && kind != 2, "only I and P slices are supported")?
+    let is_p = kind == 0
+    refuse(is_p && idr, "P slice in an IDR picture")?
+    refuse(is_p && c.max_refs == 0, "P slice in a stream without references")?
+    refuse(r.ue(255)? != c.pps_id, "slice names a missing PPS")?
+    let frame_num = r.take(c.frame_num_bits)?
+    if idr {
+        refuse(frame_num != 0, "IDR picture with a frame number")?
+        let _ = r.ue(65535)?
+    }
+    if c.poc_bits > 0 {
+        let _ = r.take(c.poc_bits)?
+        if c.poc_delta { let _ = r.se(-2147483647, 2147483647)? }
+    }
+    if is_p {
+        let refs = if r.flag()? { r.ue(31)? + 1 } else { c.refs }
+        refuse(refs != 1, "more than one active reference")?
+        refuse(r.flag()?, "reference reordering is not supported")?
+    }
+    if idr {
+        let _ = r.flag()?
+        refuse(r.flag()?, "long-term references are not supported")?
+    } else {
+        refuse(r.flag()?, "reference marking commands are not supported")?
+    }
+    let qp = c.qp + r.se(-51, 51)?
+    refuse(qp < 0 || qp > 51, "slice QP out of range")?
+    let deblock = true
+    let alpha: i64 = 0
+    let beta: i64 = 0
+    if c.deblock_control {
+        // Mode 2 only skips slice edges, and one slice has none inside the picture.
+        deblock = r.ue(2)? != 1
+        if deblock {
+            alpha = r.se(-6, 6)? * 2
+            beta = r.se(-6, 6)? * 2
+        }
+    }
+    refuse(r.pos == r.end, "slice has no macroblocks")?
+    Slice { data: r.data, pos: r.pos, qp, is_p, deblock, alpha, beta }
+}

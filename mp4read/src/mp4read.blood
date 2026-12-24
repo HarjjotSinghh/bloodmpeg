@@ -1,0 +1,322 @@
+/// Reads the one kind of MP4 file the converter accepts: a single H.264 Baseline video track in
+/// an ordinary (not fragmented) file, stored in presentation order. Everything else is refused.
+namespace mp4read
+
+/// Why a file was refused, and the byte offset where that was noticed.
+@derive(Show)
+pub struct Error {
+    pub at: u64
+    pub reason: str
+}
+
+pub struct Movie {
+    pub width: u64
+    pub height: u64
+    /// The AVCDecoderConfigurationRecord: the avcC box without its header.
+    pub config: Vec<u8>
+    /// One access unit each. Every NAL unit has a big-endian length in front of it, and
+    /// `(config[4] & 3) + 1` says how many bytes that length takes (4 in FFmpeg's files).
+    pub packets: Vec<Vec<u8>>
+    /// One presentation time per packet, rounded to the nearest millisecond, never decreasing.
+    pub times_ms: Vec<u64>
+    /// Nominal duration from the longest run of equal deltas, rounded down.
+    pub frame_ns: u64
+}
+
+const MAX_FRAMES: u64 = 100000
+/// Larger durations are negative numbers to some readers.
+const MAX_DELTA: u64 = 0x7FFFFFFF
+
+@derive(Copy)
+priv struct Atom {
+    kind: u64
+    at: u64
+    start: u64
+    end: u64
+}
+
+priv struct Timing {
+    times_ms: Vec<u64>
+    frame_ns: u64
+}
+
+/// A big-endian number of `size` bytes, `offset` bytes into the atom's payload.
+priv fn field(d: [u8], a: Atom, offset: u64, size: u64) -> u64 fails { Error } {
+    if a.end - a.start < offset + size { fail Error { at: a.at, reason: "short box" } }
+    let from = a.start + offset
+    let v: u64 = 0
+    for i in from..from + size {
+        v = (v << 8) | d[i].to_u64()
+    }
+    v
+}
+
+priv fn tag(name: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 { v = v * 256 + name.byte(i).to_u64() }
+    v
+}
+
+/// The box at `at` inside `parent`. The whole file is a parent of kind 0.
+priv fn atom(d: [u8], at: u64, parent: Atom) -> Atom fails { Error } {
+    let room = Atom { kind: 0, at, start: at, end: parent.end }
+    let size = field(d, room, 0, 4)?
+    let kind = field(d, room, 4, 4)?
+    let head: u64 = 8
+    if size == 1 {
+        size = field(d, room, 8, 8)?
+        head = 16
+    } else if size == 0 && parent.kind == 0 {
+        size = parent.end - at
+    }
+    if size < head { fail Error { at, reason: "bad box size" } }
+    if size > parent.end - at { fail Error { at, reason: "box runs past its parent" } }
+    Atom { kind, at, start: at + head, end: at + size }
+}
+
+/// The only `name` box in `parent`. The first `skip` payload bytes are not boxes.
+priv fn find(d: [u8], parent: Atom, skip: u64, name: str) -> Option<Atom> fails { Error } {
+    let _ = field(d, parent, skip, 0)?
+    let want = tag(name)
+    let found: Option<Atom> = .None
+    let at = parent.start + skip
+    while at < parent.end {
+        let a = atom(d, at, parent)?
+        if a.kind == want {
+            if found.is_some() { fail Error { at, reason: "more than one $name box" } }
+            found = .Some(a)
+        }
+        at = a.end
+    }
+    found
+}
+
+priv fn need(d: [u8], parent: Atom, name: str) -> Atom fails { Error } {
+    let .Some(a) = find(d, parent, 0, name)? else { fail Error { at: parent.at, reason: "no $name box" } }
+    a
+}
+
+/// Row count of a version 0 table whose rows start `head` bytes in, right after the count.
+priv fn rows(d: [u8], a: Atom, head: u64, width: u64) -> u64 fails { Error } {
+    if field(d, a, 0, 1)? != 0 { fail Error { at: a.at, reason: "unknown table version" } }
+    let n = field(d, a, head - 4, 4)?
+    if a.end - a.start - head != n * width { fail Error { at: a.at, reason: "bad table size" } }
+    n
+}
+
+/// Whether a box with a version byte uses its version 1 layout.
+priv fn wide(d: [u8], a: Atom) -> bool fails { Error } {
+    let version = field(d, a, 0, 1)?
+    if version > 1 { fail Error { at: a.at, reason: "unknown box version" } }
+    version == 1
+}
+
+/// Ticks per second from an mvhd or mdhd box.
+priv fn timescale(d: [u8], a: Atom) -> u64 fails { Error } {
+    let offset: u64 = if wide(d, a)? { 20 } else { 12 }
+    let scale = field(d, a, offset, 4)?
+    if scale == 0 { fail Error { at: a.at, reason: "bad timescale" } }
+    scale
+}
+
+/// The converter shows frames as they are coded, so a rotated or flipped track is refused.
+priv fn check_matrix(d: [u8], tkhd: Atom) -> () fails { Error } {
+    let from: u64 = if wide(d, tkhd)? { 52 } else { 40 }
+    for i in 0..9 {
+        let want: u64 = if i == 8 { 0x40000000 } else if i == 0 || i == 4 { 0x10000 } else { 0 }
+        if field(d, tkhd, from + i * 4, 4)? != want {
+            fail Error { at: tkhd.at, reason: "rotated or transformed video" }
+        }
+    }
+}
+
+/// Accepts no edit list, or one edit that plays the whole track from its start.
+priv fn check_edits(d: [u8], trak: Atom, movie_scale: u64, last_ms: u64) -> () fails { Error } {
+    let .Some(edts) = find(d, trak, 0, "edts")? else { return () }
+    let .Some(elst) = find(d, edts, 0, "elst")? else { return () }
+    let size: u64 = if wide(d, elst)? { 8 } else { 4 }
+    let n = field(d, elst, 4, 4)?
+    if n == 0 { return () }
+    if n > 1 { fail Error { at: elst.at, reason: "more than one edit" } }
+    let length = field(d, elst, 8, size)?
+    if field(d, elst, 8 + size, size)? != 0 { fail Error { at: elst.at, reason: "edit does not start at zero" } }
+    if field(d, elst, 8 + size * 2, 4)? != 0x10000 { fail Error { at: elst.at, reason: "edit changes the speed" } }
+    // Zero means no limit. Whole seconds are compared first so that nothing here can overflow.
+    let seconds = length / movie_scale
+    if length != 0 && seconds <= last_ms / 1000 {
+        let end_ms = seconds * 1000 + (length % movie_scale) * 1000 / movie_scale
+        if end_ms <= last_ms { fail Error { at: elst.at, reason: "edit cuts off frames" } }
+    }
+}
+
+/// Copies the avcC payload after walking its parameter sets.
+priv fn read_config(d: [u8], avcc: Atom) -> Vec<u8> fails { Error } {
+    let at = avcc.at
+    if field(d, avcc, 0, 1)? != 1 { fail Error { at, reason: "unknown avcC version" } }
+    if field(d, avcc, 1, 1)? != 66 { fail Error { at, reason: "H.264 profile is not Baseline" } }
+    if field(d, avcc, 4, 1)? & 3 == 2 { fail Error { at, reason: "bad NAL length size" } }
+    let p: u64 = 5
+    for kind in [7u64, 8] {
+        let n = field(d, avcc, p, 1)?
+        // The sequence set count shares its byte with three reserved bits.
+        if kind == 7 { n = n & 31 }
+        p += 1
+        if n == 0 { fail Error { at, reason: "no parameter sets" } }
+        for i in 0..n {
+            let size = field(d, avcc, p, 2)?
+            if size == 0 || field(d, avcc, p + 2, 1)? & 31 != kind { fail Error { at, reason: "bad parameter set" } }
+            p += 2 + size
+            let _ = field(d, avcc, p, 0)?
+        }
+    }
+    std.slice.to_vec(d[avcc.start..avcc.end])
+}
+
+/// Presentation times of `frames` samples. Without reordering they equal the decode times.
+priv fn read_times(d: [u8], stts: Atom, frames: u64, scale: u64) -> Timing fails { Error } {
+    let times_ms: Vec<u64> = []
+    let ticks: u64 = 0
+    let nominal: u64 = 0
+    let most: u64 = 0
+    for i in 0..rows(d, stts, 8, 8)? {
+        let n = field(d, stts, 8 + i * 8, 4)?
+        let delta = field(d, stts, 12 + i * 8, 4)?
+        if n > frames - times_ms.len() { fail Error { at: stts.at, reason: "more times than frames" } }
+        if delta > MAX_DELTA { fail Error { at: stts.at, reason: "bad frame duration" } }
+        // Only the very last frame may leave its duration out.
+        if delta == 0 && n > 0 && (n > 1 || times_ms.len() + 1 != frames) {
+            fail Error { at: stts.at, reason: "two frames at the same time" }
+        }
+        if n > most {
+            most = n
+            nominal = delta
+        }
+        for k in 0..n {
+            times_ms.push((ticks * 1000 + scale / 2) / scale)
+            ticks += delta
+        }
+    }
+    if times_ms.len() != frames { fail Error { at: stts.at, reason: "fewer times than frames" } }
+    let frame_ns = nominal * 1000000000 / scale
+    if frame_ns == 0 { fail Error { at: stts.at, reason: "bad frame duration" } }
+    Timing { times_ms, frame_ns }
+}
+
+/// Some encoders write the reordering table even when it moves nothing.
+priv fn check_order(d: [u8], stbl: Atom) -> () fails { Error } {
+    let .Some(ctts) = find(d, stbl, 0, "ctts")? else { return () }
+    let _ = wide(d, ctts)?
+    let n = field(d, ctts, 4, 4)?
+    if ctts.end - ctts.start != 8 + n * 8 { fail Error { at: ctts.at, reason: "bad table size" } }
+    for i in 0..n {
+        if field(d, ctts, 12 + i * 8, 4)? != 0 { fail Error { at: ctts.at, reason: "reordered frames" } }
+    }
+}
+
+/// One sample, which must be a run of whole NAL units.
+priv fn packet(d: [u8], at: u64, end: u64, prefix: u64) -> Vec<u8> fails { Error } {
+    let sample = Atom { kind: 0, at, start: at, end }
+    let p: u64 = 0
+    while p < end - at {
+        let size = field(d, sample, p, prefix)?
+        if size == 0 { fail Error { at: at + p, reason: "empty NAL unit" } }
+        p += prefix + size
+        if p > end - at { fail Error { at, reason: "NAL unit runs past its frame" } }
+    }
+    std.slice.to_vec(d[at..end])
+}
+
+priv fn read_packets(d: [u8], stbl: Atom, mdat: Atom, prefix: u64) -> Vec<Vec<u8>> fails { Error } {
+    let stsz = need(d, stbl, "stsz")?
+    let same = field(d, stsz, 4, 4)?
+    let frames = field(d, stsz, 8, 4)?
+    if frames == 0 { fail Error { at: stsz.at, reason: "no video packets" } }
+    if frames > MAX_FRAMES { fail Error { at: stsz.at, reason: "too many frames" } }
+    let _ = rows(d, stsz, 12, if same == 0 { 4 } else { 0 })?
+
+    let width: u64 = 4
+    let table = find(d, stbl, 0, "stco")?
+    if find(d, stbl, 0, "co64")? is .Some(long) {
+        if table.is_some() { fail Error { at: long.at, reason: "both stco and co64" } }
+        width = 8
+        table = .Some(long)
+    }
+    let .Some(offsets) = table else { fail Error { at: stbl.at, reason: "no chunk offsets" } }
+    let chunks = rows(d, offsets, 8, width)?
+    let stsc = need(d, stbl, "stsc")?
+    let runs = rows(d, stsc, 8, 12)?
+    if runs == 0 || field(d, stsc, 8, 4)? != 1 { fail Error { at: stsc.at, reason: "bad chunk map" } }
+
+    let packets: Vec<Vec<u8>> = []
+    // Samples may not share bytes, so together they fit in the mdat box.
+    let left = mdat.end - mdat.start
+    let run: u64 = 0
+    for c in 0..chunks {
+        if run + 1 < runs && field(d, stsc, 20 + run * 12, 4)? == c + 1 { run += 1 }
+        let per_chunk = field(d, stsc, 12 + run * 12, 4)?
+        if per_chunk == 0 || field(d, stsc, 16 + run * 12, 4)? != 1 {
+            fail Error { at: stsc.at, reason: "bad chunk map" }
+        }
+        if per_chunk > frames - packets.len() { fail Error { at: stsc.at, reason: "chunks hold too many frames" } }
+        let at = field(d, offsets, 8 + c * width, width)?
+        if at < mdat.start || at > mdat.end { fail Error { at: offsets.at, reason: "chunk outside the media data" } }
+        for k in 0..per_chunk {
+            let size = if same != 0 { same } else { field(d, stsz, 12 + packets.len() * 4, 4)? }
+            if size == 0 { fail Error { at: stsz.at, reason: "empty frame" } }
+            if size > mdat.end - at { fail Error { at, reason: "frame outside the media data" } }
+            if size > left { fail Error { at, reason: "frames overlap" } }
+            left -= size
+            packets.push(packet(d, at, at + size, prefix)?)
+            at += size
+        }
+    }
+    // A run that never started has a chunk number that is out of order or past the end.
+    if run + 1 != runs { fail Error { at: stsc.at, reason: "bad chunk map" } }
+    if packets.len() != frames { fail Error { at: stsc.at, reason: "chunks hold too few frames" } }
+    packets
+}
+
+/// Parses a whole MP4 file held in memory. The result owns copies of everything it needs.
+pub fn parse(data: [u8]) -> Movie fails { Error } {
+    let file = Atom { kind: 0, at: 0, start: 0, end: data.len() }
+    if data.len() < 8 || field(data, file, 4, 4)? != tag("ftyp") {
+        fail Error { at: 0, reason: "not an MP4 file" }
+    }
+    let moov = need(data, file, "moov")?
+    if find(data, moov, 0, "mvex")?.is_some() { fail Error { at: moov.at, reason: "fragmented file" } }
+    let mdat = need(data, file, "mdat")?
+    let movie_scale = timescale(data, need(data, moov, "mvhd")?)?
+    let trak = need(data, moov, "trak")?
+    check_matrix(data, need(data, trak, "tkhd")?)?
+    let mdia = need(data, trak, "mdia")?
+    if field(data, need(data, mdia, "hdlr")?, 8, 4)? != tag("vide") {
+        fail Error { at: trak.at, reason: "track is not video" }
+    }
+    let scale = timescale(data, need(data, mdia, "mdhd")?)?
+    let stbl = need(data, need(data, mdia, "minf")?, "stbl")?
+
+    let stsd = need(data, stbl, "stsd")?
+    if field(data, stsd, 4, 4)? != 1 { fail Error { at: stsd.at, reason: "need one sample description" } }
+    let entry = atom(data, stsd.start + 8, stsd)?
+    if entry.kind != tag("avc1") { fail Error { at: entry.at, reason: "codec is not avc1" } }
+    let width = field(data, entry, 24, 2)?
+    let height = field(data, entry, 26, 2)?
+    if width == 0 || height == 0 { fail Error { at: entry.at, reason: "bad video size" } }
+    if find(data, entry, 78, "clap")?.is_some() { fail Error { at: entry.at, reason: "cropped video" } }
+    if find(data, entry, 78, "pasp")? is .Some(pasp) {
+        let across = field(data, pasp, 0, 4)?
+        let down = field(data, pasp, 4, 4)?
+        if across == 0 || across != down {
+            fail Error { at: pasp.at, reason: "pixels are not square" }
+        }
+    }
+    let .Some(avcc) = find(data, entry, 78, "avcC")? else { fail Error { at: entry.at, reason: "no avcC box" } }
+    let config = read_config(data, avcc)?
+
+    check_order(data, stbl)?
+    let packets = read_packets(data, stbl, mdat, (config[4] & 3).to_u64() + 1)?
+    let timing = read_times(data, need(data, stbl, "stts")?, packets.len(), scale)?
+    check_edits(data, trak, movie_scale, timing.times_ms[packets.len() - 1])?
+    let Timing { times_ms, frame_ns } = move timing
+    Movie { width, height, config, packets, times_ms, frame_ns }
+}
