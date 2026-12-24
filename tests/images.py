@@ -8,6 +8,7 @@ import json
 import struct
 import math
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,10 @@ import zlib
 from pathlib import Path
 
 W, H = 320, 240
+
+# bmpeg turns YUV into RGB with the numbers of FFmpeg's x86 code. FFmpeg's plain C code and its ARM code
+# round otherwise: up to 3 steps of 255 away.
+SAME_ROUNDING = platform.machine() in ("x86_64", "AMD64")
 
 
 def command(*args, timeout=120):
@@ -38,6 +43,16 @@ def bmpeg(*args, reject=False):
 def rgb(path):
     """The rgb24 pixels FFmpeg decodes from a picture file."""
     return ffmpeg("-i", str(path), "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+
+
+def same_rgb(got, want, label):
+    """The pixels are FFmpeg's: exactly where its x86 code runs, and within 4 steps elsewhere."""
+    assert len(got) == len(want), (label, len(got), len(want))
+    if SAME_ROUNDING:
+        assert got == want, f"{label} differs from FFmpeg rgb24"
+    else:
+        away = max(abs(a - b) for a, b in zip(got, want))
+        assert away <= 4, f"{label} is {away} steps away from FFmpeg rgb24"
 
 
 def size_of(path):
@@ -69,7 +84,7 @@ def check_png_output(work):
         bmpeg("-i", str(video), "-ss", "1", "-frames:v", "1", str(one))
         reference = ffmpeg("-ss", "1", "-i", str(video), "-frames:v", "1", "-pix_fmt", "rgb24",
                            "-f", "rawvideo", "-")
-        assert rgb(one) == reference, f"{name}: single PNG differs from FFmpeg rgb24"
+        same_rgb(rgb(one), reference, f"{name}: single PNG")
         assert size_of(one) == (W, H)
         theirs = work / f"{name}_ffmpeg.png"
         ffmpeg("-ss", "1", "-i", str(video), "-frames:v", "1", str(theirs))
@@ -80,7 +95,7 @@ def check_png_output(work):
         ffmpeg("-i", str(video), "-frames:v", "4", str(work / f"{name}_ref%03d.png"))
         for n in range(1, 5):
             got = work / f"{name}_{n:03d}.png"
-            assert rgb(got) == rgb(work / f"{name}_ref{n:03d}.png"), (name, n)
+            same_rgb(rgb(got), rgb(work / f"{name}_ref{n:03d}.png"), f"{name}: PNG {n}")
         assert not (work / f"{name}_005.png").exists()
         # A start number and a trimmed range.
         bmpeg("-i", str(video), "-ss", "2", "-t", "0.2", "-start_number", "10", str(work / f"{name}_s%02d.png"))
@@ -835,24 +850,33 @@ def converted(work, tag, data, expected, floor=33):
     assert got >= floor, (tag, got)
 
 
+def same_picture_file(ours, theirs, label):
+    """Two BMP or PPM files have the same header and the same pixels, by the rule of same_rgb."""
+    got, want = ours.read_bytes(), theirs.read_bytes()
+    # The pixels start where a BMP says, and after the third line of a PPM.
+    start = struct.unpack("<I", want[10:14])[0] if want[:2] == b"BM" else len(b"\n".join(want.split(b"\n", 3)[:3])) + 1
+    assert got[:start] == want[:start], f"{label}: another header than FFmpeg's"
+    same_rgb(got[start:], want[start:], label)
+
+
 def check_bmp_ppm_output(work):
     video = work / "test.mp4"
     for ext in ("bmp", "ppm"):
         ours, theirs = work / f"one.{ext}", work / f"one_ffmpeg.{ext}"
         bmpeg("-i", str(video), "-ss", "1", "-frames:v", "1", str(ours))
         ffmpeg("-ss", "1", "-i", str(video), "-frames:v", "1", str(theirs))
-        assert ours.read_bytes() == theirs.read_bytes(), f"{ext}: differs from FFmpeg"
+        same_picture_file(ours, theirs, ext)
         bmpeg("-i", str(video), "-frames:v", "3", str(work / f"o_%02d.{ext}"))
         ffmpeg("-i", str(video), "-frames:v", "3", str(work / f"r_%02d.{ext}"))
         for n in range(1, 4):
-            assert (work / f"o_{n:02d}.{ext}").read_bytes() == (work / f"r_{n:02d}.{ext}").read_bytes(), (ext, n)
+            same_picture_file(work / f"o_{n:02d}.{ext}", work / f"r_{n:02d}.{ext}", f"{ext} {n}")
         # Odd-sized rows (the padding bytes of a BMP) come out the same too.
         odd = work / f"odd_{ext}.mp4"
         make_video(odd, "testsrc2", size=(50, 30), seconds=1)
         a, b = work / f"odd.{ext}", work / f"odd_ffmpeg.{ext}"
         bmpeg("-i", str(odd), "-frames:v", "1", str(a))
         ffmpeg("-i", str(odd), "-frames:v", "1", str(b))
-        assert a.read_bytes() == b.read_bytes(), f"{ext}: odd size differs from FFmpeg"
+        same_picture_file(a, b, f"{ext} of an odd size")
     bmpeg("-i", str(video), "-frames:v", "1", "-q:v", "3", str(work / "q.bmp"), reject=True)
     bmpeg("-i", str(video), str(work / "once.ppm"), reject=True)
     assert not (work / "once.ppm").exists() and not (work / "q.bmp").exists()
