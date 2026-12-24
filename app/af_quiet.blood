@@ -1,0 +1,193 @@
+namespace app
+
+// silenceremove: cuts silence from the start, the end or the middle, after FFmpeg's filter. The level
+// comes from a sliding window. Sums run in single precision like FFmpeg's, so that borders agree.
+
+// One end of the filter: how many periods to look for, how long each lasts, and what counts as silence.
+struct QuietSide { periods: u64, duration: u64, level: f32, keep: u64, any: bool }
+
+struct QuietPlan { kind: str, window: f64, start: QuietTimes, stop: QuietTimes, restart: bool }
+
+struct QuietTimes { periods: u64, duration: f64, level: f32, keep: f64, any: bool }
+
+priv fn quiet_times(a: FxArgs, side: str, low: f64, mode: str) -> QuietTimes fails { Problem } {
+    let periods = a.real("${side}_periods", low, 9000.0, 0.0)?
+    if periods != std.f64.trunc(periods) { fail Problem { message: "silenceremove: ${side}_periods is not a whole number" } }
+    QuietTimes { periods: std.f64.abs(periods).to_u64(), duration: quiet_time(a, "${side}_duration", 0.0)?,
+        level: a.real("${side}_threshold", 0.0, 1.0e300, 0.0)?.to_f32(), keep: quiet_time(a, "${side}_silence", 0.0)?,
+        any: a.choice("${side}_mode", ["any", "all"], if mode == "any" { 0 } else { 1 })? == 0 }
+}
+
+priv fn quiet_time(a: FxArgs, key: str, fallback: f64) -> f64 fails { Problem } {
+    let text = a.text(key)
+    if text.is_empty() { return fallback }
+    let value = microseconds("silenceremove", key, text)?.to_f64() / 1000000.0
+    if value > 86400.0 { fail Problem { message: "silenceremove: $key '$text' is over 24 hours" } }
+    value
+}
+
+priv fn quiet_parse(body: str) -> QuietPlan fails { Problem } {
+    let a = fx_args("silenceremove", body)?
+    let kind = a.text("detection")
+    if kind.is_empty() { kind = "rms" }
+    if kind != "avg" && kind != "rms" && kind != "peak" && kind != "dev" {
+        fail Problem { message: "silenceremove: unsupported detection '$kind', expected avg, rms, peak or dev" }
+    }
+    // Timestamps always follow the samples here, so only the default is right.
+    if !a.text("timestamp").is_empty() && a.text("timestamp") != "write" {
+        fail Problem { message: "silenceremove: only timestamp=write is supported" }
+    }
+    let window = quiet_time(a, "window", 0.02)?
+    if window > 10.0 { fail Problem { message: "silenceremove: window is longer than 10 seconds" } }
+    QuietPlan { kind, window, start: quiet_times(a, "start", 0.0, "any")?, stop: quiet_times(a, "stop", -9000.0, "all")?,
+        restart: a.real("stop_periods", -9000.0, 9000.0, 0.0)? < 0.0 }
+}
+
+priv fn quiet_side(t: QuietTimes, rate: u64) -> QuietSide {
+    let r = rate.to_f64()
+    QuietSide { periods: t.periods, duration: std.f64.round(t.duration * r).to_u64(), level: t.level,
+        keep: std.f64.round(t.keep * r).to_u64(), any: t.any }
+}
+
+// The level of one channel over the last `size` samples.
+struct QuietWindow {
+    kind: str,
+    past: Vec<f32>,
+    at: u64,
+    filled: u64,
+    sum: f32,
+    squares: f32,
+    // Sample numbers of candidates for the maximum, as a ring with rising ages.
+    high: QuietPeak,
+}
+
+struct QuietPeak { index: Vec<u64>, value: Vec<f32>, first: u64, count: u64, seen: u64 }
+
+fn QuietPeak.new(size: u64) -> QuietPeak {
+    QuietPeak { index: [0 for _ in 0..size], value: [0.0 for _ in 0..size], first: 0, count: 0, seen: 0 }
+}
+
+// The largest of the last values, in constant time on average.
+fn QuietPeak.add(mut q: QuietPeak, v: f32) -> f32 {
+    let size = q.index.len()
+    if q.count > 0 && q.index[q.first] + size <= q.seen {
+        q.first = (q.first + 1) % size
+        q.count -= 1
+    }
+    while q.count > 0 && q.value[(q.first + q.count - 1) % size] <= v { q.count -= 1 }
+    let to = (q.first + q.count) % size
+    q.index[to] = q.seen
+    q.value[to] = v
+    q.count += 1
+    q.seen += 1
+    q.value[q.first]
+}
+
+fn QuietWindow.new(kind: str, size: u64) -> QuietWindow {
+    QuietWindow { kind: kind.clone(), past: [0.0 for _ in 0..size], at: 0, filled: 0, sum: 0.0, squares: 0.0,
+        high: QuietPeak.new(size) }
+}
+
+priv fn quiet_abs(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+fn QuietWindow.add(mut w: QuietWindow, v: f32) -> f32 {
+    if w.kind == "peak" { return w.high.add(quiet_abs(v)) }
+    let size = w.past.len()
+    let old = w.past[w.at]
+    w.past[w.at] = v
+    w.at = (w.at + 1) % size
+    w.filled = std.num.min(w.filled + 1, size)
+    let n = w.filled.to_f32()
+    if w.kind == "avg" {
+        w.sum += quiet_abs(v)
+        w.sum -= quiet_abs(old)
+        w.sum = std.num.max(w.sum, 0.0)
+        return w.sum / n
+    }
+    w.squares += v * v
+    w.squares -= old * old
+    w.squares = std.num.max(w.squares, 0.0)
+    if w.kind == "rms" { return std.f64.sqrt((w.squares / n).to_f64()).to_f32() }
+    w.sum += v
+    w.sum -= old
+    let mean = w.sum / n
+    std.f64.sqrt(std.num.max(w.squares / n - mean * mean, 0.0).to_f64()).to_f32()
+}
+
+// Whether the frame at `i` is over the threshold in any (or every) channel.
+priv fn quiet_loud(mut lanes: Vec<QuietWindow>, samples: [f32], i: u64, level: f32, any: bool) -> bool {
+    let over: u64 = 0
+    for c in 0..lanes.len() {
+        if lanes[c].add(samples[i * lanes.len() + c] / 32768.0) > level { over += 1 }
+    }
+    if any { over > 0 } else { over == lanes.len() }
+}
+
+// Drops everything before the sound of the wanted period has lasted long enough.
+priv fn quiet_start(s: QuietSide, kind: str, size: u64, samples: Vec<f32>, channels: u64) -> Vec<f32> {
+    let lanes = [QuietWindow.new(kind, size) for _ in 0..channels]
+    let found: u64 = 0
+    let loud: u64 = 0
+    for i in 0..samples.len() / channels {
+        if quiet_loud(mut lanes, samples, i, s.level, s.any) { loud += 1 }
+        if loud <= s.duration { continue }
+        loud = 0
+        found += 1
+        if found < s.periods { continue }
+        let kept = std.num.min(s.keep, i + 1)
+        if kept == 0 { return samples.view_of()[i * channels..samples.len()].to_vec() }
+        // FFmpeg reads its ring of kept frames one slot off: the last kept frame is an old one, or zero before the start.
+        let out = samples.view_of()[(i + 2 - kept) * channels..(i + 1) * channels].to_vec()
+        for c in 0..channels { out.push(if kept > i { 0.0 } else { samples[(i - kept) * channels + c] }) }
+        for x in samples.view_of()[i * channels..samples.len()] { out.push(x) }
+        return out
+    }
+    []
+}
+
+// Drops silence once it has lasted long enough; with `restart` sound turns the output on again.
+priv fn quiet_stop(s: QuietSide, restart: bool, kind: str, size: u64, samples: Vec<f32>, channels: u64) -> Vec<f32> {
+    let lanes = [QuietWindow.new(kind, size) for _ in 0..channels]
+    let out: Vec<f32> = []
+    let on = true
+    let heard = false
+    let found: u64 = 0
+    let silent: u64 = 0
+    let keep: u64 = 0
+    for i in 0..samples.len() / channels {
+        // Silence in any channel means that not every channel is loud.
+        let loud = quiet_loud(mut lanes, samples, i, s.level, !s.any)
+        if loud { heard = true }
+        if restart && loud {
+            on = true
+            found = 0
+        }
+        let copy = false
+        if on {
+            if heard { silent = if loud { 0 } else { silent + 1 } }
+        } else if keep > 0 {
+            keep -= 1
+            copy = true
+        }
+        if silent > s.duration {
+            silent = 0
+            found += 1
+            if found >= s.periods {
+                on = false
+                keep = s.keep
+            }
+        }
+        if on || copy { for c in 0..channels { out.push(samples[i * channels + c]) } }
+    }
+    out
+}
+
+/// The sound without the silence that the plan describes.
+priv fn quiet_run(p: QuietPlan, move samples: Vec<f32>, rate: u64, channels: u64) -> Vec<f32> fails { Problem } {
+    let size = std.num.max(std.f64.round(p.window * rate.to_f64()).to_u64(), 1)
+    if size > 4000000 { fail Problem { message: "silenceremove: window is too long for $rate Hz" } }
+    let out = samples
+    if p.start.periods > 0 { out = quiet_start(quiet_side(p.start, rate), p.kind, size, out, channels) }
+    if p.stop.periods > 0 { out = quiet_stop(quiet_side(p.stop, rate), p.restart, p.kind, size, out, channels) }
+    out
+}
