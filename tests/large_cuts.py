@@ -76,8 +76,9 @@ def measured(*args):
         _, status, usage = os.wait4(child.pid, 0)
         child.returncode = os.waitstatus_to_exitcode(status)
         errors.seek(0)
-        # ru_maxrss counts kibibytes on Linux.
-        return child.returncode, errors.read().decode(errors="replace"), usage.ru_maxrss * 1024
+        # ru_maxrss counts bytes on macOS and kibibytes on Linux.
+        scale = 1 if sys.platform == "darwin" else 1024
+        return child.returncode, errors.read().decode(errors="replace"), usage.ru_maxrss * scale
 
 
 def refusal(*args):
