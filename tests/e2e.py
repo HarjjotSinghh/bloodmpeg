@@ -601,6 +601,18 @@ def filters():
     subprocess.run([sys.executable, suites / "filters.py", binary], check=True)
 
 
+def graphs():
+    subprocess.run([sys.executable, suites / "graphs.py", binary], check=True)
+
+
+def xfade():
+    subprocess.run([sys.executable, suites / "xfade.py", binary], check=True)
+
+
+def more_filters():
+    subprocess.run([sys.executable, suites / "more_filters.py", binary], check=True)
+
+
 def hevc_inter():
     subprocess.run([sys.executable, suites / "hevc_inter.py", binary], check=True)
 
@@ -757,6 +769,9 @@ with tempfile.TemporaryDirectory() as tmp:
     mp4_tracks()
     hevc_decode()
     filters()
+    graphs()
+    xfade()
+    more_filters()
     hevc_inter()
     hevc_main10()
     h264_streams()

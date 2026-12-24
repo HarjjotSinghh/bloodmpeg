@@ -108,6 +108,7 @@ def compare_mkv(source, spec, label):
 def mkv_cases():
     done = 0
     failed = []
+    compared = set()
     for name, stamps in INPUTS.items():
         source = variable_mkv(f"{name}.mkv", stamps)
         for spec in CASES:
@@ -123,11 +124,14 @@ def mkv_cases():
             try:
                 compare_mkv(source, spec, name)
                 done += 1
+                compared.add(spec)
             except AssertionError as error:
                 failed.append(str(error)[:300])
     for line in failed:
         print("FAIL", line)
     assert not failed, f"{len(failed)} chains differ from FFmpeg"
+    skipped = [spec for spec in CASES if spec not in compared]
+    assert not skipped, f"never compared with FFmpeg: {skipped}"
     print(f"PASS {done} filter chains give FFmpeg's packet times and pixels in FFV1 Matroska")
 
 
@@ -182,16 +186,14 @@ def reordered_input():
 def refusals():
     source = variable_mkv("variable.mkv", VARIABLE)
     out = work / "refused.mkv"
-    for spec in ["fade=in:color=red", "fade=in:color=0xff0000", "fade=in:alpha=1", "fade=in:n=0",
+    for spec in ["fade=in:color=nosuchcolour", "fade=in:color=0xff00", "fade=in:alpha=1", "fade=in:n=0",
                  "fade=sideways", "trim=start_pts=3", "trim=end_pts=3", "trim=start=abc",
                  "trim=start=0.1234567", "fps=0", "fps=abc", "fps=25:start_time=1", "fps=25:eof_action=pass",
-                 "fps=25:round=sideways", "fps=5000", "fps=25/0", "setpts=PTS-1000", "setpts=nonsense(",
+                 "fps=25:round=sideways", "fps=5000", "fps=25/0", "setpts=PTS-1000", "setpts=nonsense(", "setpts=9e14",
                  "setpts=PREV_INPTS"]:
         out.unlink(missing_ok=True)
         bmpeg("-i", str(source), "-vf", spec, str(out), reject=True)
-    out.unlink(missing_ok=True)
-    bmpeg("-i", str(source), "-filter_complex", "[0:v]fps=10[v]", "-map", "[v]", str(out), reject=True)
-    print("PASS unsupported options, colours, bad numbers and filter_complex use are refused")
+    print("PASS unsupported options, colours and bad numbers are refused")
 
 
 RATES = ["10", "25", "50", "30000/1001", "29.97", "ntsc", "film"]
