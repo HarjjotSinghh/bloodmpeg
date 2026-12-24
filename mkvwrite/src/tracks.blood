@@ -1,0 +1,349 @@
+/// Writes Matroska files with any mix of video and audio tracks whose packets are copied unchanged:
+/// H.264, HEVC, AAC, Opus, MP3, FLAC and whatever else the caller names by CodecID. Frames of one
+/// track may come in decode order, so presentation times need not rise on a video track.
+///
+/// Limits: millisecond timestamps, no lacing, no subtitles, 64 tracks, 2,000,000 frames.
+namespace mkvwrite
+
+/// The caller's tracks or frames cannot make a file. `reason` says why.
+@derive(Show)
+pub struct TrackError {
+    pub reason: str
+}
+
+/// One track of a file made by `mux_tracks` or `stream_tracks`. Tracks are numbered from 1 in the
+/// order given.
+pub struct TrackInfo {
+    /// 1 for video, 2 for audio.
+    pub kind: u64
+    /// The CodecID, such as `V_MPEG4/ISO/AVC` or `A_OPUS`.
+    pub codec: str
+    /// CodecPrivate. May be empty.
+    pub private: Vec<u8>
+    pub width: u64
+    pub height: u64
+    pub rate: u64
+    pub channels: u64
+    /// Zero leaves BitDepth out.
+    pub bit_depth: u64
+    /// Zero leaves DefaultDuration out.
+    pub default_ns: u64
+    /// CodecDelay: players cut this much from the start of the decoded audio. Zero leaves it out.
+    pub delay_ns: u64
+    /// SeekPreRoll. Zero leaves it out.
+    pub preroll_ns: u64
+}
+
+/// One packet of a track. `mux_tracks` takes the frames of each track in file order, which is
+/// decode order, and merges the tracks itself.
+@derive(Copy)
+pub struct FrameInfo {
+    /// Index into the tracks, from 0.
+    pub track: u64
+    /// Presentation time. Audio starts at zero with its priming still counted.
+    pub time_ms: u64
+    pub len: u64
+    pub key: bool
+    /// Time cut from the end of the decoded audio of this packet. Needs `key` and `duration_ms`.
+    pub discard_ns: u64
+    /// BlockDuration, written only together with `discard_ns`.
+    pub duration_ms: u64
+}
+
+const GEN_MAX_FRAMES: u64 = 2000000
+const GEN_MAX_TRACKS: u64 = 64
+const GEN_MAX_PRIVATE: u64 = 1048576
+const GEN_MAX_TIME_MS: u64 = 4611686018427
+/// Clusters open at a video keyframe once they last this long, and at the latest after the second
+/// value. A block's signed 16-bit offset reaches 32767 ms, and the third value keeps reordered pictures
+/// inside it.
+const GEN_CLUSTER_MS: u64 = 1000
+const GEN_MAX_SPAN_MS: u64 = 10000
+const GEN_REACH_MS: u64 = 30000
+
+@derive(Copy)
+priv struct GenCluster { first: u64, end: u64, time_ms: u64, size: u64 }
+
+/// A file of `size` bytes: `head`, then the clusters whose frames are `order[first..end]`, then `tail`.
+priv struct GenPlan { head: Vec<u8>, order: Vec<u64>, clusters: Vec<GenCluster>, tail: Vec<u8>, size: u64 }
+
+/// Muxes `frames` into a complete file. `data[i]` holds frame `i`. `end_ms` is the duration written to
+/// the file.
+pub fn mux_tracks(tracks: [TrackInfo], frames: [FrameInfo], data: [Vec<u8>], end_ms: f64) -> Vec<u8> fails { TrackError } {
+    if data.len() != frames.len() { fail TrackError { reason: "frames and packets differ in number" } }
+    for i in 0..frames.len() {
+        if data[i].len() != frames[i].len { fail TrackError { reason: "packet $i is not as long as its frame says" } }
+    }
+    let plan = gen_plan(tracks, frames, end_ms)?
+    let out = std.bytes.Bytes.with_capacity(plan.size)
+    out.push_bytes(plan.head.view_of())
+    for c in plan.clusters {
+        gen_push_cluster(mut out, frames, plan.order, c, data, true)
+    }
+    out.push_bytes(plan.tail.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes the file that `mux_tracks` would make to a new file at `path`, for files too large for
+/// memory. `read(i)` returns the packet of frame `i`, exactly `frames[i].len` bytes, and is called once
+/// for each frame in file order. Memory holds one cluster, 5 MiB or a single larger frame, plus about
+/// 100 bytes per frame.
+///
+/// Fails if anything exists at `path`. A file that cannot be completed is removed again.
+pub fn stream_tracks(
+    path: str, tracks: [TrackInfo], frames: [FrameInfo], end_ms: f64,
+    read: (u64) -> Result<Vec<u8>, ReadFailure>,
+) -> ()
+    needs { std.sys.Fs } fails { TrackError, Error, InputError, std.sys.IoError }
+{
+    let plan = gen_plan(tracks, frames, end_ms)?
+    if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer remove_quiet(path)
+    try {
+        std.sys.Fs.write_all(fd, plan.head)?
+        for c in plan.clusters {
+            let packets: Vec<Vec<u8>> = []
+            for k in c.first..c.end {
+                let frame = plan.order[k]
+                let packet = packet_of(read(frame))?
+                if packet.len() != frames[frame].len { fail Error.PacketChanged { index: frame } }
+                packets.push(move packet)
+            }
+            let out = std.bytes.Bytes.with_capacity(element_len(4, c.size))
+            gen_push_cluster(mut out, frames, plan.order, c, packets, false)
+            std.sys.Fs.write_all(fd, out.view_of())?
+        }
+        std.sys.Fs.write_all(fd, plan.tail)?
+    } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn gen_validate(tracks: [TrackInfo], frames: [FrameInfo]) fails { TrackError } {
+    if tracks.is_empty() || tracks.len() > GEN_MAX_TRACKS { fail TrackError { reason: "expected 1 to 64 tracks" } }
+    if frames.is_empty() { fail TrackError { reason: "no packets" } }
+    if frames.len() >= GEN_MAX_FRAMES { fail TrackError { reason: "too many packets" } }
+    for t in 0..tracks.len() {
+        let k = tracks[t]
+        if k.codec.is_empty() || k.codec.len() > 64 { fail TrackError { reason: "bad codec name" } }
+        if k.private.len() > GEN_MAX_PRIVATE { fail TrackError { reason: "codec data is too long" } }
+        if k.kind == 1 {
+            if k.width == 0 || k.height == 0 || k.width > 65535 || k.height > 65535 {
+                fail TrackError { reason: "video size is zero or above 65535" }
+            }
+        } else if k.kind == 2 {
+            if k.rate == 0 || k.rate > 1000000 || k.channels == 0 || k.channels > 255 {
+                fail TrackError { reason: "audio rate or channel count is out of range" }
+            }
+        } else {
+            fail TrackError { reason: "expected a video or audio track" }
+        }
+    }
+    let last: Vec<u64> = [0 for t in 0..tracks.len()]
+    let seen: Vec<bool> = [false for t in 0..tracks.len()]
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.track >= tracks.len() { fail TrackError { reason: "packet $i names a track that is not there" } }
+        if f.len == 0 { fail TrackError { reason: "packet $i is empty" } }
+        if f.time_ms > GEN_MAX_TIME_MS || f.duration_ms > GEN_MAX_TIME_MS { fail TrackError { reason: "packet $i is too late" } }
+        if f.discard_ns != 0 && (!f.key || f.duration_ms == 0 || f.discard_ns > 4611686018427387904) {
+            fail TrackError { reason: "packet $i cannot carry padding" }
+        }
+        if tracks[f.track].kind == 2 && seen[f.track] && f.time_ms < last[f.track] {
+            fail TrackError { reason: "audio packet $i is earlier than the one before" }
+        }
+        last[f.track] = f.time_ms
+        seen[f.track] = true
+    }
+}
+
+/// Where each frame sits in the file's timeline: audio at its own time, video at the time its
+/// picture would have if the pictures were not reordered. That is the k-th smallest time of the track
+/// for its k-th packet.
+priv fn gen_order_ms(tracks: [TrackInfo], frames: [FrameInfo]) -> Vec<u64> {
+    let order: Vec<u64> = [f.time_ms for f in frames]
+    for t in 0..tracks.len() {
+        if tracks[t].kind != 1 { continue }
+        let at: Vec<u64> = []
+        let times: Vec<u64> = []
+        for i in 0..frames.len() {
+            if frames[i].track == t {
+                at.push(i)
+                times.push(frames[i].time_ms)
+            }
+        }
+        times.sort_u64()
+        for k in 0..at.len() { order[at[k]] = times[k] }
+    }
+    order
+}
+
+/// Frame numbers in file order: by timeline, then by track, then as given.
+priv fn gen_merge(order_ms: [u64], frames: [FrameInfo]) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for i in 0..frames.len() {
+        keys.push((order_ms[i] << 28) | (frames[i].track << 21) | i)
+    }
+    keys.sort_u64()
+    [k & 0x1FFFFF for k in keys]
+}
+
+priv fn gen_plan(tracks: [TrackInfo], frames: [FrameInfo], end_ms: f64) -> GenPlan fails { TrackError } {
+    gen_validate(tracks, frames)?
+    let order_ms = gen_order_ms(tracks, frames)
+    let order = gen_merge(order_ms, frames)
+    let none = tracks.len()
+    let video = gen_first_video(tracks)
+    let clusters = gen_clusters(frames, order_ms, order, video, none)
+
+    let tracks_payload = std.bytes.Bytes.new()
+    for t in 0..tracks.len() { gen_push_track(mut tracks_payload, tracks[t], t + 1) }
+    let info = info_payload(end_ms)
+
+    // Every position is relative to the start of the Segment payload.
+    let info_at = SEEK_HEAD
+    let tracks_at = info_at + element_len(4, info.len())
+    let clusters_at = tracks_at + element_len(4, tracks_payload.len())
+    let cues = std.bytes.Bytes.new()
+    let at = clusters_at
+    for c in clusters {
+        gen_push_cues(mut cues, frames, order, c, video, none, at)
+        at += element_len(4, c.size)
+    }
+    let head = std.bytes.Bytes.new()
+    push_ebml_header(mut head)
+    push_header(mut head, 0x18538067, at + element_len(4, cues.len()))
+    push_seek_head(mut head, info_at, tracks_at, at)
+    push_binary(mut head, 0x1549A966, info)
+    push_binary(mut head, 0x1654AE6B, tracks_payload)
+    let tail = std.bytes.Bytes.new()
+    push_binary(mut tail, 0x1C53BB6B, cues)
+    let size = head.len() + (at - clusters_at) + tail.len()
+    GenPlan { head: std.bytes.Bytes.into_vec(move head), order, clusters, tail: std.bytes.Bytes.into_vec(move tail), size }
+}
+
+/// The first video track, or the track count when there is none.
+priv fn gen_first_video(tracks: [TrackInfo]) -> u64 {
+    for t in 0..tracks.len() {
+        if tracks[t].kind == 1 { return t }
+    }
+    tracks.len()
+}
+
+priv fn gen_clusters(frames: [FrameInfo], order_ms: [u64], order: [u64], video: u64, none: u64) -> Vec<GenCluster> {
+    let plan: Vec<GenCluster> = []
+    let first: u64 = 0
+    let low = frames[order[0]].time_ms
+    let high = low
+    let size: u64 = 0
+    for k in 0..order.len() {
+        let f = frames[order[k]]
+        let len = gen_block_len(f)
+        if k > first {
+            let span = order_ms[order[k]] - order_ms[order[first]]
+            let opens = f.key && (video == none || f.track == video)
+            let lo = std.num.min(low, f.time_ms)
+            let hi = std.num.max(high, f.time_ms)
+            let full = size + uint_element_len(1, lo) + len > CLUSTER_BYTES
+            if span >= GEN_MAX_SPAN_MS || hi - lo > GEN_REACH_MS || full || (span >= GEN_CLUSTER_MS && opens) {
+                plan.push(GenCluster { first, end: k, time_ms: low, size: size + uint_element_len(1, low) })
+                first = k
+                low = f.time_ms
+                high = f.time_ms
+                size = 0
+            } else {
+                low = lo
+                high = hi
+            }
+        }
+        size += len
+    }
+    plan.push(GenCluster { first, end: order.len(), time_ms: low, size: size + uint_element_len(1, low) })
+    plan
+}
+
+priv fn gen_block_len(f: FrameInfo) -> u64 {
+    let len = element_len(1, BLOCK_HEADER + f.len)
+    if f.discard_ns == 0 { len } else { element_len(1, len + gen_trim_len(f)) }
+}
+
+/// Bytes taken by BlockDuration and DiscardPadding.
+priv fn gen_trim_len(f: FrameInfo) -> u64 {
+    uint_element_len(1, f.duration_ms) + element_len(2, be_len(f.discard_ns * 2))
+}
+
+/// Writes cluster `c` with the packets of its frames. `packets` is indexed by frame number when
+/// `by_frame` is set, and by position in the cluster otherwise.
+priv fn gen_push_cluster(mut out: std.bytes.Bytes, frames: [FrameInfo], order: [u64], c: GenCluster, packets: [Vec<u8>], by_frame: bool) {
+    push_header(mut out, 0x1F43B675, c.size)
+    push_uint(mut out, 0xE7, c.time_ms)
+    for k in c.first..c.end {
+        let f = frames[order[k]]
+        let data = if by_frame { packets[order[k]].view_of() } else { packets[k - c.first].view_of() }
+        gen_push_block(mut out, f, c.time_ms, data)
+    }
+}
+
+/// Writes a SimpleBlock, or a BlockGroup when the packet needs trimming.
+priv fn gen_push_block(mut out: std.bytes.Bytes, f: FrameInfo, cluster_ms: u64, data: [u8]) {
+    let trimmed = f.discard_ns != 0
+    if trimmed {
+        push_header(mut out, 0xA0, element_len(1, BLOCK_HEADER + f.len) + gen_trim_len(f))
+    }
+    push_header(mut out, if trimmed { 0xA1 } else { 0xA3 }, BLOCK_HEADER + f.len)
+    out.push_byte((0x80 | (f.track + 1)).to_u8())
+    out.push_u16_be((f.time_ms - cluster_ms).to_u16())
+    out.push_byte(if f.key && !trimmed { 0x80 } else { 0 })
+    out.push_bytes(data)
+    if trimmed {
+        push_uint(mut out, 0x9B, f.duration_ms)
+        // DiscardPadding is signed, so its top bit must stay clear.
+        let n = be_len(f.discard_ns * 2)
+        push_header(mut out, 0x75A2, n)
+        push_be(mut out, f.discard_ns, n)
+    }
+}
+
+/// One cue for each video keyframe of cluster `c`, or one for the cluster when there is no video.
+priv fn gen_push_cues(mut cues: std.bytes.Bytes, frames: [FrameInfo], order: [u64], c: GenCluster, video: u64, none: u64, cluster_at: u64) {
+    for k in c.first..c.end {
+        let f = frames[order[k]]
+        if (video == none && k == c.first) || (f.track == video && f.key) {
+            let place = std.bytes.Bytes.new()
+            push_uint(mut place, 0xF7, f.track + 1) // CueTrack
+            push_uint(mut place, 0xF1, cluster_at) // CueClusterPosition
+            let point = std.bytes.Bytes.new()
+            push_uint(mut point, 0xB3, f.time_ms)
+            push_binary(mut point, 0xB7, place)
+            push_binary(mut cues, 0xBB, point)
+        }
+    }
+}
+
+priv fn gen_push_track(mut tracks: std.bytes.Bytes, t: TrackInfo, number: u64) {
+    let entry = std.bytes.Bytes.new()
+    push_uint(mut entry, 0xD7, number) // TrackNumber
+    push_uint(mut entry, 0x73C5, number) // TrackUID
+    push_uint(mut entry, 0x83, t.kind) // TrackType
+    push_uint(mut entry, 0x9C, 0) // FlagLacing
+    push_text(mut entry, 0x22B59C, "und") // Language
+    if t.default_ns != 0 { push_uint(mut entry, 0x23E383, t.default_ns) }
+    push_text(mut entry, 0x86, t.codec)
+    if !t.private.is_empty() { push_binary(mut entry, 0x63A2, t.private) }
+    if t.delay_ns != 0 { push_uint(mut entry, 0x56AA, t.delay_ns) } // CodecDelay
+    if t.preroll_ns != 0 { push_uint(mut entry, 0x56BB, t.preroll_ns) } // SeekPreRoll
+    let body = std.bytes.Bytes.new()
+    if t.kind == 1 {
+        push_uint(mut body, 0xB0, t.width)
+        push_uint(mut body, 0xBA, t.height)
+        push_binary(mut entry, 0xE0, body)
+    } else {
+        push_float(mut body, 0xB5, t.rate.to_f64()) // SamplingFrequency
+        push_uint(mut body, 0x9F, t.channels)
+        if t.bit_depth != 0 { push_uint(mut body, 0x6264, t.bit_depth) }
+        push_binary(mut entry, 0xE1, body)
+    }
+    push_binary(mut tracks, 0xAE, entry)
+}
