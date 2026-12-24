@@ -4,7 +4,7 @@ Start with a command you want to run. Check the [guide](docs/guide.md) and [road
 
 ## Build and verify
 
-The tested setup is Apple silicon macOS, Xcode Command Line Tools and [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21). Put `blood` on PATH or unpack the release in `.tools/`. Tests need Python 3, FFmpeg with libx264, libx265 and AAC, ffprobe and xxd.
+The tested setups are Apple silicon macOS with Xcode Command Line Tools, and x86-64 Debian sid with the packages listed in [the CI workflow](.github/workflows/ci.yml). Both use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21). Put `blood` on PATH or unpack the release in `.tools/`. Tests need Python 3, FFmpeg with libx264, libx265 and AAC, ffprobe and xxd.
 
 ```sh
 make test
