@@ -68,6 +68,16 @@ def chunks_of(source):
     return found
 
 
+def short_header(folder):
+    """H.263 without annexes, in its fixed sizes, with groups of macroblocks and changing quantizers."""
+    for size, options in (("128x96", ["-q:v", "4"]), ("176x144", ["-b:v", "150k"]), ("352x288", ["-b:v", "300k", "-ps", "500"]),
+                          ("704x576", ["-q:v", "9", "-mbd", "rd"]), ("176x144", ["-q:v", "1", "-g", "2"])):
+        for kind in ("avi", "mov"):
+            source = folder / f"short.{kind}"
+            ffmpeg(*picture(size, seconds="0.6"), "-c:v", "h263", *options, source)
+            decoded(folder, source, f"H.263 {size} {options} {kind}")
+
+
 def avi_streams(folder):
     for name, options in STREAMS.items():
         size = "162x98" if name in ("four_vectors", "quarter", "xvid") else "160x96"
@@ -144,6 +154,8 @@ def packed(folder):
 
 
 def refusals(folder):
+    ffmpeg(*picture("176x144"), "-c:v", "h263p", "-umv", "1", "-obmc", "1", folder / "plus.avi")
+    bmpeg("-i", folder / "plus.avi", folder / "x.mp4", reject="H.263")
     ffmpeg(*picture(), "-c:v", "msmpeg4", folder / "ms.avi")
     bmpeg("-i", folder / "ms.avi", folder / "x.mp4", reject="bmpeg:")
     ffmpeg(*picture(), *OWN, folder / "good.avi")
@@ -157,8 +169,10 @@ def damaged(folder):
     for name in ("partitions", "global"):
         ffmpeg(*picture(seconds="0.4"), *STREAMS[name], folder / "a.avi")
         codes += [survives(folder / "bad.avi", folder / "x.mp4", "-qp", "30") for _ in damage(folder / "a.avi", folder / "bad.avi", 40, 3, first=5600)]
+    ffmpeg(*picture("176x144", seconds="0.4"), "-c:v", "h263", folder / "a.avi")
+    codes += [survives(folder / "bad.avi", folder / "x.mp4", "-qp", "30") for _ in damage(folder / "a.avi", folder / "bad.avi", 40, 4, first=5600)]
     assert 0 < sum(codes), "no damaged file was refused"
 
 
 if __name__ == "__main__":
-    main([avi_streams, global_motion, mp4_streams, with_sound, default_flags, packed, refusals, damaged], __doc__)
+    main([avi_streams, global_motion, short_header, mp4_streams, with_sound, default_flags, packed, refusals, damaged], __doc__)
