@@ -63,14 +63,6 @@ priv fn long_wide(o: Options, flac: bool) -> bool needs { std.sys.Fs } fails { s
     sound.is_wide(data, flac)
 }
 
-/// Whether the AAC input has more than two channels, which the streaming decoder does not take.
-priv fn long_surround(o: Options) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
-    let src = long_open_aac(o.input)?
-    let surround = src.info.channels > 2
-    mp4write.AudioSource.close(move src)
-    surround
-}
-
 priv fn long_remove(path: str) needs { std.sys.Fs } {
     try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return }
 }
@@ -86,16 +78,28 @@ fn long_audio(o: Options) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Pr
     if mov_family(o.input) && mov_has_fragments(o.input)? { return false }
     // A sound of 24 bits, floats or more than two channels does not stream. Say so before writing.
     if job == LONG_ENCODE && !long_streams(o)? { return false }
-    // AAC of more than two channels is decoded whole, as the in-memory path does.
-    if job == LONG_DECODE && long_surround(o)? { return false }
     if job == LONG_ENCODE && o.audio == "copy" {
         fail Problem { message: "PCM or FLAC input requires AAC encoding" }
     }
-    let size = if job == LONG_ENCODE { long_encode(o)? }
-        else if job == LONG_DECODE { long_decode(o)? } else { long_copy(o)? }
-    let output = o.output.clone()
-    std.sys.Stdio.eprintln("wrote $output ($size bytes)")
+    let size = try {
+        if job == LONG_ENCODE { long_encode(o)? } else if job == LONG_DECODE { long_decode(o)? } else { long_copy(o)? }
+    } catch {
+        // `mp4write.AudioSource` knows only AAC-LC. HE-AAC is read whole.
+        Problem { message } => if long_layered(message) { return false } else { fail Problem { message } },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    long_wrote(o.output, size)
     true
+}
+
+/// Whether an MP4 file was refused, before any output, for what sets HE-AAC apart: its type, or a
+/// clock with twice the rate of its core.
+priv fn long_layered(message: str) -> bool {
+    message.ends_with(": audio is not AAC-LC") || message.ends_with(": audio clock is not its sample rate")
+}
+
+priv fn long_wrote(output: str, size: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("wrote $output ($size bytes)")
 }
 
 // ---- PCM input
@@ -308,44 +312,27 @@ priv fn long_copy_m4a(path: str, info: mp4read.Audio, mut src: mp4write.AudioSou
 
 /// Decodes the packets one after the other, as `decode_audio` does, and hands over the sound.
 priv struct LongDecode {
-    decoder: aac.Decoder
-    /// What the file says of each packet's time, which is checked unless the track is cut.
+    aac: CodecAac
+    /// What the file says of each packet's time.
     times: Vec<u64>
-    check: bool
-    first: u64
-    count: u64
     next: u64
-    start: u64
-    end: u64
-    rate: u64
-    channels: u64
 }
 
 /// Decodes up to a batch of sound onto `out`. Says whether there are packets left.
 priv fn LongDecode.more(mut d: LongDecode, mut src: mp4write.AudioSource, mut out: std.bytes.Bytes) -> bool
     needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
-    while d.next < d.count && out.len() < LONG_BATCH {
+    while d.next < d.aac.last && out.len() < LONG_BATCH {
         let i = d.next
         d.next += 1
-        // PCM has no timestamps. Concatenating across a gap would shorten the track.
-        if d.check {
-            let expected = (i * 1024000 + d.rate / 2) / d.rate
-            let time = d.times[i]
-            if time > expected + 1 || expected > time + 1 {
-                fail Problem { message: "discontinuous AAC timestamps at packet $i" }
-            }
-        }
-        let packet = long_packet(mut src, d.first + i)?
-        let frame = try { d.decoder.decode(packet)? }
-            catch { aac.Error { reason } => fail Problem { message: "AAC packet $i: $reason" } }
-        let base = i * 1024
-        if base + 1024 <= d.start || base >= d.end { continue }
-        let lo = (std.num.max(d.start, base) - base) * d.channels
-        let hi = (std.num.min(d.end, base + 1024) - base) * d.channels
-        if frame.len() != 1024 * d.channels { fail Problem { message: "invalid AAC frame length" } }
+        codec_aac_check(i, d.times[i], d.aac.core)?
+        let packet = long_packet(mut src, i)?
+        let number = i - d.aac.first
+        let frame = try { d.aac.decoder.decode(packet)? }
+            catch { aac.Error { reason } => fail Problem { message: "AAC packet $number: $reason" } }
+        let (lo, hi) = d.aac.kept(number * d.aac.samples)
         for j in lo..hi { out.push_u16_le(frame[j].to_u16()) }
     }
-    d.next < d.count
+    d.next < d.aac.last
 }
 
 priv fn long_decode(o: Options) -> u64 needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
@@ -366,29 +353,17 @@ priv fn long_decode_from(mut src: mp4write.AudioSource, o: Options) -> u64
     needs { std.sys.Fs } fails { Problem, sound.Error, std.sys.IoError } {
     let source = src.info.clone()
     let count = src.count()
-    let cut = long_cut(source, count, o)?
-    let n = cut.last - cut.first
-    let rate = source.rate
-    let channels = source.channels
-    if channels < 1 || channels > 2 || rate == 0 || rate > 96000 {
-        fail Problem { message: "AAC streaming decode requires mono or stereo AAC-LC" }
-    }
-    // Decode the priming packets too. They seed the filterbank for the first audible frame.
-    let samples = n * 1024
-    let start = cut.delay_ns / 1000000000 * rate +
-        (cut.delay_ns % 1000000000 * rate + 500000000) / 1000000000
-    let padding = (cut.padding_ns * rate + 500000000) / 1000000000
-    if start + padding >= samples { fail Problem { message: "invalid AAC trim" } }
-    let end = samples - padding
-    let bytes = (end - start) * channels * 2
-    let decoder = try { aac.Decoder.new(rate, channels)? }
-        catch { aac.Error { reason } => fail Problem { message: "AAC: $reason" } }
-    let d = LongDecode {
-        decoder, times: if o.trim() { [] } else { source.times_ms.clone() }, check: !o.trim(),
-        first: cut.first, count: n, next: 0, start, end, rate, channels,
-    }
-    if o.format == "flac" { return long_decode_flac(o.output, mut d, mut src, rate, channels)? }
-    let header = sound.wav_header(rate, channels, bytes)?
+    if count == 0 { fail Problem { message: "invalid AAC trim" } }
+    let packet = long_packet(mut src, 0)?
+    let a = codec_aac_open(source, count, packet, o.start_ns, o.duration_ns)?
+    let rate = a.rate
+    let channels = a.channels
+    let bytes = (a.end - a.start) * channels * 2
+    let shape = sound.Shape { rate, channels, mask: aac.channel_mask(channels), coding: .Int16 }
+    let first = a.first
+    let d = LongDecode { aac: a, times: source.times_ms.clone(), next: first }
+    if o.format == "flac" { return long_decode_flac(o.output, mut d, mut src, shape)? }
+    let header = sound.wide_header(shape, bytes)?
     long_decode_wav(o.output, header, mut d, mut src)?
 }
 
@@ -411,10 +386,10 @@ priv fn long_decode_wav(path: str, header: [u8], mut d: LongDecode, mut src: mp4
     size
 }
 
-priv fn long_decode_flac(path: str, mut d: LongDecode, mut src: mp4write.AudioSource, rate: u64, channels: u64) -> u64
+priv fn long_decode_flac(path: str, mut d: LongDecode, mut src: mp4write.AudioSource, shape: sound.Shape) -> u64
     needs { std.sys.Fs } fails { Problem, sound.Error, std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
-    let k = try { sound.FlacSink.start(move fd, rate, channels)? } catch { e => { long_remove(path); fail e } }
+    let k = try { sound.FlacSink.start_wide(move fd, shape)? } catch { e => { long_remove(path); fail e } }
     try {
         let buf = std.bytes.Bytes.with_capacity(LONG_BATCH + 4096)
         let more = true
