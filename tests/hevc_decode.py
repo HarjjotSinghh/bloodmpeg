@@ -108,11 +108,21 @@ def wanted(name):
     return not only or any(f in name for f in only)
 
 
+def require_slices(path):
+    """Fails unless some picture has a second slice: x265 drops the option without a word."""
+    data, at, more = path.read_bytes(), 0, 0
+    while (at := data.find(b"\0\0\1", at) + 3) > 2 and at + 2 < len(data):
+        more += (data[at] >> 1) & 63 < 32 and data[at + 2] < 0x80
+    assert more, "the fixture has one slice per picture"
+
+
 def check(name, size, frames, x265, **kw):
     if not wanted(name):
         return
     try:
         path = make(name, size, frames, x265, **kw)
+        if name.startswith("slices_"):
+            require_slices(path)
         expected = reference(path)
         actual = decode(path)
         if actual != expected:
@@ -726,4 +736,7 @@ speed()
 print(f"{counts['pass']} passed, {counts['fail']} failed")
 if failures:
     print("failed:", ", ".join(failures))
+    sys.exit(1)
+if not counts["pass"]:
+    print("no case has a name with any of:", ", ".join(only))
     sys.exit(1)
