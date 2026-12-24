@@ -12,3 +12,14 @@ test: build
 	BLOOD="$(BLOOD)" sh mkvread/tests/run.sh --release --frozen
 	BLOOD="$(BLOOD)" sh mkvwrite/tests/run.sh
 	python3 tests/e2e.py $(BIN)
+
+.PHONY: progress progress-live progress-check
+progress:
+	python3 tools/progress.py
+
+progress-live:
+	python3 tools/progress.py --live
+
+progress-check:
+	python3 tools/progress.py --check
+	python3 tests/progress.py
