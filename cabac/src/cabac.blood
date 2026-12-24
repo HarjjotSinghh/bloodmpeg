@@ -7,19 +7,52 @@ pub struct Error { pub reason: str }
 
 /// The decoder for one slice. After any error it must not be used again.
 pub struct Reader {
-    /// The next unread bit of the data. The decoder reads no further than it has to, so once
-    /// `terminate` returns 1 the last bit read is the one before `pos`: rbsp_stop_one_bit after
-    /// end_of_slice_flag, or the bit before pcm_alignment_zero_bit after an I_PCM mb_type.
-    pub pos: u64
-    /// codIRange. 0 once `terminate` has returned 1.
-    priv range: u32
-    /// codIOffset, always below `range`.
-    priv offset: u32
+    priv engine: Engine
     /// pStateIdx * 2 + valMPS for each ctxIdx, or UNUSED.
     priv states: [u8; 460]
 }
 
+/// The arithmetic decoding engine. It reads the data several bytes ahead, so codIOffset sits above
+/// `bits` bits that no bin has used yet.
+@derive(Copy)
+priv struct Engine {
+    /// codIOffset, followed by `bits` more bits of the data. Always below `range << bits`.
+    value: u64
+    /// codIRange. 0 once `terminate` has returned 1.
+    range: u64
+    /// 0 to 47.
+    bits: i64
+    /// The next byte to load.
+    at: u64
+}
+
 const CONTEXTS: u64 = 460
+
+/// RANGE_LPS in one row, indexed by pStateIdx * 4 + qCodIRangeIdx.
+const LPS: [u8; 256] = flat_ranges()
+
+/// The state after a bin, for each packed state: 128 entries for the most probable symbol, then 128
+/// for the least probable one.
+const NEXT: [u8; 256] = transitions()
+
+fn flat_ranges() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256u64 { out[i] = RANGE_LPS[i / 4][i % 4] }
+    out
+}
+
+fn transitions() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for packed in 0..128u64 {
+        let state = packed / 2
+        let mps = packed % 2
+        // The state climbs one step and stops at 62.
+        out[packed] = (if packed < 124 { packed + 2 } else { packed }).to_u8()
+        let next_mps = if state == 0 { 1 - mps } else { mps }
+        out[128 + packed] = (NEXT_LPS[state].to_u64() * 2 + next_mps).to_u8()
+    }
+    out
+}
 
 /// Marks a ctxIdx that has no initial value in this slice type.
 const UNUSED: u8 = 255
@@ -42,11 +75,12 @@ fn read(data: [u8], mut pos: u64, n: u32) -> u32 fails { Error } {
     value
 }
 
-/// Sets up the arithmetic decoding engine (9.3.1.2).
-fn start_engine(mut r: Reader, data: [u8]) fails { Error } {
-    r.range = 510
-    r.offset = read(data, mut r.pos, 9)?
-    if r.offset >= 510 { fail malformed("codIOffset starts above 509") }
+/// Sets up the arithmetic decoding engine (9.3.1.2) at bit `pos`, which must start a byte.
+fn start_engine(data: [u8], pos: u64) -> Engine fails { Error } {
+    // The first 9 bits are codIOffset.
+    let (value, bits, at) = refill(data, 0, -9, pos / 8)?
+    if (value >> bits.to_u64()) >= 510 { fail malformed("codIOffset starts above 509") }
+    Engine { value, range: 510, bits, at }
 }
 
 /// The initial state of one context variable (9-5).
@@ -60,103 +94,142 @@ fn initial_state(m: i64, n: i64, qp: i64) -> u8 {
 /// `qp` is SliceQPY. `init` is cabac_init_idc, ignored when `intra` is set (I slices).
 pub fn start(data: [u8], pos: u64, qp: i64, intra: bool, init: u64) -> Reader fails { Error } {
     if !intra && init > 2 { fail malformed("cabac_init_idc above 2") }
-    let r = Reader { pos, range: 0, offset: 0, states: [UNUSED; 460] }
-    let odd = (pos % 8).to_u32()
+    let states: [u8; 460] = [UNUSED; 460]
+    let at = pos
+    let odd = (at % 8).to_u32()
     if odd != 0 {
-        let ones = read(data, mut r.pos, 8 - odd)?
+        let ones = read(data, mut at, 8 - odd)?
         if ones != (1 << (8 - odd)) - 1 { fail malformed("cabac_alignment_one_bit is 0") }
     }
     let column = if intra { 0 } else { init * 2 + 2 }
     for ctx in 0..CONTEXTS {
         // Table 9-11: I slices have no skip flags, inter types, motion or reference indices.
         if ctx == TERMINATE || (intra && ctx >= 11 && ctx < 60) { continue }
-        r.states[ctx] = initial_state(INIT[ctx][column].to_i64(), INIT[ctx][column + 1].to_i64(), qp)
+        states[ctx] = initial_state(INIT[ctx][column].to_i64(), INIT[ctx][column + 1].to_i64(), qp)
     }
-    start_engine(mut r, data)?
-    r
+    Reader { engine: start_engine(data, at)?, states }
 }
 
-/// Continues a slice after an I_PCM macroblock. Set `r.pos` to the first bit after the samples
-/// before the call. The context variables keep their states, as 9.3.1 requires.
-pub fn restart(mut r: Reader, data: [u8]) fails { Error } {
-    if r.pos % 8 != 0 { fail Error { reason: "CABAC restart is not byte aligned" } }
-    start_engine(mut r, data)?
+/// Continues a slice after an I_PCM macroblock. `pos` is the first bit after the samples. The
+/// context variables keep their states, as 9.3.1 requires.
+pub fn restart(mut r: Reader, data: [u8], pos: u64) fails { Error } {
+    if pos % 8 != 0 { fail Error { reason: "CABAC restart is not byte aligned" } }
+    r.engine = start_engine(data, pos)?
 }
 
-fn check_running(r: Reader) fails { Error } {
-    if r.range == 0 { fail Error { reason: "CABAC decoding has already terminated" } }
+/// The first bit of the data that no bin has used. Once `terminate` returns 1 the bit before it is the
+/// last one read: rbsp_stop_one_bit after end_of_slice_flag, or the bit before pcm_alignment_zero_bit
+/// after an I_PCM mb_type.
+pub fn position(r: Reader) -> u64 { r.engine.at * 8 - r.engine.bits.to_u64() }
+
+/// Appends whole bytes at `at` to `value` once `bits` is negative, which means the last bin used that
+/// many bits more than were loaded. At least -9. Returns the new `value`, `bits` and `at`.
+@overflow(wrap)
+@inline
+fn refill(data: [u8], value: u64, bits: i64, at: u64) -> (u64, i64, u64) fails { Error } {
+    let size = data.len()
+    if size < 6 || at > size - 6 { return refill_slow(data, value, bits, at)? }
+    let six = data[at..at + 6]
+    let high = (six[0].to_u64() << 40) | (six[1].to_u64() << 32) | (six[2].to_u64() << 24)
+    let low = (six[3].to_u64() << 16) | (six[4].to_u64() << 8) | six[5].to_u64()
+    ((value << 48) | high | low, bits + 48, at + 6)
 }
 
-/// Why `bin` cannot use `ctx` now.
-fn unusable(r: Reader) -> Error {
-    if r.range == 0 { return Error { reason: "CABAC decoding has already terminated" } }
+/// `refill` near the end of the data. Bits after the end cannot be used.
+@cold
+fn refill_slow(data: [u8], value: u64, bits: i64, at: u64) -> (u64, i64, u64) fails { Error } {
+    let (v, n, next) = (value, bits, at)
+    while next < data.len() && n < 40 {
+        v = (v << 8) | data[next].to_u64()
+        n += 8
+        next += 1
+    }
+    if n < 0 { fail Error { reason: "CABAC data ends early" } }
+    (v, n, next)
+}
+
+/// Why no bin can use a context now.
+@cold
+fn unusable(range: u64) -> Error {
+    if range == 0 { return Error { reason: "CABAC decoding has already terminated" } }
     Error { reason: "ctxIdx is not available in this slice" }
 }
 
-/// Reads 1 to 9 bits at `r.pos`. Away from the end of the data two bytes always hold them, so that
-/// path skips the checks of `read`.
-@inline
-fn take(mut r: Reader, data: [u8], n: u32) -> u32 fails { Error } {
-    let at = r.pos >> 3
-    if at + 1 < data.len() {
-        let window = (data[at].to_u32() << 8) | data[at + 1].to_u32()
-        let value = (window >> (16 - (r.pos & 7).to_u32() - n)) & ((1u32 << n) - 1)
-        r.pos += n.to_u64()
-        return value
+/// Decodes one bin with the context variable `ctx` (DecodeDecision, 9.3.3.2.1). Which symbol comes is
+/// hard to predict, so both outcomes share one path without a branch.
+@overflow(wrap)
+@inline(always)
+fn decide(mut e: Engine, data: [u8], mut states: [u8], ctx: u64) -> u64 fails { Error } {
+    let packed = if ctx < states.len() { states[ctx].to_u64() } else { UNUSED.to_u64() }
+    if packed > 127 || e.range == 0 { fail unusable(e.range) }
+    let lps_range = LPS[((packed & 126) << 1) | ((e.range >> 6) & 3)].to_u64()
+    let mps_range = e.range - lps_range
+    let scaled = mps_range << e.bits.to_u64()
+    // All ones for the least probable symbol, else 0.
+    let lps = 0u64 - (if e.value >= scaled { 1u64 } else { 0 })
+    e.value -= scaled & lps
+    let range = mps_range ^ ((mps_range ^ lps_range) & lps)
+    states[ctx] = NEXT[packed | (lps & 128)]
+    // RenormD: the range has 9 bits when it is at least 256.
+    let shift = std.u64.leading_zeros(range) - 55
+    e.range = range << shift
+    e.bits -= shift.to_i64()
+    if e.bits < 0 {
+        let (value, bits, at) = refill(data, e.value, e.bits, e.at)?
+        e.value = value
+        e.bits = bits
+        e.at = at
     }
-    read(data, mut r.pos, n)?
-}
-
-/// RenormD (9.3.3.2.2), done in one step.
-@inline
-fn renormalize(mut r: Reader, data: [u8]) fails { Error } {
-    if r.range >= 256 { return }
-    // The range has 9 bits when it is at least 256.
-    let shift = std.u32.leading_zeros(r.range) - 23
-    r.offset = (r.offset << shift) | take(mut r, data, shift)?
-    r.range = r.range << shift
-}
-
-/// Decodes one bin with the context variable `ctx` (DecodeDecision, 9.3.3.2.1).
-pub fn bin(mut r: Reader, data: [u8], ctx: u64) -> u64 fails { Error } {
-    let packed = if ctx < CONTEXTS { r.states[ctx].to_u64() } else { UNUSED.to_u64() }
-    if packed == UNUSED.to_u64() || r.range == 0 { fail unusable(r) }
-    let state = packed >> 1
-    let mps = packed & 1
-    let lps_range = RANGE_LPS[state][((r.range >> 6) & 3).to_u64()].to_u32()
-    r.range -= lps_range
-    if r.offset < r.range {
-        // The state climbs one step and stops at 62.
-        if packed < 124 { r.states[ctx] = (packed + 2).to_u8() }
-        renormalize(mut r, data)?
-        return mps
-    }
-    r.offset -= r.range
-    r.range = lps_range
-    let next_mps = if state == 0 { 1 - mps } else { mps }
-    r.states[ctx] = (NEXT_LPS[state].to_u64() * 2 + next_mps).to_u8()
-    renormalize(mut r, data)?
-    1 - mps
+    (packed ^ lps) & 1
 }
 
 /// Decodes one equiprobable bin (DecodeBypass, 9.3.3.2.3).
-pub fn bypass(mut r: Reader, data: [u8]) -> u64 fails { Error } {
-    check_running(r)?
-    r.offset = (r.offset << 1) | take(mut r, data, 1)?
-    if r.offset < r.range { return 0 }
-    r.offset -= r.range
-    1
+@overflow(wrap)
+@inline(always)
+fn even(mut e: Engine, data: [u8]) -> u64 fails { Error } {
+    if e.range == 0 { fail unusable(0) }
+    e.bits -= 1
+    if e.bits < 0 {
+        let (value, bits, at) = refill(data, e.value, e.bits, e.at)?
+        e.value = value
+        e.bits = bits
+        e.at = at
+    }
+    let scaled = e.range << e.bits.to_u64()
+    let one: u64 = if e.value >= scaled { 1 } else { 0 }
+    e.value -= scaled & (0u64 - one)
+    one
 }
+
+/// Decodes one bin with the context variable `ctx`.
+pub fn bin(mut r: Reader, data: [u8], ctx: u64) -> u64 fails { Error } {
+    decide(mut r.engine, data, mut r.states, ctx)?
+}
+
+/// Decodes one equiprobable bin.
+pub fn bypass(mut r: Reader, data: [u8]) -> u64 fails { Error } { even(mut r.engine, data)? }
 
 /// Decodes end_of_slice_flag or the I_PCM bin of mb_type (DecodeTerminate, 9.3.3.2.4). After a 1
 /// only `restart` may follow.
+@overflow(wrap)
 pub fn terminate(mut r: Reader, data: [u8]) -> u64 fails { Error } {
-    check_running(r)?
-    r.range -= 2
-    if r.offset >= r.range {
-        r.range = 0
+    let e = r.engine
+    if e.range == 0 { fail unusable(0) }
+    e.range -= 2
+    if e.value >= e.range << e.bits.to_u64() {
+        r.engine.range = 0
         return 1
     }
-    renormalize(mut r, data)?
+    if e.range < 256 {
+        e.range = e.range << 1
+        e.bits -= 1
+        if e.bits < 0 {
+            let (value, bits, at) = refill(data, e.value, e.bits, e.at)?
+            e.value = value
+            e.bits = bits
+            e.at = at
+        }
+    }
+    r.engine = e
     0
 }

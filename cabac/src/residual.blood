@@ -1,14 +1,5 @@
 namespace cabac
 
-/// One decoded residual block.
-pub struct Block {
-    /// Levels in forward scan order (lowest frequency first), zeros included, before any inverse scan.
-    /// AC blocks have 15 entries and no slot for the DC coefficient.
-    pub coeff: Vec<i64>
-    /// How many levels are not zero. Above 0 exactly when the block counts as coded for its neighbours.
-    pub total: u64
-}
-
 // Block categories (ctxBlockCat, Table 9-42 of Rec. ITU-T H.264 08/2021), in column order:
 //   0 Intra16x16 luma DC, 1 Intra16x16 luma AC, 2 luma 4x4, 3 chroma DC (4:2:0), 4 chroma AC, 5 luma 8x8.
 const SIZE: [u64; 6] = [16, 15, 16, 4, 15, 64]
@@ -21,7 +12,7 @@ const LAST: [u64; 6] = [166, 181, 195, 210, 213, 417]
 const LEVEL: [u64; 6] = [227, 237, 247, 257, 266, 426]
 
 /// Table 9-43, significant_coeff_flag in frame coded 8x8 blocks.
-const SIGNIFICANT_8X8: [u64; 63] = [
+const SIGNIFICANT_8X8: [u8; 63] = [
     0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5,
     4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7,
     7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11,
@@ -29,7 +20,7 @@ const SIGNIFICANT_8X8: [u64; 63] = [
 ]
 
 /// Table 9-43, last_significant_coeff_flag in 8x8 blocks.
-const LAST_8X8: [u64; 63] = [
+const LAST_8X8: [u8; 63] = [
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
     3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4,
@@ -37,14 +28,19 @@ const LAST_8X8: [u64; 63] = [
 ]
 
 /// Where bins come from. The syntax below is generic over it so tests can script and check every bin.
+/// `states` are the context variables, kept apart so that the engine can stay in registers.
 trait Bins {
-    fn decision(mut b: Self, data: [u8], ctx: u64) -> u64 fails { Error }
+    fn decision(mut b: Self, data: [u8], mut states: [u8], ctx: u64) -> u64 fails { Error }
     fn equiprobable(mut b: Self, data: [u8]) -> u64 fails { Error }
 }
 
-impl Bins for Reader {
-    fn decision(mut b: Reader, data: [u8], ctx: u64) -> u64 fails { Error } { bin(mut b, data, ctx)? }
-    fn equiprobable(mut b: Reader, data: [u8]) -> u64 fails { Error } { bypass(mut b, data)? }
+impl Bins for Engine {
+    @inline(always)
+    fn decision(mut b: Engine, data: [u8], mut states: [u8], ctx: u64) -> u64 fails { Error } {
+        decide(mut b, data, mut states, ctx)?
+    }
+    @inline(always)
+    fn equiprobable(mut b: Engine, data: [u8]) -> u64 fails { Error } { even(mut b, data)? }
 }
 
 /// Reads the bypass coded suffix of coeff_abs_level_minus1: Exp-Golomb of order 0 (9.3.2.3).
@@ -60,97 +56,102 @@ fn read_suffix<B: Bins>(mut b: B, data: [u8]) -> u64 fails { Error } {
     (1u64 << order) - 1 + rest
 }
 
-/// Reads one level that is known not to be zero. `ones` and `larger` count the levels already read
-/// from this block with a magnitude of 1 and above 1.
-fn read_level<B: Bins>(mut b: B, data: [u8], cat: u64, ones: u64, larger: u64) -> i64 fails { Error } {
-    let first = if larger > 0 { 0 } else { std.num.min(4, 1 + ones) }
-    let magnitude: u64 = 1
-    if B.decision(mut b, data, LEVEL[cat] + first)? == 1 {
-        // Chroma DC stops at 3 instead (9-24), but its 4 levels never put more than 3 before another.
-        let ctx = LEVEL[cat] + 5 + std.num.min(larger, 4)
-        magnitude = 2
-        while magnitude < 15 && B.decision(mut b, data, ctx)? == 1 { magnitude += 1 }
-        if magnitude == 15 { magnitude += read_suffix(mut b, data)? }
-    }
-    let negative = B.equiprobable(mut b, data)? == 1
-    // Clause 8.5 keeps levels of 8-bit video within 16 bits.
-    if magnitude > (if negative { 32768 } else { 32767 }) {
-        fail Error { reason: "malformed residual: level out of range" }
-    }
-    if negative { -magnitude.to_i64() } else { magnitude.to_i64() }
+/// Reads the rest of coeff_abs_level_minus1 for a level whose first bin is 1, and returns the magnitude.
+@inline
+fn read_magnitude<B: Bins>(mut b: B, data: [u8], mut states: [u8], ctx: u64) -> u64 fails { Error } {
+    let magnitude: u64 = 2
+    while magnitude < 15 && B.decision(mut b, data, mut states, ctx)? == 1 { magnitude += 1 }
+    if magnitude == 15 { magnitude += read_suffix(mut b, data)? }
+    magnitude
 }
 
-/// Reads one block into the first SIZE[cat] entries of `coeff`, which it clears first, and returns how
-/// many levels are not zero.
-priv fn fill_block<B: Bins>(mut b: B, data: [u8], cat: u64, left: bool, top: bool, mut coeff: [i64]) -> u64
-    fails { Error } {
-    if cat > 5 { fail Error { reason: "unsupported residual block category" } }
+/// Reads the significance map of a block of `size` positions into `at`, lowest position first, and
+/// returns how many levels are not zero, at least 1.
+@inline(always)
+fn read_map<B: Bins>(mut b: B, data: [u8], mut states: [u8], cat: u64, mut at: [u8; 64]) -> u64 fails { Error } {
+    let sig = SIGNIFICANT[cat]
+    let end = LAST[cat]
     let size = SIZE[cat]
-    if coeff.len() < size { fail Error { reason: "residual buffer is too small" } }
-    for i in 0..size { coeff[i] = 0 }
-    if cat != 5 {
-        let ctx = CODED[cat] + (if left { 1 } else { 0 }) + (if top { 2 } else { 0 })
-        if B.decision(mut b, data, ctx)? == 0 { return 0 }
-    }
-
-    // The significance map: scan positions of the levels that are not zero.
-    let at: [u64; 64] = [0; 64]
     let total: u64 = 0
     for i in 0..size - 1 {
-        let (sig, last) = if cat == 5 {
-            (SIGNIFICANT_8X8[i], LAST_8X8[i])
+        let (s, l) = if cat == 5 {
+            (SIGNIFICANT_8X8[i].to_u64(), LAST_8X8[i].to_u64())
         } else if cat == 3 {
             (std.num.min(i, 2), std.num.min(i, 2))
         } else {
             (i, i)
         }
-        if B.decision(mut b, data, SIGNIFICANT[cat] + sig)? == 1 {
-            at[total] = i
+        if B.decision(mut b, data, mut states, sig + s)? == 1 {
+            at[total & 63] = i.to_u8()
             total += 1
-            if B.decision(mut b, data, LAST[cat] + last)? == 1 { break }
+            if B.decision(mut b, data, mut states, end + l)? == 1 { return total }
         }
-    } else {
-        // Without a last flag, the final position holds a level that has no flags of its own.
-        at[total] = size - 1
-        total += 1
     }
-
-    // Levels come highest frequency first.
-    let ones: u64 = 0
-    let larger: u64 = 0
-    for i in 0..total {
-        let level = read_level(mut b, data, cat, ones, larger)?
-        if level == 1 || level == -1 { ones += 1 } else { larger += 1 }
-        coeff[at[total - 1 - i]] = level
-    }
-    total
+    // Without a last flag, the final position holds a level that has no flags of its own.
+    at[total & 63] = (size - 1).to_u8()
+    total + 1
 }
 
-priv fn read_block<B: Bins>(mut b: B, data: [u8], cat: u64, left: bool, top: bool) -> Block fails { Error } {
+/// Reads one block into the front of `out` and returns how many levels are not zero. Each entry is
+/// one of those levels times 256 plus its scan position, highest position first.
+@overflow(wrap)
+priv fn fill_block<B: Bins>(mut b: B, data: [u8], mut states: [u8], cat: u64, flags: Neighbors, mut out: [i32]) -> u64
+    fails { Error } {
     if cat > 5 { fail Error { reason: "unsupported residual block category" } }
-    let coeff = Vec.filled<i64>(SIZE[cat], 0)
-    let total = fill_block(mut b, data, cat, left, top, mut coeff)?
-    Block { coeff, total }
+    if out.len() < SIZE[cat] { fail Error { reason: "residual buffer is too small" } }
+    if cat != 5 {
+        let ctx = CODED[cat] + (if flags.left { 1 } else { 0 }) + (if flags.top { 2 } else { 0 })
+        if B.decision(mut b, data, mut states, ctx)? == 0 { return 0 }
+    }
+    let at: [u8; 64] = [0; 64]
+    let total = match cat {
+        5 => read_map(mut b, data, mut states, 5, mut at)?,
+        3 => read_map(mut b, data, mut states, 3, mut at)?,
+        _ => read_map(mut b, data, mut states, cat, mut at)?,
+    }
+
+    // Levels come highest frequency first. `first` and `more` are the contexts of the first bin and of
+    // the later ones. They follow how many magnitudes were 1 and how many were larger.
+    let base = LEVEL[cat]
+    let first = base + 1
+    let more = base + 5
+    for i in 0..total {
+        let magnitude: u64 = 1
+        if B.decision(mut b, data, mut states, first)? == 1 {
+            // Chroma DC stops at 3 instead (9-24), but its 4 levels never put more than 3 before another.
+            magnitude = read_magnitude(mut b, data, mut states, more)?
+            first = base
+            more = std.num.min(more + 1, base + 9)
+        } else if first != base {
+            first = std.num.min(first + 1, base + 4)
+        }
+        let negative = B.equiprobable(mut b, data)?
+        // Clause 8.5 keeps levels of 8-bit video within 16 bits.
+        if magnitude > 32767 + negative { fail Error { reason: "malformed residual: level out of range" } }
+        let level = (magnitude.to_i32() ^ (0i32 - negative.to_i32())) + negative.to_i32()
+        out[i] = (level << 8) | at[(total - 1 - i) & 63].to_i32()
+    }
+    total
 }
 
 @derive(Copy)
 pub struct Neighbors { pub left: bool, pub top: bool }
 
 /// Decodes one CABAC residual block of a frame coded macroblock in 8-bit 4:2:0 video
-/// (Rec. ITU-T H.264, 7.3.5.3.3 and 9.3).
+/// (Rec. ITU-T H.264, 7.3.5.3.3 and 9.3). Returns how many levels are not zero, which is above 0
+/// exactly when the block counts as coded for its neighbours. That many entries at the front of `out`
+/// receive the levels, each as level * 256 + scan position, highest position first. The rest of `out`
+/// is left alone. AC blocks count positions from the first AC coefficient.
 ///
-/// `cat` is ctxBlockCat, 0 to 5. `left` and `top` are condTermFlagA and condTermFlagB of coded_block_flag
-/// (9.3.3.1.1.9), already derived by the caller. Category 5 has no coded_block_flag, so it ignores them and
-/// always reads at least one level: call it only when the macroblock's coded block pattern includes the block.
+/// `cat` is ctxBlockCat, 0 to 5, and `out` must hold 16, 15, 16, 4, 15 or 64 entries for it. `left` and
+/// `top` are condTermFlagA and condTermFlagB of coded_block_flag (9.3.3.1.1.9), already derived by the
+/// caller. Category 5 has no coded_block_flag, so it ignores them and always reads at least one level:
+/// call it only when the macroblock's coded block pattern includes the block.
 ///
 /// A failure leaves `r` partway through the block with its contexts adapted. The slice cannot continue.
-pub fn residual(mut r: Reader, data: [u8], cat: u64, flags: Neighbors) -> Block fails { Error } {
-    read_block(mut r, data, cat, flags.left, flags.top)?
-}
-
-/// `residual` into a buffer the caller owns, for decoders that read many blocks. The first
-/// entries of `out` receive the levels, 16, 15, 16, 4, 15 or 64 of them by `cat`, and the rest of
-/// `out` is left alone. Returns how many levels are not zero. `out` must be at least that long.
-pub fn residual_into(mut r: Reader, data: [u8], cat: u64, flags: Neighbors, mut out: [i64]) -> u64 fails { Error } {
-    fill_block(mut r, data, cat, flags.left, flags.top, mut out)?
+pub fn residual(mut r: Reader, data: [u8], cat: u64, flags: Neighbors, mut out: [i32]) -> u64 fails { Error } {
+    let e = r.engine
+    let total = fill_block(mut e, data, mut r.states, cat, flags, mut out)?
+    r.engine = e
+    total
 }
