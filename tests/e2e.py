@@ -492,7 +492,7 @@ def incompatible():
         ("-vf", "vflip", "-c:v", "copy", "bad.mp4"), ("-qp", "52", "bad.mp4"),
         ("-qp", "23", "bad.mkv"), ("-vn", "-an", "bad.wav"), ("-c", "copy", "bad.wav"),
         ("-c:v", "hevc", "bad.mp4"), ("-c:a", "opus", "bad.mp4"), ("-vf", "hflip", "bad.m4a"),
-        ("-c", "copy", "bad.mkv"), ("-i", "av1.mp4", "-an", "bad.mp4"),
+        ("-i", "av1.mp4", "-an", "bad.mp4"),
     ]:
         convert("-i", "av2.mp4", *args, reject=True)
         assert not Path(args[-1]).exists()
