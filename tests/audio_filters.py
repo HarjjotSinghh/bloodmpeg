@@ -245,6 +245,9 @@ def silence_cases():
         (tail, "volume=0.5,silencedetect=n=-40dB:d=0.2", []),
         (stereo, "silencedetect=n=-30dB:d=0.1", ["-ss", "0.3"]),
         (tail, "silencedetect=n=1:d=0.01", []),
+        # Many short silences, whose times have small, tied and more than six digits.
+        (stereo, "silencedetect=n=-20dB:d=0", []),
+        (stereo, "atrim=start=0.7,silencedetect=n=-20dB:d=0.0005", []),
     ]
     for source, spec, before in cases:
         want = subprocess.run(["ffmpeg", "-nostdin", "-v", "info", "-y", *before, "-i", str(source), "-af", spec,
