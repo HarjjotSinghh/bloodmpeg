@@ -163,7 +163,15 @@ bmpeg -i main.mp4 -i logo.mp4 -filter_complex "[0:v][1:v]overlay=10:10" marked.m
 bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]" -map "[v]" -map "[a]" joined.mp4
 ```
 
-Graphs with 2 to 16 MP4 inputs support `overlay`, `hstack`, `vstack` and `concat`, with `shortest` and `eof_action`. Overlay offsets must be even. Joined clips need the same picture size, sample rate and channel count. Cuts, `-vf`, `-af` and `amix` cannot be combined with these graphs yet.
+Graphs take 1 to 16 inputs. An input is an MP4, MOV, MKV or MPEG-TS video, a PNG or JPEG picture, or a sound file. Repeat a picture with `-loop 1 -t SECONDS` before its `-i`. PNG alpha is kept, so a logo can be transparent.
+
+```sh
+bmpeg -i main.mp4 -i logo.png -filter_complex "[0:v][1:v]overlay=W-w-10:H-h-10:enable='between(t,1,4)'" logo.mp4
+bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=1:offset=4[v];[0:a][1:a]acrossfade=d=1[a]" -map "[v]" -map "[a]" faded.mp4
+bmpeg -i one.mp4 -i music.wav -filter_complex "[0:v]hflip[v];[0:a][1:a]amix=inputs=2:duration=first[a]" -map "[v]" -map "[a]" scored.mp4
+```
+
+Every branch can use the filters of `-vf`, except `drawtext`, `subtitles` and `ass`, and the filters of `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `concat`, `xfade`, `acrossfade` and `amix`. `xfade` knows `fade`, `dissolve`, `fadeblack`, `fadewhite`, and `wipe` and `slide` to the left, right, up and down. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 ### Encode and remux
 
@@ -236,7 +244,7 @@ bmpeg -i out/archive.mkv -vf gray out/gray.mkv
 
 Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska supports FFV1 v3 video with an optional AAC-LC track, including files written by `bmpeg`. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
 
-Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (black only), `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
+Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif` (progressive pictures only), `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
 
 Draw text or burn in a subtitle file with `-vf`:
 
