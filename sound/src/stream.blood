@@ -11,6 +11,8 @@ namespace sound
 const PIECE_BYTES: u64 = 1048576
 /// A FLAC frame this long is not a frame. The largest legal one is a little over 256 KiB.
 const MOST_FRAME_BYTES: u64 = 4194304
+/// How many places are tried as the end of a FLAC frame before it counts as damaged.
+const MOST_ENDS: u64 = 8
 /// The metadata of a FLAC file may not be longer than this.
 const MOST_METADATA: u64 = 16777216
 /// Samples per channel in a FLAC block that this package writes.
@@ -257,18 +259,34 @@ priv fn check_end(s: PcmSource) fails { Error } {
 
 /// Decodes the next frame of a FLAC file into `held`.
 priv fn next_frame(mut s: PcmSource) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let (start, end) = frame_bounds(mut s)?
+    let start = frame_start(mut s)?
+    let end = frame_end(mut s, start, start)?
     let .Some(d) = s.decoder.take() else { fail Error.Malformed }
-    let info = try { d.decode_frame_into(s.buf.view_of()[start..end], mut s.held)? } catch { e => fail from_flac(e) }
+    let tries: u64 = 1
+    let position = flac.FramePosition.Frame(0)
+    let count: u64 = 0
+    while count == 0 {
+        try {
+            let got = d.decode_frame_into(s.buf.view_of()[start..end], mut s.held)?
+            position = got.position
+            count = got.samples_per_channel
+        } catch { e => {
+            // In a long file a frame may hold what looks like its own end: a checksum that comes out
+            // and the first bytes of a next frame. The real end is further on then.
+            if tries == MOST_ENDS || s.buf_at + end == s.len { fail from_flac(e) }
+            tries += 1
+            end = frame_end(mut s, start, end)?
+        } }
+    }
     s.decoder = .Some(move d)
     // Frames come in order and fill the stream without gaps. Fixed-size frames count blocks.
-    match info.position {
+    match position {
         .Frame(i) => { if i != s.blocks { fail Error.Malformed } },
         .Sample(i) => { if i != s.samples { fail Error.Malformed } },
     }
-    if s.frames != 0 && info.samples_per_channel > s.frames - s.samples { fail Error.Malformed }
+    if s.frames != 0 && count > s.frames - s.samples { fail Error.Malformed }
     s.blocks += 1
-    s.samples += info.samples_per_channel
+    s.samples += count
     s.used = end
     s.taken = 0
 }
@@ -279,11 +297,9 @@ priv fn count_flac(mut s: PcmSource) -> u64 needs { std.sys.Fs } fails { Error, 
     s.samples
 }
 
-/// Finds the frame that starts at `used`: it ends where the next one starts and its CRC-16 holds,
-/// or at the end of the file.
-priv fn frame_bounds(mut s: PcmSource) -> (u64, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+/// Finds the frame that comes after the `used` bytes, and forgets the frames that are done.
+priv fn frame_start(mut s: PcmSource) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if s.used > 4 * PIECE_BYTES {
-        // Forget the frames that are done.
         let rest = std.bytes.Bytes.with_capacity(s.buf.len() - s.used + PIECE_BYTES)
         rest.push_bytes(s.buf.view_of()[s.used..s.buf.len()])
         s.buf_at += s.used
@@ -297,18 +313,25 @@ priv fn frame_bounds(mut s: PcmSource) -> (u64, u64) needs { std.sys.Fs } fails 
         }
     }
     if s.buf.byte(start) != 0xff || (s.buf.byte(start + 1) & 0xfe) != 0xf8 { fail Error.Malformed }
+    start
+}
+
+/// Finds where the frame that starts at `start` ends: where a next one starts and its CRC-16 holds,
+/// or at the end of the file. The search begins at `from`, which is `start` or an earlier answer
+/// that proved wrong. The checksum of the bytes up to such an answer is zero, as it is of none.
+priv fn frame_end(mut s: PcmSource, start: u64, from: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let crc: u64 = 0
-    let at = start
+    let at = from
     while true {
         if s.buf.len() - at < 2 {
             // The file ends: what is left is the last frame.
             if std.sys.Fs.read_at(s.fd, s.buf_at + s.buf.len(), PIECE_BYTES, mut s.buf)? == 0 {
-                return (start, s.buf.len())
+                return s.buf.len()
             }
             continue
         }
-        if crc == 0 && at - start > 5 && s.buf.byte(at) == 0xff && (s.buf.byte(at + 1) & 0xfe) == 0xf8 {
-            return (start, at)
+        if crc == 0 && at != from && at - start > 5 && s.buf.byte(at) == 0xff && (s.buf.byte(at + 1) & 0xfe) == 0xf8 {
+            return at
         }
         if at - start > MOST_FRAME_BYTES { fail Error.Malformed }
         crc = ((crc << 8) & 0xffff) ^ s.table[((crc >> 8) ^ s.buf.byte(at).to_u64()) & 0xff]
