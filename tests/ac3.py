@@ -163,6 +163,16 @@ def containers(tmp):
             ffmpeg("-i", tmp / "plain.wav", "-c:a", codec, *(["-f", "mp4"] if suffix == "m4a" else []), made)
             count += compare(f"{codec} in {suffix}", made, tmp)
             count += compare(f"{codec} in {suffix} -ac 2", made, tmp, "-ac", "2")
+        # A new video track keeps the sound, which goes to AAC.
+        film = tmp / "film.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=0.8", "-i", tmp / "plain.wav", "-c:v", "libx264",
+               "-c:a", codec, film)
+        bmpeg("-i", film, "-c:v", "h264", "-c:a", "aac", tmp / "film_out.mp4")
+        loud = [array.array("h", command("ffmpeg", "-v", "error", "-i", f, "-map", "0:a", "-ac", "1", "-f", "s16le", "-"))
+                for f in (film, tmp / "film_out.mp4")]
+        power = [math.sqrt(sum(v * v for v in x[4800:33600]) / 28800) for x in loud]
+        assert 0.9 < power[1] / power[0] < 1.1, (codec, power)
+        count += 1
         # Cuts, FLAC and AAC take the same road as a WAV file.
         bmpeg("-i", raw, tmp / "whole.wav")
         bmpeg("-i", raw, "-ss", "0.1", "-t", "0.3", tmp / "cut.wav")
@@ -174,6 +184,12 @@ def containers(tmp):
             want = array.array("h", whole)
             assert abs(len(got) - len(want)) <= 1024 * 6 * 2, (suffix, len(got), len(want))
         count += 3
+    # Copied packets stay as they are.
+    raw = encode(tmp, "p.ac3", "ac3", "stereo", 48000, 0.5, 301)
+    for suffix in ("m4a", "mp4"):
+        bmpeg("-i", raw, "-c:a", "copy", tmp / f"p.{suffix}")
+        assert command("ffmpeg", "-v", "error", "-i", tmp / f"p.{suffix}", "-c", "copy", "-f", "ac3", "-") == raw.read_bytes()
+        count += 1
     return count
 
 
@@ -191,7 +207,6 @@ def refusals(tmp):
     for data, reason in cases:
         bad.write_bytes(data)
         bmpeg("-i", bad, out, reject=reason)
-    bmpeg("-i", made, "-c:a", "copy", tmp / "copy.m4a", reject="copied")
     # Random damage always ends in an error, because every frame has a checksum.
     rng = random.Random(1)
     for i in range(40):

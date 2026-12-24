@@ -148,7 +148,7 @@ def mp4_errors():
     for name in ["constrained", "slices"]:
         convert("-i", name + ".mp4", name + ".mkv")
         assert pixels(name + ".mkv") == pixels(name + ".mp4"), name
-    for name in ["tracks", "alac", "broken"]:
+    for name in ["alac", "broken"]:
         convert("-i", name + ".mp4", "bad.mkv", reject=True)
         assert not Path("bad.mkv").exists()
     for source in ["alac.mp4", "tracks.mp4"]:
@@ -585,6 +585,14 @@ def hevc_mp4():
     subprocess.run([sys.executable, suites / "hevc_mp4.py", binary], check=True)
 
 
+def mp4_edits():
+    subprocess.run([sys.executable, suites / "mp4_edits.py", binary], check=True)
+
+
+def mp4_tracks():
+    subprocess.run([sys.executable, suites / "mp4_tracks.py", binary], check=True)
+
+
 def hevc_decode():
     subprocess.run([sys.executable, suites / "hevc_decode.py", binary], check=True)
 
@@ -745,6 +753,8 @@ with tempfile.TemporaryDirectory() as tmp:
     long_audio()
     large_cuts()
     hevc_mp4()
+    mp4_edits()
+    mp4_tracks()
     hevc_decode()
     filters()
     hevc_inter()
