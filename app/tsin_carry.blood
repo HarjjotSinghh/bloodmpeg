@@ -49,6 +49,12 @@ struct CarryTrack {
     main: bool = false
     /// Whether the decode times come from the file. Others are made from the order of the pictures.
     timed: bool = false
+    /// Samples at the end that are not sound, as a time. Zero if the file does not say.
+    padding_ns: u64 = 0
+    /// Ticks at the start that are decoded but not heard, if the source does not count them as time.
+    lead: i64 = 0
+    /// How a picture is turned, as the payload of a Matroska Projection element. Empty if it is not.
+    projection: Vec<u8> = []
     units: Vec<CarryUnit> = []
 }
 
@@ -141,35 +147,44 @@ fn carry_mkv_name(t: CarryTrack) -> str {
     }
 }
 
+/// Track `i` of a Matroska file without its packets. The one unit says that there are some.
+fn carry_mkv_track(m: mkvread.Mkv, i: u64) -> CarryTrack {
+    let t = m.tracks[i]
+    let (kind, layer) = carry_mkv_kind(t.codec)
+    let units: Vec<CarryUnit> = if t.frames.is_empty() { [] } else { [CarryUnit { pts: 0, dts: 0, dur: 0, len: 0, key: true, slot: 0 }] }
+    CarryTrack {
+        kind, sort: t.kind, codec: t.codec.clone(), source: i, config: t.private.clone(), width: t.width, height: t.height,
+        rate: t.rate, channels: t.channels, layer, language: carry_language(t.language), main: t.main,
+        projection: t.projection.clone(), units
+    }
+}
+
 fn carry_from_mkv(path: str) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let m = mkv_open(path)?
     let tracks: Vec<CarryTrack> = []
     for i in 0..m.tracks.len() {
         let t = m.tracks[i]
-        if (t.kind != 1 && t.kind != 2) || t.frames.is_empty() { continue }
-        let (kind, layer) = carry_mkv_kind(t.codec)
+        let track = carry_mkv_track(m, i)
+        if t.frames.is_empty() || t.kind == 17 { tracks.push(move track); continue }
         let units: Vec<CarryUnit> = Vec.with_capacity<CarryUnit>(t.frames.len())
         for k in 0..t.frames.len() {
             let f = t.frames[k]
             let pts = carry_ticks(f.time_ns).to_i64() - carry_ticks(t.delay_ns).to_i64()
             units.push(CarryUnit { pts, dts: pts, dur: carry_ticks(f.duration_ns), len: m.packet_len(i, k), key: f.key || t.kind == 2, slot: k })
         }
-        let track = CarryTrack {
-            kind, sort: t.kind, codec: t.codec.clone(), source: i, config: t.private.clone(), width: t.width, height: t.height,
-            rate: t.rate, channels: t.channels, layer, language: carry_language(t.language), main: t.main, units
-        }
-        if t.kind == 2 && kind != .Private {
+        if t.kind == 2 && track.kind != .Private {
             let samples: u64 = 1024
-            if kind != .Aac {
+            if track.kind != .Aac {
                 let first = mkv_first_packet(m, i)?
-                let head: Option<TsIxFrame> = if first.len() < TS_IX_HEADER { .None } else { ts_ix_frame(kind, first) }
+                let head: Option<TsIxFrame> = if first.len() < TS_IX_HEADER { .None } else { ts_ix_frame(track.kind, first) }
                 let .Some(h) = head else { fail Problem { message: "Matroska: damaged ${t.codec} packet" } }
                 samples = h.samples
                 track.rate = h.rate
             }
             if track.rate == 0 { fail Problem { message: "audio without a usable sampling frequency" } }
-            carry_smooth(mut track.units, samples, track.rate)
+            carry_smooth(mut units, samples, track.rate)
         }
+        track.units = move units
         tracks.push(move track)
     }
     CarryInput { from: .Mkv(move m), tracks }
@@ -279,7 +294,8 @@ priv fn carry_mp4_sound(a: mp4read.Audio) -> CarryTrack fails { Problem } {
         units.push(CarryUnit { pts: at, dts: at, dur: 0, len: a.packets[k].len(), key: true, slot: k })
     }
     carry_smooth(mut units, 1024, a.rate)
-    CarryTrack { kind: .Aac, sort: 2, codec: "Aac", source: 1, config: a.config.clone(), rate: a.rate, channels: a.channels, units }
+    CarryTrack { kind: .Aac, sort: 2, codec: "Aac", source: 1, config: a.config.clone(), rate: a.rate, channels: a.channels,
+        padding_ns: a.padding_ns, lead: delay, units }
 }
 
 priv fn carry_hevc_track(h: mp4write.HevcVideo) -> CarryTrack fails { Problem } {
@@ -292,7 +308,8 @@ priv fn carry_hevc_track(h: mp4write.HevcVideo) -> CarryTrack fails { Problem } 
         units.push(CarryUnit { pts: carry_scale(pts, h.scale)?, dts: carry_scale(now, h.scale)?, dur: 0, len: h.packets[k].len(), key: h.keys[k], slot: k })
         now += h.deltas[k].to_i64()
     }
-    CarryTrack { kind: .Hevc, sort: 1, codec: "Hevc", source: 0, config: h.config.clone(), width: h.width, height: h.height, timed: true, units }
+    CarryTrack { kind: .Hevc, sort: 1, codec: "Hevc", source: 0, config: h.config.clone(), width: h.width, height: h.height, timed: true,
+        projection: mkv_projection(h.matrix)?, units }
 }
 
 /// A time on a clock of `scale` ticks per second on the 90 kHz clock.
@@ -314,18 +331,19 @@ struct CarryPlan {
 }
 
 /// Positions of the tracks to copy. Without `-map` FFmpeg takes the largest video and the sound with
-/// the most channels. A track that the file marks as default wins over others of its kind.
-fn carry_pick(tracks: [CarryTrack], maps: [CarryMap], no_audio: bool) -> Vec<u64> fails { Problem } {
+/// the most channels, where a track that the file marks as default counts for five million more, and
+/// the first subtitles.
+fn carry_pick(tracks: [CarryTrack], maps: [CarryMap], no_audio: bool, no_subs: bool) -> Vec<u64> fails { Problem } {
     let picks: Vec<u64> = []
     if maps.is_empty() {
-        for sort in [1u64, 2] {
-            if sort == 2 && no_audio { continue }
+        for sort in [1u64, 2, 17] {
+            if (sort == 2 && no_audio) || (sort == 17 && no_subs) { continue }
             let best: Option<u64> = .None
             let score: u64 = 0
             for i in 0..tracks.len() {
                 let t = tracks[i]
                 if t.sort != sort { continue }
-                let size = (if sort == 1 { t.width * t.height } else { t.channels }) + if t.main { 0x100000000 } else { 0 } + 1
+                let size = carry_score(t)
                 if size > score { best = .Some(i); score = size }
             }
             if best is .Some(i) { picks.push(i) }
@@ -334,13 +352,13 @@ fn carry_pick(tracks: [CarryTrack], maps: [CarryMap], no_audio: bool) -> Vec<u64
     }
     for m in maps {
         let seen: u64 = 0
-        let found = m.optional || m.sort == 0 || (m.sort == 2 && no_audio)
+        let found = m.optional || m.sort == 0 || (m.sort == 2 && no_audio) || (m.sort == 17 && no_subs)
         for i in 0..tracks.len() {
             let t = tracks[i]
             if m.sort != 0 && t.sort != m.sort { continue }
             let wanted = if m.number is .Some(n) { n == seen } else { true }
             seen += 1
-            if !wanted || (t.sort == 2 && no_audio) { continue }
+            if !wanted || (t.sort == 2 && no_audio) || (t.sort == 17 && no_subs) { continue }
             found = true
             if picks.contains(i) { fail Problem { message: "a stream is mapped twice" } }
             picks.push(i)
@@ -350,16 +368,29 @@ fn carry_pick(tracks: [CarryTrack], maps: [CarryMap], no_audio: bool) -> Vec<u64
     picks
 }
 
+/// How much FFmpeg wants a track among those of its kind.
+priv fn carry_score(t: CarryTrack) -> u64 {
+    if t.sort == 17 { return 1 }
+    let size = if t.sort == 1 { t.width * t.height } else { t.channels }
+    let filled: u64 = if t.units.is_empty() { 0 } else { 100000000 }
+    size + filled + 1 + if t.main { 5000000 } else { 0 }
+}
+
 fn carry_map_text(m: CarryMap) -> str {
     let kind = if m.sort == 1 { "0:v" } else if m.sort == 2 { "0:a" } else if m.sort == 17 { "0:s" } else { "0" }
     if m.number is .Some(n) { "$kind:$n" } else { kind.clone() }
 }
 
 /// Takes the tracks that the job names out of `input` and puts them on the clock of the output.
-fn carry_plan(mut input: CarryInput, maps: [CarryMap], o: Options) -> CarryPlan fails { Problem } {
-    let picks = carry_pick(input.tracks, maps, o.no_audio)?
+fn carry_plan(mut input: CarryInput, maps: [CarryMap], no_subs: bool, o: Options) -> CarryPlan fails { Problem } {
+    let picks = carry_pick(input.tracks, maps, o.no_audio, no_subs || maps.is_empty())?
+    for i in picks {
+        let t = input.tracks[i]
+        ts_in_need(t.sort != 17, "subtitles cannot be copied to this format, leave them out with -sn")?
+        if t.units.is_empty() { fail Problem { message: "the ${t.codec} track holds no packets" } }
+    }
     let origin: i64 = 0x3FFFFFFFFFFFFFFF
-    for t in input.tracks { for u in t.units { origin = std.num.min(origin, u.pts) } }
+    for t in input.tracks { for u in t.units { origin = std.num.min(origin, u.pts + t.lead) } }
     let tracks: Vec<CarryTrack> = []
     for sort in [1u64, 2] {
         for i in picks { if input.tracks[i].sort == sort { tracks.push(carry_take(mut input.tracks[i])) } }
@@ -386,8 +417,13 @@ priv fn carry_take(mut t: CarryTrack) -> CarryTrack {
     CarryTrack {
         kind: t.kind, sort: t.sort, codec: t.codec.clone(), source: t.source, config: t.config.clone(), width: t.width,
         height: t.height, rate: t.rate, channels: t.channels, layer: t.layer, language: t.language.clone(), main: t.main,
-        timed: t.timed, units
+        timed: t.timed, padding_ns: t.padding_ns, lead: t.lead, projection: t.projection.clone(), units
     }
+}
+
+/// Refuses pictures that need turning in an output that has no way to say so.
+fn carry_upright(p: CarryPlan) fails { Problem } {
+    for t in p.tracks { ts_in_need(t.projection.is_empty(), "rotated or transformed video")? }
 }
 
 /// Makes `zero` the start of the clock.
@@ -449,11 +485,21 @@ priv fn carry_cut_video(mut t: CarryTrack, o: Options) fails { Problem } {
     t.units = kept
 }
 
+/// The frames of an HEVC track that a cut keeps. `times` are shown times in milliseconds.
+fn carry_window_hevc(times: [u64], keys: [bool], o: Options) -> Vec<u64> fails { Problem } {
+    let units = [CarryUnit { pts: (times[i] * 90).to_i64(), dts: 0, dur: 0, len: 0, key: keys[i], slot: i } for i in 0..times.len()]
+    let t = CarryTrack { kind: .Hevc, sort: 1, codec: "Hevc", source: 0, units }
+    carry_cut_video(mut t, o)?
+    [u.slot for u in t.units]
+}
+
 priv fn carry_cut_sound(mut t: CarryTrack, o: Options) fails { Problem } {
     if o.trim() {
         let from = cut_ms(o.start_ns)
         let until = carry_until(o)
+        let last = t.units[t.units.len() - 1].slot
         t.units = [u for u in t.units if carry_ms(u.pts) >= from && carry_ms(u.pts) < until]
+        if t.units.is_empty() || t.units[t.units.len() - 1].slot != last { t.padding_ns = 0 }
     }
     if t.units.is_empty() { fail Problem { message: "no audio packets in the requested range" } }
     // Rounding may put two short packets on the same tick.
