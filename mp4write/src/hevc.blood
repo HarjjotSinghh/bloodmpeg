@@ -1,0 +1,212 @@
+namespace mp4write
+
+// Writes HEVC video into MP4 as it comes, without decoding it. The caller supplies the access
+// units and the times; this file checks them, lays out the sample tables and writes the
+// sample entry and its hvcC box.
+
+/// The longest total time, in ticks of the video clock. Even with the fastest audio clock in the
+/// movie, tick counts converted to its clock stay in 64 bits.
+const MAX_VIDEO_TICKS: u64 = 1099511627776
+/// The most bytes of boxes that follow hvcC in a sample entry.
+const MAX_EXTRA: u64 = 1048576
+
+/// HEVC video and everything to store about it.
+pub struct HevcVideo {
+    /// Pixels of the picture, as the sample entry says them.
+    pub width: u64
+    pub height: u64
+    /// `hvc1` has its parameter sets in `config` and nowhere else. `hev1` may repeat them in the
+    /// samples, or have them only there.
+    pub tag: str
+    /// The HEVCDecoderConfigurationRecord, with the length of NAL units in its last byte but one.
+    pub config: Vec<u8>
+    /// Boxes that follow hvcC in the sample entry, such as pasp, colr and fiel. They are copied.
+    pub extra: Vec<u8>
+    /// Ticks per second of the video clock.
+    pub scale: u64
+    /// The access units in decode order, as length-prefixed NAL units.
+    pub packets: Vec<Vec<u8>>
+    /// Decode duration of each access unit.
+    pub deltas: Vec<u64>
+    /// Presentation time minus decode time of each access unit. It may be negative.
+    pub offsets: Vec<i64>
+    pub keys: Vec<bool>
+    /// Ticks of nothing before the video, then the part of the media that plays: where it starts and
+    /// how long it lasts.
+    pub wait: u64
+    pub from: u64
+    pub length: u64
+    /// The last 44 bytes of the track header: its matrix, width and height. Empty for the usual.
+    pub matrix: Vec<u8>
+}
+
+/// Where a box is, with its header.
+@derive(Copy)
+priv struct Located { start: u64, end: u64 }
+
+/// Writes a complete MP4 file with the HEVC video and perhaps AAC-LC audio. Fails when a part of
+/// the input is damaged or unsupported: the configuration record, a NAL unit that runs past its
+/// access unit, a first picture that is not a key frame, times that do not fit, or a file of more
+/// than 2 GiB.
+pub fn mux_hevc(video: HevcVideo, audio: Option<mp4read.Audio>) -> Vec<u8> fails { Error } {
+    let n = video.packets.len()
+    check(n > 0, "no frames")?
+    check(video.deltas.len() == n && video.offsets.len() == n && video.keys.len() == n, "need one time for each frame")?
+    check(video.tag == "hvc1" || video.tag == "hev1", "unknown HEVC sample entry")?
+    check(video.width > 0 && video.height > 0 && video.width <= 65535 && video.height <= 65535, "unsupported video dimensions")?
+    check(video.scale > 0 && video.scale <= MAX_32, "bad video time scale")?
+    check(video.matrix.len() == 0 || video.matrix.len() == 44, "bad track header")?
+    check(video.extra.len() <= MAX_EXTRA, "sample entry is too large")?
+    check_boxes(video.extra)?
+    check(video.keys[0], "video does not start with a key frame")?
+
+    let prefix = hevc_prefix(video.config)?
+    let kinds: u64 = 0
+    for i in 0..n {
+        let found = hevc_kinds(video.packets[i], prefix)?
+        if i == 0 { kinds = found }
+    }
+    check_hevc_config(video.config, video.tag == "hvc1", kinds)?
+
+    let decode = Vec.with_capacity<u64>(n)
+    let total: u64 = 0
+    let lift: u64 = 0
+    for i in 0..n {
+        decode.push(total)
+        check(video.deltas[i] <= MAX_32, "frame is too long")?
+        total += video.deltas[i]
+        check(total <= MAX_VIDEO_TICKS, "video is too long")?
+        if video.offsets[i] < 0 { lift = std.num.max(lift, (0 - video.offsets[i]).to_u64()) }
+    }
+    check(video.wait <= MAX_VIDEO_TICKS && video.from <= MAX_VIDEO_TICKS && video.length > 0 && video.length <= MAX_VIDEO_TICKS, "bad edit")?
+    // The offsets are stored as unsigned numbers. The edit starts as much later as they move.
+    let shifts: Vec<u64> = []
+    let any = false
+    for offset in video.offsets {
+        let shift = (offset + lift.to_i64()).to_u64()
+        check(shift <= MAX_32, "frames are too far out of order")?
+        if shift > 0 { any = true }
+        shifts.push(shift)
+    }
+    if !any { shifts = [] }
+    let keys: Vec<u64> = []
+    for i in 0..n { if video.keys[i] { keys.push(i + 1) } }
+
+    let track = Track {
+        id: 1,
+        scale: video.scale,
+        deltas: video.deltas.clone(),
+        sizes: [p.len() for p in video.packets],
+        shifts,
+        wait: video.wait,
+        from: video.from + lift,
+        length: video.length,
+        all_keys: keys.len() == n,
+        keys,
+        width: video.width,
+        height: video.height,
+        entry: visual_entry(video.tag, "hvcC", video.width, video.height, video.config, video.extra),
+        chunks: plan_chunks(decode, video.wait, video.scale),
+    }
+    let tracks: Vec<Track> = [track]
+    let o: Vec<u8> = []
+    if audio is .Some(a) {
+        tracks.push(audio_track(a, 2)?)
+        o = write_file(move tracks, video.packets, a.packets)?
+    } else {
+        o = write_file(move tracks, video.packets, [])?
+    }
+    if video.matrix.len() == 44 { put_matrix_tail(mut o, video.matrix)? }
+    o
+}
+
+/// Bytes that every box of `d` is made of, and nothing else.
+priv fn check_boxes(d: [u8]) -> () fails { Error } {
+    let p: u64 = 0
+    while p < d.len() {
+        check(d.len() - p >= 8, "bad sample entry")?
+        let size = bits(d, p * 8, 32)
+        check(size >= 8 && size <= d.len() - p, "bad sample entry")?
+        p += size
+    }
+}
+
+/// The size of the length in front of each NAL unit.
+priv fn hevc_prefix(d: [u8]) -> u64 fails { Error } {
+    check(d.len() >= 23 && d[0] == 1, "bad hvcC record")?
+    check((d[21] & 3) != 2, "bad NAL length size")?
+    (d[21] & 3).to_u64() + 1
+}
+
+/// Walks the NAL units of an access unit. Returns a bit for each type that occurs, and fails when
+/// there is no picture among them.
+priv fn hevc_kinds(packet: [u8], prefix: u64) -> u64 fails { Error } {
+    check(packet.len() > 0 && packet.len() <= MAX_32, "empty frame")?
+    let kinds: u64 = 0
+    let p: u64 = 0
+    while p < packet.len() {
+        check(packet.len() - p > prefix, "NAL unit runs past its frame")?
+        let size = bits(packet, p * 8, prefix * 8)
+        p += prefix
+        check(size >= 2, "empty NAL unit")?
+        check(size <= packet.len() - p, "NAL unit runs past its frame")?
+        check((packet[p] & 0x80) == 0 && (packet[p + 1] & 7) != 0, "bad NAL unit header")?
+        kinds = kinds | (1u64 << ((packet[p] >> 1) & 63).to_u64())
+        p += size
+    }
+    // Slices of any kind: those before 10 and the random access ones.
+    check((kinds & 0x3F03FF) != 0, "frame without a picture")?
+    kinds
+}
+
+/// Walks an HEVCDecoderConfigurationRecord. A set of parameters is needed for each of the VPS, SPS
+/// and PPS, either here or, for `hev1`, in the first frame, whose NAL unit types are `in_frame`.
+priv fn check_hevc_config(d: [u8], complete: bool, in_frame: u64) -> () fails { Error } {
+        let seen: Vec<u64> = [0, 0, 0]
+    let p: u64 = 23
+    for _ in 0..d[22].to_u64() {
+        check(p + 3 <= d.len(), "bad hvcC record")?
+        let kind = (d[p] & 63).to_u64()
+        let count = bits(d, (p + 1) * 8, 16)
+        p += 3
+        for _ in 0..count {
+            check(p + 2 <= d.len(), "bad hvcC record")?
+            let size = bits(d, p * 8, 16)
+            p += 2
+            check(size >= 2 && size <= d.len() - p, "bad hvcC record")?
+            // The header of a unit of that kind in the base layer.
+            let sound = (d[p] & 0x81) == 0 && (d[p + 1] >> 3) == 0 && (d[p + 1] & 7) != 0 && ((d[p] >> 1) & 63).to_u64() == kind
+            check(sound, "bad parameter set")?
+            if kind >= 32 && kind <= 34 { seen[kind - 32] += 1 }
+            p += size
+        }
+    }
+    check(p == d.len(), "bad hvcC record")?
+    for k in 0..3 {
+        let present = seen[k] > 0 || (!complete && ((in_frame >> (32 + k)) & 1) == 1)
+        check(present, "no parameter sets")?
+    }
+}
+
+/// Replaces the matrix, width and height of the first track header.
+priv fn put_matrix_tail(mut o: Vec<u8>, tail: [u8]) -> () fails { Error } {
+    let .Some(moov) = find_box(o, 0, o.len(), "moov") else { fail Error { reason: "no movie box" } }
+    let .Some(trak) = find_box(o, moov.start + 8, moov.end, "trak") else { fail Error { reason: "no track box" } }
+    let .Some(tkhd) = find_box(o, trak.start + 8, trak.end, "tkhd") else { fail Error { reason: "no track header" } }
+    check(tkhd.end - tkhd.start >= 52, "bad track header")?
+    let at = tkhd.end - 44
+    for i in 0..44 { o[at + i] = tail[i] }
+}
+
+priv fn find_box(d: [u8], from: u64, to: u64, kind: str) -> Option<Located> {
+    let name = std.bytes.of_str(kind)
+    let p = from
+    while p + 8 <= to {
+        let size = bits(d, p * 8, 32)
+        if size < 8 || size > to - p { return .None }
+        let same = d[p + 4] == name[0] && d[p + 5] == name[1] && d[p + 6] == name[2] && d[p + 7] == name[3]
+        if same { return .Some(Located { start: p, end: p + size }) }
+        p += size
+    }
+    .None
+}
