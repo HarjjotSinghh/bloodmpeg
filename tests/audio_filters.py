@@ -8,9 +8,6 @@ play them. Every case runs one filter chain through bmpeg and through FFmpeg and
 16-bit WAV files: the channel count, the sample rate and the number of frames must be identical.
 The samples must be identical too, except where a case names a tolerance:
 
-  * equalizer, bass, treble: FFmpeg runs these biquads with its own rounding, so samples may differ
-    by 1 step (equalizer, treble), 3 steps (bass) and 8 steps for a 10 dB bass shelf at 300 Hz. Frequencies far below 50 Hz amplify that rounding
-    noise inside FFmpeg itself and are outside the claim.
   * aresample: both use windowed-sinc conversion with different kernels. Frame counts are exact,
     and the signal-to-noise ratio between the two outputs on a smooth signal must exceed 50 dB.
 
@@ -99,13 +96,13 @@ def snr(a, b):
     return 10 * math.log10(signal / noise)
 
 
-def compare(label, source, spec, tolerance=0, minimum_snr=None):
+def compare(label, source, spec, tolerance=0, minimum_snr=None, extra=()):
     mine, theirs = work / "mine.wav", work / "theirs.wav"
     for path in (mine, theirs):
         path.unlink(missing_ok=True)
-    done = ffmpeg("-i", str(source), "-af", spec, str(theirs))
+    done = ffmpeg("-i", str(source), "-af", spec, *extra, str(theirs))
     assert done.returncode == 0, (label, spec, done.stderr)
-    bmpeg("-i", str(source), "-af", spec, str(mine))
+    bmpeg("-i", str(source), "-af", spec, *extra, str(mine))
     m, t = read_wav(mine), read_wav(theirs)
     assert m[:2] == t[:2], (label, spec, "format", m[:2], t[:2])
     assert len(m[2]) == len(t[2]), (label, spec, "samples", len(m[2]), len(t[2]))
@@ -134,6 +131,7 @@ def exact_cases():
         (stereo, "adelay=1000"), (stereo, "adelay=0"), (stereo, "adelay=0.04|0.04"),
         (stereo, "adelay=1.3|0"), (stereo, "adelay=delays=250|125"), (mono, "adelay=100"),
         (stereo, "adelay=10.5|20.5"), (stereo, "adelay=0|0"),
+        (stereo, "adelay=10|20|30"), (work / "s44.wav", "adelay=3050|20"), (mono, "adelay=20|10"),
         # atrim: times, samples, durations and the aliases starti, endi, durationi.
         (stereo, "atrim=start=0.5:end=1.2"), (stereo, "atrim=start_sample=100:end_sample=2000"),
         (stereo, "atrim=duration=0.3"), (stereo, "atrim=start=0.25:duration=0.5"),
@@ -142,11 +140,17 @@ def exact_cases():
         (mono, "atrim=start_sample=5"), (stereo, "atrim=start=1.9999"), (stereo, "atrim=durationi=0.01"),
         # An empty selection that a later filter pads is not empty any more.
         (stereo, "atrim=start=5,adelay=10"),
+        # The earliest start and the latest end count, a duration runs from the first sample kept, and
+        # positional values skip the aliases.
+        (stereo, "atrim=start=0.5:start_sample=100"), (stereo, "atrim=end=0.3:end_sample=30000"),
+        (stereo, "atrim=end=0.5:duration=1"), (stereo, "atrim=start_sample=1000:duration=0.5"),
+        (stereo, "atrim=start=0.5:duration=0.5:end=0.7"), (mono, "atrim=0.2:0.4"),
         # asetpts changes timestamps only.
         (stereo, "asetpts=PTS-STARTPTS"), (stereo, "asetpts=N/SR/TB"), (stereo, "asetpts=PTS"),
         # pan: routing, mixing and normalising gains with the resampler's Q15 rounding.
         (stereo, "pan=mono|c0=0.5*c0+0.5*c1"), (stereo, "pan=stereo|c0=c1|c1=c0"),
-        (stereo, "pan=stereo|c0<c0+c1|c1<c1"), (stereo, "pan=1c|c0=c0"), (stereo, "pan=mono|c0=c0"),
+        (stereo, "pan=stereo|c0<c0+c1|c1<c1"),
+        (stereo, "pan=mono|c0<c0-c1"), (stereo, "pan=stereo|c0<0.9*c0-0.3*c1|c1<-2*c1"), (stereo, "pan=1c|c0=c0"), (stereo, "pan=mono|c0=c0"),
         (stereo, "pan=mono|c0=c1"), (stereo, "pan=mono|c0=2*c0+2*c1"), (stereo, "pan=stereo|c0=c0"),
         (stereo, "pan=stereo|c0=c0|c1=0*c0"), (stereo, "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1"),
         (mono, "pan=stereo|c0=c0|c1=c0"), (mono, "pan=stereo|c0=0.7*c0|c1=0.3*c0"),
@@ -168,48 +172,68 @@ def exact_cases():
 def biquad_cases():
     stereo, mono = work / "s44.wav", work / "m22.wav"
     cases = [
-        (stereo, "equalizer=f=1000:t=q:w=1:g=6", 1), (stereo, "equalizer=f=300:t=o:w=2:g=-5", 1),
-        (stereo, "equalizer=f=8000:t=h:w=2000:g=8", 1), (stereo, "equalizer=f=1000:t=s:w=1:g=3", 1),
-        (stereo, "equalizer=f=1000:t=k:w=0.5:g=-3", 1), (stereo, "equalizer=f=440:g=0", 1),
-        (stereo, "equalizer=1000:q:1:6", 1), (mono, "equalizer=f=2000:g=-12", 1),
-        (stereo, "bass=g=6", 3), (stereo, "bass=g=-6:f=200", 3), (stereo, "bass=f=200:g=-9:t=h:w=100", 3),
-        (stereo, "bass=g=6:t=s:w=0.5", 3), (stereo, "bass=g=10:f=300:t=o:w=1", 8), (mono, "bass=g=6", 3),
-        (stereo, "treble=g=-6", 3), (stereo, "treble=g=5:f=5000:t=o:w=1", 3), (stereo, "treble=g=8:f=1000", 3),
-        (stereo, "treble=g=3:f=8000:t=k:w=3", 3), (mono, "treble=g=-9", 3),
-        (stereo, "bass=g=6,treble=g=-3", 3), (stereo, "equalizer=f=1000:g=3,bass=g=3:f=150", 3),
-        (stereo, "atrim=start=0.2,treble=g=4,adelay=10", 3),
+        (stereo, "equalizer=f=1000:t=q:w=1:g=6"), (stereo, "equalizer=f=300:t=o:w=2:g=-5"),
+        (stereo, "equalizer=f=8000:t=h:w=2000:g=8"), (stereo, "equalizer=f=1000:t=s:w=1:g=3"),
+        (stereo, "equalizer=f=1000:t=k:w=0.5:g=-3"), (stereo, "equalizer=f=440:g=0"),
+        (stereo, "equalizer=1000:q:1:6"), (mono, "equalizer=f=2000:g=-12"),
+        (stereo, "bass=g=6"), (stereo, "bass=g=-6:f=200"), (stereo, "bass=f=200:g=-9:t=h:w=100"),
+        (stereo, "bass=g=6:t=s:w=0.5"), (stereo, "bass=g=10:f=300:t=o:w=1"), (mono, "bass=g=6"),
+        (stereo, "treble=g=-6"), (stereo, "treble=g=5:f=5000:t=o:w=1"), (stereo, "treble=g=8:f=1000"),
+        (stereo, "treble=g=3:f=8000:t=k:w=3"), (mono, "treble=g=-9"),
+        (stereo, "bass=g=6,treble=g=-3"), (stereo, "equalizer=f=1000:g=3,bass=g=3:f=150"),
+        (stereo, "atrim=start=0.2,treble=g=4,adelay=10"),
+        (stereo, "highpass=f=1"), (stereo, "highpass=f=200"), (mono, "highpass=f=30:p=1"),
+        (stereo, "lowpass=f=22000"), (mono, "lowpass=f=3000"), (stereo, "bass=f=20:g=12"),
     ]
-    worst = 0
-    for source, spec, tolerance in cases:
-        got = compare("biquad", source, spec, tolerance)
-        print(f"  {spec}: worst difference {got} (allowed {tolerance})")
-        worst = max(worst, got)
-    print(f"ok {len(cases)} biquad cases, worst difference {worst} step(s)")
+    for source, spec in cases:
+        compare("biquad", source, spec)
+    print(f"ok {len(cases)} biquad cases, all exact")
     return len(cases)
 
 
 def resample_cases():
     wide = work / "smooth.wav"
     write_wav(wide, 2, 44100, smooth(2, 44100, 2.0))
+    narrow = work / "narrow.wav"
+    write_wav(narrow, 1, 22050, smooth(1, 22050, 1.5))
     cases = [(wide, "aresample=22050"), (wide, "aresample=osr=48000"), (wide, "aresample=16000"),
              (wide, "aresample=96000"), (wide, "atrim=start=0.1,aresample=32000"),
-             (work / "m22.wav", "aresample=8000")]
+             (narrow, "aresample=8000"),
+             # Samples above full scale and between two 16-bit steps survive a change of rate in a float chain.
+             (wide, "volume=4,aresample=48000,volume=0.25"), (wide, "bass=g=20,aresample=48000,volume=0.1"), (wide, "volume=0.002,aresample=48000,volume=300")]
     for source, spec in cases:
-        # The mono fixture has noise up to its Nyquist frequency; only its frame count is checked.
-        compare("resample", source, spec, minimum_snr=50 if source == wide else -200)
+        compare("resample", source, spec, minimum_snr=75)
     compare("resample", wide, "aresample=44100")
-    print(f"ok {len(cases) + 1} resample cases, frame counts exact")
-    return len(cases) + 1
+    # -ar and -ac after a chain that ends in float clip last.
+    after = [("volume=3", "-ar", "16000"), ("volume=3", "-ac", "1"), ("volume=3", "-ar", "48000", "-ac", "1"),
+             ("volume=3,afade=d=1", "-ar", "48000"), ("volume=3,volumedetect", "-ac", "1")]
+    for spec, *extra in after:
+        compare("convert", wide, spec, minimum_snr=50, extra=extra)
+    print(f"ok {len(cases) + 1 + len(after)} resample cases, frame counts exact")
+    return len(cases) + 1 + len(after)
 
 
 def chain_with_filters():
     """New filters before and after pass filters must keep the order FFmpeg applies them in."""
     stereo = work / "s44.wav"
-    for spec, tolerance in [("highpass=f=200,adelay=50", 1), ("lowpass=f=5000,pan=mono|c0=c0+c1", 1),
-                            ("afade=t=in:d=0.5,atrim=end=1.5", 1), ("adelay=50,afade=t=out:st=1.5:d=0.5", 1)]:
+    untimed = [("highpass=f=200,adelay=50", 0), ("lowpass=f=5000,pan=mono|c0=c0+c1", 0),
+               # Filters before a float filter that clip at 16 bits, and some that do not.
+               ("pan=mono|c0=3*c0,volume=0.25", 0), ("bass=g=20,acompressor", 1),
+               ("bass=g=20,volume=0.1", 0), ("bass=g=20,alimiter=limit=0.3", 1), ("bass=g=20,ebur128,volume=0.1", 0),
+               ("afade=t=in:d=0.5,atrim=end=1.5", 0), ("adelay=50,afade=t=out:st=1.5:d=0.5", 0)]
+    for spec, tolerance in untimed:
         compare("chain", stereo, spec, tolerance)
-    print("ok 4 chained cases")
-    return 4
+    # Samples keep their original times after atrim, and later filters read them, until asetpts resets them.
+    timed = ["atrim=start=1,afade=d=2", "atrim=start=1,afade=t=out:st=1.5:d=0.5", "atrim=start=0.5,atrim=start=1",
+             "atrim=start=0.5,atrim=end=1", "atrim=start=1,asetpts=PTS,afade=d=2",
+             "atrim=start=1,asetpts=PTS-STARTPTS,afade=d=1", "atrim=start=1,afade=ss=0:ns=60000",
+             "atrim=start=1,atrim=start=0.8:duration=0.5", "atrim=start=1,areverse,afade=d=2",
+             "atrim=start=1,atempo=1.5,afade=d=2", "atrim=start=1,adelay=500,afade=d=2",
+             "atrim=start=1,aecho,afade=d=2", "atrim=start=0.3,atrim=start=0.6,atrim=end=1.1"]
+    for spec in timed:
+        compare("chain", stereo, spec)
+    print(f"ok {len(untimed) + len(timed)} chained cases")
+    return len(untimed) + len(timed)
 
 
 def silence_lines(stderr):
@@ -231,7 +255,14 @@ def silence_cases():
         (tail, "volume=0.5,silencedetect=n=-40dB:d=0.2", []),
         (stereo, "silencedetect=n=-30dB:d=0.1", ["-ss", "0.3"]),
         (tail, "silencedetect=n=1:d=0.01", []),
+        # After a volume the samples are floats and the noise is not cut to a 16-bit step.
+        (stereo, "volume=1,silencedetect=n=-20dB:d=0.005", []),
+        (stereo, "volume=0.001,silencedetect=n=0.00002:d=0.01", []),
+        # Many short silences, whose times have small, tied and more than six digits.
+        (stereo, "silencedetect=n=-20dB:d=0", []),
+        (stereo, "atrim=start=0.7,silencedetect=n=-20dB:d=0.0005", []),
     ]
+    silent = []
     for source, spec, before in cases:
         want = subprocess.run(["ffmpeg", "-nostdin", "-v", "info", "-y", *before, "-i", str(source), "-af", spec,
                                str(work / "sd_ffmpeg.wav")], capture_output=True, timeout=120,
@@ -241,6 +272,10 @@ def silence_cases():
         got = bmpeg(*before, "-i", str(source), "-af", spec, str(work / "sd_bmpeg.wav"))
         assert silence_lines(got.stderr) == silence_lines(want.stderr), (
             spec, silence_lines(got.stderr), silence_lines(want.stderr))
+        if not silence_lines(want.stderr):
+            silent.append(spec)
+    # Two outputs without any line are equal too, so every case but the default one has to report something.
+    assert silent == ["silencedetect"], silent
     print(f"ok {len(cases)} silencedetect report cases")
     return len(cases)
 
@@ -277,10 +312,13 @@ def refusals():
         ("atrim=start=1.5:end=1.4", "no audio samples"), ("atrim=start=5,volume=2", "no audio samples"),
         ("atrim=nonsense=1", "atrim"), ("adelay=abc", "adelay"),
         ("adelay=-3", "adelay"), ("adelay=", "adelay"), ("adelay", "adelay"), ("adelay=5:all=2", "adelay"),
+        ("adelay=1.5S", "adelay"),
         ("asetpts=PTS+1", "asetpts"), ("asetpts", "asetpts"), ("aresample=0", "aresample"),
         ("aresample=fast", "aresample"), ("aresample=resampler=soxr", "aresample"),
         ("pan", "pan"), ("pan=stereo|c0=c7", "pan"), ("pan=5.1|c0=c0", "pan"), ("pan=mono|c0=c0*", "pan"),
-        ("pan=mono|c0=x", "pan"), ("equalizer", "equalizer"), ("equalizer=g=3", "equalizer"),
+        ("pan=mono|c0=x", "pan"),
+        ("pan=mono|c0=-c0", "pan"), ("pan=mono|c0=c0+c0", "pan"), ("pan=mono|c0=c0*0.5", "pan"),
+        ("pan=stereo|c0=FL|c1=c0", "pan"), ("equalizer", "equalizer"), ("equalizer=g=3", "equalizer"),
         ("equalizer=f=1000:t=x", "equalizer"), ("equalizer=f=30000:g=3", "equalizer"),
         ("bass=g=3:p=1", "bass"), ("bass=g=3:mix=0.5", "bass"), ("treble=g=3:w=0", "treble"),
         ("treble=f=0", "treble"), ("silencedetect=n=loud", "silencedetect"),
@@ -290,12 +328,7 @@ def refusals():
     for spec, name in cases:
         message = refuse("refusal", stereo, spec)
         print(f"  {spec}: {message.strip()}")
-        if name in ("loudnorm", "atempo", "acompressor", "dynaudnorm"):
-            assert name in message, (spec, message)
-        if name == "no audio samples":
-            assert name in message, (spec, message)
-        if name == "aresample":
-            assert "aresample" in message, (spec, message)
+        assert name in message, (spec, message)
     print(f"ok {len(cases)} refusals")
     return len(cases)
 
