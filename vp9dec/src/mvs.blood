@@ -1,0 +1,189 @@
+namespace vp9dec
+
+// Motion vectors: the candidates around a block, section 6.4.22, and the coded differences.
+
+/// What the modes of the two nearest neighbours add up to, by mode.
+const MODE_WEIGHT: [u8; 14] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 3, 1]
+/// The context of an inter mode for each sum of two weights.
+const MODE_SUM: [u8; 19] = [2, 3, 4, 1, 3, 0, 0, 0, 0, 5, 5, 0, 5, 0, 0, 0, 0, 0, 6]
+/// The quarter of a neighbour below 8x8 that is nearest to each quarter of a block: for neighbours
+/// to the side, then for those straight above.
+const NEAR_QUARTER: [u8; 8] = [1, 2, 1, 3, 3, 2, 3, 3]
+
+/// Up to two different vectors.
+struct Pair { mv: [Mv; 2] = [Mv {}, Mv {}], n: u64 = 0 }
+
+/// Adds `v` unless it is there already. True once the list is full.
+@inline
+priv fn Pair.add(mut p: Pair, v: Mv) -> bool {
+    if p.n == 0 {
+        p.mv[0] = v
+        p.n = 1
+        return false
+    }
+    if p.mv[0] == v { return false }
+    p.mv[1] = v
+    p.n = 2
+    true
+}
+
+/// The block at neighbour `i` of `b`, if it is inside the tile column.
+@inline
+priv fn Tile.beside(t: Tile, b: Block, i: u64) -> Option<u64> {
+    let at = b.size.to_u64() * 16 + i * 2
+    let row = b.row.to_i64() + MV_NEAR[at].to_i64()
+    let col = b.col.to_i64() + MV_NEAR[at + 1].to_i64()
+    if row < 0 || row >= t.rows.to_i64() || col < t.left.to_i64() || col >= t.right.to_i64() { return .None }
+    .Some(t.grid[row.to_u64() * (t.right - t.left) + col.to_u64() - t.left].to_u64())
+}
+
+/// The context of the inter modes of a block.
+fn Tile.mode_context(t: Tile, f: Shared, b: Block) -> u64 {
+    let sum: u64 = 0
+    for i in 0u64..2 {
+        if t.beside(b, i) is .Some(k) { sum += MODE_WEIGHT[t.blocks[k].modes[3].to_u64()].to_u64() }
+    }
+    MODE_SUM[sum].to_u64()
+}
+
+/// The nearest and near vectors of a block for reference `r`, or of one of its quarters when
+/// `quarter` is below 4.
+fn Tile.candidates(t: Tile, f: Shared, b: Block, r: i8, quarter: u64) -> [Mv; 2] {
+    let p = t.gather(f, b, r, quarter)
+    [f.bounded(b, p.mv[0]), f.bounded(b, p.mv[1])]
+}
+
+priv fn Tile.gather(t: Tile, f: Shared, b: Block, r: i8, quarter: u64) -> Pair {
+    let p = Pair {}
+    for i in 0u64..8 {
+        let .Some(k) = t.beside(b, i) else { continue }
+        let q: u64 = 3
+        if i < 2 && quarter < 4 && t.blocks[k].size < 3 {
+            let above = MV_NEAR[b.size.to_u64() * 16 + i * 2 + 1] == 0
+            q = NEAR_QUARTER[quarter * 2 + (if above { 1 } else { 0 })].to_u64()
+        }
+        if t.blocks[k].ref0 == r {
+            if p.add(t.blocks[k].mv[q]) { return p }
+        } else if t.blocks[k].ref1 == r {
+            if p.add(t.blocks[k].mv[4 + q]) { return p }
+        }
+    }
+    let old = Motion {}
+    if !f.before.is_empty() { old = f.before[b.row.to_u64() * f.cols + b.col.to_u64()] }
+    if old.ref0 == r {
+        if p.add(old.mv0) { return p }
+    } else if old.ref1 == r {
+        if p.add(old.mv1) { return p }
+    }
+    // Vectors to other pictures, turned around when those lie on the other side in time.
+    for i in 0u64..8 {
+        let .Some(k) = t.beside(b, i) else { continue }
+        let m = Motion { ref0: t.blocks[k].ref0, ref1: t.blocks[k].ref1, mv0: t.blocks[k].mv[3], mv1: t.blocks[k].mv[7] }
+        if f.add_other(mut p, m, r) { return p }
+    }
+    f.add_other(mut p, old, r)
+    p
+}
+
+/// Adds the vectors of `m` that do not refer to `r`. True once the list is full.
+priv fn Shared.add_other(f: Shared, mut p: Pair, m: Motion, r: i8) -> bool {
+    if m.ref0 <= 0 { return false }
+    if m.ref0 != r && p.add(f.turned(m.mv0, m.ref0, r)) { return true }
+    m.ref1 > 0 && m.ref1 != r && m.mv1 != m.mv0 && p.add(f.turned(m.mv1, m.ref1, r))
+}
+
+@overflow(wrap)
+priv fn Shared.turned(f: Shared, v: Mv, from: i8, to: i8) -> Mv {
+    if f.h.bias[from.to_u64()] == f.h.bias[to.to_u64()] { v } else { Mv { row: 0 - v.row, col: 0 - v.col } }
+}
+
+/// Keeps a candidate within 16 samples of the picture.
+priv fn Shared.bounded(f: Shared, b: Block, v: Mv) -> Mv {
+    let size = b.size.to_u64()
+    Mv {
+        row: limit(v.row, b.row.to_i64(), HIGH[size].to_i64(), f.rows.to_i64())
+        col: limit(v.col, b.col.to_i64(), WIDE[size].to_i64(), f.cols.to_i64())
+    }
+}
+
+@inline
+priv fn limit(v: i16, at: i64, side: i64, all: i64) -> i16 {
+    // The side of a block can reach past the picture, never by more than its own size.
+    std.num.max(std.num.min(v.to_i64(), 128 + (all - at - side) * 64), -(128 + at * 64)).to_i16()
+}
+
+/// Whether vectors near `v` are coded in eighths of a sample.
+priv fn Shared.eighths(f: Shared, v: Mv) -> bool {
+    let row = v.row.to_i32()
+    let col = v.col.to_i32()
+    f.h.fine && row > -64 && row < 64 && col > -64 && col < 64
+}
+
+/// Rounds a candidate towards zero to quarters of a sample where eighths are not coded.
+fn Shared.lowered(f: Shared, v: Mv) -> Mv {
+    if f.eighths(v) { return v }
+    Mv { row: even(v.row), col: even(v.col) }
+}
+
+@inline
+priv fn even(v: i16) -> i16 { if v & 1 == 0 { v } else if v > 0 { v - 1 } else { v + 1 } }
+
+/// The nearest or near vector of quarter `i` for reference number `r` of a block below 8x8. The
+/// quarters before it are known.
+fn Tile.quarter_vector(t: Tile, f: Shared, b: Block, r: u64, i: u64, near: bool) -> Mv {
+    if i > 0 && !near { return b.mv[r * 4 + (if i == 3 { 2 } else { 0 })] }
+    let list = t.candidates(f, b, if r == 0 { b.ref0 } else { b.ref1 }, i)
+    if i == 0 { return list[if near { 1 } else { 0 }] }
+    let nearest = b.mv[r * 4 + (if i == 3 { 2 } else { 0 })]
+    if i == 3 {
+        if b.mv[r * 4 + 1] != nearest { return b.mv[r * 4 + 1] }
+        if b.mv[r * 4] != nearest { return b.mv[r * 4] }
+    }
+    if list[0] != nearest { list[0] } else if list[1] != nearest { list[1] } else { Mv {} }
+}
+
+/// Reads a vector coded as a difference from `from`.
+@overflow(wrap)
+fn Tile.new_vector(mut t: Tile, f: Shared, from: Mv) -> Mv {
+    let joint = t.b.tree(TREE_JOINT, f.probs[P_JOINT..P_JOINT + 3])
+    t.counts[N_JOINT + joint] += 1
+    let fine = f.eighths(from)
+    let row: i16 = if joint >= 2 { t.vector_part(f, 0, fine) } else { 0 }
+    let col: i16 = if joint % 2 == 1 { t.vector_part(f, 1, fine) } else { 0 }
+    Mv { row: from.row + row, col: from.col + col }
+}
+
+/// One component of a difference, never 0. Rows are part 0 and columns part 1.
+priv fn Tile.vector_part(mut t: Tile, f: Shared, part: u64, fine: bool) -> i16 {
+    let p = P_MV + part * MV_SIZE
+    let n = N_MV + part * NMV_SIZE
+    let sign = t.b.read(f.probs[p + MV_SIGN].to_u64())
+    t.counts[n + NMV_SIGN + sign] += 1
+    let class = t.b.tree(TREE_CLASS, f.probs[p + MV_CLASS..p + MV_CLASS + 10])
+    t.counts[n + NMV_CLASS + class] += 1
+    let whole: u64 = 0
+    let base: u64 = 0
+    let fp = p + MV_FP
+    let count_fp = n + NMV_FP
+    if class == 0 {
+        whole = t.b.read(f.probs[p + MV_CLASS0].to_u64())
+        t.counts[n + NMV_CLASS0 + whole] += 1
+        fp = p + MV_CLASS0_FP + whole * 3
+        count_fp = n + NMV_CLASS0_FP + whole * 4
+    } else {
+        for i in 0..class {
+            let bit = t.b.read(f.probs[p + MV_BITS + i].to_u64())
+            t.counts[n + NMV_BITS + i * 2 + bit] += 1
+            whole = whole | bit << i
+        }
+        base = 8 << class
+    }
+    let part4 = t.b.tree(TREE_FP, f.probs[fp..fp + 3])
+    t.counts[count_fp + part4] += 1
+    // The last bit counts as a 1 where it is not coded.
+    let last: u64 = 1
+    if fine { last = t.b.read(f.probs[p + (if class == 0 { MV_CLASS0_HP } else { MV_HP })].to_u64()) }
+    t.counts[n + (if class == 0 { NMV_CLASS0_HP } else { NMV_HP }) + last] += 1
+    let size = (base + (whole << 3 | part4 << 1 | last) + 1).to_i16()
+    if sign == 1 { -size } else { size }
+}
