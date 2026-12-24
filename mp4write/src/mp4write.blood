@@ -1,0 +1,742 @@
+/// Writes MP4 files that hold one H.264 video track, one AAC-LC audio track, or both. The index
+/// comes before the media data, so playback can start before the whole file has arrived.
+namespace mp4write
+
+/// Why the input cannot be written.
+@derive(Show)
+pub struct Error {
+    pub reason: str
+}
+
+/// Samples in an AAC-LC packet.
+const AAC_FRAME: u64 = 1024
+/// The longest time in milliseconds, the longest duration in ticks and the largest file.
+/// Larger 32-bit numbers are negative to some readers.
+const MAX_32: u64 = 0x7FFFFFFF
+const NS: u64 = 1000000000
+/// Longest nominal frame, 10,000 seconds. It can be multiplied by any clock rate used here.
+const MAX_FRAME_NS: u64 = 10000000000000
+/// Clock for frames that follow no regular rate. A millisecond is 90 ticks.
+const FREE_SCALE: u64 = 90000
+
+/// When the frames of a video show, sorted by time.
+priv struct Grid {
+    /// Ticks per second.
+    scale: u64
+    /// Nominal frame duration in ticks.
+    step: u64
+    /// Ticks from zero to the first frame.
+    start: u64
+    /// Ticks from the first frame to each frame.
+    offsets: Vec<u64>
+}
+
+/// The first and last tick a value can have.
+@derive(Copy)
+priv struct Span { lo: i64, hi: i64 }
+
+/// Consecutive samples of a track that are stored together.
+@derive(Copy)
+priv struct Chunk {
+    first: u64
+    count: u64
+    /// The half second it belongs to.
+    slot: u64
+    /// Bytes from the start of the media data.
+    at: u64
+}
+
+/// Everything about a track except its samples.
+priv struct Track {
+    id: u64
+    scale: u64
+    /// Decode duration of each sample.
+    deltas: Vec<u64>
+    /// How long after its decode time each sample shows. Empty means that all are zero.
+    shifts: Vec<u64>
+    /// Ticks of nothing before the track starts.
+    wait: u64
+    /// The part of the track that plays, in ticks.
+    from: u64
+    length: u64
+    /// Numbers of the samples that decoding can start from, counted from 1.
+    keys: Vec<u64>
+    all_keys: bool
+    /// Zero for audio.
+    width: u64
+    height: u64
+    /// The sample description.
+    entry: Vec<u8>
+    chunks: Vec<Chunk>
+}
+
+/// Muxes H.264 and perhaps AAC-LC into a complete MP4 file. The arguments are the fields of
+/// `mp4read.Movie`: `config` is an AVCDecoderConfigurationRecord, `packets` are length-prefixed
+/// access units in decode order, and `times_ms` are their presentation times.
+///
+/// Times that fit a multiple of `frame_ns` are stored exactly, so 24 or 30000/1001 frames per second
+/// does not drift. Others are stored to the millisecond. `frame_ns` is also how long the last frame
+/// shows.
+pub fn mux(width: u64, height: u64, config: [u8], packets: [Vec<u8>], times_ms: [u64], frame_ns: u64, audio: Option<mp4read.Audio>) -> Vec<u8>
+    fails { Error }
+{
+    let tracks: Vec<Track> = [video_track(width, height, config, packets, times_ms, frame_ns)?]
+    if audio is .Some(a) {
+        tracks.push(audio_track(a, 2)?)
+        return write_file(move tracks, packets, a.packets)?
+    }
+    write_file(move tracks, packets, [])?
+}
+
+/// Writes an audio track alone, as in an .m4a file.
+pub fn audio_only(audio: mp4read.Audio) -> Vec<u8> fails { Error } {
+    let tracks: Vec<Track> = [audio_track(audio, 1)?]
+    write_file(move tracks, audio.packets, [])?
+}
+
+priv fn check(ok: bool, reason: str) -> () fails { Error } {
+    if !ok { fail Error { reason: reason.clone() } }
+}
+
+// Input checks
+
+/// `count` bits starting `from` bits in. Bits past the end are zero.
+priv fn bits(d: [u8], from: u64, count: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..from + count {
+        let bit: u64 = if i / 8 < d.len() { (d[i / 8].to_u64() >> (7 - i % 8)) & 1 } else { 0 }
+        v = v * 2 + bit
+    }
+    v
+}
+
+/// Walks the parameter sets of an AVCDecoderConfigurationRecord.
+priv fn check_video_config(d: [u8]) -> () fails { Error } {
+    check(d.len() >= 7 && d[0] == 1, "bad avcC record")?
+    check(d[1] == 66 || d[1] == 77 || d[1] == 100, "H.264 profile is not Baseline, Main or High")?
+    check(d[4] & 3 != 2, "bad NAL length size")?
+    let p: u64 = 5
+    for kind in [7u64, 8] {
+        check(p < d.len(), "bad avcC record")?
+        // The sequence set count shares its byte with three reserved bits.
+        let n = if kind == 7 { bits(d, p * 8 + 3, 5) } else { bits(d, p * 8, 8) }
+        check(n > 0, "no parameter sets")?
+        p += 1
+        for _ in 0..n {
+            check(p + 2 < d.len(), "bad avcC record")?
+            let size = bits(d, p * 8, 16)
+            check(size > 0 && bits(d, p * 8 + 19, 5) == kind, "bad parameter set")?
+            p += 2 + size
+            check(p <= d.len(), "bad avcC record")?
+        }
+    }
+    // High profile may add the pixel format and a count of further parameter sets.
+    if d[1] == 100 && p < d.len() {
+        check(p + 4 <= d.len(), "bad avcC record")?
+        check(d[p] & 3 <= 1 && d[p + 1] & 7 == 0 && d[p + 2] & 7 == 0, "video is not 8-bit 4:2:0")?
+        check(d[p + 3] == 0, "extended parameter sets")?
+    }
+}
+
+/// Walks the NAL units of a frame and returns whether it is an IDR picture.
+priv fn is_key(packet: [u8], prefix: u64) -> bool fails { Error } {
+    check(packet.len() > 0, "empty frame")?
+    let key = false
+    let picture = false
+    let p: u64 = 0
+    while p < packet.len() {
+        check(packet.len() - p > prefix, "NAL unit runs past its frame")?
+        let size = bits(packet, p * 8, prefix * 8)
+        p += prefix
+        check(size > 0, "empty NAL unit")?
+        check(size <= packet.len() - p, "NAL unit runs past its frame")?
+        let kind = packet[p] & 31
+        if kind >= 1 && kind <= 5 { picture = true }
+        if kind == 5 { key = true }
+        p += size
+    }
+    check(picture, "frame without a picture")?
+    key
+}
+
+/// Checks that an AudioSpecificConfig is AAC-LC and agrees with the other fields.
+priv fn check_audio_config(a: mp4read.Audio) -> () fails { Error } {
+    let d = a.config.view_of()
+    check(d.len() >= 2 && d.len() <= 1024 && bits(d, 0, 5) == 2, "audio is not AAC-LC")?
+    let rates: Vec<u64> = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    let index = bits(d, 5, 4)
+    let p: u64 = if index == 15 { 33 } else { 9 }
+    let rate = if index == 15 { bits(d, 9, 24) } else if index < rates.len() { rates[index] } else { 0 }
+    // Below 1000 the packet times in milliseconds could not be told apart from ticks.
+    check(rate == a.rate && rate >= 1000 && rate <= 96000, "bad audio sample rate")?
+    check(p + 7 <= d.len() * 8 && bits(d, p + 4, 3) == 0, "unsupported AAC frames")?
+    let counts: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 8, 0]
+    let layout = bits(d, p, 4)
+    // Layout zero describes the speakers after these fields. Its count is taken on trust.
+    let agrees = if layout == 0 { d.len() > 4 && a.channels > 0 && a.channels <= 8 } else { counts[layout] == a.channels && a.channels > 0 }
+    check(agrees, "bad audio channels")?
+    // HE-AAC announces its high frequencies after the plain configuration.
+    check(layout == 0 || bits(d, p + 7, 11) != 0x2B7 || bits(d, p + 23, 1) == 0, "audio is not AAC-LC")?
+}
+
+// Times
+
+/// `ticks` of one clock on another, rounded to the nearest tick, or up. Whole seconds are
+/// converted first so that nothing can overflow.
+priv fn convert(ticks: u64, from: u64, to: u64, up: bool) -> u64 {
+    ticks / from * to + (ticks % from * to + if up { from - 1 } else { from / 2 }) / from
+}
+
+/// All ticks that round to `ms`, moved back by `offset`.
+priv fn ticks_of(ms: u64, scale: u64, offset: u64) -> Span {
+    // A tick t rounds to (t * 1000 + scale / 2) / scale.
+    let low = ms * scale
+    let half = scale / 2
+    let first = if low > half { (low - half + 999) / 1000 } else { 0 }
+    let last = (low + scale - 1 - half) / 1000
+    Span { lo: first.to_i64() - offset.to_i64(), hi: last.to_i64() - offset.to_i64() }
+}
+
+priv fn meet(a: Span, b: Span) -> Span {
+    Span { lo: std.num.max(a.lo, b.lo), hi: std.num.min(a.hi, b.hi) }
+}
+
+/// Tries to place sorted times on multiples of `step`. All of them must round back to the same
+/// milliseconds. With `even` there is a frame on every step.
+priv fn on_steps(times: [u64], scale: u64, step: u64, even: bool) -> Option<Grid> {
+    let offsets: Vec<u64> = []
+    let span = Span { lo: 0, hi: std.i64.MAX }
+    let gap: u64 = 0
+    for i in 0..times.len() {
+        let n = if even { i } else { ((times[i] - times[0]) * scale + step * 500) / (step * 1000) }
+        let offset = n * step
+        if i > 0 {
+            if offset <= offsets[i - 1] { return .None }
+            gap = std.num.max(gap, offset - offsets[i - 1])
+        }
+        span = meet(span, ticks_of(times[i], scale, offset))
+        if span.lo > span.hi { return .None }
+        offsets.push(offset)
+    }
+    if gap > MAX_32 { return .None }
+    // Any start in the span gives the same milliseconds. A whole number of steps is likeliest, and
+    // then the first time as it is.
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    let whole = (lo + step - 1) / step * step
+    let start = if whole <= hi { whole } else { std.num.clamp(convert(times[0], 1000, scale, false), lo, hi) }
+    .Some(Grid { scale, step, start, offsets })
+}
+
+/// Finds a clock for sorted times.
+priv fn find_grid(times: [u64], frame_ns: u64) -> Grid fails { Error } {
+    // Look for the fraction behind frame_ns, which has been rounded: common rates first.
+    for k in 0..1001 {
+        let under: u64 = if k == 0 { 1 } else if k == 1 { 1001 } else { k }
+        let scale = (under * NS + frame_ns / 2) / frame_ns
+        if scale == 0 || scale > 1000000 { continue }
+        let exact = under * NS / scale
+        if exact > frame_ns + 1 || exact + 1 < frame_ns { continue }
+        let step = under
+        while scale < 10000 {
+            scale *= 2
+            step *= 2
+        }
+        if step > MAX_32 { continue }
+        if on_steps(times, scale, step, true) is .Some(grid) { return grid }
+        if on_steps(times, scale, step, false) is .Some(grid) { return grid }
+        break
+    }
+    // The coarser clock is for pauses too long for the finer one.
+    for scale in [FREE_SCALE, 1000u64] {
+        let step = std.num.max(convert(frame_ns, NS, scale, false), 1)
+        let offsets = [(t - times[0]) * scale / 1000 for t in times]
+        let fits = step <= MAX_32
+        for i in 1..offsets.len() { if offsets[i] - offsets[i - 1] > MAX_32 { fits = false } }
+        if fits { return Grid { scale, step, start: times[0] * scale / 1000, offsets } }
+    }
+    fail Error { reason: "bad frame duration" }
+}
+
+/// Recovers when AAC packets start, in samples. They follow each other without a gap as long as the
+/// milliseconds allow it. After a gap the time is only known to the millisecond.
+priv fn audio_ticks(times: [u64], rate: u64) -> Vec<u64> fails { Error } {
+    check(times[0] == 0, "audio does not start at zero")?
+    let ticks: Vec<u64> = []
+    let run: u64 = 0
+    let span = Span { lo: 0, hi: 0 }
+    for i in 0..times.len() + 1 {
+        let next = Span { lo: 1, hi: 0 }
+        if i < times.len() {
+            check(times[i] <= MAX_32, "audio is too long")?
+            next = meet(span, ticks_of(times[i], rate, (i - run) * AAC_FRAME))
+            if next.lo <= next.hi {
+                span = next
+                continue
+            }
+        }
+        // Packet i starts a new run, so the start of this one is settled.
+        for k in run..i { ticks.push(span.lo.to_u64() + (k - run) * AAC_FRAME) }
+        if i == times.len() { break }
+        run = i
+        let after = Span { lo: ticks[i - 1].to_i64() + 1, hi: std.i64.MAX }
+        span = meet(after, ticks_of(times[i], rate, 0))
+        check(span.lo <= span.hi, "audio times do not increase")?
+        check(span.lo - after.lo < MAX_32.to_i64(), "gap in the audio is too long")?
+    }
+    ticks
+}
+
+// Tracks
+
+priv fn video_track(width: u64, height: u64, config: [u8], packets: [Vec<u8>], times_ms: [u64], frame_ns: u64) -> Track
+    fails { Error }
+{
+    check(width > 0 && width <= 65535 && height > 0 && height <= 65535, "bad video size")?
+    check_video_config(config)?
+    let n = packets.len()
+    check(n > 0, "no frames")?
+    check(times_ms.len() == n, "need one time for each frame")?
+    check(n <= MAX_32, "too many frames")?
+    check(frame_ns > 0 && frame_ns <= MAX_FRAME_NS, "bad frame duration")?
+
+    let keys: Vec<u64> = []
+    let prefix = (config[4] & 3).to_u64() + 1
+    for i in 0..n { if is_key(packets[i], prefix)? { keys.push(i + 1) } }
+
+    // Sort by time, and remember which frame each time belongs to.
+    let order: Vec<u64> = []
+    for i in 0..n {
+        check(times_ms[i] <= MAX_32, "video is too long")?
+        order.push(times_ms[i] * n + i)
+    }
+    order.sort()
+    let sorted = [o / n for o in order]
+    let ranks = [0u64 for _ in 0..n]
+    // How many frames later than its place in the sorted times a frame can be decoded.
+    let late: u64 = 0
+    for r in 0..n {
+        if r > 0 { check(sorted[r] > sorted[r - 1], "two frames at the same time")? }
+        let i = order[r] % n
+        ranks[i] = r
+        if i > r { late = std.num.max(late, i - r) }
+    }
+    let Grid { scale, step, start, offsets } = find_grid(sorted, frame_ns)?
+
+    // Decoding runs `late` steps ahead of showing, through the same times in order. That way no frame
+    // shows before it is decoded, and a constant rate has a constant decode duration.
+    let from = late * step
+    check(from <= MAX_32, "frames are too far out of order")?
+    let decode = [if i < late { i * step } else { from + offsets[i - late] } for i in 0..n]
+    let deltas = [if i + 1 < n { decode[i + 1] - decode[i] } else { step } for i in 0..n]
+    let shifts: Vec<u64> = []
+    if late > 0 {
+        for i in 0..n {
+            let shift = from + offsets[ranks[i]] - decode[i]
+            check(shift <= MAX_32, "frames are too far out of order")?
+            shifts.push(shift)
+        }
+    }
+    Track {
+        id: 1,
+        scale,
+        deltas,
+        shifts,
+        wait: start,
+        from,
+        length: offsets[n - 1] + step,
+        all_keys: keys.len() == n,
+        keys,
+        width,
+        height,
+        entry: video_entry(width, height, config),
+        chunks: plan_chunks(decode, start, scale),
+    }
+}
+
+priv fn audio_track(a: mp4read.Audio, id: u64) -> Track fails { Error } {
+    check_audio_config(a)?
+    let n = a.packets.len()
+    check(n > 0, "no audio packets")?
+    check(a.times_ms.len() == n, "need one time for each audio packet")?
+    for p in a.packets { check(p.len() > 0, "empty audio packet")? }
+    let ticks = audio_ticks(a.times_ms, a.rate)?
+    check(a.padding_ns < NS, "bad audio padding")?
+    let padding = convert(a.padding_ns, NS, a.rate, false)
+    check(padding < AAC_FRAME, "bad audio padding")?
+    let end = ticks[n - 1] + AAC_FRAME - padding
+    let from = convert(a.delay_ns, NS, a.rate, false)
+    check(from < end, "nothing left of the audio")?
+    // The last packet lasts only as long as it is heard. The edit list says the same.
+    let deltas = [if i + 1 < n { ticks[i + 1] - ticks[i] } else { end - ticks[i] } for i in 0..n]
+    Track {
+        id,
+        scale: a.rate,
+        deltas,
+        shifts: [],
+        wait: 0,
+        from,
+        length: end - from,
+        keys: [],
+        all_keys: true,
+        width: 0,
+        height: 0,
+        entry: audio_entry(a),
+        chunks: plan_chunks(ticks, 0, a.rate),
+    }
+}
+
+/// Groups samples by the half second in which they are decoded.
+priv fn plan_chunks(decode: [u64], start: u64, scale: u64) -> Vec<Chunk> {
+    let chunks: Vec<Chunk> = []
+    for i in 0..decode.len() {
+        let slot = (start + decode[i]) * 2 / scale
+        let last = chunks.len()
+        if last > 0 && chunks[last - 1].slot == slot {
+            chunks[last - 1].count += 1
+        } else {
+            chunks.push(Chunk { first: i, count: 1, slot, at: 0 })
+        }
+    }
+    chunks
+}
+
+// Boxes
+
+/// Starts a box and returns where, for `close`.
+priv fn open(mut o: Vec<u8>, kind: str) -> u64 {
+    let at = o.len()
+    o.push_u32_be(0)
+    o.push_bytes(std.bytes.of_str(kind))
+    at
+}
+
+/// Like `open`, for a box with a version and flags.
+priv fn open_full(mut o: Vec<u8>, kind: str, version: u64, flags: u64) -> u64 {
+    let at = open(mut o, kind)
+    put(mut o, version << 24 | flags, 4)
+    at
+}
+
+priv fn close(mut o: Vec<u8>, at: u64) {
+    let size = (o.len() - at).to_u32()
+    o.put_u32_be(at, size)
+}
+
+/// A big-endian number of `size` bytes.
+priv fn put(mut o: Vec<u8>, value: u64, size: u64) {
+    for i in 0..size { o.push(((value >> ((size - 1 - i) * 8)) & 255).to_u8()) }
+}
+
+priv fn put_matrix(mut o: Vec<u8>) {
+    for v in [0x10000u64, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { put(mut o, v, 4) }
+}
+
+/// Runs of equal values, each as a count and the value.
+priv fn put_runs(mut o: Vec<u8>, kind: str, values: [u64]) {
+    let box = open_full(mut o, kind, 0, 0)
+    let count_at = o.len()
+    put(mut o, 0, 4)
+    let runs: u64 = 0
+    let i: u64 = 0
+    while i < values.len() {
+        let end = i + 1
+        while end < values.len() && values[end] == values[i] { end += 1 }
+        put(mut o, end - i, 4)
+        put(mut o, values[i], 4)
+        runs += 1
+        i = end
+    }
+    o.put_u32_be(count_at, runs.to_u32())
+    close(mut o, box)
+}
+
+priv fn video_entry(width: u64, height: u64, config: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let entry = open(mut o, "avc1")
+    put(mut o, 0, 6)
+    put(mut o, 1, 2)
+    put(mut o, 0, 8)
+    put(mut o, 0, 8)
+    put(mut o, width, 2)
+    put(mut o, height, 2)
+    // 72 dots per inch, across and down.
+    put(mut o, 0x480000, 4)
+    put(mut o, 0x480000, 4)
+    put(mut o, 0, 4)
+    put(mut o, 1, 2)
+    // An empty name for the encoder.
+    for _ in 0..4 { put(mut o, 0, 8) }
+    put(mut o, 24, 2)
+    put(mut o, 0xFFFF, 2)
+    let avcc = open(mut o, "avcC")
+    o.push_bytes(config)
+    close(mut o, avcc)
+    close(mut o, entry)
+    o
+}
+
+/// Header of an MPEG-4 descriptor, with its size spread over four bytes of seven bits.
+priv fn put_descriptor(mut o: Vec<u8>, kind: u64, size: u64) {
+    put(mut o, kind, 1)
+    for shift in [21u64, 14, 7] { put(mut o, (size >> shift) & 127 | 128, 1) }
+    put(mut o, size & 127, 1)
+}
+
+priv fn audio_entry(a: mp4read.Audio) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let entry = open(mut o, "mp4a")
+    put(mut o, 0, 6)
+    put(mut o, 1, 2)
+    put(mut o, 0, 8)
+    put(mut o, a.channels, 2)
+    put(mut o, 16, 2)
+    put(mut o, 0, 4)
+    // A 16.16 number. Rates that do not fit are found in the AudioSpecificConfig.
+    put(mut o, if a.rate < 65536 { a.rate << 16 } else { 0 }, 4)
+    let esds = open_full(mut o, "esds", 0, 0)
+    let size = a.config.len()
+    put_descriptor(mut o, 3, 3 + 5 + 13 + 5 + size + 5 + 1)
+    put(mut o, 0, 3)
+    put_descriptor(mut o, 4, 13 + 5 + size)
+    // MPEG-4 audio, an audio stream, no buffer size.
+    put(mut o, 0x40, 1)
+    put(mut o, 0x15, 1)
+    put(mut o, 0, 3)
+    // Most bits in any second of packets, then the average.
+    let window = a.rate / AAC_FRAME + 1
+    let total: u64 = 0
+    let recent: u64 = 0
+    let most: u64 = 0
+    for i in 0..a.packets.len() {
+        total += a.packets[i].len()
+        recent += a.packets[i].len()
+        if i >= window { recent -= a.packets[i - window].len() }
+        most = std.num.max(most, recent)
+    }
+    put(mut o, std.num.min(most * 8, MAX_32), 4)
+    put(mut o, std.num.min(total * 8 * a.rate / (a.packets.len() * AAC_FRAME), MAX_32), 4)
+    put_descriptor(mut o, 5, size)
+    o.push_bytes(a.config)
+    // The sync layer setting that MP4 files have to use.
+    put_descriptor(mut o, 6, 1)
+    put(mut o, 2, 1)
+    close(mut o, esds)
+    close(mut o, entry)
+    o
+}
+
+/// How long a track takes up the movie clock, with the wait in front.
+priv fn shown(t: Track, movie_scale: u64) -> u64 {
+    convert(t.wait, t.scale, movie_scale, false) + convert(t.length, t.scale, movie_scale, true)
+}
+
+/// The two dates, `middle`, and the duration, which are 64 bits wide in version 1.
+priv fn open_header(mut o: Vec<u8>, kind: str, flags: u64, middle: [u64], duration: u64) -> u64 {
+    let wide = duration > MAX_32
+    let size: u64 = if wide { 8 } else { 4 }
+    let at = open_full(mut o, kind, if wide { 1 } else { 0 }, flags)
+    put(mut o, 0, size)
+    put(mut o, 0, size)
+    for v in middle { put(mut o, v, 4) }
+    put(mut o, duration, size)
+    at
+}
+
+priv fn put_edits(mut o: Vec<u8>, t: Track, movie_scale: u64) {
+    let wait = convert(t.wait, t.scale, movie_scale, false)
+    let length = convert(t.length, t.scale, movie_scale, true)
+    let wide = wait > MAX_32 || length > MAX_32 || t.from > MAX_32
+    let size: u64 = if wide { 8 } else { 4 }
+    let edts = open(mut o, "edts")
+    let elst = open_full(mut o, "elst", if wide { 1 } else { 0 }, 0)
+    put(mut o, if wait > 0 { 2 } else { 1 }, 4)
+    if wait > 0 {
+        put(mut o, wait, size)
+        // A start of -1 shows nothing.
+        for _ in 0..size { put(mut o, 255, 1) }
+        put(mut o, 0x10000, 4)
+    }
+    put(mut o, length, size)
+    put(mut o, t.from, size)
+    put(mut o, 0x10000, 4)
+    close(mut o, elst)
+    close(mut o, edts)
+}
+
+/// Says that every audio packet needs the one before it to decode properly. Apple's players ignore
+/// the start of the edit list without this, and drop 2112 samples instead.
+priv fn put_roll(mut o: Vec<u8>, packets: u64) {
+    let roll = std.bytes.of_str("roll")
+    let sgpd = open_full(mut o, "sgpd", 1, 0)
+    o.push_bytes(roll)
+    // One description of two bytes: go back one packet.
+    put(mut o, 2, 4)
+    put(mut o, 1, 4)
+    put(mut o, 0xFFFF, 2)
+    close(mut o, sgpd)
+    let sbgp = open_full(mut o, "sbgp", 0, 0)
+    o.push_bytes(roll)
+    // One run, in which all packets have the first description.
+    put(mut o, 1, 4)
+    put(mut o, packets, 4)
+    put(mut o, 1, 4)
+    close(mut o, sbgp)
+}
+
+priv fn put_track(mut o: Vec<u8>, t: Track, packets: [Vec<u8>], movie_scale: u64, base: u64) {
+    let video = t.width > 0
+    let trak = open(mut o, "trak")
+    // Enabled, and part of the movie.
+    let tkhd = open_header(mut o, "tkhd", 3, [t.id, 0], shown(t, movie_scale))
+    put(mut o, 0, 8)
+    put(mut o, 0, 4)
+    put(mut o, if video { 0 } else { 0x100 }, 2)
+    put(mut o, 0, 2)
+    put_matrix(mut o)
+    put(mut o, t.width << 16, 4)
+    put(mut o, t.height << 16, 4)
+    close(mut o, tkhd)
+    put_edits(mut o, t, movie_scale)
+
+    let mdia = open(mut o, "mdia")
+    let total: u64 = 0
+    for d in t.deltas { total += d }
+    let mdhd = open_header(mut o, "mdhd", 0, [t.scale], total)
+    // No language.
+    put(mut o, 0x55C4, 2)
+    put(mut o, 0, 2)
+    close(mut o, mdhd)
+    let hdlr = open_full(mut o, "hdlr", 0, 0)
+    put(mut o, 0, 4)
+    o.push_bytes(std.bytes.of_str(if video { "vide" } else { "soun" }))
+    put(mut o, 0, 8)
+    put(mut o, 0, 4)
+    o.push_bytes(std.bytes.of_str(if video { "video" } else { "audio" }))
+    put(mut o, 0, 1)
+    close(mut o, hdlr)
+
+    let minf = open(mut o, "minf")
+    let head = open_full(mut o, if video { "vmhd" } else { "smhd" }, 0, if video { 1 } else { 0 })
+    put(mut o, 0, if video { 8 } else { 4 })
+    close(mut o, head)
+    let dinf = open(mut o, "dinf")
+    let dref = open_full(mut o, "dref", 0, 0)
+    put(mut o, 1, 4)
+    // The media data is in this file.
+    let url = open_full(mut o, "url ", 0, 1)
+    close(mut o, url)
+    close(mut o, dref)
+    close(mut o, dinf)
+
+    let stbl = open(mut o, "stbl")
+    let stsd = open_full(mut o, "stsd", 0, 0)
+    put(mut o, 1, 4)
+    o.push_bytes(t.entry)
+    close(mut o, stsd)
+    put_runs(mut o, "stts", t.deltas)
+    if t.shifts.len() > 0 { put_runs(mut o, "ctts", t.shifts) }
+    if !t.all_keys {
+        let stss = open_full(mut o, "stss", 0, 0)
+        put(mut o, t.keys.len(), 4)
+        for k in t.keys { put(mut o, k, 4) }
+        close(mut o, stss)
+    }
+    let stsc = open_full(mut o, "stsc", 0, 0)
+    let count_at = o.len()
+    put(mut o, 0, 4)
+    let runs: u64 = 0
+    for i in 0..t.chunks.len() {
+        if i > 0 && t.chunks[i].count == t.chunks[i - 1].count { continue }
+        put(mut o, i + 1, 4)
+        put(mut o, t.chunks[i].count, 4)
+        put(mut o, 1, 4)
+        runs += 1
+    }
+    o.put_u32_be(count_at, runs.to_u32())
+    close(mut o, stsc)
+    let stsz = open_full(mut o, "stsz", 0, 0)
+    put(mut o, 0, 4)
+    put(mut o, packets.len(), 4)
+    for p in packets { put(mut o, p.len(), 4) }
+    close(mut o, stsz)
+    let stco = open_full(mut o, "stco", 0, 0)
+    put(mut o, t.chunks.len(), 4)
+    for c in t.chunks { put(mut o, base + c.at, 4) }
+    close(mut o, stco)
+    if !video { put_roll(mut o, packets.len()) }
+    close(mut o, stbl)
+    close(mut o, minf)
+    close(mut o, mdia)
+    close(mut o, trak)
+}
+
+/// Everything in front of the media data, which starts at `base`.
+priv fn put_head(mut o: Vec<u8>, tracks: [Track], first: [Vec<u8>], second: [Vec<u8>], movie_scale: u64, base: u64) {
+    let ftyp = open(mut o, "ftyp")
+    o.push_bytes(std.bytes.of_str(if tracks[0].width > 0 { "isom" } else { "M4A " }))
+    put(mut o, 512, 4)
+    o.push_bytes(std.bytes.of_str(if tracks[0].width > 0 { "isomiso2avc1mp41" } else { "M4A isomiso2mp42" }))
+    close(mut o, ftyp)
+    let moov = open(mut o, "moov")
+    let duration: u64 = 0
+    for t in tracks { duration = std.num.max(duration, shown(t, movie_scale)) }
+    let mvhd = open_header(mut o, "mvhd", 0, [movie_scale], duration)
+    // Normal speed and volume.
+    put(mut o, 0x10000, 4)
+    put(mut o, 0x100, 2)
+    put(mut o, 0, 2)
+    put(mut o, 0, 8)
+    put_matrix(mut o)
+    for _ in 0..3 { put(mut o, 0, 8) }
+    put(mut o, tracks.len() + 1, 4)
+    close(mut o, mvhd)
+    put_track(mut o, tracks[0], first, movie_scale, base)
+    if tracks.len() > 1 { put_track(mut o, tracks[1], second, movie_scale, base) }
+    close(mut o, moov)
+}
+
+/// Puts the tracks together. `first` and `second` are the samples of each.
+priv fn write_file(move tracks: Vec<Track>, first: [Vec<u8>], second: [Vec<u8>]) -> Vec<u8> fails { Error } {
+    // Edits are stored in ticks of the movie clock. Audio lengths are exact when it is a multiple of
+    // the sample rate, and the wait before the video is exact when it is no coarser than the video's.
+    let last = tracks[tracks.len() - 1].scale
+    let movie_scale = (tracks[0].scale + last - 1) / last * last
+
+    // Take turns by half seconds, video first.
+    let order: Vec<Chunk> = []
+    let sources: Vec<u64> = []
+    let next: Vec<u64> = [0, 0]
+    let size: u64 = 0
+    loop {
+        let pick: Option<u64> = .None
+        for t in 0..tracks.len() {
+            if next[t] == tracks[t].chunks.len() { continue }
+            let better = if pick is .Some(p) { tracks[t].chunks[next[t]].slot < tracks[p].chunks[next[p]].slot } else { true }
+            if better { pick = .Some(t) }
+        }
+        let .Some(t) = pick else { break }
+        let c = tracks[t].chunks[next[t]]
+        tracks[t].chunks[next[t]].at = size
+        next[t] += 1
+        order.push(c)
+        sources.push(t)
+        for i in c.first..c.first + c.count { size += if t == 0 { first[i].len() } else { second[i].len() } }
+        check(size <= MAX_32, "file is too large")?
+    }
+
+    // The offsets have a fixed width, so a trial run tells where the media data will start.
+    let trial: Vec<u8> = []
+    put_head(mut trial, tracks, first, second, movie_scale, 0)
+    let base = trial.len() + 8
+    check(base + size <= MAX_32, "file is too large")?
+    let o: Vec<u8> = Vec.with_capacity<u8>(base + size)
+    put_head(mut o, tracks, first, second, movie_scale, base)
+    put(mut o, size + 8, 4)
+    o.push_bytes(std.bytes.of_str("mdat"))
+    for k in 0..order.len() {
+        let c = order[k]
+        for i in c.first..c.first + c.count { o.push_bytes(if sources[k] == 0 { first[i].view_of() } else { second[i].view_of() }) }
+    }
+    o
+}

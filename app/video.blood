@@ -2,80 +2,166 @@ namespace app
 
 const LIMIT: u64 = 256 * 1024 * 1024
 
-struct Sink {
+priv enum Encoder {
+    Lossless(avcenc.Encoder)
+    Quantized(avcquant.Encoder)
+    Ffv1(ffv1.Encoder)
+}
+
+priv struct Sink {
     pipeline: Plan
     src: Geometry
-    encoder: ffv1.Encoder
+    elementary: bool
+    encoder: Option<Encoder>
     packets: Vec<Vec<u8>>
     times: Vec<u64>
     used: u64 = 0
 }
 
-fn sink(spec: str, src: Geometry) -> Sink fails { Problem, ffv1.Error } {
-    let pipeline = plan(spec, src)?
-    let size = ffv1.Size { width: pipeline.dst.w, height: pipeline.dst.h }
-    let encoder = ffv1.Encoder.new(size, ffv1.EncoderOptions {})?
-    Sink { pipeline, src, encoder, packets: [], times: [] }
+priv fn sink(o: Options, src: Geometry) -> Sink fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error } {
+    let pipeline = plan(o.spec, src)?
+    let g = pipeline.dst
+    let qp = o.qp ?? 23
+    let encoder: Encoder = if o.video == "ffv1" {
+        let size = ffv1.Size { width: g.w, height: g.h }
+        .Ffv1(ffv1.Encoder.new(size, ffv1.EncoderOptions {})?)
+    } else if qp != 0 {
+        .Quantized(avcquant.Encoder.new(g.w, g.h, qp)?)
+    } else {
+        .Lossless(avcenc.Encoder.new(g.w, g.h)?)
+    }
+    Sink { pipeline, src, elementary: o.output.ends_with(".h264"), encoder: .Some(move encoder), packets: [], times: [] }
 }
 
-fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64) fails { Problem, ffv1.Error } {
+priv fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64)
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error } {
     if s.times.len() >= 100000 { fail Problem { message: "too many frames" } }
     let filtered = apply(move pixels, s.src, s.pipeline)?
-    let packet = s.encoder.encode(filtered)?
+    let .Some(enc) = s.encoder.take() else { fail Problem { message: "missing encoder" } }
+    let packet = match move enc {
+        .Lossless(e) => {
+            let data = e.encode(filtered)?
+            s.encoder = .Some(.Lossless(move e))
+            move data
+        },
+        .Quantized(e) => {
+            let data = e.encode(filtered)?
+            s.encoder = .Some(.Quantized(move e))
+            move data
+        },
+        .Ffv1(e) => {
+            let data = e.encode(filtered)?
+            s.encoder = .Some(.Ffv1(move e))
+            move data
+        }
+    }
     s.used += packet.len()
     if s.used > LIMIT { fail Problem { message: "encoded packets exceed 256 MiB" } }
     s.packets.push(move packet)
     s.times.push(time)
 }
 
-fn Sink.finish(s: Sink, frame_ns: u64) -> Vec<u8> fails { Problem } {
-    if s.times.is_empty() { fail Problem { message: "no video frames" } }
-    let g = s.pipeline.dst
-    try {
-        mkvwrite.mux(g.w, g.h, s.encoder.configuration(), s.packets, s.times, frame_ns)?
-    } catch { _ => fail Problem { message: "could not mux Matroska video" } }
+priv fn packet_budget(bytes: u64, audio: Option<mp4read.Audio>) fails { Problem } {
+    let used = bytes
+    if audio is .Some(track) {
+        for packet in track.packets { used += packet.len() }
+    }
+    if used > LIMIT { fail Problem { message: "combined packets exceed 256 MiB" } }
 }
 
-fn from_raw(data: Vec<u8>, spec: str) -> Vec<u8> fails { Problem, ffv1.Error } {
+priv fn Sink.finish(s: Sink, frame_ns: u64, move audio: Option<mp4read.Audio>) -> Vec<u8>
+    fails { Problem, mp4write.Error } {
+    if s.times.is_empty() { fail Problem { message: "no video frames" } }
+    packet_budget(s.used, audio)?
+    let g = s.pipeline.dst
+    let .Some(enc) = s.encoder else { fail Problem { message: "missing encoder" } }
+    let config = match enc {
+        .Lossless(e) => e.configuration(),
+        .Quantized(e) => e.configuration(),
+        .Ffv1(e) => e.configuration()
+    }
+    if s.elementary { return mp4write.annex_b(config, s.packets)? }
+    if !(enc is .Ffv1(_)) {
+        return mp4write.mux(g.w, g.h, config, s.packets, s.times, frame_ns, audio)?
+    }
+    try {
+        if move audio is .Some(a) {
+            let track = mkvwrite.Audio {
+                config: a.config, rate: a.rate, channels: a.channels, packets: a.packets
+                times_ms: a.times_ms, delay_ns: a.delay_ns, padding_ns: a.padding_ns
+            }
+            return mkvwrite.mux_audio(g.w, g.h, config, s.packets, s.times, frame_ns, track)?
+        }
+        mkvwrite.mux(g.w, g.h, config, s.packets, s.times, frame_ns)?
+    } catch {
+        mkvwrite.Error.BadAudioConfig => fail Problem { message: "expected AAC-LC with a standard channel configuration (1 to 7)" },
+        _ => fail Problem { message: "could not mux Matroska" }
+    }
+}
+
+priv fn select_audio(o: Options, move source: Option<mp4read.Audio>, move extra: Option<mp4read.Audio>) -> Option<mp4read.Audio> fails { Problem } {
+    if o.require_audio && source.is_none() && extra.is_none() { fail Problem { message: "missing mapped audio stream" } }
+    if o.no_audio { .None } else if extra.is_some() { move extra } else { move source }
+}
+
+priv fn from_raw(data: Vec<u8>, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error } {
+    let audio = select_audio(o, .None, move extra)?
     let raw = y4m_header(data)?
-    let output = sink(spec, raw.size)?
+    let output = sink(o, raw.size)?
     let pos = raw.first
     while pos < data.len() {
         let timestamp = (output.times.len() * 1000 * raw.fps_den + raw.fps_num / 2) / raw.fps_num
         let frame = raw_frame(data, mut pos, raw.size)?
         output.push(move frame, timestamp)?
     }
-    output.finish((1000000000 * raw.fps_den + raw.fps_num / 2) / raw.fps_num)?
+    output.finish((1000000000 * raw.fps_den + raw.fps_num / 2) / raw.fps_num, move audio)?
 }
 
-fn from_mkv(data: [u8], spec: str) -> Vec<u8> fails { Problem, ffv1.Error } {
-    let movie = try { mkvread.parse(data)? }
-        catch { mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" } }
+priv fn read_mkv(data: [u8]) -> mkvread.Movie fails { Problem } {
+    try { mkvread.parse(data)? }
+    catch { mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" } }
+}
+
+priv fn from_mkv(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error } {
+    let movie = read_mkv(data)?
     let src = geometry(movie.width, movie.height)?
     let size = ffv1.Size { width: src.w, height: src.h }
     let decoder = ffv1.Decoder.new(size, movie.config)?
     if !(decoder.format() is .Yuv420p) {
         fail Problem { message: "expected FFV1 with 8-bit YUV420 pixels" }
     }
-    let output = sink(spec, src)?
+    let output = sink(o, src)?
     for i in 0..movie.packets.len() {
         let frame = decoder.decode(movie.packets[i])?
         output.push(move frame, movie.times_ms[i])?
     }
-    output.finish(movie.frame_ns)?
+    output.finish(movie.frame_ns, select_audio(o, movie.audio.take(), move extra)?)?
 }
 
 struct Pending { time: u64, pixels: Vec<u8> }
 
 // H.264 supplies pictures in dependency order. Flush each picture as soon as
 // the next presentation timestamp is available, before applying the filters.
-fn from_mp4(data: [u8], spec: str) -> Vec<u8> fails { Problem, ffv1.Error } {
-    let movie = try { mp4read.parse(data)? }
+priv fn from_mp4(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error } {
+    let movie = try {
+        if o.no_audio || extra.is_some() { mp4read.video_only(data)? } else { mp4read.parse(data)? }
+    }
         catch { mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" } }
     let src = geometry(movie.width, movie.height)?
+    let audio = select_audio(o, movie.audio.take(), move extra)?
+    if o.video == "copy" {
+        if o.output.ends_with(".h264") { return mp4write.annex_b(movie.config, movie.packets)? }
+        let bytes: u64 = 0
+        for packet in movie.packets { bytes += packet.len() }
+        packet_budget(bytes, audio)?
+        return mp4write.mux(src.w, src.h, movie.config, movie.packets, movie.times_ms, movie.frame_ns, audio)?
+    }
     let decoder = try { avc.Decoder.new(movie.config, src.w, src.h)? }
         catch { avc.Error { reason } => fail Problem { message: "H.264: $reason" } }
-    let output = sink(spec, src)?
+    let output = sink(o, src)?
     let times = movie.times_ms.clone()
     times.sort_u64()
     let pending: Vec<Pending> = []
@@ -97,22 +183,5 @@ fn from_mp4(data: [u8], spec: str) -> Vec<u8> fails { Problem, ffv1.Error } {
         }
     }
     if !pending.is_empty() { fail Problem { message: "incomplete display queue" } }
-    if movie.audio is .Some(a) {
-        for packet in a.packets {
-            output.used += packet.len()
-            if output.used > LIMIT { fail Problem { message: "combined packets exceed 256 MiB" } }
-        }
-        let track = mkvwrite.Audio {
-            config: a.config, rate: a.rate, channels: a.channels, packets: a.packets
-            times_ms: a.times_ms, delay_ns: a.delay_ns, padding_ns: a.padding_ns
-        }
-        let g = output.pipeline.dst
-        return try {
-            mkvwrite.mux_audio(g.w, g.h, output.encoder.configuration(), output.packets, output.times, movie.frame_ns, track)?
-        } catch {
-            mkvwrite.Error.BadAudioConfig => fail Problem { message: "expected AAC-LC with a standard channel configuration (1 to 7)" },
-            _ => fail Problem { message: "could not mux Matroska video and audio" }
-        }
-    }
-    output.finish(movie.frame_ns)?
+    output.finish(movie.frame_ns, move audio)?
 }

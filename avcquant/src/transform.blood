@@ -1,0 +1,133 @@
+namespace avcquant
+
+// ITU-T H.264 section 8.5 with flat scaling, and the matching forward transform and quantizer.
+const SCAN: [u64; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+const FACTORS: [i64; 18] = [
+    10, 13, 16, 11, 14, 18, 13, 16, 20,
+    14, 18, 23, 16, 20, 25, 18, 23, 29
+]
+// 2^21 / (FACTORS * the gain of the forward and inverse transforms: 16, 20 or 25 by class).
+const MULTIPLIERS: [i64; 18] = [
+    13107, 8066, 5243, 11916, 7490, 4660, 10082, 6554, 4194,
+    9362, 5825, 3647, 8192, 5243, 3355, 7282, 4559, 2893
+]
+const CHROMA_QP: [i64; 22] = [
+    29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39
+]
+
+/// Larger levels need escape codes that only the High profiles have.
+const MAX_LEVEL: i64 = 2047
+
+fn chroma_qp(qp: i64) -> i64 { if qp < 30 { qp } else { CHROMA_QP[qp.to_u64() - 30] } }
+
+/// Quantizer settings of one plane type. `round` is the rounding offset as a fraction of 1/64 step.
+@derive(Copy)
+struct Quant {
+    qp: i64
+    round: i64
+}
+
+fn class(pos: u64) -> u64 { pos % 2 + (pos / 4) % 2 }
+
+fn scale(qp: i64, pos: u64) -> i64 { FACTORS[(qp.to_u64() % 6) * 3 + class(pos)] << (qp / 6) }
+
+/// Quantizes one transform coefficient. `extra` is 1 for DC values, which a second transform has
+/// doubled.
+fn Quant.level(q: Quant, w: i64, pos: u64, extra: i64) -> i64 {
+    let shift = 15 + q.qp / 6 + extra
+    let size = (if w < 0 { -w } else { w }) * MULTIPLIERS[(q.qp.to_u64() % 6) * 3 + class(pos)]
+    let v = std.num.min((size + (q.round << (shift - 6))) >> shift, MAX_LEVEL)
+    if w < 0 { -v } else { v }
+}
+
+fn hadamard(mut v: [i64; 16]) {
+    for pass in 0..2 {
+        let step: u64 = if pass == 0 { 1 } else { 4 }
+        for i in 0..4 {
+            let at = i * (5 - step)
+            let a = v[at] + v[at + step]
+            let b = v[at] - v[at + step]
+            let c = v[at + 2 * step] + v[at + 3 * step]
+            let d = v[at + 2 * step] - v[at + 3 * step]
+            v[at] = a + c
+            v[at + step] = a - c
+            v[at + 2 * step] = b - d
+            v[at + 3 * step] = b + d
+        }
+    }
+}
+
+fn forward(mut v: [i64; 16]) {
+    for pass in 0..2 {
+        let step: u64 = if pass == 0 { 1 } else { 4 }
+        for i in 0..4 {
+            let at = i * (5 - step)
+            let a = v[at] + v[at + 3 * step]
+            let b = v[at + step] + v[at + 2 * step]
+            let c = v[at + step] - v[at + 2 * step]
+            let d = v[at] - v[at + 3 * step]
+            v[at] = a + b
+            v[at + step] = 2 * d + c
+            v[at + 2 * step] = a - b
+            v[at + 3 * step] = d - 2 * c
+        }
+    }
+}
+
+fn inverse(mut v: [i64; 16]) {
+    for pass in 0..2 {
+        let step: u64 = if pass == 0 { 1 } else { 4 }
+        for i in 0..4 {
+            let at = i * (5 - step)
+            let e = v[at] + v[at + 2 * step]
+            let f = v[at] - v[at + 2 * step]
+            let g = (v[at + step] >> 1) - v[at + 3 * step]
+            let h = v[at + step] + (v[at + 3 * step] >> 1)
+            v[at] = e + h
+            v[at + step] = f + g
+            v[at + 2 * step] = f - g
+            v[at + 3 * step] = e - h
+        }
+    }
+}
+
+/// Source minus prediction for the 4x4 block at `at`.
+fn difference(source: [u8], cur: [u8], at: u64, stride: u64) -> [i64; 16] {
+    let d: [i64; 16] = [0; 16]
+    for row in 0..4 {
+        let a = source[at + row * stride..at + row * stride + 4]
+        let b = cur[at + row * stride..at + row * stride + 4]
+        for col in 0..4 { d[row * 4 + col] = a[col].to_i64() - b[col].to_i64() }
+    }
+    d
+}
+
+/// Sum of absolute transformed differences, halved to be comparable with a plain sum.
+fn satd(d: [i64; 16]) -> i64 {
+    let v = d
+    hadamard(mut v)
+    let sum: i64 = 0
+    for x in v { sum += if x < 0 { -x } else { x } }
+    (sum + 1) / 2
+}
+
+/// Adds scan-order levels to the prediction at `at`. Fifteen levels leave out the DC value, which
+/// is then `dc`, already scaled.
+fn add_residual(mut cur: [u8], at: u64, stride: u64, levels: [i64], qp: i64, dc: i64) {
+    let v: [i64; 16] = [0; 16]
+    let first = 16 - levels.len()
+    let any = dc != 0
+    for i in 0..levels.len() {
+        if levels[i] == 0 { continue }
+        let pos = SCAN[first + i]
+        v[pos] = levels[i] * scale(qp, pos)
+        any = true
+    }
+    if first == 1 { v[0] = dc }
+    if !any { return }
+    inverse(mut v)
+    for i in 0..16 {
+        let p = at + i / 4 * stride + i % 4
+        cur[p] = std.num.clamp(cur[p].to_i64() + ((v[i] + 32) >> 6), 0, 255).to_u8()
+    }
+}

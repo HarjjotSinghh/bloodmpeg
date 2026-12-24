@@ -1,5 +1,6 @@
-/// Reads the one kind of Matroska file the converter accepts: a single FFV1 version 3 yuv420p
-/// video track in unlaced SimpleBlocks with 1 ms timestamps. Everything else is refused.
+/// Reads the one kind of Matroska file the converter accepts: an FFV1 version 3 yuv420p video track
+/// in unlaced SimpleBlocks with 1 ms timestamps, alone or beside one AAC-LC audio track as mkvwrite
+/// stores it. Everything else is refused.
 namespace mkvread
 
 /// Why a file was refused, and the byte offset where that was noticed.
@@ -19,6 +20,8 @@ pub struct Movie {
     pub times_ms: Vec<u64>
     /// Nominal frame duration (DefaultDuration).
     pub frame_ns: u64
+    /// The packets, times and trimming exactly as the file has them.
+    pub audio: Option<mp4read.Audio>
 }
 
 const EBML: u64 = 0x1A45DFA3
@@ -30,6 +33,10 @@ const VOID: u64 = 0xEC
 
 const MAX_SIDE: u64 = 65535
 const MAX_CLUSTER_MS: u64 = 1099511627776
+const MAX_SOUNDS: u64 = 500000
+/// Samples in an AAC-LC packet.
+const AAC_FRAME: u64 = 1024
+const NS_PER_S: u64 = 1000000000
 
 @derive(Copy)
 priv struct Element {
@@ -53,6 +60,24 @@ priv struct Track {
     height: u64
     frame_ns: u64
     config: Vec<u8>
+}
+
+/// The audio track while its blocks are being collected.
+priv struct Sound {
+    /// Zero in a file without audio.
+    number: u64
+    /// Where the track entry starts.
+    at: u64
+    audio: mp4read.Audio
+}
+
+/// What a SimpleBlock or Block says in front of its data, which starts at `start`.
+@derive(Copy)
+priv struct Block {
+    track: u64
+    time: u64
+    start: u64
+    end: u64
 }
 
 /// An EBML variable-length number with its length marker removed.
@@ -153,19 +178,173 @@ priv fn check_info(d: [u8], info: Element) -> () fails { Error } {
     }
 }
 
-priv fn read_tracks(d: [u8], tracks: Element) -> Track fails { Error } {
-    let found: Option<Element> = .None
+priv fn no_sound() -> Sound {
+    let audio = mp4read.Audio { config: [], rate: 0, channels: 0, packets: [], times_ms: [], delay_ns: 0, padding_ns: 0 }
+    Sound { number: 0, at: 0, audio }
+}
+
+/// The video track, and the audio track if there is one. They may come in either order.
+priv fn read_tracks(d: [u8], tracks: Element) -> (Track, Sound) fails { Error } {
+    let found: Vec<Element> = []
     let at = tracks.start
     while at < tracks.end {
         let e = child(d, at, tracks.end)?
         if e.id == 0xAE {
-            if found.is_some() { fail Error { at, reason: "more than one track" } }
-            found = .Some(e)
+            if found.len() == 2 { fail Error { at, reason: "more than two tracks" } }
+            found.push(e)
         }
         at = e.end
     }
-    let .Some(entry) = found else { fail Error { at: tracks.at, reason: "no track" } }
-    read_track(d, entry)?
+    if found.is_empty() { fail Error { at: tracks.at, reason: "no track" } }
+    if found.len() == 1 {
+        return (read_track(d, found[0])?, no_sound())
+    }
+    let first = track_kind(d, found[0])?
+    let second = track_kind(d, found[1])?
+    if first != 1 && first != 2 { fail Error { at: found[0].at, reason: "track is not video or audio" } }
+    if second != 1 && second != 2 { fail Error { at: found[1].at, reason: "track is not video or audio" } }
+    if first == second {
+        let reason = if first == 1 { "more than one video track" } else { "more than one audio track" }
+        fail Error { at: found[1].at, reason }
+    }
+    let track = read_track(d, found[first - 1])?
+    let sound = read_sound(d, found[2 - first])?
+    if sound.number == track.number { fail Error { at: found[1].at, reason: "two tracks share a number" } }
+    (track, sound)
+}
+
+priv fn track_kind(d: [u8], entry: Element) -> u64 fails { Error } {
+    let kind: u64 = 0
+    let at = entry.start
+    while at < entry.end {
+        let e = child(d, at, entry.end)?
+        if e.id == 0x83 { kind = uint(d, e)? }
+        at = e.end
+    }
+    kind
+}
+
+/// Whether a 4 or 8-byte float element holds exactly `want`.
+priv fn float_is(d: [u8], e: Element, want: u64) -> bool fails { Error } {
+    let bits = uint(d, e)?
+    let size = e.end - e.start
+    (size == 8 && bits == want.to_f64().to_bits()) || (size == 4 && bits == want.to_f32().to_bits().to_u64())
+}
+
+/// `samples` samples in nanoseconds, to the nearest one.
+priv fn samples_ns(samples: u64, rate: u64) -> u64 {
+    samples / rate * NS_PER_S + (samples % rate * NS_PER_S + rate / 2) / rate
+}
+
+priv fn read_sound(d: [u8], entry: Element) -> Sound fails { Error } {
+    let number: u64 = 0
+    let codec = false
+    let private: Option<Element> = .None
+    let settings: Option<Element> = .None
+    let delay_ns: u64 = 0
+    let frame: Option<u64> = .None
+    let at = entry.start
+    while at < entry.end {
+        let e = child(d, at, entry.end)?
+        if e.id == 0xD7 {
+            number = uint(d, e)?
+        } else if e.id == 0x23E383 {
+            frame = .Some(uint(d, e)?)
+        } else if e.id == 0x86 {
+            codec = text_is(d, e, b"A_AAC")
+        } else if e.id == 0x63A2 {
+            private = .Some(e)
+        } else if e.id == 0x56AA {
+            delay_ns = uint(d, e)?
+        } else if e.id == 0xE1 {
+            settings = .Some(e)
+        } else if e.id == 0x6D80 {
+            fail Error { at, reason: "compressed or encrypted track" }
+        } else if e.id == 0x23314F && !float_is(d, e, 1)? {
+            fail Error { at, reason: "audio track has its own time scale" }
+        }
+        at = e.end
+    }
+    if !codec { fail Error { at: entry.at, reason: "audio codec is not AAC" } }
+    if number == 0 { fail Error { at: entry.at, reason: "no track number" } }
+    let .Some(config) = private else { fail Error { at: entry.at, reason: "no audio configuration" } }
+    let .Some(s) = settings else { fail Error { at: entry.at, reason: "no audio settings" } }
+    let (rate, channels) = aac_format(d, config)?
+    check_settings(d, s, rate, channels)?
+    if frame is .Some(ns) {
+        // Writers round this either way.
+        let exact = AAC_FRAME * NS_PER_S / rate
+        if ns < exact || ns > exact + 1 { fail Error { at: entry.at, reason: "audio packets do not last 1024 samples" } }
+    }
+    let audio = mp4read.Audio {
+        config: std.slice.to_vec(d[config.start..config.end]),
+        rate,
+        channels,
+        packets: [],
+        times_ms: [],
+        delay_ns,
+        padding_ns: 0,
+    }
+    Sound { number, at: entry.at, audio }
+}
+
+/// The Audio element has to repeat what the codec configuration says.
+priv fn check_settings(d: [u8], settings: Element, rate: u64, channels: u64) -> () fails { Error } {
+    // What Matroska assumes when an element is missing.
+    let same_rate = rate == 8000
+    let same_channels = channels == 1
+    let at = settings.start
+    while at < settings.end {
+        let e = child(d, at, settings.end)?
+        if e.id == 0xB5 {
+            same_rate = float_is(d, e, rate)?
+        } else if e.id == 0x78B5 && !float_is(d, e, rate)? {
+            // The output rate differs in HE-AAC.
+            fail Error { at, reason: "audio is not AAC-LC" }
+        } else if e.id == 0x9F {
+            same_channels = uint(d, e)? == channels
+        }
+        at = e.end
+    }
+    if !same_rate { fail Error { at: settings.at, reason: "audio sample rate differs from its configuration" } }
+    if !same_channels { fail Error { at: settings.at, reason: "audio channels differ from their configuration" } }
+}
+
+/// `count` bits of an element's payload, starting `from` bits in.
+priv fn bits(d: [u8], e: Element, from: u64, count: u64) -> u64 fails { Error } {
+    if (e.end - e.start) * 8 < from + count { fail Error { at: e.at, reason: "short audio configuration" } }
+    let v: u64 = 0
+    for i in from..from + count {
+        v = v * 2 + ((d[e.start + i / 8].to_u64() >> (7 - i % 8)) & 1)
+    }
+    v
+}
+
+/// Sample rate and channel count from an AudioSpecificConfig, within what mkvwrite accepts.
+priv fn aac_format(d: [u8], config: Element) -> (u64, u64) fails { Error } {
+    let at = config.at
+    if bits(d, config, 0, 5)? != 2 { fail Error { at, reason: "audio is not AAC-LC" } }
+    let rates: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    let index = bits(d, config, 5, 4)?
+    let rate: u64 = 0
+    let p: u64 = 9
+    if index == 15 {
+        rate = bits(d, config, 9, 24)?
+        p = 33
+    } else if index < 13 {
+        rate = rates[index]
+    }
+    if rate == 0 || rate > 96000 { fail Error { at, reason: "bad audio sample rate" } }
+    let layout = bits(d, config, p, 4)?
+    if layout == 0 || layout > 7 { fail Error { at, reason: "unsupported audio channels" } }
+    // 960-sample frames, a core coder, and an extension flag that AAC-LC does not have.
+    if bits(d, config, p + 4, 3)? != 0 { fail Error { at, reason: "unsupported AAC frames" } }
+    // An optional note says whether the high frequencies are coded apart, as in HE-AAC.
+    p += 7
+    if (config.end - config.start) * 8 >= p + 17 && bits(d, config, p, 11)? == 0x2B7 && bits(d, config, p + 16, 1)? != 0 {
+        fail Error { at, reason: "audio is not AAC-LC" }
+    }
+    (rate, if layout == 7 { 8 } else { layout })
 }
 
 priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
@@ -245,8 +424,69 @@ priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
     Track { number, width, height, frame_ns, config: std.slice.to_vec(d[from..to]) }
 }
 
-/// Appends a cluster's packets to `m` and returns where the cluster ends.
-priv fn read_cluster(d: [u8], cluster: Element, number: u64, mut m: Movie) -> u64 fails { Error } {
+/// Reads the header of the SimpleBlock or Block `e` in a cluster that starts at `base`.
+/// `sound` is the audio track's number, or zero.
+priv fn read_block(d: [u8], e: Element, base: Option<u64>, video: u64, sound: u64) -> Block fails { Error } {
+    let at = e.at
+    let .Some(t) = base else { fail Error { at, reason: "block before cluster time" } }
+    let track = vint(d, e.start, e.end)?
+    let p = track.next
+    if track.value != video && (sound == 0 || track.value != sound) {
+        fail Error { at, reason: "block of an unknown track" }
+    }
+    if e.end - p < 4 { fail Error { at, reason: "empty block" } }
+    if d[p + 2] & 0x06 != 0 { fail Error { at, reason: "laced block" } }
+    // The offset from the cluster time is a signed 16-bit number.
+    let ahead = t + d[p].to_u64() * 256 + d[p + 1].to_u64()
+    let back: u64 = if d[p] >= 0x80 { 65536 } else { 0 }
+    if ahead < back { fail Error { at, reason: "negative timestamp" } }
+    Block { track: track.value, time: ahead - back, start: p + 3, end: e.end }
+}
+
+/// Appends an audio packet, of which the last `padding_ns` are not to be played.
+priv fn push_sound(d: [u8], at: u64, b: Block, padding_ns: u64, mut a: mp4read.Audio) -> () fails { Error } {
+    let n = a.packets.len()
+    if n == 0 && b.time != 0 { fail Error { at, reason: "audio does not start at zero" } }
+    if n > 0 && b.time < a.times_ms[n - 1] { fail Error { at, reason: "audio timestamps go backwards" } }
+    if n >= MAX_SOUNDS { fail Error { at, reason: "too many audio packets" } }
+    if a.padding_ns != 0 { fail Error { at, reason: "audio padding before the last packet" } }
+    if padding_ns >= samples_ns(AAC_FRAME, a.rate) { fail Error { at, reason: "padding covers a whole audio packet" } }
+    a.packets.push(std.slice.to_vec(d[b.start..b.end]))
+    a.times_ms.push(b.time)
+    a.padding_ns = padding_ns
+}
+
+/// Reads a BlockGroup, which holds an audio packet that is cut short.
+priv fn read_group(d: [u8], group: Element, base: Option<u64>, video: u64, mut sound: Sound) -> () fails { Error } {
+    let block: Option<Element> = .None
+    let padding: Option<u64> = .None
+    let at = group.start
+    while at < group.end {
+        let e = child(d, at, group.end)?
+        if e.id == 0xA1 {
+            if block.is_some() { fail Error { at, reason: "second block in a group" } }
+            block = .Some(e)
+        } else if e.id == 0x75A2 {
+            if padding.is_some() { fail Error { at, reason: "second padding in a group" } }
+            // A signed number. Negative padding would cut the start of the packet.
+            if e.end > e.start && d[e.start] >= 0x80 { fail Error { at, reason: "negative audio padding" } }
+            padding = .Some(uint(d, e)?)
+        } else if e.id == 0x9B {
+            // BlockDuration in whole milliseconds. The padding says the same more exactly.
+            let _ = uint(d, e)?
+        } else if e.id != VOID && e.id != 0xBF {
+            fail Error { at, reason: "unsupported element in a block group" }
+        }
+        at = e.end
+    }
+    let .Some(e) = block else { fail Error { at: group.at, reason: "no block in a group" } }
+    let b = read_block(d, e, base, video, sound.number)?
+    if b.track == video { fail Error { at: group.at, reason: "only SimpleBlock is supported" } }
+    push_sound(d, e.at, b, padding ?? 0, mut sound.audio)?
+}
+
+/// Appends a cluster's packets to `m` and `sound`, and returns where the cluster ends.
+priv fn read_cluster(d: [u8], cluster: Element, number: u64, mut m: Movie, mut sound: Sound) -> u64 fails { Error } {
     let base: Option<u64> = .None
     let at = cluster.start
     while at < cluster.end {
@@ -258,29 +498,39 @@ priv fn read_cluster(d: [u8], cluster: Element, number: u64, mut m: Movie) -> u6
             let t = uint(d, e)?
             if t > MAX_CLUSTER_MS { fail Error { at, reason: "timestamp too large" } }
             base = .Some(t)
-        } else if e.id == 0xA0 || e.id == 0xAF {
+        } else if e.id == 0xAF || (e.id == 0xA0 && sound.number == 0) {
             fail Error { at, reason: "only SimpleBlock is supported" }
+        } else if e.id == 0xA0 {
+            read_group(d, e, base, number, mut sound)?
         } else if e.id == 0xA3 {
-            let .Some(t) = base else { fail Error { at, reason: "block before cluster time" } }
-            let track = vint(d, e.start, e.end)?
-            let p = track.next
-            if track.value != number { fail Error { at, reason: "block of an unknown track" } }
-            if e.end - p < 4 { fail Error { at, reason: "empty block" } }
-            if d[p + 2] & 0x06 != 0 { fail Error { at, reason: "laced block" } }
-            // The offset from the cluster time is a signed 16-bit number.
-            let ahead = t + d[p].to_u64() * 256 + d[p + 1].to_u64()
-            let back: u64 = if d[p] >= 0x80 { 65536 } else { 0 }
-            if ahead < back { fail Error { at, reason: "negative timestamp" } }
-            let time = ahead - back
-            let n = m.times_ms.len()
-            if n > 0 && time < m.times_ms[n - 1] { fail Error { at, reason: "timestamps go backwards" } }
-            if n >= 100000 { fail Error { at, reason: "too many frames" } }
-            m.packets.push(std.slice.to_vec(d[p + 3..e.end]))
-            m.times_ms.push(time)
+            let b = read_block(d, e, base, number, sound.number)?
+            if b.track == number {
+                let n = m.times_ms.len()
+                if n > 0 && b.time < m.times_ms[n - 1] { fail Error { at, reason: "timestamps go backwards" } }
+                if n >= 100000 { fail Error { at, reason: "too many frames" } }
+                m.packets.push(std.slice.to_vec(d[b.start..b.end]))
+                m.times_ms.push(b.time)
+            } else {
+                push_sound(d, at, b, 0, mut sound.audio)?
+            }
         }
         at = e.end
     }
     cluster.end
+}
+
+/// Refuses trimming that leaves nothing to play, by the same rule that mkvwrite has.
+priv fn check_trim(sound: Sound) -> () fails { Error } {
+    let a = sound.audio
+    let n = a.packets.len()
+    if n == 0 { fail Error { at: sound.at, reason: "no audio packets" } }
+    // Timestamps can lie closer together or further apart than the packets they belong to.
+    let coded = (n * AAC_FRAME) / a.rate * NS_PER_S + ((n * AAC_FRAME) % a.rate * NS_PER_S + a.rate - 1) / a.rate
+    let end = a.times_ms[n - 1] * 1000000 + samples_ns(AAC_FRAME, a.rate)
+    let limit = std.num.min(coded, end)
+    if a.delay_ns >= limit || a.padding_ns >= limit - a.delay_ns {
+        fail Error { at: sound.at, reason: "trimming leaves no audio" }
+    }
 }
 
 /// Parses a whole Matroska file held in memory. The result owns copies of everything it needs.
@@ -294,8 +544,9 @@ pub fn parse(data: [u8]) -> Movie fails { Error } {
     }
     if segment.id != SEGMENT { fail Error { at: segment.at, reason: "no segment" } }
     if segment.end != data.len() { fail Error { at: segment.end, reason: "data after the segment" } }
-    let m = Movie { width: 0, height: 0, config: [], packets: [], times_ms: [], frame_ns: 0 }
+    let m = Movie { width: 0, height: 0, config: [], packets: [], times_ms: [], frame_ns: 0, audio: .None }
     let number: u64 = 0
+    let sound = no_sound()
     let at = segment.start
     while at < segment.end {
         let e = element(data, at, segment.end)?
@@ -305,7 +556,8 @@ pub fn parse(data: [u8]) -> Movie fails { Error } {
             check_info(data, e)?
         } else if e.id == TRACKS {
             if number != 0 { fail Error { at, reason: "second track list" } }
-            let t = read_tracks(data, e)?
+            let (t, s) = read_tracks(data, e)?
+            sound = s
             number = t.number
             m.width = t.width
             m.height = t.height
@@ -313,10 +565,14 @@ pub fn parse(data: [u8]) -> Movie fails { Error } {
             m.config = t.config
         } else if e.id == CLUSTER {
             if number == 0 { fail Error { at, reason: "cluster before tracks" } }
-            next = read_cluster(data, e, number, mut m)?
+            next = read_cluster(data, e, number, mut m, mut sound)?
         }
         at = next
     }
     if m.packets.is_empty() { fail Error { at: segment.at, reason: "no video packets" } }
+    if sound.number != 0 {
+        check_trim(sound)?
+        m.audio = .Some(sound.audio)
+    }
     m
 }

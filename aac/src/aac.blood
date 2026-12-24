@@ -1,0 +1,186 @@
+namespace aac
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Decodes AAC-LC packets of one mono or stereo track. Each channel's filter bank overlaps
+/// consecutive packets, so decode every packet in order. The first packet's output is priming.
+pub struct Decoder {
+    priv layout: Layout
+    priv banks: Vec<aacfilter.Bank>
+    /// q^(4/3) for every value a codeword and four pulses can reach.
+    priv power: Vec<f64>
+    priv random: u64
+}
+
+const RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+const TNS_LONG: [u64; 13] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39]
+const TNS_SHORT: [u64; 13] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+
+fn layout_for(rate: u64) -> Layout fails { Error } {
+    for i in 0..RATES.len() {
+        if RATES[i] != rate { continue }
+        return try {
+            Layout {
+                long: aacvlc.bands(rate, false)?
+                short: aacvlc.bands(rate, true)?
+                tns_long: TNS_LONG[i]
+                tns_short: TNS_SHORT[i]
+            }
+        } catch { aacvlc.Error { reason } => fail Error { reason } }
+    }
+    fail unsupported("sample rate $rate")
+}
+
+/// `rate` is the AAC-LC core sample rate in Hz and `channels` is 1 or 2.
+pub fn Decoder.new(rate: u64, channels: u64) -> Decoder fails { Error } {
+    if channels != 1 && channels != 2 { fail unsupported("$channels channels") }
+    let layout = layout_for(rate)?
+    let banks: Vec<aacfilter.Bank> = []
+    for _ in 0..channels { banks.push(aacfilter.Bank.new()) }
+    let power = Vec.with_capacity<f64>(8256)
+    for q in 0..8256u64 { power.push(q.to_f64() * std.f64.cbrt(q.to_f64())) }
+    Decoder { layout, banks, power, random: 0x1f2e3d4c }
+}
+
+struct Pair { left: Channel, right: Channel, mask: Vec<bool>, mode: u64 }
+
+/// channel_pair_element after its tag.
+fn read_pair(data: [u8], mut pos: u64, layout: Layout) -> Pair fails { Error } {
+    let shared: Option<Info> = .None
+    let mask: Vec<bool> = []
+    let mode: u64 = 0
+    if flag(data, mut pos)? {
+        let info = read_info(data, mut pos, layout)?
+        mode = read(data, mut pos, 2)?
+        if mode == 3 { fail bad("reserved ms_mask_present") }
+        for _ in 0..info.groups.len() * info.max_sfb {
+            mask.push(mode == 2 || (mode == 1 && flag(data, mut pos)?))
+        }
+        shared = .Some(info)
+    }
+    let left = read_channel(data, mut pos, layout, shared)?
+    let right = read_channel(data, mut pos, layout, shared)?
+    for book in left.books {
+        if book >= INTENSITY_OUT { fail bad("intensity coding in the left channel") }
+    }
+    for book in right.books {
+        if book >= INTENSITY_OUT && !left.info.same(right.info) { fail bad("intensity coding across different windows") }
+    }
+    Pair { left, right, mask, mode }
+}
+
+/// data_stream_element after its tag.
+fn skip_data(data: [u8], mut pos: u64) fails { Error } {
+    let align = flag(data, mut pos)?
+    let count = read(data, mut pos, 8)?
+    if count == 255 { count += read(data, mut pos, 8)? }
+    if align { pos = (pos + 7) / 8 * 8 }
+    skip(data, mut pos, count * 8)?
+}
+
+/// program_config_element after its tag. The container already gave the channel count.
+fn skip_program(data: [u8], mut pos: u64) fails { Error } {
+    skip(data, mut pos, 6)?
+    let front = read(data, mut pos, 4)?
+    let side = read(data, mut pos, 4)?
+    let back = read(data, mut pos, 4)?
+    let low = read(data, mut pos, 2)?
+    let linked = read(data, mut pos, 3)?
+    let coupled = read(data, mut pos, 4)?
+    for size in [4u64, 4, 3] {
+        if flag(data, mut pos)? { skip(data, mut pos, size)? }
+    }
+    skip(data, mut pos, (front + side + back + coupled) * 5 + (low + linked) * 4)?
+    pos = (pos + 7) / 8 * 8
+    let comment = read(data, mut pos, 8)?
+    skip(data, mut pos, comment * 8)?
+}
+
+/// HE-AAC can signal its extension inside a fill element even with an LC header.
+/// Refuse it instead of producing a core-only decode at the wrong rate.
+fn skip_fill(data: [u8], mut pos: u64) fails { Error } {
+    let count = read(data, mut pos, 4)?
+    if count == 15 { count = 14 + read(data, mut pos, 8)? }
+    if count == 0 { return }
+    let extension = read(data, mut pos, 4)?
+    if extension == 13 || extension == 14 { fail unsupported("spectral band replication") }
+    skip(data, mut pos, count * 8 - 4)?
+}
+
+struct Block { channels: Vec<Channel>, mask: Vec<bool>, mode: u64 }
+
+/// raw_data_block: exactly one element with the expected channels, among any number of skipped ones.
+fn read_block(data: [u8], layout: Layout, channels: u64) -> Block fails { Error } {
+    let pos: u64 = 0
+    let block = Block { channels: [], mask: [], mode: 0 }
+    loop {
+        let id = read(data, mut pos, 3)?
+        if id == 7 { break }
+        if id == 6 {
+            skip_fill(data, mut pos)?
+            continue
+        }
+        skip(data, mut pos, 4)?
+        if id == 4 {
+            skip_data(data, mut pos)?
+        } else if id == 5 {
+            skip_program(data, mut pos)?
+        } else if id == 2 {
+            fail unsupported("coupling channel")
+        } else if id == 3 {
+            fail unsupported("low frequency channel")
+        } else {
+            if id + 1 != channels || block.channels.len() != 0 { fail bad("channel elements do not match the track") }
+            if id == 0 {
+                let only = read_channel(data, mut pos, layout, .None)?
+                for book in only.books {
+                    if book >= INTENSITY_OUT { fail bad("intensity coding in a mono channel") }
+                }
+                block.channels.push(only)
+            } else {
+                let pair = read_pair(data, mut pos, layout)?
+                block = Block { channels: [pair.left, pair.right], mask: pair.mask, mode: pair.mode }
+            }
+        }
+    }
+    if block.channels.len() == 0 { fail bad("packet without audio") }
+    for i in (pos + 7) / 8..data.len() {
+        if data[i] != 0 { fail bad("data after the end element") }
+    }
+    block
+}
+
+fn sample(x: f64) -> i16 {
+    std.f64.clamp(std.f64.round_ties_even(x), -32768.0, 32767.0).to_i16()
+}
+
+/// Decodes one raw_data_block, without an ADTS header, into 1024 interleaved PCM16 samples per channel.
+/// A malformed packet leaves the decoder unchanged.
+pub fn Decoder.decode(mut decoder: Decoder, data: [u8]) -> Vec<i16> fails { Error } {
+    let count = decoder.banks.len()
+    let block = read_block(data, decoder.layout, count)?
+    let spectra: Vec<Vec<f64>> = []
+    for c in block.channels {
+        let offsets = if c.info.short() { decoder.layout.short.clone() } else { decoder.layout.long.clone() }
+        spectra.push(dequantize(c, offsets, decoder.power, mut decoder.random))
+    }
+    if count == 2 && block.channels[0].info.same(block.channels[1].info) {
+        let offsets = if block.channels[0].info.short() { decoder.layout.short.clone() } else { decoder.layout.long.clone() }
+        let right = spectra[1].clone()
+        stereo(mut spectra[0], mut right, block.channels[0], block.channels[1], offsets, block.mask, block.mode)
+        spectra[1] = right
+    }
+    let outputs: Vec<Vec<f64>> = []
+    for i in 0..count {
+        shape(mut spectra[i], block.channels[i].filters)
+        let info = block.channels[i].info.clone()
+        outputs.push(try { decoder.banks[i].process(spectra[i], info.sequence, info.shape)? }
+            catch { aacfilter.Error { reason } => fail Error { reason } })
+    }
+    let pcm = Vec.with_capacity<i16>(1024 * count)
+    for n in 0..1024 {
+        for i in 0..count { pcm.push(sample(outputs[i][n])) }
+    }
+    pcm
+}

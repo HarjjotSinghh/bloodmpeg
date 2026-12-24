@@ -620,3 +620,483 @@ test "no single damaged byte can trap" {
         assert reason(d) == "accepted"
     }
 }
+
+fn extract_reason(d: [u8]) -> str {
+    try { let _ = mp4read.extract_audio(d)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }
+}
+
+fn adts_reason(d: [u8]) -> str {
+    try { let _ = mp4read.read_adts(d)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }
+}
+
+fn write_reason(a: mp4read.Audio) -> str {
+    try { let _ = mp4read.write_adts(a)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }
+}
+
+fn same_sound(a: mp4read.Audio, b: mp4read.Audio) needs { std.test.Asserts } {
+    assert a.config == b.config
+    assert a.rate == b.rate
+    assert a.channels == b.channels
+    assert a.packets == b.packets
+    assert a.times_ms == b.times_ms
+    assert a.delay_ns == b.delay_ns
+    assert a.padding_ns == b.padding_ns
+}
+
+/// Extracts the audio of a file and checks every field against what FFmpeg says about it.
+fn extracted(dir: str, name: str) -> mp4read.Audio
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, mp4read.Error }
+{
+    let d = std.sys.Fs.read("$dir/$name")?
+    assert extract_reason(d) == "accepted"
+    std.sys.Fs.write("$dir/file.mp4", d)?
+    ffmpeg(dir, "-i file.mp4 -map 0:a -c copy copy.mkv")?
+    let a = mp4read.extract_audio(d)?
+    sound_matches(dir, a)?
+    a
+}
+
+/// One second of silence as an .aac file.
+fn silent_adts(dir: str, options: str) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
+{
+    ffmpeg(dir, "$SILENCE -t 1 -c:a aac $options made.aac")?
+    std.sys.Fs.read("$dir/made.aac")?
+}
+
+/// A track of `count` packets of one byte each: 48 kHz stereo.
+fn small_track(count: u64) -> mp4read.Audio {
+    let packets: Vec<Vec<u8>> = []
+    let times_ms: Vec<u64> = []
+    for i in 0..count {
+        packets.push([(i & 255).to_u8()])
+        times_ms.push(scaled(i * 1024, 1000, 48000))
+    }
+    mp4read.Audio { config: [0x11, 0x90], rate: 48000, channels: 2, packets, times_ms, delay_ns: 0, padding_ns: 0 }
+}
+
+test "audio comes out of m4a files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        ffmpeg(dir, "$SILENCE -t 1 -c:a aac plain.m4a")?
+        let a = extracted(dir, "plain.m4a")?
+        assert a.packets.len() == 48
+        assert a.delay_ns == 21333333
+        assert a.padding_ns == 2666667
+        for options in [
+            "-ar 44100 -ac 1 -movflags +faststart",
+            "-ar 22050 -ac 6",
+            "-ar 8000 -use_editlist 0",
+            "-af aformat=channel_layouts=5.1(side)",
+            "-t 0.7 -movie_timescale 1000",
+            "-metadata title=Silence",
+        ] {
+            ffmpeg(dir, "$SILENCE -t 1 -c:a aac $options other.m4a")?
+            let _ = extracted(dir, "other.m4a")?
+        }
+        // Cover art. The iPod muxer puts it in the metadata and the MP4 muxer does the same.
+        ffmpeg(dir, "$SOURCE -frames:v 1 cover.png")?
+        for name in ["cover.m4a", "cover.mp4"] {
+            ffmpeg(dir, "-i plain.m4a -i cover.png -map 0 -map 1 -c copy -disposition:v attached_pic $name")?
+            same_sound(extracted(dir, name)?, a)
+        }
+    }
+}
+
+/// A box named `name` around `inner`.
+fn boxed(name: str, inner: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be((inner.len() + 8).to_u32())
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_bytes(inner)
+    out
+}
+
+/// A copy of `d`, where the moov box is last and has a udta box at its end, with an iTunSMPB tag.
+fn tagged(d: [u8], numbers: str) -> Vec<u8> {
+    let zeros = b"\x00\x00\x00\x00"
+    let item = boxed("mean", std.bytes.of_str("\0\0\0\0com.apple.iTunes"))
+    item.push_bytes(boxed("name", std.bytes.of_str("\0\0\0\0iTunSMPB")))
+    let value: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 0]
+    value.push_bytes(std.bytes.of_str(numbers))
+    item.push_bytes(boxed("data", value))
+    let meta = std.slice.to_vec(zeros)
+    meta.push_bytes(boxed("hdlr", b"\x00\x00\x00\x00\x00\x00\x00\x00mdirappl\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
+    meta.push_bytes(boxed("ilst", boxed("----", item)))
+    let udta = boxed("udta", boxed("meta", meta))
+    let out = std.slice.to_vec(d[0..last(d, "udta") - 8])
+    out.push_bytes(udta)
+    let moov = last(out, "moov") - 8
+    let size = out.len() - moov
+    put32(mut out, moov, size)
+    out
+}
+
+test "apple's gapless tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        // 48 packets, 49152 samples: 2112 to drop, 46940 to keep and 100 to drop.
+        let good = " 00000000 00000840 00000064 000000000000B75C 00000000 00000000"
+        ffmpeg(dir, "$SILENCE -af atrim=end_sample=48128 -c:a aac -use_editlist 0 bare.m4a")?
+        let bare = std.sys.Fs.read("$dir/bare.m4a")?
+        let plain = mp4read.extract_audio(bare)?
+        assert plain.packets.len() == 48
+        assert plain.delay_ns == 0
+        assert plain.padding_ns == 0
+        let d = tagged(bare, good)
+        let a = mp4read.extract_audio(d)?
+        assert a.delay_ns == 44000000
+        assert a.padding_ns == 2083333
+        assert a.packets == plain.packets
+        assert a.times_ms == plain.times_ms
+        // Transcoding video must keep the same trim as extracting the audio alone.
+        ffmpeg(dir, "$SOURCE -i bare.m4a -t 1.12 $X264 -bf 0 -c:a copy -use_editlist 0 both.mp4")?
+        let both = tagged(std.sys.Fs.read("$dir/both.mp4")?, good)
+        let movie = mp4read.parse(both)?
+        let .Some(sound) = movie.audio else { assert false; return }
+        same_sound(sound, a)
+        // FFmpeg reads the tag and writes the same numbers to Matroska.
+        std.sys.Fs.write("$dir/tagged.m4a", d)?
+        ffmpeg(dir, "-i tagged.m4a -c copy tagged.mkv")?
+        let mkv = std.sys.Fs.read("$dir/tagged.mkv")?
+        assert element(mkv, b"\x56\xAA") == a.delay_ns
+        assert element(mkv, b"\x75\xA2") == a.padding_ns
+        assert mp4read.extract_audio(tagged(bare, " 00000000 00000840 00000064 000000000000b75c"))?.delay_ns == a.delay_ns
+        // Numbers that do not add up, keep nothing, are not numbers or are missing.
+        for numbers in [
+            " 00000000 00000840 00000064 000000000000B75D",
+            " 00000000 FFFFFFFF FFFFFFFF FFFFFFFFFFFFFFFF",
+            " 00000000 0000BF9C 00000064 0000000000000000",
+            " 00000000 0000084G 00000064 000000000000B75C",
+            " 00000000 00000840",
+            "",
+        ] {
+            same_sound(mp4read.extract_audio(tagged(bare, numbers))?, plain)
+        }
+        assert extract_reason(tagged(bare, " 00000000 00000840 00000400 000000000000B3C0")) == "gapless tag cuts off audio packets"
+        // An edit list says more than the tag.
+        ffmpeg(dir, "$SILENCE -af atrim=end_sample=48128 -c:a aac edited.m4a")?
+        let edited = std.sys.Fs.read("$dir/edited.m4a")?
+        same_sound(mp4read.extract_audio(tagged(edited, good))?, mp4read.extract_audio(edited)?)
+    }
+}
+
+test "audio comes out whatever the video is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        // Where `parse` reads the file too, both return the same.
+        let d = both(dir, 25, "-bf 2")?
+        let .Some(a) = movie(d)?.audio else { fail mp4read.Error { at: 0, reason: "no audio" } }
+        same_sound(extracted(dir, "made.mp4")?, a)
+        for options in [
+            "-c:v mpeg4",
+            "-c:v libx265 -x265-params log-level=none -tag:v hvc1",
+            "-c:v libvpx-vp9",
+            "-c:v libx264 -pix_fmt yuv420p10le",
+            "-vf setsar=2",
+            "-map 0:v -map 0:v -map 1:a",
+            "-map 1:a",
+        ] {
+            let e = both(dir, 25, options)?
+            assert reason(e) != "accepted"
+            same_sound(extracted(dir, "made.mp4")?, a)
+        }
+        let _ = both(dir, 25, "-bf 2")?
+        ffmpeg(dir, "-display_rotation 90 -i made.mp4 -c copy turned.mp4")?
+        same_sound(extracted(dir, "turned.mp4")?, a)
+        std.sys.write_text("$dir/words.srt", "1\n00:00:00,000 --> 00:00:00,100\nHi\n")?
+        ffmpeg(dir, "-i made.mp4 -i words.srt -map 0 -map 1 -c copy -c:s mov_text words.mp4")?
+        same_sound(extracted(dir, "words.mp4")?, a)
+        // Edits of the audio alone.
+        for length in [48000u64, 47105, 49000] {
+            std.sys.Fs.write("$dir/edited.mp4", with_last(d, "elst", 8, length))?
+            let _ = extracted(dir, "edited.mp4")?
+        }
+        for start in [512u64, 2112] {
+            std.sys.Fs.write("$dir/edited.mp4", with_last(d, "elst", 12, start))?
+            let _ = extracted(dir, "edited.mp4")?
+        }
+    }
+}
+
+test "files without one plain aac track are refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        assert extract_reason(b"") == "not an MP4 file"
+        assert extract_reason(b"RIFF....WAVE") == "not an MP4 file"
+        assert extract_reason(encode(dir, 5, BASELINE)?) == "no audio track"
+        assert extract_reason(both(dir, 5, "-map 1:a -map 1:a")?) == "more than one audio track"
+        assert extract_reason(both(dir, 5, "-map 1:a -c:a alac")?) == "audio codec is not mp4a"
+        assert extract_reason(both(dir, 25, "-map 1:a -c:a libmp3lame")?) == "audio is not AAC-LC"
+        assert extract_reason(both(dir, 25, "-map 1:a -movflags frag_keyframe+empty_moov")?) == "fragmented file"
+        ffmpeg(dir, "$SOURCE -itsoffset 0.5 $SILENCE -t 1 $X264 -c:a aac late.mp4")?
+        assert extract_reason(std.sys.Fs.read("$dir/late.mp4")?) == "audio starts late"
+
+        let d = both(dir, 25, "-c:v mpeg4")?
+        assert extract_reason(with_last(d, "mdhd", 12, 44100)) == "audio clock is not its sample rate"
+        assert extract_reason(with_last(d, "stts", 8, 46)) == "fewer times than frames"
+        assert extract_reason(with_last(d, "stco", 8, 0)) == "chunk outside the media data"
+        assert extract_reason(with_last(d, "elst", 8, 1)) == "edit cuts off audio packets"
+        assert extract_reason(with_last(d, "elst", 16, 0x8000)) == "edit changes the speed"
+        for flags in ["", " -movflags +faststart"] {
+            let e = both(dir, 5, "-map 1:a$flags")?
+            assert extract_reason(e) == "accepted"
+            for n in 0..e.len() { assert extract_reason(e[0..n]) != "accepted" }
+            for i in 0..e.len() {
+                let good = e[i]
+                for flip in [0x01u8, 0x80, 0xFF] {
+                    e[i] = good ^ flip
+                    // Damage may go unnoticed, but it must not trap.
+                    if extract_reason(e) == "accepted" { assert write_reason(mp4read.extract_audio(e)?) != "" }
+                }
+                e[i] = good
+            }
+        }
+    }
+}
+
+test "adts agrees with ffmpeg" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let cases: Vec<str> = []
+        for rate in [96000u64, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350] {
+            cases.push("-ar $rate")
+        }
+        for layout in ["mono", "stereo", "3.0", "4.0", "5.0", "5.1"] {
+            cases.push("-af aformat=channel_layouts=$layout")
+        }
+        for options in cases {
+            let d = silent_adts(dir, options)?
+            assert adts_reason(d) == "accepted"
+            let a = mp4read.read_adts(d)?
+            assert a.delay_ns == 0
+            assert a.padding_ns == 0
+            let probe = "-select_streams a -of csv=p=0 made.aac -show_entries"
+            let about = std.text.from_utf8(tool(dir, "ffprobe", "$probe stream=sample_rate,channels")?)?
+            assert about == "${a.rate},${a.channels}\n"
+            // ffprobe counts the seven bytes of the header.
+            let index = std.text.from_utf8(tool(dir, "ffprobe", "$probe packet=pts_time,size")?)?
+            let rows = index.trim().lines()
+            assert rows.len() == a.packets.len()
+            for i in 0..rows.len() {
+                assert rows[i].split(",")[1] == "${a.packets[i].len() + 7}"
+            }
+            // FFmpeg takes the headers off when it copies the packets to MP4.
+            ffmpeg(dir, "-i made.aac -c copy -use_editlist 0 copied.m4a")?
+            let b = mp4read.extract_audio(std.sys.Fs.read("$dir/copied.m4a")?)?
+            assert a.packets == b.packets
+            assert a.times_ms == b.times_ms
+            assert a.config == b.config[0..2]
+            // Writing what was read gives back FFmpeg's own file.
+            assert std.bytes.eq(mp4read.write_adts(a)?, d)
+        }
+    }
+}
+
+test "extracted audio becomes the adts file ffmpeg makes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for options in ["-c:v mpeg4", "-c:v mpeg4 -ar 44100 -ac 1", "-map 1:a -ar 22050 -ac 6"] {
+            let a = mp4read.extract_audio(both(dir, 25, options)?)?
+            let ours = mp4read.write_adts(a)?
+            ffmpeg(dir, "-i made.mp4 -map 0:a -c copy theirs.aac")?
+            assert std.bytes.eq(ours, std.sys.Fs.read("$dir/theirs.aac")?)
+            std.sys.Fs.write("$dir/ours.aac", ours)?
+            let pcm = tool(dir, "ffmpeg", "-nostdin -xerror -err_detect explode -i ours.aac -f s16le -")?
+            assert pcm.len() == a.packets.len() * 1024 * a.channels * 2
+            for b in pcm { assert b == 0 }
+            let back = mp4read.read_adts(ours)?
+            assert back.packets == a.packets
+            assert back.times_ms == a.times_ms
+            assert back.config == a.config[0..2]
+        }
+        // Times that went through Matroska's whole milliseconds are still back to back.
+        let _ = both(dir, 25, "-map 1:a")?
+        ffmpeg(dir, "-i made.mp4 -c copy round.mkv")?
+        ffmpeg(dir, "-i round.mkv -c copy rough.mp4")?
+        let rough = std.sys.Fs.read("$dir/rough.mp4")?
+        assert be32(rough, last(rough, "stts") + 4) > 2
+        assert write_reason(mp4read.extract_audio(rough)?) == "accepted"
+    }
+}
+
+test "adts checksums and mpeg-2 headers" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let d = silent_adts(dir, "-ar 48000")?
+        let a = mp4read.read_adts(d)?
+        let old = silent_adts(dir, "-write_mpeg2 1")?
+        assert old[1] == 0xF9
+        same_sound(mp4read.read_adts(old)?, a)
+        // The same file with a checksum in every header.
+        let summed: Vec<u8> = []
+        let at: u64 = 0
+        for p in a.packets {
+            let size = p.len() + 9
+            summed.push_bytes([0xFF, 0xF0, d[at + 2]])
+            summed.push((d[at + 3] & 0xFC) | (size >> 11).to_u8())
+            summed.push(((size >> 3) & 255).to_u8())
+            summed.push((((size & 7) << 5) | 31).to_u8())
+            summed.push_bytes([0xFC, 0x12, 0x34])
+            summed.push_bytes(p)
+            at += p.len() + 7
+        }
+        same_sound(mp4read.read_adts(summed)?, a)
+        std.sys.Fs.write("$dir/summed.aac", summed)?
+        ffmpeg(dir, "-i summed.aac -c copy -use_editlist 0 summed.m4a")?
+        assert mp4read.extract_audio(std.sys.Fs.read("$dir/summed.m4a")?)?.packets == a.packets
+        // A header that claims to end before its checksum does.
+        summed[4] = 1
+        summed[5] = 0x1F
+        assert adts_reason(summed) == "bad ADTS frame size"
+    }
+}
+
+test "damaged adts is refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let d = silent_adts(dir, "-t 0.2")?
+        let a = mp4read.read_adts(d)?
+        assert d[0..3] == b"\xFF\xF1\x4C"
+        assert adts_reason(b"") == "no ADTS frames"
+        assert adts_reason(b"\xFF\xF1") == "short ADTS header"
+        assert adts_reason(b"RIFF....WAVE") == "no ADTS frame here"
+        for change in [
+            Damage { byte: 0, value: 0xFE, why: "no ADTS frame here" },
+            Damage { byte: 1, value: 0xE1, why: "no ADTS frame here" },
+            Damage { byte: 1, value: 0xF3, why: "no ADTS frame here" },
+            Damage { byte: 2, value: 0x0C, why: "audio is not AAC-LC" },
+            Damage { byte: 2, value: 0x8C, why: "audio is not AAC-LC" },
+            Damage { byte: 2, value: 0xCC, why: "audio is not AAC-LC" },
+            Damage { byte: 2, value: 0x74, why: "bad audio sample rate" },
+            Damage { byte: 2, value: 0x7C, why: "bad audio sample rate" },
+            Damage { byte: 2, value: 0x50, why: "audio format changes" },
+            Damage { byte: 3, value: 0x00, why: "unsupported audio channels" },
+            Damage { byte: 3, value: 0x40, why: "audio format changes" },
+            Damage { byte: 3, value: 0x83, why: "ADTS frame runs past the file" },
+            Damage { byte: 4, value: 0x00, why: "bad ADTS frame size" },
+            Damage { byte: 6, value: 0xFD, why: "more than one packet in an ADTS frame" },
+        ] {
+            let e = d.clone()
+            e[change.byte] = change.value
+            assert adts_reason(e) == change.why
+        }
+        let e = d.clone()
+        e[4] = 0
+        e[5] = 0xFF
+        assert adts_reason(e) == "empty frame"
+        // The offset is where the bad frame starts.
+        let second = a.packets[0].len() + 7
+        e = d.clone()
+        e[second] = 0
+        let at: u64 = try { let _ = mp4read.read_adts(e)?; 0 } catch { mp4read.Error { at, .. } => at }
+        assert at == second
+        // Tags, and FFmpeg's channel layout inside the first packet.
+        assert adts_reason(silent_adts(dir, "-write_id3v2 1 -metadata title=Hi")?) == "no ADTS frame here"
+        assert adts_reason(silent_adts(dir, "-write_apetag 1 -metadata title=Hi")?) == "no ADTS frame here"
+        assert adts_reason(silent_adts(dir, "-af aformat=channel_layouts=5.1(side)")?) == "unsupported audio channels"
+
+        // Only a cut between two frames leaves a good file.
+        let good: u64 = 0
+        for n in 0..d.len() {
+            if adts_reason(d[0..n]) == "accepted" {
+                good += 1
+                assert mp4read.read_adts(d[0..n])?.packets == a.packets[0..good]
+            }
+        }
+        assert good == a.packets.len() - 1
+        for i in 0..d.len() {
+            let was = d[i]
+            for flip in [0x01u8, 0x80, 0xFF] {
+                d[i] = was ^ flip
+                let _ = adts_reason(d)
+            }
+            d[i] = was
+        }
+        assert adts_reason(d) == "accepted"
+    }
+}
+
+test "audio that adts cannot hold is refused" {
+    let a = small_track(3)
+    assert mp4read.write_adts(a)?[0..16] == b"\xFF\xF1\x4C\x80\x01\x1F\xFC\x00\xFF\xF1\x4C\x80\x01\x1F\xFC\x01"
+    assert write_reason(small_track(0)) == "track has no packets"
+    a.packets[1] = []
+    assert write_reason(a) == "empty frame"
+    // The largest frame there is.
+    a.packets[1] = std.Vec.filled(8184, 0xA5u8)
+    assert mp4read.read_adts(mp4read.write_adts(a)?)?.packets == a.packets
+    a.packets[1].push(0)
+    assert write_reason(a) == "frame is too large for ADTS"
+
+    a = small_track(3)
+    a.rate = 44100
+    assert write_reason(a) == "audio does not match its configuration"
+    a = small_track(3)
+    a.channels = 1
+    assert write_reason(a) == "audio does not match its configuration"
+    a = small_track(3)
+    let _ = a.times_ms.pop()?
+    assert write_reason(a) == "packets and times differ in number"
+    a = small_track(3)
+    a.times_ms[2] = 53
+    assert write_reason(a) == "accepted"
+    a.times_ms[2] = 55
+    assert write_reason(a) == "audio packets are not back to back"
+    a.times_ms[2] = std.u64.MAX
+    assert write_reason(a) == "audio packets are not back to back"
+    a = small_track(3)
+    a.times_ms[0] = 500
+    assert write_reason(a) == "audio packets are not back to back"
+
+    a = small_track(3)
+    a.config = []
+    assert write_reason(a) == "short box"
+    a.config = [0x29, 0x90]
+    assert write_reason(a) == "audio is not AAC-LC"
+    // 48000 spelled out has an index, 47999 has none.
+    a.config = [0x17, 0x80, 0x5D, 0xC0, 0x10]
+    assert std.bytes.eq(mp4read.write_adts(a)?, mp4read.write_adts(small_track(3))?)
+    a.config = [0x17, 0x80, 0x5D, 0xBF, 0x90]
+    a.rate = 47999
+    assert write_reason(a) == "ADTS cannot hold this sample rate"
+    // FFmpeg never writes channel configuration 7, which is 7.1 with the extra pair in front.
+    a = small_track(3)
+    a.config = [0x11, 0xB8]
+    a.channels = 8
+    let wide = mp4read.write_adts(a)?
+    assert wide[2..4] == b"\x4D\xC0"
+    same_sound(mp4read.read_adts(wide)?, a)
+    // Channel configuration 12 is the usual 7.1, too large a number for ADTS.
+    a = small_track(3)
+    a.config = [0x11, 0xE0]
+    a.channels = 8
+    assert write_reason(a) == "ADTS cannot hold these audio channels"
+}
+
+test "very long adts is refused" {
+    let frame = b"\xFF\xF1\x4C\x80\x01\x1F\xFC\x00"
+    let d: Vec<u8> = []
+    for _ in 0..500000 { d.push_bytes(frame) }
+    assert mp4read.read_adts(d)?.packets.len() == 500000
+    d.push_bytes(frame)
+    assert adts_reason(d) == "too many frames"
+    assert write_reason(small_track(500001)) == "too many frames"
+}

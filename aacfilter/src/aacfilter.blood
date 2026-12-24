@@ -1,0 +1,162 @@
+/// The synthesis filterbank of AAC-LC (ISO/IEC 14496-3, 4.6.11) for one channel: inverse MDCT,
+/// windowing with block switching, and overlap-add.
+///
+/// The inverse MDCT of M lines is x[n] = 1/M * sum of X[k] * cos(pi/M * (n + 1/2 + M/2) * (k + 1/2)).
+/// The standard writes the factor as 2/N, where N = 2M is the window length. With spectral values
+/// of q^(4/3) * 2^((sf - 100) / 4), samples come out at signed 16-bit PCM magnitude, neither
+/// rounded nor clipped.
+namespace aacfilter
+
+@derive(Show)
+pub struct Error {
+    pub reason: str
+}
+
+const LONG: u64 = 1024
+const SHORT: u64 = 128
+/// The part of a 1024-sample window half on each side of a short slope: (1024 - 128) / 2.
+const EDGE: u64 = 448
+
+const LONG_START: u64 = 1
+const EIGHT_SHORT: u64 = 2
+const LONG_STOP: u64 = 3
+
+/// Far above any decodable value, and small enough that no sum here can overflow.
+const LIMIT: f64 = 1.0e200
+
+/// Rising window halves for one window_shape. The falling half is the same slope backwards.
+struct Slopes {
+    long: Vec<f64>
+    short: Vec<f64>
+    /// The short slope between 448 zeros and 448 ones, for start and stop windows.
+    edge: Vec<f64>
+}
+
+/// The filterbank state of one channel. Use one `Bank` per channel, and a new one after a seek.
+pub struct Bank {
+    priv long: Transform
+    priv short: Transform
+    priv sine: Slopes
+    priv kbd: Slopes
+    /// 2048 samples: the overlap kept from the last block, then 1024 zeros.
+    priv line: Vec<f64>
+    /// The window_shape of the last block, or `.None` before the first one.
+    priv shape: Option<u64>
+}
+
+pub fn Bank.new() -> Bank {
+    Bank {
+        long: transform(LONG)
+        short: transform(SHORT)
+        sine: slopes(sine_slope(LONG), sine_slope(SHORT))
+        kbd: slopes(kbd_slope(LONG, 4.0), kbd_slope(SHORT, 6.0))
+        line: zeros(2 * LONG)
+        shape: .None
+    }
+}
+
+/// Decodes one block of 1024 spectral lines to the next 1024 samples. The output lags one block
+/// behind the input, so the first call returns only the rising half of its window.
+///
+/// `sequence` is window_sequence: 0 only long, 1 long start, 2 eight short, 3 long stop. For
+/// eight short, line k of window w is at w * 128 + k. `shape` is window_shape: 0 sine, 1 KBD. The
+/// rising slope takes the shape of the previous block, and the first block uses its own.
+///
+/// Any order of sequences is accepted, because spliced streams break the standard's order. A
+/// refused call leaves the state as it was.
+pub fn Bank.process(mut bank: Bank, spectrum: [f64], sequence: u64, shape: u64) -> Vec<f64> fails { Error } {
+    if spectrum.len() != LONG { fail Error { reason: "spectrum does not have 1024 lines" } }
+    if sequence > 3 { fail Error { reason: "bad window sequence" } }
+    if shape > 1 { fail Error { reason: "bad window shape" } }
+    for v in spectrum {
+        // Written so that NaN fails too.
+        if !(v >= -LIMIT && v <= LIMIT) { fail Error { reason: "spectral value is out of range" } }
+    }
+    let before = bank.shape ?? shape
+    if sequence == EIGHT_SHORT {
+        for w in 0u64..8 {
+            run(mut bank.short, spectrum[w * SHORT..(w + 1) * SHORT])
+            let rise = if w == 0 { before } else { shape }
+            let at = EDGE + w * SHORT
+            overlap_add(
+                mut bank.line.items.slice_mut(at, at + 2 * SHORT),
+                bank.short.out,
+                if rise == 0 { bank.sine.short } else { bank.kbd.short },
+                if shape == 0 { bank.sine.short } else { bank.kbd.short },
+            )
+        }
+    } else {
+        run(mut bank.long, spectrum)
+        let rise = if before == 0 { bank.sine } else { bank.kbd }
+        let fall = if shape == 0 { bank.sine } else { bank.kbd }
+        overlap_add(
+            mut bank.line,
+            bank.long.out,
+            if sequence == LONG_STOP { rise.edge } else { rise.long },
+            if sequence == LONG_START { fall.edge } else { fall.long },
+        )
+    }
+    bank.shape = .Some(shape)
+    let samples = bank.line[0..LONG].to_vec()
+    for i in 0..LONG {
+        bank.line[i] = bank.line[LONG + i]
+        bank.line[LONG + i] = 0.0
+    }
+    samples
+}
+
+/// Unfolds the M values of a DCT-IV to the 2M samples of the inverse MDCT, windows them and adds
+/// them to `line`. The falling window half is `fall` backwards.
+priv fn overlap_add(mut line: [f64], y: [f64], rise: [f64], fall: [f64]) -> () {
+    let m = y.len()
+    let half = m / 2
+    for i in 0..half {
+        let j = m - 1 - i
+        let low = y[half - 1 - i]
+        let high = y[half + i]
+        line[i] = line[i] + high * rise[i]
+        line[j] = line[j] - high * rise[j]
+        line[m + i] = line[m + i] - low * fall[j]
+        line[m + j] = line[m + j] - low * fall[i]
+    }
+}
+
+priv fn slopes(move long: Vec<f64>, move short: Vec<f64>) -> Slopes {
+    let edge = zeros(LONG)
+    for i in 0..SHORT { edge[EDGE + i] = short[i] }
+    for i in EDGE + SHORT..LONG { edge[i] = 1.0 }
+    Slopes { long, short, edge }
+}
+
+priv fn sine_slope(m: u64) -> Vec<f64> {
+    [std.f64.sin(std.f64.PI * (2 * i + 1).to_f64() / (4 * m).to_f64()) for i in 0..m]
+}
+
+/// The Kaiser-Bessel derived slope: the root of the running sum of a Kaiser window of m + 1
+/// points, divided by its total.
+priv fn kbd_slope(m: u64, alpha: f64) -> Vec<f64> {
+    let sums: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..=m {
+        let r = 2.0 * i.to_f64() / m.to_f64() - 1.0
+        sum = sum + bessel(std.f64.PI * alpha * std.f64.sqrt(1.0 - r * r))
+        sums.push(sum)
+    }
+    [std.f64.sqrt(sums[i] / sum) for i in 0..m]
+}
+
+/// The modified Bessel function of the first kind, order zero: the sum of ((x/2)^k / k!)^2.
+priv fn bessel(x: f64) -> f64 {
+    let quarter = x * x / 4.0
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let k: f64 = 1.0
+    while term > sum * 1.0e-17f64 {
+        term = term * quarter / (k * k)
+        sum = sum + term
+        k = k + 1.0
+    }
+    sum
+}
+
+priv fn zeros(n: u64) -> Vec<f64> { [0.0 for _ in 0..n] }

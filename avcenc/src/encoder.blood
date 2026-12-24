@@ -1,0 +1,190 @@
+/// A native H.264 encoder for 8-bit planar 4:2:0 video. The stream is Constrained Baseline and
+/// lossless: every macroblock is either stored, copied, or predicted with a residual that is known
+/// to decode to the exact source samples.
+namespace avcenc
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Pictures from one IDR picture to the next.
+const PERIOD: u64 = 60
+
+/// Bits of frame_num. It never wraps, because 1 << 6 is more than PERIOD.
+const FRAME_BITS: u64 = 6
+
+/// Bits of a stored macroblock's samples.
+const STORED: u64 = 384 * 8
+
+pub struct Encoder {
+    priv width: u64
+    priv height: u64
+    /// The size in whole macroblocks, in samples.
+    priv w: u64
+    priv h: u64
+    priv basis: Basis
+    /// The previous picture, empty before the first. Lossless coding makes it equal to what a
+    /// decoder holds.
+    priv past: Reference = Reference {}
+    /// Pictures since the last IDR picture.
+    priv number: u64 = 0
+    priv idr_id: u64 = 0
+}
+
+pub fn Encoder.new(width: u64, height: u64) -> Encoder fails { Error } {
+    if width < 16 || width > 4096 || height < 16 || height > 4096 {
+        fail Error { reason: "width and height must be from 16 to 4096" }
+    }
+    if width % 2 != 0 || height % 2 != 0 { fail Error { reason: "width and height must be even" } }
+    Encoder { width, height, w: (width + 15) / 16 * 16, h: (height + 15) / 16 * 16, basis: Basis.new() }
+}
+
+/// level_idc, MaxFS and MaxMBPS (table A-1).
+const LEVELS: [[u64; 3]; 17] = [
+    [10, 99, 1485], [11, 396, 3000], [12, 396, 6000], [13, 396, 11880], [21, 792, 19800],
+    [22, 1620, 20250], [30, 1620, 40500], [31, 3600, 108000], [32, 5120, 216000],
+    [40, 8192, 245760], [42, 8704, 522240], [50, 22080, 589824], [51, 36864, 983040],
+    [52, 36864, 2073600], [60, 139264, 4177920], [61, 139264, 8355840], [62, 139264, 16711680],
+]
+
+/// The lowest level that allows the picture size at 30 pictures per second.
+fn level(cols: u64, rows: u64) -> u64 {
+    let size = cols * rows
+    let side = std.num.max(cols, rows)
+    for k in 0u64..17 {
+        let l = LEVELS[k]
+        if size <= l[1] && side * side <= l[1] * 8 && size * 30 <= l[2] { return l[0] }
+    }
+    62
+}
+
+/// Largest vertical vector component in samples (table A-1), with a little to spare.
+fn vertical_limit(level: u64) -> i64 {
+    if level <= 10 { 60 } else if level <= 20 { 124 } else if level <= 30 { 252 } else { 508 }
+}
+
+fn sequence(e: Encoder) -> Vec<u8> {
+    let b = Bits {}
+    b.put(66, 8)
+    // constraint_set0_flag and constraint_set1_flag: Constrained Baseline.
+    b.put(0xC0, 8)
+    b.put(level(e.w / 16, e.h / 16), 8)
+    b.ue(0)
+    b.ue(FRAME_BITS - 4)
+    // Output order is decoding order.
+    b.ue(2)
+    // One reference picture, no gaps in frame_num.
+    b.ue(1)
+    b.put(0, 1)
+    b.ue(e.w / 16 - 1)
+    b.ue(e.h / 16 - 1)
+    // Frame macroblocks only, direct_8x8_inference_flag.
+    b.put(3, 2)
+    let crop = e.w != e.width || e.h != e.height
+    b.put(if crop { 1 } else { 0 }, 1)
+    if crop {
+        b.ue(0)
+        b.ue((e.w - e.width) / 2)
+        b.ue(0)
+        b.ue((e.h - e.height) / 2)
+    }
+    // The VUI only says that pictures never wait for reordering.
+    b.put(1, 1)
+    b.put(0, 8)
+    b.put(3, 2)
+    b.ue(0)
+    b.ue(0)
+    b.ue(13)
+    b.ue(11)
+    b.ue(0)
+    b.ue(1)
+    Bits.nal(move b, 0x67)
+}
+
+fn parameters() -> Vec<u8> {
+    let b = Bits {}
+    b.ue(0)
+    b.ue(0)
+    // CAVLC, no bottom field order.
+    b.put(0, 2)
+    b.ue(0)
+    b.ue(0)
+    b.ue(0)
+    b.put(0, 3)
+    b.se(QPS[0] - 26)
+    b.se(0)
+    b.se(0)
+    // Deblocking is controlled by the slice. No constrained intra prediction or redundant slices.
+    b.put(4, 3)
+    Bits.nal(move b, 0x68)
+}
+
+/// The avcC record, for an MP4 avcC box or a Matroska CodecPrivate. NAL lengths take four bytes.
+pub fn Encoder.configuration(e: Encoder) -> Vec<u8> {
+    let sps = sequence(e)
+    let pps = parameters()
+    let out: Vec<u8> = [1, sps[1], sps[2], sps[3], 0xFF, 0xE1, 0, sps.len().to_u8()]
+    out.push_bytes(sps)
+    out.push(1)
+    out.push(0)
+    out.push(pps.len().to_u8())
+    out.push_bytes(pps)
+    out
+}
+
+/// Repeats the last column and row until the picture fills its macroblocks.
+fn Encoder.pad(e: Encoder, pixels: [u8]) -> Vec<u8> {
+    if e.w == e.width && e.h == e.height { return pixels.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(e.w * e.h * 3 / 2)
+    let base: u64 = 0
+    for channel in 0u64..3 {
+        let sub: u64 = if channel == 0 { 1 } else { 2 }
+        let w = e.width / sub
+        let h = e.height / sub
+        for line in 0..e.h / sub {
+            let at = base + std.num.min(line, h - 1) * w
+            out.push_bytes(pixels[at..at + w])
+            for _ in w..e.w / sub { out.push(pixels[at + w - 1]) }
+        }
+        base += w * h
+    }
+    out
+}
+
+/// Encodes one picture and returns its access unit: one slice with a four-byte length in front.
+/// `pixels` holds the Y, U and V planes without padding. A failure leaves the encoder unchanged.
+pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> fails { Error } {
+    let size = e.width * e.height * 3 / 2
+    if pixels.len() != size {
+        fail Error { reason: "picture has ${pixels.len()} bytes instead of $size" }
+    }
+    let idr = e.number == 0
+    let b = Bits {}
+    b.ue(0)
+    b.ue(if idr { 7 } else { 5 })
+    b.ue(0)
+    b.put(e.number, FRAME_BITS)
+    if idr {
+        b.ue(e.idr_id)
+        // no_output_of_prior_pics_flag, long_term_reference_flag.
+        b.put(0, 2)
+    } else {
+        // One active reference as the PPS says, no reordering, sliding window marking.
+        b.put(0, 3)
+    }
+    b.se(0)
+    // No deblocking filter.
+    b.ue(1)
+
+    let source = e.pad(pixels)
+    let next = Reference.new(source, e.w, e.h)
+    picture(mut b, e.basis, move source, mut e.past, idr, e.w, e.h)?
+    let nal = Bits.nal(move b, if idr { 0x65 } else { 0x41 })
+    let out: Vec<u8> = Vec.with_capacity(nal.len() + 4)
+    for shift in [24u64, 16, 8, 0] { out.push(((nal.len() >> shift) & 255).to_u8()) }
+    out.push_bytes(nal)
+
+    e.past = move next
+    if idr { e.idr_id = 1 - e.idr_id }
+    e.number = (e.number + 1) % PERIOD
+    out
+}

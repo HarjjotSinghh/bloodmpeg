@@ -1,0 +1,182 @@
+namespace avcenc
+
+// The encoder is lossless although Baseline has no lossless mode. At a low QP the decoder's
+// reconstruction is finer than one sample step, so for nearly every residual some set of levels
+// decodes to exactly that residual. Rounding the forward transform finds it for most blocks. The
+// rest are repaired by moving single levels, then pairs, towards an exact result.
+
+const SCAN: [u64; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+/// Coarse QP, which is smaller, then the fine one, where the search practically always succeeds.
+const QPS: [i64; 2] = [2, 0]
+
+/// normAdjust4x4 (8.5.9) for each of QPS: even positions, one odd coordinate, two odd ones.
+const FACTORS: [[i32; 3]; 2] = [[13, 16, 20], [10, 13, 16]]
+
+/// What one level step at each position adds to each sample, in 1/64 of a sample.
+struct Basis { step: Vec<i32> }
+
+fn factor(q: u64, pos: u64) -> i32 { FACTORS[q][pos % 2 + pos / 4 % 2] }
+
+fn Basis.new() -> Basis {
+    // Rows of the inverse transform, doubled where the standard halves.
+    let row: [[i32; 4]; 4] = [[2, 2, 2, 2], [2, 1, -1, -2], [2, -2, -2, 2], [1, -2, 2, -1]]
+    let step: Vec<i32> = Vec.with_capacity(512)
+    for q in 0u64..2 {
+        for pos in 0u64..16 {
+            for i in 0u64..16 {
+                step.push((factor(q, pos) * row[pos / 4][i / 4] * row[pos % 4][i % 4]) >> 2)
+            }
+        }
+    }
+    Basis { step }
+}
+
+@inline
+@overflow(wrap)
+fn pass(mut v: [i32; 16], start: u64, step: u64) {
+    let a = v[start]
+    let b = v[start + step]
+    let c = v[start + step * 2]
+    let d = v[start + step * 3]
+    let odd = (b >> 1) - d
+    let even = b + (d >> 1)
+    v[start] = a + c + even
+    v[start + step] = a - c + odd
+    v[start + step * 2] = a - c - odd
+    v[start + step * 3] = a + c - even
+}
+
+/// Inverse transform (8.5.12.2) without its last shift.
+@overflow(wrap)
+fn inverse(level: [i32; 16], q: u64, dc: Option<i32>) -> [i32; 16] {
+    let v: [i32; 16] = [0; 16]
+    for i in 0u64..16 { v[i] = level[i] * factor(q, i) }
+    if dc is .Some(d) { v[0] = d }
+    for i in 0u64..4 { pass(mut v, i * 4, 1) }
+    for i in 0u64..4 { pass(mut v, i, 4) }
+    v
+}
+
+@inline
+@overflow(wrap)
+fn forward_pass(mut v: [i32; 16], start: u64, step: u64) {
+    let a = v[start] + v[start + step * 3]
+    let b = v[start + step] + v[start + step * 2]
+    let c = v[start + step] - v[start + step * 2]
+    let d = v[start] - v[start + step * 3]
+    v[start] = a + b
+    v[start + step] = d * 2 + c
+    v[start + step * 2] = a - b
+    v[start + step * 3] = d - c * 2
+}
+
+@overflow(wrap)
+fn forward(r: [i32; 16]) -> [i32; 16] {
+    let v = r
+    for i in 0u64..4 { forward_pass(mut v, i * 4, 1) }
+    for i in 0u64..4 { forward_pass(mut v, i, 4) }
+    v
+}
+
+fn rounded(n: i32, d: i32) -> i32 {
+    if n < 0 { -((d / 2 - n) / d) } else { (n + d / 2) / d }
+}
+
+/// How far the unshifted samples are from ones that round to the residual. `low` holds the lowest
+/// value that does. 0 means exact.
+@overflow(wrap)
+fn miss(x: [i32; 16], low: [i32; 16]) -> i32 {
+    let sum: i32 = 0
+    for i in 0u64..16 {
+        let e = x[i] - low[i]
+        let over = std.num.max(std.num.max(-e, e - 63), 0)
+        sum += over * over
+    }
+    sum
+}
+
+@inline
+@overflow(wrap)
+fn moved(x: [i32; 16], step: [i32], k: u64, sign: i32) -> [i32; 16] {
+    let y = x
+    for i in 0u64..16 { y[i] += sign * step[k + i] }
+    y
+}
+
+/// Levels in raster order that decode to exactly `r`. With `dc`, position 0 is fixed to that
+/// already scaled value and its level stays 0.
+fn Basis.exact(basis: Basis, r: [i32; 16], q: u64, dc: Option<i32>) -> Option<[i32; 16]> {
+    let level: [i32; 16] = [0; 16]
+    let low: [i32; 16] = [0; 16]
+    let any: i32 = 0
+    for i in 0u64..16 {
+        low[i] = r[i] * 64 - 32
+        any = any | r[i]
+    }
+    if any == 0 && (dc ?? 0) == 0 { return .Some(level) }
+    let w = forward(r)
+    let first: u64 = if dc.is_some() { 1 } else { 0 }
+    for i in first..16 {
+        let f = factor(q, i)
+        let odd = i % 2 + i / 4 % 2
+        level[i] = if odd == 0 { rounded(w[i] * 4, f) }
+            else if odd == 1 { rounded(w[i] * 16, f * 5) }
+            else { rounded(w[i] * 64, f * 25) }
+    }
+    let x = inverse(level, q, dc)
+    let best = miss(x, low)
+    let steps = basis.step[q * 256..q * 256 + 256]
+    for _ in 0u64..32 {
+        if best == 0 { return .Some(level) }
+        let a: u64 = 16
+        let b: u64 = 16
+        let sa: i32 = 0
+        let sb: i32 = 0
+        for k in first..16 {
+            for s in 0i32..2 {
+                let m = miss(moved(x, steps, k * 16, s * 2 - 1), low)
+                if m < best { best = m; a = k; sa = s * 2 - 1 }
+            }
+        }
+        if a == 16 {
+            for k in first..16 {
+                for s in 0i32..2 {
+                    let y = moved(x, steps, k * 16, s * 2 - 1)
+                    for j in k + 1..16 {
+                        for t in 0i32..2 {
+                            let m = miss(moved(y, steps, j * 16, t * 2 - 1), low)
+                            if m < best { best = m; a = k; sa = s * 2 - 1; b = j; sb = t * 2 - 1 }
+                        }
+                    }
+                }
+            }
+            if a == 16 { return .None }
+        }
+        level[a] += sa
+        if b < 16 { level[b] += sb }
+        // The steps ignore the halvings that round, so start again from what a decoder computes.
+        x = inverse(level, q, dc)
+        best = miss(x, low)
+    }
+    .None
+}
+
+/// Chroma DC levels for four blocks whose residuals add up to `sum`, and the values they scale to.
+fn chroma_dc(sum: [i32; 4], q: u64) -> ([i32; 4], [i32; 4]) {
+    let f = factor(q, 0)
+    let level = butterfly(sum)
+    // A block's DC is 4 times its sum, and the inverse butterfly halves and has a gain of 4.
+    for i in 0u64..4 { level[i] = rounded(level[i] * 2, f) }
+    let dc = butterfly(level)
+    for i in 0u64..4 { dc[i] = (dc[i] * f) >> 1 }
+    (level, dc)
+}
+
+fn butterfly(v: [i32; 4]) -> [i32; 4] {
+    let a = v[0] + v[1]
+    let b = v[0] - v[1]
+    let c = v[2] + v[3]
+    let d = v[2] - v[3]
+    [a + c, b + d, a - c, b - d]
+}

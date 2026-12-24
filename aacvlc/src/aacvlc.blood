@@ -1,0 +1,140 @@
+namespace aacvlc
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+fn truncated() -> Error { Error { reason: "AAC data ends early" } }
+
+/// The next 19 bits, first bit highest. Bits after the end of the data read as 0.
+fn peek19(data: [u8], pos: u64) -> u32 {
+    let at = pos / 8
+    let word: u32 = 0
+    for i in at..at + 4 {
+        word = (word << 8) | (if i < data.len() { data[i].to_u32() } else { 0 })
+    }
+    (word >> (13 - pos % 8).to_u32()) & 0x7ffff
+}
+
+/// Moves past `n` bits, which must all be inside the data.
+fn skip(data: [u8], mut pos: u64, n: u64) fails { Error } {
+    if n > data.len() * 8 - pos { fail truncated() }
+    pos += n
+}
+
+/// Reads up to 19 bits as an unsigned number.
+fn read(data: [u8], mut pos: u64, n: u64) -> u64 fails { Error } {
+    let value = peek19(data, pos) >> (19 - n).to_u32()
+    skip(data, mut pos, n)?
+    value.to_u64()
+}
+
+/// Reads one codeword and returns its index in the printed codebook. See tables.blood for the format.
+fn read_index(data: [u8], mut pos: u64, counts: [u32], order: [u16]) -> u64 fails { Error } {
+    let window = peek19(data, pos)
+    // The lowest code of the current length, and how many codes are shorter.
+    let first: u32 = 0
+    let shorter: u32 = 0
+    for i in 0..counts.len() {
+        let code = window >> (18 - i).to_u32()
+        // A shorter code would have matched already, so `code` is never below `first`.
+        if code - first < counts[i] {
+            skip(data, mut pos, i + 1)?
+            return order[(shorter + code - first).to_u64()].to_u64()
+        }
+        shorter += counts[i]
+        first = (first + counts[i]) << 1
+    }
+    // Not reachable with the real codebooks, which give every bit pattern a meaning.
+    fail Error { reason: "malformed AAC: unknown codeword" }
+}
+
+/// Decodes one differential scalefactor (ISO/IEC 14496-3 Subpart 4, table A.1).
+///
+/// Returns the difference itself, from -60 to 60. `pos` is a bit offset into `data`, first bit
+/// highest. It moves past the codeword, and stays put on failure.
+pub fn scale(data: [u8], mut pos: u64) -> i64 fails { Error } {
+    if pos > data.len() * 8 { fail truncated() }
+    read_index(data, mut pos, COUNTS_SCALE, ORDER_SCALE)?.to_i64() - 60
+}
+
+/// Reads an escape sequence: n ones, a zero, then n + 4 bits.
+fn read_escape(data: [u8], mut pos: u64) -> i64 fails { Error } {
+    let ones: u64 = 0
+    while read(data, mut pos, 1)? == 1 {
+        ones += 1
+        // 9 ones start at 8192, and the largest quantized value is 8191.
+        if ones == 9 { fail Error { reason: "malformed AAC: escape value above 8191" } }
+    }
+    ((16u64 << ones) + read(data, mut pos, ones + 4)?).to_i64()
+}
+
+/// Decodes one codeword of spectral codebook `book` (1 to 11) with its sign bits and escape sequences
+/// (ISO/IEC 14496-3 Subpart 4, tables A.2 to A.12).
+///
+/// Returns quantized coefficients, lowest frequency first. Books 1 to 4 code four of them. Books 5 to
+/// 11 code two, and the last two results are 0. `pos` is a bit offset into `data`, first bit highest.
+/// It moves past everything read, and stays put on failure.
+pub fn spectral(data: [u8], mut pos: u64, book: u64) -> [i64; 4] fails { Error } {
+    if book == 0 || book > 11 { fail Error { reason: "unsupported AAC spectral codebook $book" } }
+    if pos > data.len() * 8 { fail truncated() }
+    let at = pos
+    let index = match book {
+        1 => read_index(data, mut at, COUNTS_1, ORDER_1)?
+        2 => read_index(data, mut at, COUNTS_2, ORDER_2)?
+        3 => read_index(data, mut at, COUNTS_3, ORDER_3)?
+        4 => read_index(data, mut at, COUNTS_4, ORDER_4)?
+        5 => read_index(data, mut at, COUNTS_5, ORDER_5)?
+        6 => read_index(data, mut at, COUNTS_6, ORDER_6)?
+        7 => read_index(data, mut at, COUNTS_7, ORDER_7)?
+        8 => read_index(data, mut at, COUNTS_8, ORDER_8)?
+        9 => read_index(data, mut at, COUNTS_9, ORDER_9)?
+        10 => read_index(data, mut at, COUNTS_10, ORDER_10)?
+        _ => read_index(data, mut at, COUNTS_11, ORDER_11)?
+    }
+    // The index is a number whose digits are the coefficients. Signed books add `offset` to each digit.
+    let (base, offset): (u64, i64) = match book {
+        1 | 2 => (3, 1)
+        3 | 4 => (3, 0)
+        5 | 6 => (9, 4)
+        7 | 8 => (8, 0)
+        9 | 10 => (13, 0)
+        _ => (17, 0)
+    }
+    let size: u64 = if book < 5 { 4 } else { 2 }
+    let out: [i64; 4] = [0; 4]
+    for i in 0..size {
+        out[size - 1 - i] = (index % base).to_i64() - offset
+        index /= base
+    }
+    if offset == 0 {
+        let negative: [bool; 4] = [false; 4]
+        for i in 0..size {
+            if out[i] != 0 { negative[i] = read(data, mut at, 1)? == 1 }
+        }
+        for i in 0..size {
+            // All sign bits come before the first escape sequence.
+            if book == 11 && out[i] == 16 { out[i] = read_escape(data, mut at)? }
+            if negative[i] { out[i] = -out[i] }
+        }
+    }
+    pos = at
+    out
+}
+
+/// Scalefactor band offsets for a sample rate in Hz, for 128-line windows if `short`, else 1024.
+///
+/// Band `i` covers lines `out[i]` up to but not including `out[i + 1]`. The first offset is 0 and the
+/// last is the window length. Accepts the 13 rates that have a sampling frequency index in MPEG-4.
+pub fn bands(rate: u64, short: bool) -> Vec<u64> fails { Error } {
+    match rate {
+        96000 | 88200 => if short { SHORT_96.to_vec() } else { LONG_96.to_vec() }
+        64000 => if short { SHORT_96.to_vec() } else { LONG_64.to_vec() }
+        48000 | 44100 => if short { SHORT_48.to_vec() } else { LONG_48.to_vec() }
+        32000 => if short { SHORT_48.to_vec() } else { LONG_32.to_vec() }
+        24000 | 22050 => if short { SHORT_24.to_vec() } else { LONG_24.to_vec() }
+        16000 | 12000 | 11025 => if short { SHORT_16.to_vec() } else { LONG_16.to_vec() }
+        // The draft stops at 8000 Hz. The final MPEG-4 edition added 7350 Hz, which shares its bands.
+        8000 | 7350 => if short { SHORT_8.to_vec() } else { LONG_8.to_vec() }
+        _ => fail Error { reason: "unsupported AAC sample rate $rate" }
+    }
+}

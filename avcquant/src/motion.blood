@@ -1,0 +1,253 @@
+namespace avcquant
+
+/// Extra samples kept on every side of the search planes, and how far blocks may leave the picture.
+const MARGIN: u64 = 40
+const REACH: i64 = 32
+
+/// Motion of one macroblock. Intra macroblocks have `inter` false and a zero vector.
+@derive(Copy)
+struct Motion {
+    inter: bool
+    x: i64
+    y: i64
+}
+
+/// The reference picture's luma at whole positions and halfway right, down, and both.
+struct Planes {
+    whole: Vec<u8>
+    right: Vec<u8>
+    down: Vec<u8>
+    both: Vec<u8>
+    stride: u64
+}
+
+priv fn tap(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 { a - 5 * b + 20 * c + 20 * d - 5 * e + f }
+
+priv fn pixel(v: i64) -> u8 { std.num.clamp(v, 0, 255).to_u8() }
+
+/// Interpolates the half sample positions of a decoded picture (8.4.2.2.1).
+fn planes(luma: [u8], w: u64, h: u64) -> Planes {
+    let stride = w + 2 * MARGIN
+    let rows = h + 2 * MARGIN
+    let whole = Vec.with_capacity<u8>(stride * rows)
+    for y in 0..rows {
+        let line = std.num.clamp(y, MARGIN, MARGIN + h - 1) - MARGIN
+        let row = luma[line * w..line * w + w]
+        for _ in 0..MARGIN { whole.push(row[0]) }
+        whole.push_bytes(row)
+        for _ in 0..MARGIN { whole.push(row[w - 1]) }
+    }
+    let right = Vec.filled<u8>(stride * rows, 0)
+    let down = Vec.filled<u8>(stride * rows, 0)
+    let both = Vec.filled<u8>(stride * rows, 0)
+    let sums = Vec.filled<i64>(stride, 0)
+    for y in 2..rows - 3 {
+        let at = y * stride
+        let a = whole[at - 2 * stride..at - stride]
+        let b = whole[at - stride..at]
+        let c = whole[at..at + stride]
+        let d = whole[at + stride..at + 2 * stride]
+        let e = whole[at + 2 * stride..at + 3 * stride]
+        let f = whole[at + 3 * stride..at + 4 * stride]
+        for x in 0..stride {
+            let v = tap(a[x].to_i64(), b[x].to_i64(), c[x].to_i64(), d[x].to_i64(), e[x].to_i64(), f[x].to_i64())
+            sums[x] = v
+            down[at + x] = pixel((v + 16) >> 5)
+        }
+        for x in 2..stride - 3 {
+            let v = tap(
+                c[x - 2].to_i64(), c[x - 1].to_i64(), c[x].to_i64(),
+                c[x + 1].to_i64(), c[x + 2].to_i64(), c[x + 3].to_i64()
+            )
+            right[at + x] = pixel((v + 16) >> 5)
+            let m = tap(sums[x - 2], sums[x - 1], sums[x], sums[x + 1], sums[x + 2], sums[x + 3])
+            both[at + x] = pixel((m + 512) >> 10)
+        }
+    }
+    Planes { whole, right, down, both, stride }
+}
+
+priv fn Planes.plane(p: Planes, half_x: bool, half_y: bool) -> [u8] {
+    if half_x { if half_y { p.both } else { p.right } }
+    else if half_y { p.down } else { p.whole }
+}
+
+/// The 16x16 luma prediction at quarter sample position `x`, `y` of the picture (Table 8-12).
+/// Quarter positions average the two nearest whole or half positions.
+fn Planes.fetch(p: Planes, mut out: [u8; 256], x: i64, y: i64) {
+    let base = ((y >> 2) + MARGIN.to_i64()).to_u64() * p.stride + ((x >> 2) + MARGIN.to_i64()).to_u64()
+    let fx = (x & 3).to_u64()
+    let fy = (y & 3).to_u64()
+    let first = p.plane(fx == 2, fy == 2)
+    let second = first
+    let a = base
+    let b = base
+    if fx % 2 == 1 && fy % 2 == 1 {
+        // Diagonal: the nearest half positions on a horizontal and on a vertical line.
+        first = p.right
+        second = p.down
+        a = base + fy / 3 * p.stride
+        b = base + fx / 3
+    } else if fx % 2 == 1 {
+        second = p.plane(true, fy == 2)
+        first = p.plane(false, fy == 2)
+        a = base + fx / 3
+    } else if fy % 2 == 1 {
+        second = p.plane(fx == 2, true)
+        first = p.plane(fx == 2, false)
+        a = base + fy / 3 * p.stride
+    }
+    let same = fx % 2 == 0 && fy % 2 == 0
+    for row in 0..16 {
+        let s = first[a + row * p.stride..a + row * p.stride + 16]
+        if same {
+            for col in 0..16 { out[row * 16 + col] = s[col] }
+        } else {
+            let t = second[b + row * p.stride..b + row * p.stride + 16]
+            for col in 0..16 {
+                out[row * 16 + col] = ((s[col].to_u32() + t[col].to_u32() + 1) >> 1).to_u8()
+            }
+        }
+    }
+}
+
+priv fn middle(a: i64, b: i64, c: i64) -> i64 {
+    std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+}
+
+/// The predicted vector and the P_Skip vector of a macroblock (8.4.1.1 and 8.4.1.3), when every
+/// inter macroblock has one vector and there is one reference picture.
+fn guess(all: [Motion], mx: u64, my: u64, cols: u64) -> (Motion, Motion) {
+    let none = Motion { inter: false, x: 0, y: 0 }
+    let at = my * cols + mx
+    let a = if mx > 0 { all[at - 1] } else { none }
+    let b = if my > 0 { all[at - cols] } else { none }
+    let c = if my > 0 && mx + 1 < cols { all[at - cols + 1] }
+        else if my > 0 && mx > 0 { all[at - cols - 1] }
+        else { none }
+    let found: u64 = 0
+    let only = none
+    for n in [a, b, c] {
+        if n.inter {
+            found += 1
+            only = n
+        }
+    }
+    let pred = Motion { inter: true, x: middle(a.x, b.x, c.x), y: middle(a.y, b.y, c.y) }
+    if my == 0 { pred = Motion { inter: true, x: a.x, y: a.y } }
+    else if found == 1 { pred = only }
+    let still = mx == 0 || my == 0
+        || (a.inter && a.x == 0 && a.y == 0) || (b.inter && b.x == 0 && b.y == 0)
+    (pred, if still { Motion { inter: true, x: 0, y: 0 } } else { pred })
+}
+
+/// What a search needs to price a vector.
+struct Search {
+    /// The macroblock's 256 source samples.
+    block: [u8; 256]
+    /// Its position in quarter samples.
+    x: i64
+    y: i64
+    /// Limits of the vector.
+    low_x: i64
+    high_x: i64
+    low_y: i64
+    high_y: i64
+    pred: Motion
+    lambda: i64
+}
+
+fn vector_bits(m: Motion, pred: Motion) -> i64 {
+    (ue_size(signed(m.x - pred.x)) + ue_size(signed(m.y - pred.y))).to_i64()
+}
+
+priv fn Search.whole(s: Search, p: Planes, m: Motion, limit: i64) -> i64 {
+    let sum = s.lambda * vector_bits(m, s.pred)
+    let at = (((s.y + m.y) >> 2) + MARGIN.to_i64()).to_u64() * p.stride
+        + (((s.x + m.x) >> 2) + MARGIN.to_i64()).to_u64()
+    for row in 0..16 {
+        let a = s.block[row * 16..row * 16 + 16]
+        let b = p.whole[at + row * p.stride..at + row * p.stride + 16]
+        let line: i32 = 0
+        for col in 0..16 {
+            let d = a[col].to_i32() - b[col].to_i32()
+            line += if d < 0 { -d } else { d }
+        }
+        sum += line.to_i64()
+        if sum >= limit { return limit }
+    }
+    sum
+}
+
+priv fn Search.exact(s: Search, p: Planes, m: Motion, limit: i64) -> i64 {
+    let sum = s.lambda * vector_bits(m, s.pred)
+    let got: [u8; 256] = [0; 256]
+    p.fetch(mut got, s.x + m.x, s.y + m.y)
+    for i in 0..16 {
+        sum += satd(difference(s.block, got, i / 4 * 64 + i % 4 * 4, 16))
+        if sum >= limit { return limit }
+    }
+    sum
+}
+
+priv fn Search.allows(s: Search, m: Motion) -> bool {
+    m.x >= s.low_x && m.x <= s.high_x && m.y >= s.low_y && m.y <= s.high_y
+}
+
+const AROUND: [(i64, i64); 8] = [(0, -1), (-1, 0), (1, 0), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+
+/// Finds a vector and its cost: descent over whole samples from the best start, then refinement to
+/// quarter samples.
+fn Search.run(s: Search, p: Planes, starts: [Motion]) -> (Motion, i64) {
+    let most: i64 = 1 << 40
+    let best = Motion { inter: true, x: 0, y: 0 }
+    let cost = s.whole(p, best, most)
+    for start in starts {
+        let m = Motion {
+            inter: true
+            x: std.num.clamp((start.x + 2) >> 2 << 2, s.low_x, s.high_x)
+            y: std.num.clamp((start.y + 2) >> 2 << 2, s.low_y, s.high_y)
+        }
+        let c = s.whole(p, m, cost)
+        if c < cost {
+            cost = c
+            best = m
+        }
+    }
+    for step in [32i64, 16, 8, 4] {
+        for _ in 0..16 {
+            let centre = best
+            for (dx, dy) in AROUND {
+                let m = Motion { inter: true, x: centre.x + dx * step, y: centre.y + dy * step }
+                if !s.allows(m) { continue }
+                let c = s.whole(p, m, cost)
+                if c < cost {
+                    cost = c
+                    best = m
+                }
+            }
+            if best.x == centre.x && best.y == centre.y { break }
+        }
+    }
+    cost = s.exact(p, best, most)
+    if s.allows(s.pred) {
+        let c = s.exact(p, s.pred, cost)
+        if c < cost {
+            cost = c
+            best = s.pred
+        }
+    }
+    for step in [2i64, 1] {
+        let centre = best
+        for (dx, dy) in AROUND {
+            let m = Motion { inter: true, x: centre.x + dx * step, y: centre.y + dy * step }
+            if !s.allows(m) { continue }
+            let c = s.exact(p, m, cost)
+            if c < cost {
+                cost = c
+                best = m
+            }
+        }
+    }
+    (best, cost)
+}

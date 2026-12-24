@@ -1,0 +1,185 @@
+namespace avcenc_tests
+
+// Every stream is decoded by the avc package and by FFmpeg, and both must return the source bytes.
+
+/// What to draw. `Drift` moves a smooth texture by a fraction of a sample per picture, `Pan` by
+/// whole samples, and `Edges` is the hardest picture: noise of only 0 and 255.
+@derive(Copy, Eq)
+enum Scene { Flat, Still, Pan, Drift, Cut, Noise, Edges }
+
+@overflow(wrap)
+fn random(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state >> 24
+}
+
+/// A triangle wave.
+fn wave(p: u64, period: u64) -> u64 { std.num.min(p % period, period - p % period) }
+
+/// A smooth texture with some fixed grain. The position is in eighths of a sample.
+fn texture(x: u64, y: u64, channel: u64) -> u8 {
+    let v = wave(x + y / 2, 640) / 3 + wave(y * 3 + channel * 100, 928) / 6 + 30
+    let grain = (x / 8 * 7 + y / 8 * 13) % 5
+    (v + grain).to_u8()
+}
+
+fn draw(scene: Scene, w: u64, h: u64, number: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 3 / 2)
+    let seed: u64 = 88172645463325252 + number * 977
+    for channel in 0u64..3 {
+        let sub: u64 = if channel == 0 { 1 } else { 2 }
+        for y in 0..h / sub {
+            for x in 0..w / sub {
+                out.push(match scene {
+                    .Flat => (90 + channel * 30).to_u8(),
+                    .Still => texture(x * 8 * sub, y * 8 * sub, channel),
+                    .Pan => texture((x * sub + number * 4) * 8, (y * sub + number * 2) * 8, channel),
+                    .Drift => texture(x * 8 * sub + number * 10, y * 8 * sub + number * 3, channel),
+                    .Cut => texture(x * 8 * sub + number / 3 * 977, y * 8 * sub, channel),
+                    .Noise => (random(mut seed) % 256).to_u8(),
+                    .Edges => (random(mut seed) % 2 * 255).to_u8()
+                })
+            }
+        }
+    }
+    out
+}
+
+/// The parameter sets of the avcC record and then the packets, all behind start codes.
+fn annex_b(config: [u8], packets: [Vec<u8>]) -> Vec<u8> {
+    let start: [u8; 4] = [0, 0, 0, 1]
+    let out: Vec<u8> = []
+    let at: u64 = 6
+    for k in 0u64..2 {
+        let n = config[at].to_u64() * 256 + config[at + 1].to_u64()
+        out.push_bytes(start)
+        out.push_bytes(config[at + 2..at + 2 + n])
+        at += n + 2
+        if k == 0 { at += 1 }
+    }
+    for p in packets {
+        out.push_bytes(start)
+        out.push_bytes(p[4..])
+    }
+    out
+}
+
+/// Encodes the pictures, checks the packets and both decoders, and returns the packet sizes.
+fn round_trip(w: u64, h: u64, pictures: [Vec<u8>]) -> Vec<u64>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.test.Asserts }
+    fails { avcenc.Error, avc.Error, std.sys.IoError }
+{
+    let e = avcenc.Encoder.new(w, h)?
+    let config = e.configuration()
+    let d = avc.Decoder.new(config, w, h)?
+    let packets: Vec<Vec<u8>> = []
+    let sizes: Vec<u64> = []
+    let all: Vec<u8> = []
+    for n in 0..pictures.len() {
+        let p = e.encode(pictures[n])?
+        let length = p[0].to_u64() << 24 | p[1].to_u64() << 16 | p[2].to_u64() << 8 | p[3].to_u64()
+        assert length + 4 == p.len()
+        assert p[4] & 31 == (if n % 60 == 0 { 5u8 } else { 1u8 })
+        let back = d.decode(p)?
+        assert back == pictures[n]
+        all.push_bytes(pictures[n])
+        sizes.push(p.len())
+        packets.push(move p)
+    }
+    let t = std.r#test.TempDir.with_prefix("avcenc")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = t.path().clone()
+    std.sys.Fs.write("$dir/stream.h264", annex_b(config, packets))?
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.in_dir(mut cmd, dir)
+    for a in "-nostdin -v warning -err_detect explode -i stream.h264 -fps_mode passthrough -f rawvideo -pix_fmt yuv420p -".split(" ") {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.run_bytes(cmd, all.len() + 1000000)?
+    assert out.stderr == b""
+    assert out.stdout == all
+    sizes
+}
+
+fn play(scene: Scene, w: u64, h: u64, count: u64) -> Vec<u64>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.test.Asserts }
+    fails { avcenc.Error, avc.Error, std.sys.IoError }
+{
+    let pictures: Vec<Vec<u8>> = []
+    for n in 0..count { pictures.push(draw(scene, w, h, n)) }
+    round_trip(w, h, pictures)?
+}
+
+test "flat pictures cost a few bytes" {
+    provide { std.sys.Host } {
+        let sizes = play(.Flat, 64, 48, 3)?
+        assert sizes[0] < 100
+        assert sizes[1] < 16 && sizes[2] < 16
+    }
+}
+
+test "still pictures are skipped and need cropping at odd macroblock sizes" {
+    provide { std.sys.Host } {
+        for size in [[66u64, 50], [18, 34], [16, 16], [48, 18]] {
+            let sizes = play(.Still, size[0], size[1], 3)?
+            assert sizes[0] < size[0] * size[1] * 3 / 2 + 100
+            assert sizes[1] < 16 && sizes[2] < 16
+        }
+    }
+}
+
+test "moving pictures use motion" {
+    provide { std.sys.Host } {
+        for scene in [Scene.Pan, .Drift, .Cut] {
+            let sizes = play(scene, 98, 82, 7)?
+            assert sizes[0] < 98 * 82 * 3 / 2
+            assert sizes[1] < sizes[0]
+        }
+    }
+}
+
+test "noise is stored" {
+    provide { std.sys.Host } {
+        for scene in [Scene.Noise, .Edges] {
+            for n in play(scene, 50, 34, 3)? { assert n < 64 * 48 * 3 / 2 + 200 }
+        }
+    }
+}
+
+test "every sixtieth picture is an IDR picture" {
+    provide { std.sys.Host } {
+        let sizes = play(.Pan, 32, 32, 122)?
+        assert sizes[60] > sizes[59] && sizes[120] > sizes[119]
+    }
+}
+
+fn refusal(w: u64, h: u64) -> str {
+    try { let _ = avcenc.Encoder.new(w, h)?; "accepted" } catch { avcenc.Error { reason } => reason }
+}
+
+test "sizes outside the limits are refused" {
+    for size in [[14u64, 16], [16, 14], [4098, 16], [16, 4098], [0, 0], [1u64 << 63, 16]] {
+        assert refusal(size[0], size[1]) == "width and height must be from 16 to 4096"
+    }
+    for size in [[17u64, 16], [16, 17], [4095, 16]] {
+        assert refusal(size[0], size[1]) == "width and height must be even"
+    }
+    for size in [[16u64, 16], [4096, 16], [16, 4096], [4096, 4096]] {
+        assert refusal(size[0], size[1]) == "accepted"
+    }
+}
+
+test "a picture of the wrong length changes nothing" {
+    let picture = draw(.Still, 32, 32, 0)
+    let a = avcenc.Encoder.new(32, 32)?
+    let b = avcenc.Encoder.new(32, 32)?
+    for _ in 0..3 {
+        for n in [0u64, picture.len() - 1] {
+            assert (try a.encode(picture[0..n])).is_err()
+        }
+        assert (try a.encode(Vec.filled<u8>(picture.len() + 1, 0))).is_err()
+        assert a.encode(picture)? == b.encode(picture)?
+    }
+}

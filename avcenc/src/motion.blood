@@ -1,0 +1,235 @@
+namespace avcenc
+
+/// Samples added on each side of the luma plane by repeating its edge. Chroma has half of it.
+const EDGE: u64 = 24
+
+/// A block may start this far outside the picture. The rest of EDGE feeds the interpolation taps.
+const REACH: i64 = 20
+
+/// Motion of one macroblock in quarter samples. Intra macroblocks have `inter` false.
+@derive(Copy, Eq)
+struct Motion { x: i64 = 0, y: i64 = 0, inter: bool = false }
+
+/// The previous picture with its borders. The half-sample planes are only made when a search wants
+/// them, so unchanged pictures stay cheap.
+struct Reference {
+    stride: u64 = 0
+    full: Vec<u8> = []
+    across: Vec<u8> = []
+    down: Vec<u8> = []
+    centre: Vec<u8> = []
+    chroma: [Vec<u8>; 2] = [[], []]
+}
+
+/// Copies a `w` by `h` plane and repeats its edges `edge` times.
+fn bordered(plane: [u8], w: u64, h: u64, edge: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((w + edge * 2) * (h + edge * 2))
+    for line in 0..h + edge * 2 {
+        let y = std.num.min(std.num.max(line, edge) - edge, h - 1)
+        let row = plane[y * w..y * w + w]
+        for _ in 0..edge { out.push(row[0]) }
+        out.push_bytes(row)
+        for _ in 0..edge { out.push(row[w - 1]) }
+    }
+    out
+}
+
+fn Reference.new(pixels: [u8], w: u64, h: u64) -> Reference {
+    let area = w * h
+    let mid = area + area / 4
+    Reference {
+        stride: w + EDGE * 2
+        full: bordered(pixels[0..area], w, h, EDGE)
+        chroma: [
+            bordered(pixels[area..mid], w / 2, h / 2, EDGE / 2),
+            bordered(pixels[mid..mid + area / 4], w / 2, h / 2, EDGE / 2)
+        ]
+    }
+}
+
+@inline
+@overflow(wrap)
+fn taps(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 { a + f - 5 * (b + e) + 20 * (c + d) }
+
+@inline
+fn sample(v: i32, shift: i32) -> u8 {
+    std.num.max(std.num.min((v + (1i32 << (shift - 1))) >> shift, 255), 0).to_u8()
+}
+
+/// Half-sample planes (8.4.2.2.1). Samples too near the border for six taps stay 0 and are never
+/// used, because REACH is smaller than EDGE.
+fn Reference.interpolate(mut r: Reference) {
+    if !r.across.is_empty() { return }
+    let s = r.stride
+    let n = r.full.len()
+    r.across = Vec.filled<u8>(n, 0)
+    r.down = Vec.filled<u8>(n, 0)
+    r.centre = Vec.filled<u8>(n, 0)
+    let raw: Vec<i32> = Vec.filled<i32>(s, 0)
+    for y in 2..n / s - 3 {
+        let at = y * s
+        let l0 = r.full[at - s * 2..at - s]
+        let l1 = r.full[at - s..at]
+        let l2 = r.full[at..at + s]
+        let l3 = r.full[at + s..at + s * 2]
+        let l4 = r.full[at + s * 2..at + s * 3]
+        let l5 = r.full[at + s * 3..at + s * 4]
+        for x in 0..s {
+            raw[x] = taps(l0[x].to_i32(), l1[x].to_i32(), l2[x].to_i32(), l3[x].to_i32(),
+                l4[x].to_i32(), l5[x].to_i32())
+        }
+        for x in 0..s { r.down[at + x] = sample(raw[x], 5) }
+        for x in 2..s - 3 {
+            r.across[at + x] = sample(taps(l2[x - 2].to_i32(), l2[x - 1].to_i32(), l2[x].to_i32(),
+                l2[x + 1].to_i32(), l2[x + 2].to_i32(), l2[x + 3].to_i32()), 5)
+        }
+        for x in 2..s - 3 {
+            r.centre[at + x] = sample(taps(raw[x - 2], raw[x - 1], raw[x], raw[x + 1], raw[x + 2],
+                raw[x + 3]), 10)
+        }
+    }
+}
+
+/// The 16x16 luma prediction for the macroblock at (`x`, `y`). Quarter positions average the two
+/// nearest whole or half samples (table 8-12).
+fn Reference.luma(r: Reference, x: u64, y: u64, m: Motion) -> [u8; 256] {
+    let s = r.stride
+    let at = ((y + EDGE).to_i64() + (m.y >> 2)).to_u64() * s + ((x + EDGE).to_i64() + (m.x >> 2)).to_u64()
+    let fx = (m.x & 3).to_u64()
+    let fy = (m.y & 3).to_u64()
+    let right = at + fx / 3
+    let below = at + fy / 3 * s
+    if fx == 0 && fy == 0 { return block(r.full, at, r.full, at, s) }
+    if fy == 0 {
+        return if fx == 2 { block(r.across, at, r.across, at, s) } else { block(r.across, at, r.full, right, s) }
+    }
+    if fx == 0 {
+        return if fy == 2 { block(r.down, at, r.down, at, s) } else { block(r.down, at, r.full, below, s) }
+    }
+    if fx == 2 {
+        return if fy == 2 { block(r.centre, at, r.centre, at, s) } else { block(r.centre, at, r.across, below, s) }
+    }
+    if fy == 2 { return block(r.centre, at, r.down, right, s) }
+    block(r.across, below, r.down, right, s)
+}
+
+/// Rounded average of two 16x16 blocks. Averaging a block with itself copies it.
+fn block(a: [u8], p: u64, b: [u8], q: u64, stride: u64) -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for y in 0u64..16 {
+        let l = a[p + y * stride..p + y * stride + 16]
+        let r = b[q + y * stride..q + y * stride + 16]
+        for x in 0u64..16 { out[y * 16 + x] = ((l[x].to_u32() + r[x].to_u32() + 1) >> 1).to_u8() }
+    }
+    out
+}
+
+/// The 8x8 prediction of one chroma plane, `channel` 0 or 1 (8.4.2.2.2).
+fn Reference.chroma8(r: Reference, channel: u64, x: u64, y: u64, m: Motion) -> [u8; 64] {
+    let s = r.stride / 2
+    let plane = r.chroma[channel].view_of()
+    let at = ((y / 2 + EDGE / 2).to_i64() + (m.y >> 3)).to_u64() * s
+        + ((x / 2 + EDGE / 2).to_i64() + (m.x >> 3)).to_u64()
+    let fx = (m.x & 7).to_u32()
+    let fy = (m.y & 7).to_u32()
+    let out: [u8; 64] = [0; 64]
+    for j in 0u64..8 {
+        let a = plane[at + j * s..at + j * s + 9]
+        let b = plane[at + j * s + s..at + j * s + s + 9]
+        for i in 0u64..8 {
+            let top = a[i].to_u32() * (8 - fx) + a[i + 1].to_u32() * fx
+            let bottom = b[i].to_u32() * (8 - fx) + b[i + 1].to_u32() * fx
+            out[j * 8 + i] = ((top * (8 - fy) + bottom * fy + 32) >> 6).to_u8()
+        }
+    }
+    out
+}
+
+/// Sum of absolute differences between a macroblock and the 16x16 block at `at`.
+fn sad(mb: [u8; 256], plane: [u8], at: u64, stride: u64) -> u64 {
+    let acc = std.simd.u32x4.splat(0)
+    let one = std.simd.u8x16.splat(1)
+    for y in 0u64..16 {
+        let a = std.simd.u8x16.load_slice(mb, y * 16)
+        let b = std.simd.u8x16.load_slice(plane, at + y * stride)
+        let d = std.simd.u8x16.wrapping_add(std.simd.u8x16.sat_sub(a, b), std.simd.u8x16.sat_sub(b, a))
+        acc = std.simd.u8x16.udot(acc, d, one)
+    }
+    std.simd.u32x4.reduce_add(acc).to_u64()
+}
+
+/// Length of a signed Exp-Golomb code.
+fn se_bits(v: i64) -> u64 {
+    let n = (if v > 0 { v * 2 } else { v * -2 + 1 }).to_u64()
+    127 - std.u64.leading_zeros(n) * 2
+}
+
+fn vector_bits(m: Motion, guess: Motion) -> u64 { se_bits(m.x - guess.x) + se_bits(m.y - guess.y) }
+
+/// The picture size and the largest vertical vector, in samples.
+@derive(Copy)
+struct Bounds { w: u64, h: u64, tall: i64 }
+
+struct Search {
+    x: u64
+    y: u64
+    bounds: Bounds
+    guess: Motion
+    best: Motion
+    cost: u64
+}
+
+/// Whether the vector is legal and its block stays inside the bordered reference.
+fn reachable(m: Motion, x: u64, y: u64, b: Bounds) -> bool {
+    if m.x < -8000 || m.x > 8000 || m.y < -b.tall * 4 || m.y > b.tall * 4 { return false }
+    let px = x.to_i64() * 4 + m.x
+    let py = y.to_i64() * 4 + m.y
+    let most = REACH * 4 - 4
+    px >= -most && py >= -most && px <= b.w.to_i64() * 4 - 64 + most && py <= b.h.to_i64() * 4 - 64 + most
+}
+
+fn Search.whole(mut s: Search, mb: [u8; 256], r: Reference, x: i64, y: i64) {
+    let m = Motion { x: x * 4, y: y * 4, inter: true }
+    if !reachable(m, s.x, s.y, s.bounds) { return }
+    let at = ((s.y + EDGE).to_i64() + y).to_u64() * r.stride + ((s.x + EDGE).to_i64() + x).to_u64()
+    let cost = sad(mb, r.full, at, r.stride) + vector_bits(m, s.guess)
+    if cost < s.cost { s.cost = cost; s.best = m }
+}
+
+const HEXAGON: [[i64; 2]; 6] = [[-2, 0], [-1, -2], [1, -2], [2, 0], [1, 2], [-1, 2]]
+const SQUARE: [[i64; 2]; 8] = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]
+
+/// Finds a vector for the macroblock `mb` at (`x`, `y`), starting from the vectors in `starts`.
+/// The cost is in sample differences, plus the bits of the vector.
+fn search(mb: [u8; 256], mut r: Reference, x: u64, y: u64, bounds: Bounds, guess: Motion,
+          starts: [Motion]) -> Search {
+    let s = Search { x, y, bounds, guess, best: Motion { inter: true }, cost: 1u64 << 40 }
+    s.whole(mb, r, 0, 0)
+    for m in starts { if m.inter { s.whole(mb, r, (m.x + 2) >> 2, (m.y + 2) >> 2) } }
+    // A wide cross and grid catch jumps that a local descent cannot reach.
+    if s.cost > 512 {
+        for d in 1i64..9 {
+            for k in 0u64..8 { s.whole(mb, r, SQUARE[k][0] * d * 4, SQUARE[k][1] * d * 4) }
+        }
+    }
+    for _ in 0u64..32 {
+        let from = s.best
+        for k in 0u64..6 { s.whole(mb, r, (from.x >> 2) + HEXAGON[k][0], (from.y >> 2) + HEXAGON[k][1]) }
+        if s.best == from { break }
+    }
+    let from = s.best
+    for k in 0u64..8 { s.whole(mb, r, (from.x >> 2) + SQUARE[k][0], (from.y >> 2) + SQUARE[k][1]) }
+    if s.cost < 64 { return s }
+    r.interpolate()
+    for step in [2i64, 1] {
+        let around = s.best
+        for k in 0u64..8 {
+            let m = Motion { x: around.x + SQUARE[k][0] * step, y: around.y + SQUARE[k][1] * step, inter: true }
+            if !reachable(m, x, y, bounds) { continue }
+            let guessed = r.luma(x, y, m)
+            let cost = sad(mb, guessed, 0, 16) + vector_bits(m, guess)
+            if cost < s.cost { s.cost = cost; s.best = m }
+        }
+    }
+    s
+}
