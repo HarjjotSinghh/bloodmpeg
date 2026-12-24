@@ -1,0 +1,411 @@
+namespace sound
+
+// Sound that lives in a file and goes through memory in pieces.
+//
+// A `PcmSource` reads mono or stereo 16-bit WAV (RIFF or RF64, so also files past 4 GiB) and FLAC
+// files and refuses what `to_wav`, `wav_pcm` and `to_flac` refuse. A `WavSink` and a `FlacSink`
+// write the same bytes as `pcm_to_wav` and `flac.encode`, except that a WAV past 4 GiB becomes RF64.
+// Memory use depends on the piece sizes, not on the length of the sound.
+
+/// The most bytes read from a WAV file at once.
+const PIECE_BYTES: u64 = 1048576
+/// A FLAC frame this long is not a frame. The largest legal one is a little over 256 KiB.
+const MOST_FRAME_BYTES: u64 = 4194304
+/// The metadata of a FLAC file may not be longer than this.
+const MOST_METADATA: u64 = 16777216
+/// Samples per channel in a FLAC block that this package writes.
+const FLAC_BLOCK: u64 = 4096
+/// The largest size a plain WAV file can declare.
+const MOST_PLAIN: u64 = 0xffff_ffff
+const RF64_HEADER: u64 = 80
+
+fn le64(d: [u8], at: u64) -> u64 { le32(d, at) | (le32(d, at + 4) << 32) }
+
+/// Reads exactly `size` bytes at `at`, or says the file is too short.
+priv fn pull(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let got = std.sys.Fs.read_at(fd, at, size, mut bytes)?
+    if got != size { fail Error.Truncated }
+    bytes.into_vec()
+}
+
+/// A WAV or FLAC file, read from a sample on.
+pub linear struct PcmSource {
+    priv fd: std.os.Fd
+    priv flac: bool
+    pub rate: u64
+    pub channels: u64
+    /// Samples per channel in the file.
+    pub frames: u64
+    priv len: u64
+    /// Where the PCM bytes (WAV) or the first FLAC frame start.
+    priv first: u64
+    /// Samples per channel handed out so far.
+    priv done: u64
+    priv decoder: Option<flac.Decoder>
+    priv table: Vec<u64>
+    /// FLAC file bytes from `buf_at` on, of which the first `used` are decoded.
+    priv buf: std.bytes.Bytes
+    priv buf_at: u64
+    priv used: u64
+    /// Decoded samples of the last FLAC frame, of which `taken` bytes are handed out.
+    priv held: Vec<u8>
+    priv taken: u64
+    /// Frames and samples that the FLAC decoder has finished with, and whether they are numbered by sample.
+    priv blocks: u64
+    priv samples: u64
+}
+
+priv fn blank(move fd: std.os.Fd, len: u64) -> PcmSource {
+    PcmSource {
+        fd: move fd, flac: false, rate: 0, channels: 0, frames: 0, len, first: 0, done: 0, decoder: .None,
+        table: [], buf: std.bytes.Bytes.new(), buf_at: 0, used: 0, held: [], taken: 0, blocks: 0, samples: 0,
+    }
+}
+
+/// Opens a WAV file, or a FLAC file when `path` ends in ".flac".
+pub fn PcmSource.open(path: str) -> PcmSource needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let s = blank(move fd, 0)
+    errdefer PcmSource.close(move s)
+    s.len = std.sys.Fs.size(s.fd)?
+    if path.ends_with(".flac") { fill_flac(mut s)? } else { fill_wav(mut s)? }
+    s
+}
+
+/// Closes the file.
+pub fn PcmSource.close(move s: PcmSource) needs { std.sys.Fs } {
+    let PcmSource { fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Reads the headers up to the PCM bytes, in the way `wav_data` does, and the 64-bit sizes of RF64.
+priv fn fill_wav(mut s: PcmSource) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if s.len < 12 { fail Error.Truncated }
+    let head = pull(s.fd, 0, 12)?
+    let big = tag_at(head, 0, "RF64")
+    if !big && !tag_at(head, 0, "RIFF") { fail Error.Malformed }
+    if !tag_at(head, 8, "WAVE") { fail Error.Malformed }
+    let riff = le32(head, 4)
+    let at: u64 = 12
+    let end = if riff == STREAMED { s.len } else { riff + 8 }
+    let big_data: u64 = 0
+    if big {
+        // The size of the whole file and of the data come first, in a ds64 chunk.
+        if riff != STREAMED { fail Error.Malformed }
+        if s.len < 12 + 8 + 28 { fail Error.Truncated }
+        let ds = pull(s.fd, 12, 36)?
+        if !tag_at(ds, 0, "ds64") || le32(ds, 4) < 28 { fail Error.Malformed }
+        end = le64(ds, 8) + 8
+        big_data = le64(ds, 16)
+    }
+    if end > s.len { fail Error.Truncated }
+    let format: Option<flac.Format> = .None
+    while at < end {
+        if end - at < 8 { fail Error.Truncated }
+        let h = pull(s.fd, at, 8)?
+        let body = at + 8
+        let declared = le32(h, 4)
+        let is_data = tag_at(h, 0, "data")
+        let size = if is_data && declared == STREAMED { if big { big_data } else { end - body } } else { declared }
+        if size > end - body { fail Error.Truncated }
+        if is_data {
+            let .Some(f) = format else { fail Error.Malformed }
+            if size == 0 { fail Error.Empty }
+            if size % (f.channels.to_u64() * 2) != 0 { fail Error.Malformed }
+            s.rate = f.sample_rate.to_u64()
+            s.channels = f.channels.to_u64()
+            s.frames = size / (s.channels * 2)
+            s.first = body
+            return
+        }
+        if tag_at(h, 0, "fmt ") {
+            if format.is_some() { fail Error.Malformed }
+            format = .Some(wav_format(pull(s.fd, body, std.num.min(size, 64))?)?)
+        }
+        at = body + size + size % 2
+    }
+    fail Error.Malformed
+}
+
+/// The CRC-16 of FLAC frames, polynomial 0x8005, as a table of 256 entries.
+priv fn crc_table() -> Vec<u64> {
+    let t: Vec<u64> = []
+    for i in 0..256u64 {
+        let c = i << 8
+        for _ in 0..8u64 {
+            c = if (c & 0x8000) != 0 { ((c << 1) ^ 0x8005) & 0xffff } else { (c << 1) & 0xffff }
+        }
+        t.push(c)
+    }
+    t
+}
+
+/// Reads the metadata of a FLAC file, checks the format and finds the first frame.
+priv fn fill_flac(mut s: PcmSource) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if s.len < 4 { fail Error.Truncated }
+    if !tag_at(pull(s.fd, 0, 4)?, 0, "fLaC") { fail Error.Malformed }
+    let at: u64 = 4
+    let last = false
+    while !last {
+        if s.len - at < 4 { fail Error.Truncated }
+        let h = pull(s.fd, at, 4)?
+        last = (h[0] & 0x80) != 0
+        at += 4 + ((h[1].to_u64() << 16) | (h[2].to_u64() << 8) | h[3].to_u64())
+        if at > s.len { fail Error.Truncated }
+        if at > MOST_METADATA { fail Error.Unsupported }
+    }
+    let head = pull(s.fd, 0, at)?
+    let decoder = try { flac.Decoder.from_stream_header(head)? } catch {
+        e => fail from_flac(e)
+    }
+    let info = decoder.info()
+    let channels = info.format.channels
+    if channels < 1 || channels > 2 || info.format.bits_per_sample != 16 { fail Error.Unsupported }
+    if at == s.len { fail Error.Truncated }
+    s.flac = true
+    s.rate = info.format.sample_rate.to_u64()
+    s.channels = channels.to_u64()
+    s.frames = info.samples_per_channel
+    s.first = at
+    s.decoder = .Some(move decoder)
+    s.table = crc_table()
+    s.buf_at = at
+    if s.frames == 0 {
+        // The header does not know the length, so one pass over the file finds it.
+        let counted = count_flac(mut s)?
+        if counted == 0 { fail Error.Truncated }
+        s.rewind()
+        s.frames = counted
+    }
+}
+
+/// Starts again at the first sample.
+pub fn PcmSource.rewind(mut s: PcmSource) {
+    s.done = 0
+    s.buf = std.bytes.Bytes.new()
+    s.buf_at = s.first
+    s.used = 0
+    s.held = []
+    s.taken = 0
+    s.blocks = 0
+    s.samples = 0
+}
+
+/// Appends up to `max` samples per channel to `out` and says how many it appended. Zero means the end.
+pub fn PcmSource.read(mut s: PcmSource, max: u64, mut out: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let align = s.channels * 2
+    let n = std.num.min(max, s.frames - s.done)
+    if n == 0 {
+        if s.flac { check_end(s)? }
+        return 0
+    }
+    if !s.flac {
+        let want = n * align
+        let got = std.sys.Fs.read_at(s.fd, s.first + s.done * align, want, mut out)?
+        if got != want { fail Error.Truncated }
+        s.done += n
+        return n
+    }
+    let have: u64 = 0
+    while have < n {
+        if s.taken == s.held.len() { next_frame(mut s)? }
+        let room = (s.held.len() - s.taken) / align
+        let take = std.num.min(room, n - have)
+        out.push_bytes(s.held[s.taken..s.taken + take * align])
+        s.taken += take * align
+        have += take
+    }
+    s.done += n
+    n
+}
+
+/// After the last sample a FLAC file must end.
+priv fn check_end(s: PcmSource) fails { Error } {
+    if s.buf_at + s.used != s.len { fail Error.Malformed }
+}
+
+/// Decodes the next frame of a FLAC file into `held`.
+priv fn next_frame(mut s: PcmSource) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (start, end) = frame_bounds(mut s)?
+    let .Some(d) = s.decoder.take() else { fail Error.Malformed }
+    let info = try { d.decode_frame_into(s.buf.view_of()[start..end], mut s.held)? } catch { e => fail from_flac(e) }
+    s.decoder = .Some(move d)
+    // Frames come in order and fill the stream without gaps. Fixed-size frames count blocks.
+    match info.position {
+        .Frame(i) => { if i != s.blocks { fail Error.Malformed } },
+        .Sample(i) => { if i != s.samples { fail Error.Malformed } },
+    }
+    if s.frames != 0 && info.samples_per_channel > s.frames - s.samples { fail Error.Malformed }
+    s.blocks += 1
+    s.samples += info.samples_per_channel
+    s.used = end
+    s.taken = 0
+}
+
+/// Counts the samples of a FLAC file whose header does not say.
+priv fn count_flac(mut s: PcmSource) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    while s.buf_at + s.used < s.len { next_frame(mut s)? }
+    s.samples
+}
+
+/// Finds the frame that starts at `used`: it ends where the next one starts and its CRC-16 holds,
+/// or at the end of the file.
+priv fn frame_bounds(mut s: PcmSource) -> (u64, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if s.used > 4 * PIECE_BYTES {
+        // Forget the frames that are done.
+        let rest = std.bytes.Bytes.with_capacity(s.buf.len() - s.used + PIECE_BYTES)
+        rest.push_bytes(s.buf.view_of()[s.used..s.buf.len()])
+        s.buf_at += s.used
+        s.buf = rest
+        s.used = 0
+    }
+    let start = s.used
+    while s.buf.len() - start < 2 {
+        if std.sys.Fs.read_at(s.fd, s.buf_at + s.buf.len(), PIECE_BYTES, mut s.buf)? == 0 {
+            fail Error.Malformed
+        }
+    }
+    if s.buf.byte(start) != 0xff || (s.buf.byte(start + 1) & 0xfe) != 0xf8 { fail Error.Malformed }
+    let crc: u64 = 0
+    let at = start
+    while true {
+        if s.buf.len() - at < 2 {
+            // The file ends: what is left is the last frame.
+            if std.sys.Fs.read_at(s.fd, s.buf_at + s.buf.len(), PIECE_BYTES, mut s.buf)? == 0 {
+                return (start, s.buf.len())
+            }
+            continue
+        }
+        if crc == 0 && at - start > 5 && s.buf.byte(at) == 0xff && (s.buf.byte(at + 1) & 0xfe) == 0xf8 {
+            return (start, at)
+        }
+        if at - start > MOST_FRAME_BYTES { fail Error.Malformed }
+        crc = ((crc << 8) & 0xffff) ^ s.table[((crc >> 8) ^ s.buf.byte(at).to_u64()) & 0xff]
+        at += 1
+    }
+    fail Error.Malformed
+}
+
+/// Skips to sample `frame` of the file.
+pub fn PcmSource.seek(mut s: PcmSource, frame: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if frame > s.frames { fail Error.Truncated }
+    if !s.flac {
+        s.done = frame
+        return
+    }
+    if frame < s.done { s.rewind() }
+    let scratch = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+    while s.done < frame {
+        scratch.clear()
+        let _ = s.read(std.num.min(frame - s.done, 8192), mut scratch)?
+    }
+}
+
+/// The header of a WAV file of `bytes` of PCM: the one `pcm_to_wav` writes, or an RF64 header when
+/// the sizes do not fit in 32 bits. The caller writes the PCM bytes after it.
+pub fn wav_header(rate: u64, channels: u64, bytes: u64) -> Vec<u8> fails { Error } {
+    if channels < 1 || channels > 2 || rate == 0 || rate > 1048575 { fail Error.Unsupported }
+    if bytes == 0 { fail Error.Empty }
+    if bytes % (channels * 2) != 0 { fail Error.Malformed }
+    let align = channels * 2
+    let big = bytes + WAV_HEADER - 8 >= STREAMED
+    let w = std.bytes.Bytes.with_capacity(RF64_HEADER)
+    if big {
+        w.push_str("RF64")
+        w.push_u32_le(0xffff_ffff)
+        w.push_str("WAVEds64")
+        w.push_u32_le(28)
+        w.push_u64_le(RF64_HEADER - 8 + bytes)
+        w.push_u64_le(bytes)
+        w.push_u64_le(bytes / align)
+        w.push_u32_le(0)
+    } else {
+        w.push_str("RIFF")
+        w.push_u32_le((WAV_HEADER - 8 + bytes).to_u32())
+        w.push_str("WAVE")
+    }
+    w.push_str("fmt ")
+    w.push_u32_le(16)
+    w.push_u16_le(1)
+    w.push_u16_le(channels.to_u16())
+    w.push_u32_le(rate.to_u32())
+    w.push_u32_le((rate * align).to_u32())
+    w.push_u16_le(align.to_u16())
+    w.push_u16_le(16)
+    w.push_str("data")
+    w.push_u32_le(if big { 0xffff_ffff } else { bytes.to_u32() })
+    w.into_vec()
+}
+
+/// A FLAC file that grows as samples arrive. The header with the length and the checksum of the
+/// sound is written last.
+pub linear struct FlacSink {
+    priv fd: std.os.Fd
+    priv encoder: flac.Encoder
+    priv channels: u64
+    priv pending: std.bytes.Bytes
+    priv packet: Vec<u8>
+    priv at: u64
+}
+
+/// Starts a FLAC file on `fd`, which is at its start.
+pub fn FlacSink.start(move fd: std.os.Fd, rate: u64, channels: u64) -> FlacSink needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if channels < 1 || channels > 2 || rate == 0 || rate > 1048575 { fail Error.Unsupported }
+    let format = flac.Format { sample_rate: rate.to_u32(), channels: channels.to_u8(), bits_per_sample: 16 }
+    let encoder = try { flac.Encoder.new(format)? } catch { e => fail from_flac(e) }
+    let room = encoder.max_encoded_frame_bytes()
+    let blank: [u8; 42] = [0; 42]
+    std.sys.Fs.write_all(fd, blank)?
+    FlacSink {
+        fd: move fd, encoder, channels, pending: std.bytes.Bytes.new(), packet: Vec.with_capacity<u8>(room), at: 42,
+    }
+}
+
+/// Takes interleaved samples. The pieces may have any length but must hold whole samples.
+pub fn FlacSink.push(mut k: FlacSink, pcm: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if pcm.len() % (k.channels * 2) != 0 { fail Error.Malformed }
+    k.pending.push_bytes(pcm)
+    let block = FLAC_BLOCK * k.channels * 2
+    let used: u64 = 0
+    while k.pending.len() - used >= block {
+        send(mut k, used, used + block)?
+        used += block
+    }
+    if used > 0 {
+        let rest = std.bytes.Bytes.with_capacity(k.pending.len() - used + PIECE_BYTES)
+        rest.push_bytes(k.pending.view_of()[used..k.pending.len()])
+        k.pending = rest
+    }
+}
+
+priv fn send(mut k: FlacSink, from: u64, to: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = try { k.encoder.encode_frame_into(k.pending.view_of()[from..to], mut k.packet)? } catch {
+        e => fail from_flac(e)
+    }
+    std.sys.Fs.write_all(k.fd, k.packet)?
+    k.at += k.packet.len()
+}
+
+/// Writes the last samples and the header, closes the file and says how long it is.
+pub fn FlacSink.finish(move k: FlacSink) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try { seal(mut k)? } catch { e => { FlacSink.abort(move k); fail e } }
+    let FlacSink { fd, at, .. } = move k
+    std.sys.Fs.close(move fd)?
+    at
+}
+
+priv fn seal(mut k: FlacSink) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if k.pending.len() > 0 { send(mut k, 0, k.pending.len())? }
+    if k.encoder.info().samples_per_channel == 0 { fail Error.Empty }
+    let _ = std.sys.Fs.write_at(k.fd, 0, k.encoder.stream_header())?
+}
+
+/// Closes the file after a failure. What was written stays.
+pub fn FlacSink.abort(move k: FlacSink) needs { std.sys.Fs } {
+    let FlacSink { fd, .. } = move k
+    std.sys.Fs.close_quiet(move fd)
+}
