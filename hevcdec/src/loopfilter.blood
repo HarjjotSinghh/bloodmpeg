@@ -4,7 +4,9 @@ fn ab(v: i64) -> i64 { if v < 0 { -v } else { v } }
 
 /// Applies the in-loop filters to the decoded picture: deblocking, then sample adaptive offset.
 fn Dec.filter(mut d: Dec) {
-    d.deblock()
+    let par = d.deblock_params()
+    d.deblock(par)
+    d.sao_apply(par)
 }
 
 // Deblocking parameters of one coding tree block, in `Dec.deblock`.
@@ -35,8 +37,7 @@ fn Dec.deblock_params(d: Dec) -> Vec<i64> {
 
 /// Deblocks the whole picture: every vertical edge first, then every horizontal edge. Edges lie on
 /// an 8 sample grid and every transform block edge counts as boundary strength 2 in an intra picture.
-fn Dec.deblock(mut d: Dec) {
-    let par = d.deblock_params()
+fn Dec.deblock(mut d: Dec, par: [i64]) {
     let off = true
     for i in 0..d.ctbs_w * d.ctbs_h {
         if par[i * 4 + DB_OFF] == 0 { off = false }
@@ -214,4 +215,121 @@ fn Dec.chroma_edge(mut d: Dec, pos: u64, across: u64, along: u64, tc: i64, skip_
         if !skip_p { d.planes[base - across] = std.num.clamp(p0 + delta, 0, 255).to_u8() }
         if !skip_q { d.planes[base] = std.num.clamp(q0 - delta, 0, 255).to_u8() }
     }
+}
+
+/// Applies sample adaptive offset to every coding tree block, reading the deblocked picture and
+/// writing the result in place.
+fn Dec.sao_apply(mut d: Dec, par: [i64]) {
+    let n = d.ctbs_w * d.ctbs_h
+    let any = false
+    for i in 0..n {
+        for c in 0..3 {
+            if d.sao[i * SAO_STRIDE + c * 6] != 0 { any = true }
+        }
+    }
+    if !any { return }
+    let src = d.planes.clone()
+    for ry in 0..d.ctbs_h {
+        for rx in 0..d.ctbs_w {
+            let at = (ry * d.ctbs_w + rx) * SAO_STRIDE
+            for c in 0..3 {
+                let kind = d.sao[at + c * 6]
+                if kind == 0 { continue }
+                d.sao_ctb(src, par, rx, ry, c, at + c * 6, kind)
+            }
+        }
+    }
+}
+
+/// Whether the coding tree block next to (rx, ry) by (dx, dy), each 0 to 2 for -1 to +1, may supply
+/// neighbouring samples for edge offset: it must exist, and slice and tile boundaries must allow
+/// filtering across.
+fn Dec.sao_neighbour(d: Dec, par: [i64], rx: u64, ry: u64, dx: u64, dy: u64) -> bool {
+    if (rx == 0 && dx == 0) || (ry == 0 && dy == 0) { return false }
+    let nx = rx + dx - 1
+    let ny = ry + dy - 1
+    if nx >= d.ctbs_w || ny >= d.ctbs_h { return false }
+    let cur = ry * d.ctbs_w + rx
+    let nb = ny * d.ctbs_w + nx
+    if nb == cur { return true }
+    if d.ctb_addr[nb] != d.ctb_addr[cur] {
+        let later = if d.rs_to_ts[nb] < d.rs_to_ts[cur] { cur } else { nb }
+        if par[later * 4 + DB_ACROSS] == 0 { return false }
+    }
+    d.tile_of[nb] == d.tile_of[cur] || d.pps.across_tiles
+}
+
+/// Applies the offsets of one coding tree block and colour component. `o` is the index of its
+/// entries in `Dec.sao`.
+fn Dec.sao_ctb(mut d: Dec, src: [u8], par: [i64], rx: u64, ry: u64, c: u64, o: u64, kind: i16) {
+    let sub = if c == 0 { 0 } else { 1 }
+    let size = d.sps.ctb() >> sub
+    let pw = if c == 0 { d.w } else { d.cw }
+    let ph = if c == 0 { d.h } else { d.ch }
+    let x0 = rx * size
+    let y0 = ry * size
+    let x1 = std.num.min(x0 + size, pw)
+    let y1 = std.num.min(y0 + size, ph)
+    let base = d.base(c)
+    let lut: Vec<i64> = Vec.filled<i64>(32, 0)
+    if kind == 1 {
+        let band = d.sao[o + 1].to_u64()
+        for k in 0..4 { lut[(k + band) & 31] = d.sao[o + 2 + k].to_i64() }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = base + y * pw + x
+                if d.nofilter && (d.flags[d.cell(x << sub, y << sub)] & F_NOFILTER) != 0 { continue }
+                let v = src[i].to_i64()
+                d.planes[i] = std.num.clamp(v + lut[(v >> 3).to_u64()], 0, 255).to_u8()
+            }
+        }
+        return
+    }
+    lut[0] = d.sao[o + 2].to_i64()
+    lut[1] = d.sao[o + 3].to_i64()
+    lut[3] = d.sao[o + 4].to_i64()
+    lut[4] = d.sao[o + 5].to_i64()
+    let class = d.sao[o + 1]
+    let ax: i64 = if class == 0 { -1 } else if class == 3 { 1 } else if class == 1 { 0 } else { -1 }
+    let ay: i64 = if class == 0 { 0 } else if class == 3 { -1 } else { -1 }
+    let bx = -ax
+    let by = -ay
+    let ok: Vec<bool> = []
+    for dy in 0..3 {
+        for dx in 0..3 { ok.push(d.sao_neighbour(par, rx, ry, dx, dy)) }
+    }
+    let lx = x0.to_i64()
+    let rx1 = x1.to_i64()
+    let ty = y0.to_i64()
+    let by1 = y1.to_i64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = base + y * pw + x
+            if d.nofilter && (d.flags[d.cell(x << sub, y << sub)] & F_NOFILTER) != 0 { continue }
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            let na = sao_region(yi + ay, ty, by1) * 3 + sao_region(xi + ax, lx, rx1)
+            let nb = sao_region(yi + by, ty, by1) * 3 + sao_region(xi + bx, lx, rx1)
+            if !ok[na.to_u64()] || !ok[nb.to_u64()] { continue }
+            let v = src[i].to_i64()
+            let a = src[(i.to_i64() + ay * pw.to_i64() + ax).to_u64()].to_i64()
+            let b = src[(i.to_i64() + by * pw.to_i64() + bx).to_u64()].to_i64()
+            let e = 2 + sao_sign(v, a) + sao_sign(v, b)
+            d.planes[i] = std.num.clamp(v + lut[e.to_u64()], 0, 255).to_u8()
+        }
+    }
+}
+
+/// Which CTB column or row a neighbour sample falls in: 0 before, 1 inside, 2 after.
+fn sao_region(p: i64, lo: i64, hi: i64) -> i64 {
+    if p < lo { return 0 }
+    if p >= hi { return 2 }
+    return 1
+}
+
+/// Sign of `v - a` as -1, 0 or 1.
+fn sao_sign(v: i64, a: i64) -> i64 {
+    if v > a { return 1 }
+    if v < a { return -1 }
+    return 0
 }

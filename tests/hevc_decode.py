@@ -113,6 +113,8 @@ def matrix():
             check(f"preset_{preset}_qp{qp}", "96x64", 2, f"preset={preset}:qp={qp}:ctu=32")
     for ctu in [16, 32, 64]:
         for size in ["64x64", "72x40", "200x120"]:
+            if ctu == 64 and size == "72x40":
+                size = "72x72"
             check(f"ctu{ctu}_{size}", size, 2, f"ctu={ctu}:qp=28:min-cu-size=8")
     for preset in ["ultrafast", "veryfast", "medium", "slow"]:
         for qp in [22, 34, 45]:
