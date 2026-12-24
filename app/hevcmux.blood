@@ -1,0 +1,302 @@
+namespace app
+
+// Stream copy of HEVC into MP4. The access units are stored as they are, with 4-byte lengths in
+// front of their NAL units, so nothing is decoded and no decoder is needed. Two kinds of input:
+// an MP4 file keeps its sample entry, hvcC box, times and key frames, and an Annex B stream gets
+// them from its parameter sets and picture order. The box walking comes from hvcc.blood.
+
+/// The most access units that are copied.
+const HMUX_MAX_FRAMES: u64 = 4000000
+/// Ticks per second of the video clock for a stream with no clock of its own. FFmpeg uses it too.
+const HMUX_SCALE: u64 = 1200000
+/// Any time that is converted between clocks stays below this.
+const HMUX_MAX_TICKS: u64 = 0x10000000000
+
+/// Which part of the media plays: the ticks of nothing before it, where it starts and how long it
+/// lasts. A length of zero means all the rest.
+priv struct HmuxEdit { wait: u64, from: u64, length: u64 }
+
+/// `ticks` of one clock on another, rounded to the nearest tick or up. Larger results than
+/// `HMUX_MAX_TICKS` are refused.
+priv fn hmux_ticks(ticks: u64, from: u64, to: u64, up: bool) -> u64 fails { Problem } {
+    if ticks > HMUX_MAX_TICKS || from == 0 || to == 0 { fail Problem { message: "HEVC MP4: bad edit" } }
+    if ticks / from > HMUX_MAX_TICKS / to { fail Problem { message: "HEVC MP4: bad edit" } }
+    ticks / from * to + (ticks % from * to + (if up { from - 1 } else { from / 2 })) / from
+}
+
+/// The sample sizes and the access units themselves, in decode order. The units may sit anywhere in
+/// the file, but never share bytes.
+priv fn hmux_packets(d: [u8], stbl: HevcBox) -> Vec<Vec<u8>> fails { Problem } {
+    let stsz = hevc_need(d, stbl, "stsz")?
+    let same = hevc_field(d, stsz, 4, 4)?
+    let frames = hevc_field(d, stsz, 8, 4)?
+    if frames == 0 { fail hevc_bad(stsz.at, "track has no frames") }
+    if frames > HMUX_MAX_FRAMES { fail hevc_bad(stsz.at, "too many frames") }
+    let _ = hevc_rows(d, stsz, 12, if same == 0 { 4 } else { 0 })?
+
+    let width: u64 = 4
+    let table = hevc_find(d, stbl, 0, "stco")?
+    if hevc_find(d, stbl, 0, "co64")? is .Some(long) {
+        if table.is_some() { fail hevc_bad(long.at, "both stco and co64") }
+        width = 8
+        table = .Some(long)
+    }
+    let .Some(offsets) = table else { fail hevc_bad(stbl.at, "no chunk offsets") }
+    let chunks = hevc_rows(d, offsets, 8, width)?
+    let stsc = hevc_need(d, stbl, "stsc")?
+    let runs = hevc_rows(d, stsc, 8, 12)?
+    if runs == 0 || hevc_field(d, stsc, 8, 4)? != 1 { fail hevc_bad(stsc.at, "bad chunk map") }
+
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(frames)
+    let run: u64 = 0
+    let left = d.len()
+    for c in 0..chunks {
+        if run + 1 < runs && hevc_field(d, stsc, 20 + run * 12, 4)? == c + 1 { run += 1 }
+        let count = hevc_field(d, stsc, 12 + run * 12, 4)?
+        if count == 0 || hevc_field(d, stsc, 16 + run * 12, 4)? != 1 { fail hevc_bad(stsc.at, "bad chunk map") }
+        if count > frames - out.len() { fail hevc_bad(stsc.at, "chunks hold too many frames") }
+        let at = hevc_field(d, offsets, 8 + c * width, width)?
+        if at > d.len() { fail hevc_bad(offsets.at, "chunk outside the file") }
+        for _ in 0..count {
+            let size = if same != 0 { same } else { hevc_field(d, stsz, 12 + out.len() * 4, 4)? }
+            if size == 0 { fail hevc_bad(stsz.at, "empty frame") }
+            if size > d.len() - at { fail hevc_bad(at, "frame outside the file") }
+            if size > left { fail hevc_bad(at, "frames overlap") }
+            left -= size
+            out.push(std.slice.to_vec(d[at..at + size]))
+            at += size
+        }
+    }
+    if run + 1 != runs { fail hevc_bad(stsc.at, "bad chunk map") }
+    if out.len() != frames { fail hevc_bad(stsc.at, "chunks hold too few frames") }
+    out
+}
+
+/// How long each frame lasts in the clock of the track.
+priv fn hmux_deltas(d: [u8], stbl: HevcBox, frames: u64) -> Vec<u64> fails { Problem } {
+    let stts = hevc_need(d, stbl, "stts")?
+    let out: Vec<u64> = Vec.with_capacity<u64>(frames)
+    for i in 0..hevc_rows(d, stts, 8, 8)? {
+        let count = hevc_field(d, stts, 8 + i * 8, 4)?
+        let delta = hevc_field(d, stts, 12 + i * 8, 4)?
+        if count > frames - out.len() { fail hevc_bad(stts.at, "more times than frames") }
+        for _ in 0..count { out.push(delta) }
+    }
+    if out.len() != frames { fail hevc_bad(stts.at, "fewer times than frames") }
+    out
+}
+
+/// Presentation time minus decode time of each frame. Version 0 boxes with negative offsets are
+/// ambiguous, as in `hevc_times`, and refused.
+priv fn hmux_offsets(d: [u8], stbl: HevcBox, frames: u64) -> Vec<i64> fails { Problem } {
+    let out: Vec<i64> = Vec.with_capacity<i64>(frames)
+    if hevc_find(d, stbl, 0, "ctts")? is .Some(ctts) {
+        let signed = hevc_wide(d, ctts)?
+        let n = hevc_field(d, ctts, 4, 4)?
+        if ctts.end - ctts.start != 8 + n * 8 { fail hevc_bad(ctts.at, "bad table size") }
+        for i in 0..n {
+            let count = hevc_field(d, ctts, 8 + i * 8, 4)?
+            let offset = hevc_field(d, ctts, 12 + i * 8, 4)?
+            if count > frames - out.len() { fail hevc_bad(ctts.at, "more offsets than frames") }
+            if !signed && offset >= 0x80000000 { fail hevc_bad(ctts.at, "bad frame offset") }
+            let value = if offset >= 0x80000000 { offset.to_i64() - 0x100000000 } else { offset.to_i64() }
+            for _ in 0..count { out.push(value) }
+        }
+        if out.len() != frames { fail hevc_bad(ctts.at, "fewer offsets than frames") }
+    } else {
+        for _ in 0..frames { out.push(0) }
+    }
+    out
+}
+
+/// Which frames can start playback. Without a table all of them can.
+priv fn hmux_keys(d: [u8], stbl: HevcBox, frames: u64) -> Vec<bool> fails { Problem } {
+    let out: Vec<bool> = Vec.with_capacity<bool>(frames)
+    let .Some(stss) = hevc_find(d, stbl, 0, "stss")? else {
+        for _ in 0..frames { out.push(true) }
+        return out
+    }
+    for _ in 0..frames { out.push(false) }
+    let last: u64 = 0
+    for i in 0..hevc_rows(d, stss, 8, 4)? {
+        let number = hevc_field(d, stss, 8 + i * 4, 4)?
+        if number <= last || number > frames { fail hevc_bad(stss.at, "bad key frame table") }
+        out[number - 1] = true
+        last = number
+    }
+    out
+}
+
+/// What the edit list of a track does. Only an empty edit followed by one edit of the media at normal
+/// speed can be stored again, and the lengths of both are in the clock of the movie.
+priv fn hmux_edit(d: [u8], track: HevcTrack, scale: u64) -> HmuxEdit fails { Problem } {
+    let whole = HmuxEdit { wait: 0, from: 0, length: 0 }
+    let .Some(edts) = hevc_find(d, track.trak, 0, "edts")? else { return whole }
+    let .Some(elst) = hevc_find(d, edts, 0, "elst")? else { return whole }
+    let size: u64 = if hevc_wide(d, elst)? { 8 } else { 4 }
+    let n = hevc_field(d, elst, 4, 4)?
+    if n == 0 { return whole }
+    if n > 2 { fail hevc_bad(elst.at, "more than two edits") }
+    let row = size * 2 + 4
+    if elst.end - elst.start != 8 + n * row { fail hevc_bad(elst.at, "bad table size") }
+    let movie = hevc_scale(d, hevc_need(d, track.moov, "mvhd")?)?
+    // The time of an empty edit is minus one, in every width.
+    let empty: u64 = if size == 8 { std.u64.MAX } else { 0xFFFFFFFF }
+
+    let at: u64 = 0
+    let wait: u64 = 0
+    if hevc_field(d, elst, 8 + size, size)? == empty {
+        if n == 1 { fail hevc_bad(elst.at, "no edit plays the video") }
+        wait = hmux_ticks(hevc_field(d, elst, 8, size)?, movie, scale, false)?
+        at = 1
+    } else if n == 2 { fail hevc_bad(elst.at, "more than one edit") }
+    let from = hevc_field(d, elst, 8 + at * row + size, size)?
+    if from == empty { fail hevc_bad(elst.at, "video starts late") }
+    if from > (if size == 8 { HMUX_MAX_TICKS } else { 0x7FFFFFFF }) { fail hevc_bad(elst.at, "bad edit start") }
+    if hevc_field(d, elst, 8 + at * row + size * 2, 4)? != 0x10000 { fail hevc_bad(elst.at, "edit changes the speed") }
+    let length = hevc_field(d, elst, 8 + at * row, size)?
+    HmuxEdit { wait, from, length: if length == 0 { 0 } else { hmux_ticks(length, movie, scale, true)? } }
+}
+
+/// All boxes of a sample entry after its fixed part except hvcC, as they are.
+priv fn hmux_entry_boxes(d: [u8], entry: HevcBox) -> Vec<u8> fails { Problem } {
+    let out: Vec<u8> = []
+    let at = entry.start + HEVC_ENTRY
+    while entry.end - at >= 8 {
+        let a = hevc_box(d, at, entry)?
+        if a.kind != hevc_tag("hvcC") { out.push_bytes(d[a.at..a.end]) }
+        at = a.end
+    }
+    out
+}
+
+/// The HEVC track of a regular MP4 file as it is stored, or `.None` if there is none. A file that
+/// does hold HEVC but cannot be written again without changing what a player does is a `Problem`.
+/// Unlike `hevc_mp4`, this does not ask for a constant frame rate or a start at zero.
+fn hmux_read(d: [u8]) -> Option<mp4write.HevcVideo> fails { Problem } {
+    let found = try { hevc_track(d)? } catch { Problem { .. } => .None }
+    let .Some(track) = found else { return .None }
+    let entry = track.entry
+    if track.videos > 1 { fail hevc_bad(track.trak.at, "more than one video track") }
+    if hevc_find(d, track.moov, 0, "mvex")?.is_some() { fail hevc_bad(track.moov.at, "fragmented file") }
+    if hevc_field(d, hevc_need(d, track.stbl, "stsd")?, 4, 4)? != 1 {
+        fail hevc_bad(entry.at, "need one sample description")
+    }
+    let .Some(hvcc) = hevc_find(d, entry, HEVC_ENTRY, "hvcC")? else { fail hevc_bad(entry.at, "no hvcC box") }
+    let tkhd = hevc_need(d, track.trak, "tkhd")?
+    if tkhd.end - tkhd.start < 80 { fail hevc_bad(tkhd.at, "short box") }
+
+    let packets = hmux_packets(d, track.stbl)?
+    let frames = packets.len()
+    let deltas = hmux_deltas(d, track.stbl, frames)?
+    let offsets = hmux_offsets(d, track.stbl, frames)?
+    let scale = hevc_scale(d, hevc_need(d, track.mdia, "mdhd")?)?
+    let edit = hmux_edit(d, track, scale)?
+    if edit.length == 0 {
+        // The media plays to its end, which is where the last frame is shown for as long as it lasts.
+        let now: i64 = 0
+        let end: i64 = 0
+        for i in 0..frames {
+            end = std.num.max(end, now + offsets[i] + deltas[i].to_i64())
+            now += deltas[i].to_i64()
+        }
+        if end <= edit.from.to_i64() { fail hevc_bad(track.trak.at, "edit cuts off all frames") }
+        edit.length = (end - edit.from.to_i64()).to_u64()
+    }
+    .Some(mp4write.HevcVideo {
+        width: hevc_field(d, entry, 24, 2)?,
+        height: hevc_field(d, entry, 26, 2)?,
+        tag: if entry.kind == hevc_tag("hvc1") { "hvc1" } else { "hev1" },
+        config: std.slice.to_vec(d[hvcc.start..hvcc.end]),
+        extra: hmux_entry_boxes(d, entry)?,
+        scale,
+        packets,
+        deltas,
+        offsets,
+        keys: hmux_keys(d, track.stbl, frames)?,
+        wait: edit.wait,
+        from: edit.from,
+        length: edit.length,
+        matrix: std.slice.to_vec(d[tkhd.end - 44..tkhd.end]),
+    })
+}
+
+/// The time of the frame with this number on a clock where every frame lasts 6/5 of `us`
+/// microseconds, rounded half away from zero as FFmpeg does. The number may be negative.
+priv fn hmux_tick(k: i64, us: u64) -> i64 {
+    let magnitude = if k < 0 { 0 - k } else { k }
+    let ticks = ((magnitude.to_u64() * us * 6 + 2) / 5).to_i64()
+    if k < 0 { 0 - ticks } else { ticks }
+}
+
+/// An Annex B stream as video for MP4. The frames run at the rate the stream says, `num` / `den`
+/// when it says none or both are positive here, or 25 per second as for FFmpeg when nothing says.
+/// Frames shown before a frame that is decoded earlier push the decode times back, so that every
+/// presentation time is at or after its decode time and the movie starts at the first shown frame.
+fn hmux_stream(d: hevc.Description, num: u64, den: u64) -> mp4write.HevcVideo fails { Problem } {
+    let n = d.packets.len()
+    if n == 0 || n > HMUX_MAX_FRAMES || d.keys.len() != n || d.places.len() != n {
+        fail Problem { message: "HEVC: stream has no usable pictures" }
+    }
+    let rate_num: u64 = 25
+    let rate_den: u64 = 1
+    if num > 0 && den > 0 {
+        rate_num = num
+        rate_den = den
+    } else if d.rate_num > 0 && d.rate_den > 0 {
+        rate_num = d.rate_num
+        rate_den = d.rate_den
+    }
+    let us = (1000000 * rate_den + rate_num / 2) / rate_num
+    if us == 0 || us > 10000000 { fail Problem { message: "HEVC: unsupported frame rate" } }
+
+    let delay: u64 = 0
+    for i in 0..n { if i > d.places[i] { delay = std.num.max(delay, i - d.places[i]) } }
+    let back = delay.to_i64()
+    let start = hmux_tick(0 - back, us)
+    let deltas: Vec<u64> = Vec.with_capacity<u64>(n)
+    let offsets: Vec<i64> = Vec.with_capacity<i64>(n)
+    for i in 0..n {
+        let at = hmux_tick(i.to_i64() - back, us)
+        deltas.push((hmux_tick(i.to_i64() + 1 - back, us) - at).to_u64())
+        offsets.push(hmux_tick(d.places[i].to_i64(), us) - at)
+    }
+    mp4write.HevcVideo {
+        width: d.width,
+        height: d.height,
+        tag: "hev1",
+        config: d.config.clone(),
+        extra: [],
+        scale: HMUX_SCALE,
+        packets: d.packets.clone(),
+        deltas,
+        offsets,
+        keys: d.keys.clone(),
+        wait: 0,
+        from: (0 - start).to_u64(),
+        length: hmux_tick(n.to_i64(), us).to_u64(),
+        matrix: [],
+    }
+}
+
+/// Copies the HEVC of an MP4 file into a new one, with its AAC audio unless `-an` says no, or `extra`
+/// holds the audio. Returns `.None` when the file holds no HEVC, so that other readers can try it.
+fn hevc_copy_mp4(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Option<Vec<u8>> fails { Problem, mp4write.Error } {
+    let .Some(video) = hmux_read(data)? else { return .None }
+    if o.trim() { fail Problem { message: "HEVC stream copy does not support cuts" } }
+    if !o.no_audio && extra.is_none() {
+        match try mp4read.extract_audio(data) {
+            .Ok(track) => { extra = .Some(transcode_audio(move track, o)?) },
+            .Err(mp4read.Error { reason, .. }) => {
+                if reason != "no audio track" { fail Problem { message: "HEVC audio: $reason" } }
+            }
+        }
+    }
+    .Some(mp4write.mux_hevc(video, extra)?)
+}
+
+/// Copies an Annex B stream into an MP4 file, with the audio in `extra` if there is any.
+fn hevc_copy_stream(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8> fails { Problem, hevc.Error, mp4write.Error } {
+    if o.trim() { fail Problem { message: "HEVC stream copy does not support cuts" } }
+    mp4write.mux_hevc(hmux_stream(hevc.describe(data)?, 0, 0)?, extra)?
+}
