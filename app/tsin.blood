@@ -581,6 +581,42 @@ struct TsInMedia {
     origin: u64
 }
 
+/// The AAC frames of the chosen sound stream with the stamp of the PES packet each came in and
+/// its place in that packet.
+struct TsInSound {
+    frames: Vec<Vec<u8>>
+    starts: Vec<u64>
+    nth: Vec<u64>
+    config: Vec<u8>
+    rate: u64
+    channels: u64
+}
+
+/// Reads the sound of a demuxed stream. `anchor` is a picture time that the first sound stamp is
+/// unwrapped against.
+priv fn ts_in_sound(s: TsIn, anchor: u64) -> TsInSound {
+    let r = TsInSound { frames: [], starts: [], nth: [], config: [], rate: 0, channels: 0 }
+    // Each PES packet holds whole ADTS frames, the first of them at the packet's time.
+    let al: Option<u64> = .Some(anchor)
+    for u in s.audio {
+        let part = try { mp4read.read_adts(u.data)? } catch { mp4read.Error { .. } => continue }
+        if u.pts is .None { continue }
+        if r.config.is_empty() {
+            r.config = part.config.clone()
+            r.rate = part.rate
+            r.channels = part.channels
+        } else if part.config != r.config { continue }
+        let t = ts_in_unwrap(al, u.pts ?? 0)
+        al = .Some(t)
+        for j in 0..part.packets.len() {
+            r.frames.push(part.packets[j].clone())
+            r.starts.push(t)
+            r.nth.push(j)
+        }
+    }
+    r
+}
+
 /// Reads the H.264 and AAC streams of a transport stream into a movie. Times are milliseconds from
 /// the first picture or sound, whichever is earlier.
 fn ts_in_movie(data: [u8]) -> mp4read.Movie fails { Problem } {
@@ -591,7 +627,7 @@ fn ts_in_movie(data: [u8]) -> mp4read.Movie fails { Problem } {
 fn ts_in_media(data: [u8]) -> TsInMedia fails { Problem } {
     let tables = ts_in_tables(data)?
     let pick = ts_in_pick(data, tables)?
-    ts_in_need(pick.kind == 0x1B, "HEVC in MPEG-TS is not supported yet")?
+    ts_in_need(pick.kind == 0x1B, "HEVC in MPEG-TS can be copied to MP4 or decoded, not read as H.264")?
     let s = ts_in_demux(data, pick)?
     ts_in_need(!s.video.is_empty(), "MPEG-TS has no complete H.264 picture")?
 
@@ -631,30 +667,13 @@ fn ts_in_media(data: [u8]) -> TsInMedia fails { Problem } {
     let info = ts_in_sps(sps[0])?
     let config = ts_in_config(sps, pps, info)
 
-    // Sound: each PES packet holds whole ADTS frames, the first of them at the packet's time.
-    let frames: Vec<Vec<u8>> = []
-    let starts: Vec<u64> = []
-    let nth: Vec<u64> = []
-    let config_a: Vec<u8> = []
-    let rate: u64 = 0
-    let channels: u64 = 0
-    let al: Option<u64> = .Some(stamps[0])
-    for u in s.audio {
-        let part = try { mp4read.read_adts(u.data)? } catch { mp4read.Error { .. } => continue }
-        if u.pts is .None { continue }
-        if config_a.is_empty() {
-            config_a = part.config.clone()
-            rate = part.rate
-            channels = part.channels
-        } else if part.config != config_a { continue }
-        let t = ts_in_unwrap(al, u.pts ?? 0)
-        al = .Some(t)
-        for j in 0..part.packets.len() {
-            frames.push(part.packets[j].clone())
-            starts.push(t)
-            nth.push(j)
-        }
-    }
+    let snd = ts_in_sound(s, stamps[0])
+    let frames = snd.frames
+    let starts = snd.starts
+    let nth = snd.nth
+    let config_a = snd.config
+    let rate = snd.rate
+    let channels = snd.channels
     let sound: Vec<u64> = []
     for i in 0..frames.len() { sound.push(starts[i] + (nth[i] * 1024 * 90000 + rate / 2) / rate) }
     let origin = stamps[0]
@@ -696,4 +715,41 @@ priv fn ts_in_finish(info: TsInSps, move config: Vec<u8>, move packets: Vec<Vec<
         audio = .Some(mp4read.Audio { config: config_a, rate, channels, packets: frames, times_ms: atimes, delay_ns: 0, padding_ns: 0 })
     }
     mp4read.Movie { width: info.width, height: info.height, config, packets, times_ms: times, frame_ns, audio }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HEVC
+
+/// The HEVC of a transport stream as one Annex B stream, with the stamps of its PES packets, and its sound.
+struct TsInRaw {
+    /// The payloads of the video PES packets, joined in the order they came in.
+    annexb: Vec<u8>
+    /// Presentation and decode stamp of each PES packet, on the 90 kHz clock without wraparound.
+    pts: Vec<u64>
+    dts: Vec<u64>
+    sound: TsInSound
+}
+
+/// The HEVC stream of the program FFmpeg would pick, or None when that program has H.264 video.
+/// Each PES packet must hold one access unit, which is what encoders and muxers write.
+fn ts_in_hevc_raw(data: [u8]) -> Option<TsInRaw> fails { Problem } {
+    let tables = ts_in_tables(data)?
+    let pick = ts_in_pick(data, tables)?
+    if pick.kind != 0x24 { return .None }
+    let s = ts_in_demux(data, pick)?
+    ts_in_need(!s.video.is_empty(), "MPEG-TS has no complete HEVC picture")?
+    let raw = TsInRaw { annexb: [], pts: [], dts: [], sound: ts_in_sound(s, 0) }
+    let last: Option<u64> = .None
+    for u in s.video {
+        ts_in_need(u.pts.is_some(), "HEVC picture without a time stamp")?
+        let t = ts_in_unwrap(last, u.pts ?? 0)
+        last = .Some(t)
+        let d = if u.dts is .Some(v) { ts_in_unwrap(.Some(t), v) } else { t }
+        ts_in_need(d <= t, "HEVC picture decoded after it is shown")?
+        for b in u.data { raw.annexb.push(b) }
+        raw.pts.push(t)
+        raw.dts.push(d)
+    }
+    raw.sound = ts_in_sound(s, raw.pts[0])
+    .Some(raw)
 }
