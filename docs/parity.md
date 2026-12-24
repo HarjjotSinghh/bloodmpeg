@@ -14,11 +14,12 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Fragmented MP4 input | done | `fragmented_input.py`, `workflows.py` | Local or from a URL. Read into memory, up to 256 MiB |
 | MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |
 | MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | HEVC copies whole files only. Opus, MP3 and FLAC do not go to MP4 |
-| MOV input and output | partial | `mov.py`, `mov_output.py` | Up to 256 MiB, no tags, no float PCM |
+| MOV input and output | partial | `mov.py`, `mov_output.py`, `mjpeg.py`, `prores.py` | Up to 256 MiB, no tags, no float PCM. H.264 or MJPEG output |
 | MPEG-TS output | done | `e2e.py` streaming | |
 | MPEG-TS input | partial | `ts_input.py` | Read into memory, up to 256 MiB. HEVC copies to MP4 only |
 | WebM with VP9, AV1 and Opus | partial | `new_video.py`, `webm_audio.py` | Opt-in, needs codec libraries |
-| AVI, FLV, Ogg video | missing | | |
+| AVI input and output | partial | `avi.py` | Up to 256 MiB. Output needs a constant frame rate and takes H.264 or MJPEG without B-frames, with PCM or MP3 |
+| FLV, Ogg video | missing | | |
 | PNG, JPEG, BMP and PPM, single and numbered | partial | `images.py` | Even sizes from 16 to 4096, BT.601. JPEG is within 0.75 dB of FFmpeg |
 | GIF | partial | `images.py` | Output only |
 
@@ -44,7 +45,11 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | HEVC encoding | partial | `encode_next.py` | macOS only, not verified on Linux |
 | VP9 and AV1 | partial | `new_video.py`, `encode_next.py` | Opt-in, through C libraries |
 | FFV1 | done | `e2e.py` video | |
-| MPEG-2, MPEG-4 Part 2, ProRes, MJPEG | missing | | |
+| MJPEG decoding and encoding | partial | `mjpeg.py` | In AVI and MOV. Always limited range. 4:2:2 and 4:4:4 chroma is averaged to 4:2:0. Slower than FFmpeg |
+| MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0, in elementary and program streams. No D pictures or scalable streams |
+| MPEG-4 Part 2 decoding | partial | `mpeg4.py` | Xvid and DivX in AVI and MP4. No global motion compensation |
+| ProRes 422 decoding | partial | `prores.py` | All 422 profiles, 8-bit 4:2:0 for encoders or 10-bit Y4M. No 4444 |
+| MPEG-2, MPEG-4 Part 2 and ProRes encoding | missing | | |
 
 ## Audio codecs
 
