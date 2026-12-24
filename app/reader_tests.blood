@@ -1,0 +1,140 @@
+namespace app
+
+const HEAD: str = "YUV4MPEG2 W16 H16 F25:1 Ip C420jpeg\n"
+
+// A live pipe: at most `step` bytes per read. Reading while nothing is waiting
+// fails, where a real pipe would block, so a read past the frame shows up.
+priv layer std.sys.Stdio.Drip(step: u64, live: bool): std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in_max(mut into, step)? }
+    fn read_in_max(mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Stdio.read_in_max(mut into, std.num.min(max, step))?
+        if got == 0 && live { fail std.sys.io(.WouldBlock, "<stdin>") }
+        got
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(bytes)? }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+}
+
+priv fn picture(seed: u64, size: u64) -> Vec<u8> { Vec.from_fn<u8>(size, { i => ((i + seed) % 251).to_u8() }) }
+
+priv fn stream(head: str, frames: u64, size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    for i in 0..frames {
+        out.push_str("FRAME\n")
+        out.push_bytes(picture(i, size))
+    }
+    out
+}
+
+priv fn outcome(mut r: Reader) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try { if r.next()? is .Some(_) { "frame" } else { "end" } }
+    catch { Problem { message } => message, std.sys.IoError { kind, .. } => "$kind" }
+}
+
+// Reads the whole input and answers its frame count or failure message.
+priv fn drain(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let r = Reader.open(path)?
+        defer Reader.close(move r)
+        let n: u64 = 0
+        while r.next()? is .Some(_) { n += 1 }
+        "$n"
+    } catch {
+        Problem { message } => message,
+        std.sys.IoError { kind, .. } => "$kind"
+    }
+}
+
+priv fn feed_and_drain(data: [u8]) -> str needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(data)
+        drain("-")
+    }
+}
+
+test "fragmented input yields every frame then a lasting end" {
+    for step in [1u64, 5, 7, 383, 391, 4096] {
+        provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+            provide { std.sys.Stdio.Drip(step, false) } {
+                std.sys.Stdio.Capture.feed(stream(HEAD, 13, 384))
+                let r = Reader.open("pipe:0")?
+                defer Reader.close(move r)
+                assert r.header().size.w == 16 && r.header().fps_num == 25
+                for i in 0..13 {
+                    let .Some(frame) = r.next()? else { assert false; return }
+                    assert frame == picture(i, 384)
+                }
+                assert r.next()?.is_none()
+                std.sys.Stdio.Capture.feed_text("late")
+                assert r.next()?.is_none()
+                assert std.sys.Stdio.Capture.stdin_left() == 4
+            }
+        }
+    }
+}
+
+test "frames arrive before end of input and reads stop at the frame" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        provide { std.sys.Stdio.Drip(4096, true) } {
+            let head = "YUV4MPEG2 W64 H64 F30:1\n"
+            std.sys.Stdio.Capture.feed_text(head)
+            let r = Reader.open("-")?
+            defer Reader.close(move r)
+            let data = stream("", 2, 6144)
+            std.sys.Stdio.Capture.feed(data)
+            let .Some(first) = r.next()? else { assert false; return }
+            assert first == picture(0, 6144)
+            assert std.sys.Stdio.Capture.stdin_left() == 6150
+            let .Some(second) = r.next()? else { assert false; return }
+            assert second == picture(1, 6144)
+            // Nothing is waiting now. The failure must stick, not turn into a clean end.
+            assert outcome(mut r) == "${std.sys.IoKind.WouldBlock}"
+            assert outcome(mut r) == "Y4M input already failed"
+        }
+    }
+}
+
+test "truncated and malformed input fails" {
+    provide { std.sys.Host } {
+        let whole = stream(HEAD, 2, 384)
+        assert feed_and_drain(whole) == "2"
+        assert feed_and_drain(HEAD) == "0"
+        let first = HEAD.len() + 390
+        // Every cut inside the second frame, marker included, is an error.
+        for cut in [1u64, 5, 6, 7, 389] {
+            assert feed_and_drain(whole.view_range(0, first + cut)) == "truncated Y4M frame"
+        }
+        assert feed_and_drain("") == "missing Y4M header"
+        assert feed_and_drain("YUV4MPEG2 W16 H16 F25:1") == "missing Y4M header"
+        assert feed_and_drain(Vec.from_fn<u8>(9000, { _ => 65 })) == "missing Y4M header"
+        assert feed_and_drain("${HEAD}FRAME Ip\n") == "expected an untagged Y4M FRAME"
+        assert feed_and_drain("${HEAD}x") == "expected an untagged Y4M FRAME"
+    }
+}
+
+test "a header may use all 4096 bytes before its newline" {
+    provide { std.sys.Host } {
+        let base = "YUV4MPEG2 W16 H16 F25:1 X"
+        for pad in [4096 - base.len(), 4097 - base.len()] {
+            let head = base.clone()
+            for _ in 0..pad { head.push("a") }
+            head.push("\n")
+            assert feed_and_drain(stream(head, 1, 384)) == (if head.len() == 4097 { "1" } else { "missing Y4M header" })
+        }
+    }
+}
+
+test "regular files stream and other paths are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("y4m")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("a.y4m")?
+        std.sys.Fs.write(path, stream(HEAD, 40, 384).into_vec())?
+        assert drain(path) == "40"
+        assert drain(dir.path()) == "expected a regular Y4M file"
+        assert drain(dir.join("none")?) == "${std.sys.IoKind.NotFound}"
+    }
+}

@@ -1,0 +1,133 @@
+namespace app
+
+// A pipe or a create-only output file. Open files only after the first access
+// unit passes validation, and keep ownership until the last write.
+struct Stream {
+    fd: Option<std.os.Fd>
+    path: str
+    stdout: bool
+    format: str
+    segment: u64
+    ts: Option<tswrite.Muxer> = .None
+    fragments: Option<mp4write.Fragmenter> = .None
+    playlist: Option<hls.Writer> = .None
+    // Shift audio with the video PTS when a copied AVC stream has reordered pictures.
+    reorder_ns: u64 = 0
+    copy_frames: u64 = 0
+    next_audio: u64 = 0
+    end_ns: u64 = 0
+    count: u64 = 0
+}
+
+fn Stream.new(o: Options) -> Stream {
+    Stream { fd: .None, path: o.output.clone(), format: o.format.clone(), stdout: o.to_pipe(), segment: o.segment }
+}
+
+fn Stream.close(move s: Stream) needs { std.sys.Fs } {
+    let Stream { fd, .. } = move s
+    if move fd is .Some(file) { std.sys.Fs.close_quiet(move file) }
+}
+
+fn Stream.write(mut s: Stream, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if s.stdout {
+        std.sys.Stdio.write_out(data)?
+    } else {
+        if s.fd.is_none() {
+            let fd = std.sys.Fs.open(s.path, .CreateNew)?
+            let old = std.mem.replace(mut s.fd, .Some(move fd))
+            if move old is .Some(file) { std.sys.Fs.close_quiet(move file) }
+        }
+        if s.fd is .Some(file) { std.sys.Fs.write_all(file, data)? }
+    }
+}
+
+fn ticks90(ns: u64) -> u64 { ns / 100000 * 9 + (ns % 100000 * 9 + 50000) / 100000 }
+
+fn Stream.chunk(mut s: Stream, g: Geometry, config: [u8], packet: [u8], audio: Option<mp4read.Audio>,
+    pts: u64, dts: u64, duration: u64) -> Vec<u8>
+    fails { Problem, mp4write.Error, tswrite.Error } {
+    let data: Vec<u8> = []
+    let delay: u64 = if audio is .Some(a) { a.delay_ns } else { 0 }
+    let until = dts + duration + delay
+    if s.format == "fmp4" {
+        if s.fragments.is_none() {
+            let f = mp4write.Fragmenter.new(g.w, g.h, config, duration, audio)?
+            data = f.header()
+            s.fragments = .Some(move f)
+        }
+        let .Some(f) = s.fragments.take() else { fail Problem { message: "missing fragment writer" } }
+        data.push_bytes(f.video(packet, duration)?)
+        if audio is .Some(a) {
+            while s.next_audio < a.packets.len() && a.times_ms[s.next_audio] * 1000000 < until {
+                data.push_bytes(f.audio(a.packets[s.next_audio])?)
+                s.next_audio += 1
+            }
+        }
+        s.fragments = .Some(move f)
+    } else {
+        if s.ts.is_none() { s.ts = .Some(tswrite.Muxer.new(config, audio)?) }
+        let .Some(m) = s.ts.take() else { fail Problem { message: "missing transport writer" } }
+        data = m.video(packet, ticks90(pts + delay), ticks90(dts + delay))?
+        if audio is .Some(a) {
+            while s.next_audio < a.packets.len() && a.times_ms[s.next_audio] * 1000000 < until {
+                let i = s.next_audio
+                // A copied B-frame stream can have seconds of presentation
+                // delay at low frame rates. Keep audio behind the next DTS
+                // until the final access unit can drain the remainder.
+                if s.count + 1 < s.copy_frames && a.times_ms[i] * 1000000 + s.reorder_ns >= until { break }
+                let stamp = (i * 1024 * 90000 + a.rate / 2) / a.rate
+                let ms = a.times_ms[i]
+                let near = (stamp + 45) / 90
+                let time = if ms <= near + 1 && near <= ms + 1 { stamp } else { ms * 90 }
+                data.push_bytes(m.audio(a.packets[i], time + ticks90(s.reorder_ns))?)
+                s.next_audio += 1
+            }
+        }
+        s.ts = .Some(move m)
+    }
+    move data
+}
+
+fn Stream.push(mut s: Stream, g: Geometry, config: [u8], move packet: Vec<u8>, audio: Option<mp4read.Audio>,
+    pts: u64, dts: u64, duration: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    try {
+        if s.format == "h264" {
+            let bytes = mp4write.annex_packet(config, move packet, s.count == 0)?
+            s.write(bytes)?
+        } else {
+            let data = s.chunk(g, config, packet, audio, pts, dts, duration)?
+            if s.format == "hls" {
+                let key = mp4write.is_idr(config, packet)?
+                if s.playlist.is_none() { s.playlist = .Some(hls.Writer.new(s.path, s.segment)?) }
+                let .Some(w) = s.playlist.take() else { fail Problem { message: "missing playlist" } }
+                w.push(data, dts, key)?
+                s.playlist = .Some(move w)
+            } else { s.write(data)? }
+        }
+        s.end_ns = dts + duration
+        s.count += 1
+    } catch {
+        tswrite.Error { reason } => fail Problem { message: "MPEG-TS: $reason" },
+        mp4write.Error { reason } => fail Problem { message: "AVC stream: $reason" },
+        hls.Error { reason } => fail Problem { message: "HLS: $reason" },
+        _ => ?
+    }
+}
+
+fn Stream.finish(mut s: Stream, audio: Option<mp4read.Audio>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError, mp4write.Error } {
+    if s.count == 0 { fail Problem { message: "no video frames" } }
+    // The MP4 edit list advertises the full audio track, even when the
+    // last video frame precedes the end of that track.
+    if s.fragments.take() is .Some(f) {
+        if audio is .Some(a) {
+            for i in s.next_audio..a.packets.len() { s.write(f.audio(a.packets[i])?)? }
+        }
+    }
+    if s.playlist.take() is .Some(w) {
+        try { w.finish(s.end_ns)? } catch {
+            hls.Error { reason } => fail Problem { message: "HLS: $reason" },
+            _ => ?
+        }
+    }
+}

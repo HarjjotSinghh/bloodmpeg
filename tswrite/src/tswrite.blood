@@ -1,0 +1,357 @@
+/// Writes an MPEG transport stream with one H.264 track and at most one AAC-LC track.
+///
+/// Every call returns whole 188-byte packets that can go straight to a file, pipe or socket. Nothing
+/// is held back, so there is nothing to finish at the end.
+///
+/// The output of `Muxer.video` for an IDR picture starts with the program tables and holds the
+/// parameter sets, so a stream can be joined there. An HLS segment is the output of all calls from
+/// one IDR picture up to the next.
+namespace tswrite
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Bytes in a transport packet, and what is left of it after the header.
+const PACKET: u64 = 188
+const ROOM: u64 = 184
+
+const TABLE_PID: u64 = 0x1000
+/// The video track also carries the clock.
+const VIDEO_PID: u64 = 0x100
+const AUDIO_PID: u64 = 0x101
+
+/// All times are in ticks of 1/90000 second. Input time 0 plays at 1.4 seconds.
+const START: u64 = 126000
+/// How long before its decoding time a packet arrives. It leaves the decoder time to fill its buffer.
+const LEAD: u64 = 63000
+/// The clock has to be sent at least every 100 ms.
+const CLOCK_GAP: u64 = 8100
+/// A longer pause than an hour is taken for a mistake.
+const MAX_JUMP: u64 = 3600 * 90000
+const MAX_TIME: u64 = 1 << 62
+
+/// Bytes in an ADTS header without a checksum.
+const ADTS_HEAD: u64 = 7
+
+pub struct Muxer {
+    /// Bytes in the length in front of each NAL unit.
+    priv prefix: u64
+    /// Sequence and picture parameter sets with start codes.
+    priv params: Vec<u8>
+    /// A packet each for the program association and program map tables.
+    priv tables: Vec<u8>
+    /// The ADTS header of a packet of one byte. Empty without an audio track.
+    priv adts: Vec<u8>
+    /// The input time of the last clock sample. None before the first packet.
+    priv clock: Option<u64> = .None
+    /// Decoding time of the last packet of each track.
+    priv video_time: Option<u64> = .None
+    priv audio_time: Option<u64> = .None
+    /// Packets with a payload so far.
+    priv table_count: u64 = 0
+    priv video_count: u64 = 0
+    priv audio_count: u64 = 0
+}
+
+/// What an access unit starts with and whether it can be decoded on its own.
+@derive(Copy)
+priv struct Unit {
+    key: bool
+    delimited: bool
+}
+
+priv fn check(ok: bool, reason: str) -> () fails { Error } {
+    if !ok { fail Error { reason: reason.clone() } }
+}
+
+/// A big-endian number of `size` bytes, which have to exist.
+priv fn number(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + size { v = (v << 8) | d[i].to_u64() }
+    v
+}
+
+/// The checksum of a table: CRC-32 with the most significant bit first and no final inversion.
+priv fn checksum(d: [u8]) -> u32 {
+    let crc: u64 = 0xFFFFFFFF
+    for b in d {
+        crc ^= b.to_u64() << 24
+        for _ in 0..8 {
+            crc = if crc >> 31 == 1 { ((crc << 1) ^ 0x104C11DB7) & 0xFFFFFFFF } else { crc << 1 }
+        }
+    }
+    crc.to_u32()
+}
+
+/// A packet that holds one table. `body` is what follows the section length, without the checksum.
+priv fn table_packet(pid: u64, id: u8, body: [u8]) -> Vec<u8> {
+    let section: Vec<u8> = [id, 0xB0, (body.len() + 4).to_u8()]
+    section.push_bytes(body)
+    let sum = checksum(section)
+    section.push_u32_be(sum)
+    // The last byte says that the section starts right after it.
+    let out: Vec<u8> = [0x47, (0x40 | (pid >> 8)).to_u8(), (pid & 255).to_u8(), 0x10, 0]
+    out.push_bytes(section)
+    if out.len() < PACKET { out.resize_u8(PACKET, 0xFF) }
+    out
+}
+
+/// The parameter sets of an avcC record with start codes.
+priv fn parameter_sets(d: [u8]) -> Vec<u8> fails { Error } {
+    check(d.len() >= 7 && d[0] == 1, "bad avcC record")?
+    check(d[4] & 3 != 2, "bad NAL length size")?
+    let out: Vec<u8> = []
+    let p: u64 = 5
+    for kind in [7u8, 8] {
+        check(p < d.len(), "bad avcC record")?
+        // The sequence set count shares its byte with three reserved bits.
+        let n = if kind == 7 { d[p] & 31 } else { d[p] }
+        check(n > 0, "no parameter sets")?
+        p += 1
+        for _ in 0..n {
+            check(d.len() - p > 2, "bad avcC record")?
+            let size = number(d, p, 2)
+            p += 2
+            check(size <= d.len() - p, "bad avcC record")?
+            check(size > 0 && d[p] & 31 == kind, "bad parameter set")?
+            out.push_u32_be(1)
+            out.push_bytes(d[p..p + size])
+            p += size
+        }
+    }
+    out
+}
+
+/// `config` is the avcC record. Of `audio` only the format matters. Its packets are not used.
+pub fn Muxer.new(config: [u8], audio: Option<mp4read.Audio>) -> Muxer fails { Error } {
+    let params = parameter_sets(config)?
+    let adts: Vec<u8> = []
+    if audio is .Some(a) {
+        // `write_adts` checks the format, and a packet of its own gives the header.
+        let sample = mp4read.Audio {
+            config: a.config.clone(),
+            rate: a.rate,
+            channels: a.channels,
+            packets: [[0]],
+            times_ms: [0],
+            delay_ns: 0,
+            padding_ns: 0,
+        }
+        adts = try { mp4read.write_adts(sample)? } catch { mp4read.Error { reason, .. } => fail Error { reason } }
+        let _ = adts.pop() ?? 0
+    }
+    // Stream 1, version 0, in force, section 0 of 0. Then program 1 and the PID of its map.
+    let tables = table_packet(0, 0, [0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0])
+    // Program 1, whose clock is on the video PID. Then a type, PID and no descriptors per track.
+    let map: Vec<u8> = [0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0, 0x1B, 0xE1, 0, 0xF0, 0]
+    if !adts.is_empty() { map.push_bytes([0x0F, 0xE1, 1, 0xF0, 0]) }
+    tables.push_bytes(table_packet(TABLE_PID, 2, map))
+    Muxer { prefix: (config[4] & 3).to_u64() + 1, params, tables, adts }
+}
+
+/// Checks the NAL unit lengths of an access unit.
+priv fn inspect(packet: [u8], prefix: u64) -> Unit fails { Error } {
+    check(!packet.is_empty(), "empty frame")?
+    let unit = Unit { key: false, delimited: false }
+    let picture = false
+    let p: u64 = 0
+    while p < packet.len() {
+        check(packet.len() - p > prefix, "NAL unit runs past its frame")?
+        let size = number(packet, p, prefix)
+        let first = p == 0
+        p += prefix
+        check(size > 0, "empty NAL unit")?
+        check(size <= packet.len() - p, "NAL unit runs past its frame")?
+        let kind = packet[p] & 31
+        if first && kind == 9 { unit.delimited = true }
+        if kind >= 1 && kind <= 5 { picture = true }
+        if kind == 5 { unit.key = true }
+        p += size
+    }
+    check(picture, "frame without a picture")?
+    unit
+}
+
+/// Refuses a decoding time that a player could not follow. `last` is the track's previous one.
+priv fn check_time(m: Muxer, last: Option<u64>, time: u64) -> () fails { Error } {
+    if last is .Some(t) { check(time > t, "timestamps do not increase")? }
+    let .Some(clock) = m.clock else { return check(time <= MAX_TIME, "timestamp is too large")? }
+    // This comes first, so that the sum below cannot overflow.
+    check(time <= clock + MAX_JUMP, "timestamps jump by more than an hour")?
+    check(time + LEAD >= clock, "audio and video are too far apart")?
+}
+
+priv fn write_tables(mut m: Muxer, mut out: Vec<u8>) {
+    for i in 0u64..2 { m.tables[i * PACKET + 3] = (0x10 | (m.table_count & 15)).to_u8() }
+    m.table_count += 1
+    out.push_bytes(m.tables)
+}
+
+/// The adaptation field after its length byte: flags, then the clock at `time` if there is one.
+priv fn adaptation(time: Option<u64>, key: bool) -> Vec<u8> {
+    let flags: u8 = if key { 0x40 } else { 0 }
+    let .Some(t) = time else { return if key { [flags] } else { [] } }
+    let out: Vec<u8> = [flags | 0x10]
+    // 33 bits of the 90 kHz clock, six ones, and nine bits that would count a 27 MHz clock.
+    let base = (t + START - LEAD) & 0x1FFFFFFFF
+    out.push_u32_be((base >> 1).to_u32())
+    out.push((((base & 1) << 7) | 0x7E).to_u8())
+    out.push(0)
+    out
+}
+
+/// Sends the clock in packets of its own until `time` is less than a gap away.
+priv fn run_clock(mut m: Muxer, mut out: Vec<u8>, time: u64) {
+    let .Some(clock) = m.clock else { return }
+    while time > clock + CLOCK_GAP {
+        clock += CLOCK_GAP
+        write_clock(m, mut out, clock)
+    }
+    m.clock = .Some(clock)
+}
+
+priv fn write_clock(m: Muxer, mut out: Vec<u8>, time: u64) {
+    // Without a payload the counter stays at that of the previous packet.
+    let count = (m.video_count + 15) & 15
+    out.push_bytes([0x47, (VIDEO_PID >> 8).to_u8(), (VIDEO_PID & 255).to_u8(), (0x20 | count).to_u8()])
+    out.push((ROOM - 1).to_u8())
+    let field = adaptation(.Some(time), false)
+    out.push_bytes(field)
+    for _ in field.len()..ROOM - 1 { out.push(0xFF) }
+}
+
+/// Five bytes that hold a 33-bit time between marker bits.
+priv fn push_time(mut out: Vec<u8>, mark: u64, time: u64) {
+    let t = (time + START) & 0x1FFFFFFFF
+    out.push(((mark << 4) | ((t >> 30) << 1) | 1).to_u8())
+    out.push(((t >> 22) & 255).to_u8())
+    out.push((((t >> 14) & 254) | 1).to_u8())
+    out.push(((t >> 7) & 255).to_u8())
+    out.push((((t << 1) & 254) | 1).to_u8())
+}
+
+/// The header of an elementary stream packet with `size` bytes of data that start a frame.
+priv fn frame_header(stream: u8, size: u64, pts: u64, dts: u64) -> Vec<u8> {
+    let times: u64 = if pts == dts { 5 } else { 10 }
+    let out: Vec<u8> = [0, 0, 1, stream]
+    // Zero leaves the length open, which only video may do. With a length, a reader on a pipe
+    // knows that the frame is complete without waiting for the next one.
+    let length = size + times + 3
+    out.push_u16_be(if length > 0xFFFF { 0 } else { length.to_u16() })
+    out.push_bytes([0x84, if times == 5 { 0x80 } else { 0xC0 }, times.to_u8()])
+    if times == 5 {
+        push_time(mut out, 2, pts)
+    } else {
+        push_time(mut out, 3, pts)
+        push_time(mut out, 1, dts)
+    }
+    out
+}
+
+/// Splits a frame into transport packets and returns the track's new packet count. `field` is the
+/// adaptation field of the first one. The last one is filled up with stuffing.
+priv fn split(mut out: Vec<u8>, pid: u64, start: u64, data: [u8], field: [u8]) -> u64 {
+    let count = start
+    let p: u64 = 0
+    while p < data.len() {
+        let first: u64 = if p == 0 { 0x40 } else { 0 }
+        let own: u64 = if p == 0 { field.len() } else { 0 }
+        let used: u64 = if own == 0 { 0 } else { own + 1 }
+        let size = std.num.min(data.len() - p, ROOM - used)
+        // Stuffing is part of the adaptation field: its length byte, its flags, then filler.
+        let fill = ROOM - size
+        let control: u64 = if fill == 0 { 0x10 } else { 0x30 }
+        out.push_bytes([0x47, (first | (pid >> 8)).to_u8(), (pid & 255).to_u8(), (control | (count & 15)).to_u8()])
+        if fill > 0 {
+            out.push((fill - 1).to_u8())
+            let filled: u64 = 1
+            if own > 0 {
+                out.push_bytes(field)
+                filled += own
+            } else if fill > 1 {
+                out.push(0)
+                filled += 1
+            }
+            for _ in filled..fill { out.push(0xFF) }
+        }
+        out.push_bytes(data[p..p + size])
+        p += size
+        count += 1
+    }
+    count
+}
+
+/// The transport packets of one access unit, whose NAL units have lengths in front as in MP4.
+///
+/// Call `video` and `audio` in the order of `dts90` and the audio's `pts90`. Both count ticks of
+/// 1/90000 second on the same clock, which starts at zero. Decoding times have to increase. With
+/// B-frames, the caller moves all presentation times, those of the audio too, back far enough that
+/// none comes before its decoding time.
+///
+/// After an error the muxer is as it was before the call.
+pub fn Muxer.video(mut m: Muxer, packet: [u8], pts90: u64, dts90: u64) -> Vec<u8> fails { Error } {
+    let unit = inspect(packet, m.prefix)?
+    check(pts90 >= dts90, "frame is shown before it is decoded")?
+    check(pts90 - dts90 <= MAX_JUMP, "frame is shown more than an hour after it is decoded")?
+    check_time(m, m.video_time, dts90)?
+
+    // Transport streams need a delimiter in front of every access unit.
+    let data: Vec<u8> = Vec.with_capacity(packet.len() + m.params.len() + 64)
+    if !unit.delimited { data.push_bytes(b"\x00\x00\x00\x01\x09\xF0") }
+    let join = unit.key || m.video_time.is_none()
+    let params_left = join
+    let p: u64 = 0
+    while p < packet.len() {
+        let size = number(packet, p, m.prefix)
+        p += m.prefix
+        if params_left && packet[p] & 31 != 9 {
+            data.push_bytes(m.params)
+            params_left = false
+        }
+        data.push_u32_be(1)
+        data.push_bytes(packet[p..p + size])
+        p += size
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(data.len() + data.len() / 32 + 4 * PACKET)
+    if join { write_tables(mut m, mut out) }
+    run_clock(mut m, mut out, dts90)
+    // The clock may be ahead if the audio is. It still has to move forward.
+    let now = if m.clock is .Some(clock) { std.num.max(dts90, clock + 1) } else { dts90 }
+    let frame = frame_header(0xE0, data.len(), pts90, dts90)
+    frame.push_bytes(data)
+    m.video_count = split(mut out, VIDEO_PID, m.video_count, frame, adaptation(.Some(now), unit.key))
+    m.clock = .Some(now)
+    m.video_time = .Some(dts90)
+    out
+}
+
+/// The transport packets of one raw AAC frame, which gets an ADTS header. See `Muxer.video` for the
+/// order of calls.
+pub fn Muxer.audio(mut m: Muxer, packet: [u8], pts90: u64) -> Vec<u8> fails { Error } {
+    check(!m.adts.is_empty(), "no audio track")?
+    check(!packet.is_empty(), "empty frame")?
+    let size = packet.len() + ADTS_HEAD
+    // An ADTS frame counts its own bytes in 13 bits.
+    check(size < 1 << 13, "frame is too large for ADTS")?
+    check_time(m, m.audio_time, pts90)?
+
+    let out: Vec<u8> = []
+    if m.clock.is_none() {
+        // The stream starts with sound.
+        write_tables(mut m, mut out)
+        write_clock(m, mut out, pts90)
+        m.clock = .Some(pts90)
+    }
+    run_clock(mut m, mut out, pts90)
+    let frame = frame_header(0xC0, size, pts90, pts90)
+    let head = frame.len()
+    frame.push_bytes(m.adts)
+    frame[head + 3] = (frame[head + 3] & 0xFC) | (size >> 11).to_u8()
+    frame[head + 4] = ((size >> 3) & 255).to_u8()
+    frame[head + 5] = ((size & 7) << 5).to_u8() | 31
+    frame.push_bytes(packet)
+    m.audio_count = split(mut out, AUDIO_PID, m.audio_count, frame, [])
+    m.audio_time = .Some(pts90)
+    out
+}

@@ -1,0 +1,300 @@
+namespace mp4write
+
+/// Sample flags: a picture that decoding can start from, or an audio packet.
+const SYNC: u64 = 0x2000000
+/// Sample flags: a picture that needs earlier ones.
+const DEPENDENT: u64 = 0x1010000
+
+/// Writes a fragmented MP4 file piece by piece, for pipes and for video that is still being made.
+/// Write the bytes of `header` first and then those of each `video` and `audio` call. Nothing has to
+/// be changed afterwards, and the file can end after any call.
+///
+/// Every packet gets a fragment of its own, so a reader never waits for more than one frame. The
+/// packets themselves are not kept. A call that fails changes nothing, and the next one can go on.
+///
+/// Both tracks start at zero, before the audio delay. The caller decides how they take turns; the
+/// track that is behind should go first.
+pub struct Fragmenter {
+    priv head: Vec<u8>
+    /// Bytes in the length of a NAL unit.
+    priv prefix: u64
+    priv frame_ns: u64
+    /// Video ticks per second.
+    priv scale: u64
+    /// Ticks in a frame of `frame_ns`, or zero if that is not a whole number.
+    priv step: u64
+    /// Where the next frame starts, in ticks and billionths of a tick.
+    // In copy mode we know the entire presentation timeline up front.
+    priv deltas: Vec<u64> = []
+    priv shifts: Vec<u64> = []
+    priv pictures: u64 = 0
+    priv video_at: u64 = 0
+    priv video_rest: u64 = 0
+    priv has_audio: bool
+    /// The duration of each audio packet. Empty if the packets just follow each other.
+    priv lengths: Vec<u64>
+    priv sounds: u64 = 0
+    priv audio_at: u64 = 0
+    priv fragments: u64 = 0
+}
+
+/// `config` is an AVCDecoderConfigurationRecord. `frame_ns` is the usual duration of a frame.
+///
+/// The description of the audio is used here, and `Fragmenter.audio` takes its packets one by one. If
+/// `times_ms` is filled in, it settles how many packets there will be, gaps are kept, and the
+/// padding is dropped from the last packet. `packets` may be empty even then. If `times_ms` is empty
+/// too, the audio goes on without gaps for as long as it likes, and cannot have any padding.
+///
+/// Apple's players drop the delay and the padding. FFmpeg drops the delay, but it plays the padding of
+/// any fragmented file, also of its own.
+pub fn Fragmenter.new(width: u64, height: u64, config: [u8], frame_ns: u64, audio: Option<mp4read.Audio>) -> Fragmenter
+    fails { Error }
+{
+    check(width > 0 && width <= 65535 && height > 0 && height <= 65535, "bad video size")?
+    check_video_config(config)?
+    check(frame_ns > 0 && frame_ns <= MAX_FRAME_NS, "bad frame duration")?
+    let (scale, step) = frame_clock(frame_ns)
+    let track = blank_track(1, scale, 0, 0, width, height, video_entry(width, height, config))
+    init_fragments(move track, config, frame_ns, step, audio)?
+}
+
+/// Reuse the regular MP4 writer's decode clock and edit list when copying
+/// reordered access units. Only timing data is retained between writes.
+pub fn Fragmenter.for_copy(movie: mp4read.Movie, audio: Option<mp4read.Audio>) -> Fragmenter fails { Error } {
+    let source = video_track(movie.width, movie.height, movie.config, movie.packets, movie.times_ms, movie.frame_ns)?
+    let track = blank_track(1, source.scale, source.from, source.length, movie.width, movie.height, source.entry)
+    track.wait = source.wait
+    let f = init_fragments(move track, movie.config, movie.frame_ns, 0, audio)?
+    f.deltas = source.deltas
+    f.shifts = source.shifts
+    move f
+}
+
+priv fn init_fragments(move track: Track, config: [u8], frame_ns: u64, step: u64, audio: Option<mp4read.Audio>) -> Fragmenter fails { Error } {
+    let scale = track.scale
+    let tracks: Vec<Track> = [move track]
+    let lengths: Vec<u64> = []
+    if audio is .Some(a) {
+        lengths = packet_lengths(a)?
+        let from = convert(a.delay_ns, NS, a.rate, false)
+        let total: u64 = 0
+        for n in lengths { total += n }
+        let length = if total > 0 { total - from } else { 0 }
+        tracks.push(blank_track(2, a.rate, from, length, 0, 0, live_audio_entry(a)))
+    }
+    Fragmenter {
+        head: fragmented_head(tracks),
+        prefix: (config[4] & 3).to_u64() + 1,
+        frame_ns,
+        scale,
+        step,
+        has_audio: audio.is_some(),
+        lengths,
+    }
+}
+
+/// The start of the file: everything a player needs before the first frame.
+pub fn Fragmenter.header(f: Fragmenter) -> Vec<u8> { f.head.clone() }
+
+/// Adds the next frame, which shows for `duration_ns`. `packet` is a length-prefixed access unit.
+/// The first one must be an IDR picture. With `for_copy`, pass packets
+/// in decode order. The source timeline supplies durations in that mode.
+///
+/// Frames of the usual duration, or a multiple of it, are timed exactly, so 30000/1001 frames per
+/// second does not drift. Rounding errors of other durations do not add up either.
+pub fn Fragmenter.video(mut f: Fragmenter, packet: [u8], duration_ns: u64) -> Vec<u8> fails { Error } {
+    check(packet.len() < MAX_32, "frame is too large")?
+    let key = is_key(packet, f.prefix)?
+    check(key || f.video_at > 0, "video does not start with an IDR picture")?
+    check(duration_ns > 0 && duration_ns <= MAX_FRAME_NS, "bad frame duration")?
+    if !f.deltas.is_empty() {
+        let i = f.pictures
+        check(i < f.deltas.len(), "more pictures than times")?
+        let ticks = f.deltas[i]
+        check(ticks > 0 && ticks <= MAX_32, "bad frame duration")?
+        let offset = if f.shifts.is_empty() { 0u64 } else { f.shifts[i] }
+        let out = put_fragment(f.fragments + 1, 1, f.video_at, ticks, if key { SYNC } else { DEPENDENT }, offset, packet)
+        f.video_at += ticks
+        f.pictures += 1
+        f.fragments += 1
+        return move out
+    }
+    let count = (duration_ns + f.frame_ns / 2) / f.frame_ns
+    let usual = count * f.frame_ns
+    let off = std.num.max(usual, duration_ns) - std.num.min(usual, duration_ns)
+    // Each frame duration may have been rounded by a nanosecond.
+    let exact = f.step > 0 && count > 0 && off <= std.num.min(count, 1000)
+    let total = f.video_rest + duration_ns * f.scale
+    let ticks = if exact { count * f.step } else { total / NS }
+    check(ticks > 0 && ticks <= MAX_32, "bad frame duration")?
+    let out = put_fragment(f.fragments + 1, 1, f.video_at, ticks, if key { SYNC } else { DEPENDENT }, 0, packet)
+    if !exact { f.video_rest = total % NS }
+    f.video_at += ticks
+    f.fragments += 1
+    out
+}
+
+/// Adds the next raw AAC frame of 1024 samples.
+pub fn Fragmenter.audio(mut f: Fragmenter, packet: [u8]) -> Vec<u8> fails { Error } {
+    check(f.has_audio, "file has no audio track")?
+    check(packet.len() > 0, "empty audio packet")?
+    check(packet.len() < MAX_32, "audio packet is too large")?
+    check(f.lengths.is_empty() || f.sounds < f.lengths.len(), "more audio packets than times")?
+    let ticks = if f.lengths.is_empty() { AAC_FRAME } else { f.lengths[f.sounds] }
+    let out = put_fragment(f.fragments + 1, 2, f.audio_at, ticks, SYNC, 0, packet)
+    f.audio_at += ticks
+    f.sounds += 1
+    f.fragments += 1
+    out
+}
+
+/// A clock for frames of `frame_ns`, and how many ticks they take. Zero means that no clock fits.
+priv fn frame_clock(frame_ns: u64) -> (u64, u64) {
+    // Look for the fraction behind the rounded duration, as in `find_grid`.
+    for k in 0..1001 {
+        let step: u64 = if k == 0 { 1 } else if k == 1 { 1001 } else { k }
+        let scale = (step * NS + frame_ns / 2) / frame_ns
+        if scale == 0 || scale > 1000000 { continue }
+        let exact = step * NS / scale
+        if exact > frame_ns + 1 || exact + 1 < frame_ns { continue }
+        while scale < 10000 {
+            scale *= 2
+            step *= 2
+        }
+        return (scale, step)
+    }
+    (FREE_SCALE, 0)
+}
+
+/// Checks the audio and works out how long each packet lasts.
+priv fn packet_lengths(a: mp4read.Audio) -> Vec<u64> fails { Error } {
+    check_audio_config(a)?
+    let n = a.times_ms.len()
+    check(a.packets.is_empty() || a.packets.len() == n, "need one time for each audio packet")?
+    // The edit list has room for this many samples.
+    check(a.delay_ns / NS < MAX_32 / a.rate, "audio delay is too long")?
+    if n == 0 {
+        check(a.padding_ns == 0, "audio padding needs the packet times")?
+        return []
+    }
+    let ticks = audio_ticks(a.times_ms, a.rate)?
+    check(a.padding_ns < NS, "bad audio padding")?
+    let padding = convert(a.padding_ns, NS, a.rate, false)
+    check(padding < AAC_FRAME, "bad audio padding")?
+    let end = ticks[n - 1] + AAC_FRAME - padding
+    check(convert(a.delay_ns, NS, a.rate, false) < end, "nothing left of the audio")?
+    [if i + 1 < n { ticks[i + 1] - ticks[i] } else { end - ticks[i] } for i in 0..n]
+}
+
+/// The bit rates in the sample description are zero, for unknown, if the packets are not there yet.
+priv fn live_audio_entry(a: mp4read.Audio) -> Vec<u8> {
+    if !a.packets.is_empty() { return audio_entry(a) }
+    audio_entry(mp4read.Audio {
+        config: a.config.clone(),
+        rate: a.rate,
+        channels: a.channels,
+        packets: [[]],
+        times_ms: [],
+        delay_ns: 0,
+        padding_ns: 0,
+    })
+}
+
+/// A track without samples. They come in the fragments. It plays for `length` ticks after `from`, or
+/// until the end if that is zero.
+priv fn blank_track(id: u64, scale: u64, from: u64, length: u64, width: u64, height: u64, move entry: Vec<u8>) -> Track {
+    Track {
+        id,
+        scale,
+        deltas: [],
+        shifts: [],
+        wait: 0,
+        from,
+        length,
+        keys: [],
+        all_keys: true,
+        width,
+        height,
+        entry,
+        chunks: [],
+    }
+}
+
+/// The ftyp and moov boxes. Durations that are not known yet are zero.
+priv fn fragmented_head(tracks: [Track]) -> Vec<u8> {
+    // The length of the audio is the only time in here, so this clock keeps it exact.
+    let movie_scale = tracks[tracks.len() - 1].scale
+    let o: Vec<u8> = []
+    let ftyp = open(mut o, "ftyp")
+    o.push_bytes(std.bytes.of_str("iso5"))
+    put(mut o, 512, 4)
+    o.push_bytes(std.bytes.of_str("iso5iso6avc1mp41"))
+    close(mut o, ftyp)
+    let moov = open(mut o, "moov")
+    let mvhd = open_header(mut o, "mvhd", 0, [movie_scale], 0)
+    // Normal speed and volume.
+    put(mut o, 0x10000, 4)
+    put(mut o, 0x100, 2)
+    put(mut o, 0, 2)
+    put(mut o, 0, 8)
+    put_matrix(mut o)
+    for _ in 0..3 { put(mut o, 0, 8) }
+    put(mut o, tracks.len() + 1, 4)
+    close(mut o, mvhd)
+    for t in tracks { put_track(mut o, t, [], movie_scale, 0) }
+    let mvex = open(mut o, "mvex")
+    for t in tracks {
+        let trex = open_full(mut o, "trex", 0, 0)
+        put(mut o, t.id, 4)
+        put(mut o, 1, 4)
+        // Duration, size and flags. Every fragment has its own.
+        put(mut o, 0, 8)
+        put(mut o, 0, 4)
+        close(mut o, trex)
+    }
+    close(mut o, mvex)
+    close(mut o, moov)
+    o
+}
+
+/// A moof box with one sample, and its mdat box.
+priv fn put_fragment(number: u64, id: u64, time: u64, duration: u64, flags: u64, composition: u64, packet: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity<u8>(packet.len() + 160)
+    let moof = open(mut o, "moof")
+    let mfhd = open_full(mut o, "mfhd", 0, 0)
+    put(mut o, number, 4)
+    close(mut o, mfhd)
+    let traf = open(mut o, "traf")
+    // Offsets count from the moof box, so the position in the file does not matter.
+    let tfhd = open_full(mut o, "tfhd", 0, 0x20000)
+    put(mut o, id, 4)
+    close(mut o, tfhd)
+    let tfdt = open_full(mut o, "tfdt", 1, 0)
+    put(mut o, time, 8)
+    close(mut o, tfdt)
+    // One sample, with an offset and its own duration, size and flags.
+    let trun = open_full(mut o, "trun", 0, if composition == 0 { 0x701 } else { 0xf01 })
+    put(mut o, 1, 4)
+    let offset_at = o.len()
+    put(mut o, 0, 4)
+    put(mut o, duration, 4)
+    put(mut o, packet.len(), 4)
+    put(mut o, flags, 4)
+    if composition > 0 { put(mut o, composition, 4) }
+    close(mut o, trun)
+    if id == 2 {
+        // The packet needs the one before it, as described by `put_roll` in the header.
+        let sbgp = open_full(mut o, "sbgp", 0, 0)
+        o.push_bytes(std.bytes.of_str("roll"))
+        for _ in 0..3 { put(mut o, 1, 4) }
+        close(mut o, sbgp)
+    }
+    close(mut o, traf)
+    close(mut o, moof)
+    let start = o.len() + 8
+    o.put_u32_be(offset_at, start.to_u32())
+    put(mut o, packet.len() + 8, 4)
+    o.push_bytes(std.bytes.of_str("mdat"))
+    o.push_bytes(packet)
+    o
+}

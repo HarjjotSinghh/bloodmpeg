@@ -1,0 +1,149 @@
+/// Hardware H.264 encoding for 8-bit planar 4:2:0 video, through Apple's VideoToolbox. The stream is
+/// High profile without B-frames, so packets come out in display order, one for each picture.
+///
+/// There is no software fallback. `Encoder.new` fails if a hardware encoder is not in use, and it
+/// always fails on systems other than macOS.
+namespace vtenc
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Longest frame, 10,000 seconds.
+const MAX_FRAME_NS: u64 = 10000000000000
+/// Highest bitrate, 1 Gbit/s.
+const MAX_BITRATE: u64 = 1000000000
+/// Longest keyframe interval.
+const MAX_GOP: u64 = 1000000
+/// Latest picture time that fits the encoder's signed clock.
+const MAX_TIME: u64 = 0x7FFFFFFFFFFFFFFF
+
+// What `Native.text` copies.
+const CONFIG: u32 = 0
+const PACKET: u32 = 1
+const ERROR: u32 = 2
+
+/// The C side, native/vtenc.c. Blood lets only a program's root supply C code, so `main` or a test
+/// wraps its work in `provide { vtenc.Native } { .. }` and functions in between declare the need.
+/// Go through `Encoder`: the operations here trust their handle.
+pub extern service Native {
+    fn open(width: u64, height: u64, bitrate: u64, frame_ns: u64, gop: u64) -> u64 = "bvt_open";
+    fn encode(handle: u64, luma: [u8], chroma: [u8], index: u64, key: u32) -> i32 = "bvt_encode";
+    fn text(handle: u64, which: u32, mut out: [u8]) -> u64 = "bvt_text";
+    fn close(handle: u64) -> () = "bvt_close";
+}
+
+/// An open hardware session. It is linear: pass it to `Encoder.close` exactly once, also after an
+/// error.
+pub linear struct Encoder {
+    /// Points to the C encoder. Valid until `close`.
+    priv handle: u64
+    priv width: u64
+    priv height: u64
+    priv frame_ns: u64
+    priv gop: u64
+    /// Pictures given to the encoder so far.
+    priv count: u64 = 0
+    /// Interleaved Cb and Cr of the current picture.
+    priv chroma: Vec<u8>
+    /// The avcC record, empty before the first packet.
+    priv config: Vec<u8> = []
+}
+
+/// Opens a hardware session. `bitrate` is an average in bits per second, `frame_ns` is how long a
+/// picture shows, and every `gop`th picture is an IDR picture.
+pub fn Encoder.new(width: u64, height: u64, bitrate: u64, frame_ns: u64, gop: u64) -> Encoder
+    needs { Native } fails { Error }
+{
+    if width < 16 || width > 4096 || height < 16 || height > 4096 {
+        fail Error { reason: "width and height must be from 16 to 4096" }
+    }
+    if width % 2 != 0 || height % 2 != 0 { fail Error { reason: "width and height must be even" } }
+    if bitrate == 0 || bitrate > MAX_BITRATE { fail Error { reason: "bitrate must be from 1 to 1000000000" } }
+    if frame_ns == 0 || frame_ns > MAX_FRAME_NS {
+        fail Error { reason: "frame duration must be from 1 ns to 10000 seconds" }
+    }
+    if gop == 0 || gop > MAX_GOP { fail Error { reason: "keyframe interval must be from 1 to 1000000" } }
+    let handle = Native.open(width, height, bitrate, frame_ns, gop)
+    if handle == 0 { fail Error { reason: "out of memory" } }
+    let problem = text(handle, ERROR)
+    if !problem.is_empty() {
+        Native.close(handle)
+        fail Error { reason: reason(problem) }
+    }
+    Encoder { handle, width, height, frame_ns, gop, chroma: Vec.zeroed_u8(width * height / 2) }
+}
+
+/// Encodes one picture of packed I420 samples and waits for its packet: an access unit with a 4-byte
+/// length before each NAL unit. A picture of the wrong size is refused without
+/// harm. After any other error the session is over and only `close` is useful.
+pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let luma = e.width * e.height
+    let part = luma / 4
+    if pixels.len() != luma + part * 2 { fail Error { reason: "picture has the wrong number of samples" } }
+    if e.count > MAX_TIME / e.frame_ns - 1 { fail Error { reason: "too many pictures" } }
+    interleave(pixels[luma..luma + part], pixels[luma + part..luma + part * 2], mut e.chroma)
+    let key = e.count % e.gop == 0
+    if Native.encode(e.handle, pixels[0..luma], e.chroma, e.count, if key { 1u32 } else { 0u32 }) != 0 {
+        fail Error { reason: reason(text(e.handle, ERROR)) }
+    }
+    e.count += 1
+    if e.config.is_empty() {
+        let config = text(e.handle, CONFIG)
+        if config.len() < 7 || config[0] != 1 || config[4] & 3 != 3 {
+            fail Error { reason: "the encoder gave an unusable avcC record" }
+        }
+        e.config = move config
+    }
+    let packet = text(e.handle, PACKET)
+    check_packet(packet, key)?
+    move packet
+}
+
+/// The AVCDecoderConfigurationRecord that MP4 stores. Empty until the first picture is encoded.
+pub fn Encoder.configuration(e: Encoder) -> Vec<u8> { e.config.clone() }
+
+/// Ends the session and frees everything it holds.
+pub fn Encoder.close(move e: Encoder) needs { Native } {
+    let Encoder { handle, .. } = move e
+    Native.close(handle)
+}
+
+/// Copies one of the C encoder's byte strings.
+priv fn text(handle: u64, which: u32) -> Vec<u8> needs { Native } {
+    let none: Vec<u8> = []
+    let n = Native.text(handle, which, mut none)
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    let _ = Native.text(handle, which, mut out)
+    move out
+}
+
+priv fn reason(bytes: Vec<u8>) -> str {
+    let said = std.text.from_utf8_slice(bytes) ?? ""
+    if said.is_empty() { "the hardware encoder is no longer usable" } else { move said }
+}
+
+priv fn interleave(cb: [u8], cr: [u8], mut out: [u8]) {
+    for i in 0..cb.len() {
+        out[i * 2] = cb[i]
+        out[i * 2 + 1] = cr[i]
+    }
+}
+
+/// Checks that the lengths cover the packet exactly and that it holds a picture, which must be IDR
+/// where a keyframe was asked for.
+priv fn check_packet(d: [u8], key: bool) fails { Error } {
+    let p: u64 = 0
+    let slices: u64 = 0
+    let idr = false
+    while p < d.len() {
+        if d.len() - p < 5 { fail Error { reason: "the encoder gave a damaged packet" } }
+        let n = d[p].to_u64() << 24 | d[p + 1].to_u64() << 16 | d[p + 2].to_u64() << 8 | d[p + 3].to_u64()
+        if n == 0 || n > d.len() - p - 4 { fail Error { reason: "the encoder gave a damaged packet" } }
+        let kind = d[p + 4] & 31
+        if kind == 1 || kind == 5 { slices += 1 }
+        if kind == 5 { idr = true }
+        p += 4 + n
+    }
+    if slices == 0 { fail Error { reason: "the encoder gave a packet without a picture" } }
+    if key && !idr { fail Error { reason: "the encoder did not give a keyframe" } }
+}

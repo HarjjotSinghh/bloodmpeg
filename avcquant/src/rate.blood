@@ -1,0 +1,291 @@
+namespace avcquant
+
+// One-pass average bitrate control. Bits are modelled as `work / step(qp)`, where the work of a
+// picture follows from a cheap look at its half size luma and a factor learned from the pictures
+// coded so far. Each picture gets the QP at which a whole key interval of such pictures would meet
+// the target, corrected for what was over- or underspent. Quality therefore stays even, key
+// pictures may be large, and the average converges on the target.
+
+/// The QP range of rate control. QPs under 4 only spend bits on differences nobody can see.
+const MIN_QP: i64 = 4
+const MAX_QP: i64 = 51
+/// How much finer key pictures are quantized than the pictures that refer to them.
+const KEY_GAIN: i64 = 2
+/// 2^(1 / 7): bits halve every 7 QPs or so, a little slower than the step size doubles.
+const PER_QP: f64 = 1.1040895136738123
+/// Work per unit of complexity before anything was coded.
+const FACTOR: f64 = 10.0
+/// How much more a key picture is assumed to take than a predicted one until that is known.
+const KEY_SHARE: f64 = 4.0
+/// Complexity per macroblock that the first picture is assumed to have at least, so a black start
+/// does not get the budget of the scene behind it.
+const FIRST_COMPLEXITY: f64 = 100.0
+/// Bits of a picture that do not depend on its QP.
+const FIXED_BITS: f64 = 80.0
+
+/// A half size picture and the motion found in it, in its own samples.
+struct Small {
+    luma: Vec<u8>
+    motion: Vec<(i64, i64)>
+}
+
+struct Rate {
+    /// Bits per picture, and the pictures over which errors are paid back.
+    share: f64
+    window: f64
+    /// Bits spent beyond the target so far, negative when some are left.
+    debt: f64
+    /// Average work and complexity of the recent predicted pictures, and what they and the key pictures took per
+    /// unit of complexity.
+    work: f64
+    complexity: f64
+    factor: f64
+    key_factor: f64
+    /// Predicted pictures of this scene, and the QP that the next one would have without changes.
+    seen: u64
+    last: i64
+    started: bool
+    before: Small
+}
+
+/// What rate control decided about a picture.
+@derive(Copy)
+struct Plan {
+    qp: i64
+    /// Expected bits, and the most to accept before coding the picture again.
+    expected: f64
+    most: f64
+    /// How complex it is as a key picture, and as what it is.
+    intra: f64
+    complexity: f64
+    /// Whether it has little to do with the picture before.
+    cut: bool
+    macroblocks: f64
+}
+
+fn Rate.new(bitrate: u64, frame_ns: u64) -> Rate {
+    let second = 1000000000.0 / frame_ns.to_f64()
+    Rate {
+        share: bitrate.to_f64() * frame_ns.to_f64() / 1000000000.0
+        window: std.num.clamp(second * 1.5, 12.0, 120.0)
+        debt: 0.0, work: 0.0, complexity: 0.0, factor: 0.0, key_factor: FACTOR, seen: 0, last: 26, started: false
+        before: Small { luma: [], motion: [] }
+    }
+}
+
+/// The quantizer step to the power that bits follow, relative to QP 0.
+fn step(qp: i64) -> f64 {
+    let v: f64 = 1.0
+    for _ in 0..qp { v = v * PER_QP }
+    v
+}
+
+/// The lowest QP that codes `work` in about `bits`.
+priv fn qp_for(work: f64, bits: f64) -> i64 {
+    let v: f64 = 1.0
+    let qp: i64 = 0
+    // Half a QP of tolerance rounds to the nearest.
+    while qp < MAX_QP && work > bits * v * 1.05 {
+        v = v * PER_QP
+        qp += 1
+    }
+    std.num.max(qp, MIN_QP)
+}
+
+priv fn half(source: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(w * h / 4, 0)
+    for y in 0..h / 2 {
+        let a = source[y * 2 * w..y * 2 * w + w]
+        let b = source[(y * 2 + 1) * w..(y * 2 + 1) * w + w]
+        for x in 0..w / 2 {
+            out[y * (w / 2) + x] = ((a[x * 2].to_u32() + a[x * 2 + 1].to_u32() + b[x * 2].to_u32() + b[x * 2 + 1].to_u32() + 2) >> 2).to_u8()
+        }
+    }
+    out
+}
+
+/// Sum of absolute differences of two 8x8 blocks.
+priv fn sad8(a: [u8], at: u64, b: [u8], from: u64, stride: u64) -> i64 {
+    let sum: i32 = 0
+    for row in 0..8 {
+        let s = a[at + row * stride..at + row * stride + 8]
+        let t = b[from + row * stride..from + row * stride + 8]
+        for col in 0..8 {
+            let d = s[col].to_i32() - t[col].to_i32()
+            sum += if d < 0 { -d } else { d }
+        }
+    }
+    sum.to_i64()
+}
+
+/// How far an 8x8 block is from flat 4x4 blocks.
+priv fn texture(a: [u8], at: u64, stride: u64) -> i64 {
+    let total: i32 = 0
+    for part in 0..4 {
+        let base = at + part / 2 * 4 * stride + part % 2 * 4
+        let sum: i32 = 8
+        for row in 0..4 { for v in a[base + row * stride..base + row * stride + 4] { sum += v.to_i32() } }
+        let mean = sum >> 4
+        for row in 0..4 {
+            for v in a[base + row * stride..base + row * stride + 4] {
+                let d = v.to_i32() - mean
+                total += if d < 0 { -d } else { d }
+            }
+        }
+    }
+    total.to_i64()
+}
+
+const CROSS: [(i64, i64); 4] = [(0, -1), (-1, 0), (1, 0), (0, 1)]
+
+/// The complexity of a picture coded as a key picture and as a predicted one. The second value is
+/// the first for the first picture. Remembers the picture.
+priv fn Rate.look(mut r: Rate, source: [u8], cols: u64, rows: u64) -> (f64, f64) {
+    let stride = cols * 8
+    let luma = half(source, cols * 16, rows * 16)
+    let right = ((cols - 1) * 8).to_i64()
+    let bottom = ((rows - 1) * 8).to_i64()
+    let first = r.before.luma.is_empty()
+    let motion = Vec.filled<(i64, i64)>(cols * rows, (0, 0))
+    let intra: i64 = 0
+    let inter: i64 = 0
+    for my in 0..rows {
+        for mx in 0..cols {
+            let at = my * 8 * stride + mx * 8
+            let index = my * cols + mx
+            let flat = texture(luma, at, stride) + 16
+            intra += flat
+            if first { continue }
+            let x = (mx * 8).to_i64()
+            let y = (my * 8).to_i64()
+            let best = (0i64, 0i64)
+            let cost = sad8(luma, at, r.before.luma, at, stride)
+            if cost > 64 {
+                let starts = [
+                    r.before.motion[index], if mx > 0 { motion[index - 1] } else { best }
+                    if my > 0 { motion[index - cols] } else { best }
+                ]
+                for (sx, sy) in starts {
+                    let m = (std.num.clamp(sx, -x, right - x), std.num.clamp(sy, -y, bottom - y))
+                    let c = sad8(luma, at, r.before.luma, ((y + m.1) * stride.to_i64() + x + m.0).to_u64(), stride)
+                    if c < cost {
+                        cost = c
+                        best = m
+                    }
+                }
+                for size in [4i64, 2, 1] {
+                    for _ in 0..4 {
+                        let centre = best
+                        for (dx, dy) in CROSS {
+                            let m = (centre.0 + dx * size, centre.1 + dy * size)
+                            if m.0 < -x || m.0 > right - x || m.1 < -y || m.1 > bottom - y { continue }
+                            let c = sad8(luma, at, r.before.luma, ((y + m.1) * stride.to_i64() + x + m.0).to_u64(), stride)
+                            if c < cost {
+                                cost = c
+                                best = m
+                            }
+                        }
+                        if best.0 == centre.0 && best.1 == centre.1 { break }
+                    }
+                }
+            }
+            motion[index] = best
+            inter += std.num.min(cost + 4, flat)
+        }
+    }
+    r.before = Small { luma: move luma, motion: move motion }
+    (intra.to_f64(), if first { intra.to_f64() } else { inter.to_f64() })
+}
+
+/// Bits that should be owed `since` pictures after a key picture. Its excess is paid back evenly
+/// until the next one, half of it in advance.
+priv fn owed(excess: f64, since: u64, gop: u64) -> f64 { excess * (0.5 - since.to_f64() / gop.to_f64()) }
+
+/// Picks the QP of the next picture, which is `since` pictures after the last key picture.
+fn Rate.plan(mut r: Rate, source: [u8], cols: u64, rows: u64, since: u64, gop: u64) -> Plan {
+    let (intra, inter) = r.look(source, cols, rows)
+    r.decide(intra, inter, (cols * rows).to_f64(), since, gop)
+}
+
+priv fn Rate.decide(r: Rate, intra: f64, inter: f64, macroblocks: f64, since: u64, gop: u64) -> Plan {
+    let key = since == 0
+    let g = gop.to_f64()
+    let key_work = r.key_factor * (if r.started { intra } else { std.num.max(intra, macroblocks * FIRST_COMPLEXITY) })
+    let now = (if r.seen == 0 { r.key_factor } else { r.factor }) * inter
+    let cut = r.seen > 0 && inter > intra * 0.7 && now > r.work * 3.0
+    // Look ahead with recent work, but follow a sudden rise at once.
+    let usual = if !r.started { key_work / KEY_SHARE }
+        else if cut { std.num.max(r.work, key_work / KEY_SHARE) }
+        else if r.seen == 0 { now }
+        else { std.num.max(r.work, if key { 0.0 } else { now * 0.6 }) }
+    let gain = step(KEY_GAIN)
+    let cycle = key_work * gain + (g - 1.0) * usual
+
+    // The bits of a key interval at an even QP, then the share of it that is really available.
+    let excess = r.share * g * (key_work * gain - usual) / cycle
+    let error = r.debt - owed(excess, since, gop) + (if key { excess } else { 0.0 })
+    let room = std.num.clamp(r.share - error / r.window, r.share * 0.4, r.share * 3.0)
+    let qp = qp_for(cycle, room * g)
+    // Even quality is worth more than a perfect budget, within a scene.
+    if r.started && !cut { qp = std.num.clamp(qp, r.last - 2, r.last + 4) }
+    if key { qp = std.num.clamp(qp - KEY_GAIN, MIN_QP, MAX_QP) }
+
+    // One picture must not eat up the budget of a long time.
+    let work = if key { key_work } else { now }
+    let most = std.num.max(r.share * r.window * 0.5 - std.num.max(error, 0.0), r.share * 2.5)
+    while qp < MAX_QP && work > most * step(qp) { qp += 1 }
+    Plan {
+        qp, expected: work / step(qp) + FIXED_BITS, most, intra, complexity: if key { intra } else { inter }
+        cut, macroblocks
+    }
+}
+
+/// The QP for a second attempt at a picture whose first took about `bits`.
+fn Rate.again(r: Rate, p: Plan, bits: f64) -> Plan {
+    let qp = p.qp
+    let left = bits
+    while qp < MAX_QP && left > p.most * 0.8 {
+        left = left / PER_QP
+        qp += 1
+    }
+    let next = p
+    next.qp = qp
+    next.expected = left
+    next
+}
+
+/// Learns from a coded picture.
+fn Rate.learn(mut r: Rate, p: Plan, bits: u64, key: bool) {
+    let spent = bits.to_f64()
+    let limit = r.share * r.window * 4.0
+    r.debt = std.num.clamp(r.debt + spent - r.share, -limit, limit)
+    let work = std.num.max(spent - FIXED_BITS, 1.0) * step(p.qp)
+    // A little of the assumed factor keeps blank pictures from teaching nonsense.
+    let calm = p.macroblocks * 8.0
+    if key || p.cut {
+        r.key_factor = (work + FACTOR * calm) / (p.intra + calm)
+        r.last = if key { std.num.min(p.qp + KEY_GAIN, MAX_QP) } else { p.qp }
+        // What follows in a new scene is unknown again.
+        if p.cut || !r.started { r.seen = 0 }
+        r.started = true
+        return
+    }
+    r.seen += 1
+    r.last = p.qp
+    // An average over a third of the window that starts as a plain one. Complex pictures say more
+    // about the factor than quiet ones.
+    let weight = 1.0 / std.num.min(r.seen.to_f64(), r.window / 3.0)
+    if r.seen == 1 {
+        r.work = work
+        r.complexity = p.complexity
+    } else {
+        r.work += (work - r.work) * weight
+        r.complexity += (p.complexity - r.complexity) * weight
+    }
+    r.factor = (r.work + FACTOR * calm) / (r.complexity + calm)
+}
+
+/// A plan without rate control.
+fn Plan.fixed(qp: i64) -> Plan {
+    Plan { qp, expected: 0.0, most: 0.0, intra: 0.0, complexity: 0.0, cut: false, macroblocks: 0.0 }
+}

@@ -1,0 +1,232 @@
+/// Writes an HLS event stream: MPEG-TS segments beside an .m3u8 playlist that grows as each one
+/// closes. A segment is complete on disk before the playlist names it, and every playlist update
+/// is a rename, so a server can hand out the files while they are being made.
+namespace hls
+
+/// Why the input cannot be written.
+@derive(Show)
+pub struct Error {
+    pub reason: str
+}
+
+const TS_PACKET: u64 = 188
+/// Largest segment. It is held in memory until it closes.
+const MAX_SEGMENT: u64 = 0x4000000
+/// Segment numbers have five digits.
+const MAX_SEGMENTS: u64 = 100000
+const DIGITS: u64 = 5
+const MAX_SECONDS: u64 = 3600
+const NS: u64 = 1000000000
+
+/// An event stream in progress.
+pub struct Writer {
+    priv path: str
+    /// Folder of the playlist, empty for the current one.
+    priv dir: str
+    /// Segment file names up to the number.
+    priv prefix: str
+    /// Wanted segment duration.
+    priv target_ns: u64
+    /// EXT-X-TARGETDURATION in seconds. No segment may round to more.
+    priv longest: u64
+    /// Playlist lines of the closed segments.
+    priv entries: str
+    priv count: u64
+    /// The open segment. Empty only before the first frame.
+    priv data: Vec<u8>
+    priv start_ns: u64
+    /// When the last keyframe shows.
+    priv key_ns: u64
+    /// The latest time of any frame. With B-frames this need not be the last one pushed.
+    priv latest_ns: u64
+    /// Set by `finish` and while files change, so it stays set if that fails.
+    priv closed: bool
+}
+
+priv fn check(ok: bool, reason: str) -> () fails { Error } {
+    if !ok { fail Error { reason: reason.clone() } }
+}
+
+/// Prepares to write the playlist `path` with segments of about `seconds`. Fails if the playlist or
+/// any segment it could name exists. Writes nothing.
+pub fn Writer.new(path: str, seconds: u64) -> Writer needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check(seconds > 0 && seconds <= MAX_SECONDS, "segment duration must be 1 to 3600 seconds")?
+    let name = std.path.file_name_view(path) ?? ""
+    check(name.len() > 5 && path.ends_with(".m3u8"), "playlist name must end with .m3u8")?
+    let dir = (std.path.parent_view(path) ?? "").to_owned()
+    let prefix = segment_prefix(name[0..name.len() - 5])
+    check(!std.sys.Fs.exists(path)?, "playlist already exists: $path")?
+    let folder = if dir.is_empty() { "." } else { dir.clone() }
+    for entry in std.sys.Fs.list(folder)? {
+        check(!is_segment(entry.name, prefix), "segment already exists: ${std.path.join(dir, entry.name)}")?
+    }
+    Writer {
+        path: path.clone(), dir, prefix, target_ns: seconds * NS, longest: seconds, entries: "",
+        count: 0, data: [], start_ns: 0, key_ns: 0, latest_ns: 0, closed: false
+    }
+}
+
+/// Adds the TS packets of one video frame and the audio that goes with it. `time_ns` is when the
+/// frame shows. `key` marks an IDR picture that follows a PAT and PMT, the only place a segment can
+/// start. A refused frame changes nothing. After an I/O failure the writer accepts nothing more.
+pub fn Writer.push(mut w: Writer, data: [u8], time_ns: u64, key: bool)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    check(!w.closed, "HLS writer is closed")?
+    check_packets(data)?
+    let first = w.data.is_empty()
+    check(key || !first, "video does not start with a keyframe")?
+    if key && !first {
+        check(time_ns > w.start_ns && time_ns >= w.latest_ns, "keyframe time goes back")?
+    } else {
+        check(first || time_ns >= w.start_ns, "frame time precedes its segment")?
+    }
+    let cut = key && !first && should_cut(w, time_ns)
+    let held = if cut { 0 } else { w.data.len() }
+    check(data.len() <= MAX_SEGMENT - held, "segment exceeds 64 MiB. Use more frequent keyframes")?
+    if cut { close_segment(mut w, time_ns, false)? }
+    if first || cut { w.start_ns = time_ns }
+    if key { w.key_ns = time_ns }
+    w.latest_ns = if key || time_ns > w.latest_ns { time_ns } else { w.latest_ns }
+    w.data.push_bytes(data)
+}
+
+/// Closes the last segment, which lasts until `end_ns`, and ends the playlist.
+pub fn Writer.finish(mut w: Writer, end_ns: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check(!w.closed, "HLS writer is closed")?
+    check(!w.data.is_empty(), "no video frames")?
+    check(end_ns > w.latest_ns, "end time does not follow the last frame")?
+    close_segment(mut w, end_ns, true)?
+    w.closed = true
+}
+
+/// The playlist name without its extension, limited to characters that mean the same in a file
+/// name and in a URI.
+priv fn segment_prefix(stem: str) -> str {
+    let out = ""
+    for c in stem.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '-'
+        std.text.push_char(mut out, std.text.Char(if plain { c } else { '_' }))
+    }
+    out.push("-")
+    out
+}
+
+priv fn segment_name(prefix: str, number: u64) -> str {
+    let out = prefix.clone()
+    std.text.push_u64_pad_start(mut out, number, DIGITS, std.text.Char('0'))
+    out.push(".ts")
+    out
+}
+
+priv fn is_segment(name: str, prefix: str) -> bool {
+    if name.len() != prefix.len() + DIGITS + 3 || !name.starts_with(prefix) || !name.ends_with(".ts") {
+        return false
+    }
+    for i in prefix.len()..prefix.len() + DIGITS {
+        if name.byte(i) < '0' || name.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn check_packets(data: [u8]) -> () fails { Error } {
+    check(data.len() > 0 && data.len() % TS_PACKET == 0, "frame is not whole TS packets")?
+    for i in 0..data.len() / TS_PACKET {
+        check(data[i * TS_PACKET] == 0x47, "TS packet lacks its sync byte")?
+    }
+}
+
+/// Whether to start a segment at the keyframe at `time_ns`. The next keyframe is expected after the
+/// same gap as this one, and the segment ends at whichever is closer to the wanted duration. One
+/// that is half full ends here because the next group of pictures may not fit.
+priv fn should_cut(w: Writer, time_ns: u64) -> bool {
+    let length = time_ns - w.start_ns
+    if length >= w.target_ns || w.data.len() > MAX_SEGMENT / 2 { return true }
+    let short = w.target_ns - length
+    let gap = time_ns - w.key_ns
+    gap > short && gap - short >= short
+}
+
+/// Microseconds, rounded. Rounding times and not durations keeps the durations from drifting.
+priv fn micros(ns: u64) -> u64 {
+    ns / 1000 + (ns % 1000) / 500
+}
+
+/// Writes the open segment, then the playlist that names it.
+priv fn close_segment(mut w: Writer, end_ns: u64, last: bool)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    check(w.count < MAX_SEGMENTS, "more than 100000 segments")?
+    w.closed = true
+    let name = segment_name(w.prefix, w.count)
+    let length = micros(end_ns) - micros(w.start_ns)
+    // An EVENT playlist is append-only (RFC 8216 section 6.2.1). Size the
+    // target on first publication and leave the published playlist intact
+    // if a later keyframe gap would require rewriting its header.
+    let rounded = (length + 500000) / 1000000
+    if w.count == 0 { w.longest = std.num.max(w.longest, rounded) }
+    check(rounded <= w.longest, "segment exceeds the published HLS target duration. Increase -hls_time or shorten the GOP")?
+    w.entries.push("#EXTINF:${length / 1000000}.")
+    std.text.push_u64_pad_start(mut w.entries, length % 1000000, 6, std.text.Char('0'))
+    w.entries.push(",\n$name\n")
+
+    let file = std.path.join(w.dir, name)
+    write_new(file, w.data)?
+    {
+        // Nothing names the segment if the playlist fails.
+        errdefer remove_quiet(file)
+        let text = playlist(w, last)
+        if w.count == 0 {
+            publish_new(w.path, std.bytes.of_str(text))?
+        } else {
+            std.sys.Fs.write_atomic(w.path, std.bytes.of_str(text))?
+        }
+    }
+    w.count += 1
+    w.data.clear()
+    w.closed = false
+}
+
+priv fn playlist(w: Writer, last: bool) -> str {
+    let out = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${w.longest}\n#EXT-X-MEDIA-SEQUENCE:0\n"
+    out.push("#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-INDEPENDENT-SEGMENTS\n")
+    out.push(w.entries)
+    if last { out.push("#EXT-X-ENDLIST\n") }
+    out
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return }
+}
+
+/// Creates a file, failing if one exists. Removes it again if it cannot be completed.
+priv fn write_new(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer remove_quiet(path)
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Creates a file that appears complete, failing if one exists. A rename would replace it, so this
+/// links a finished temporary file to the name.
+priv fn publish_new(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = "$path.tmp"
+    write_new(staged, data)?
+    defer remove_quiet(staged)
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(staged), std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { kind: .Exists, path: at } => fail std.sys.io(.Exists, at),
+        std.sys.IoError { .. } => {
+            // Some file systems have no links. Claim the name first, then replace the empty file.
+            write_new(path, [])?
+            errdefer remove_quiet(path)
+            std.sys.Fs.rename(staged, path)?
+        }
+    }
+}

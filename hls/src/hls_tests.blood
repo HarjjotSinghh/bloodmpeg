@@ -1,0 +1,336 @@
+namespace hls
+
+const FRAME: u64 = 500000000
+
+/// `count` TS packets with `fill` as payload.
+priv fn ts(count: u64, fill: u8) -> Vec<u8> {
+    let packet: Vec<u8> = [0x47]
+    while packet.len() < TS_PACKET { packet.push(fill) }
+    let v = Vec.with_capacity<u8>(count * TS_PACKET)
+    for _ in 0..count { v.push_bytes(packet) }
+    v
+}
+
+/// Pushes frames `from..to`, two per second, with a keyframe every `gop`.
+priv fn feed(mut w: Writer, from: u64, to: u64, gop: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for i in from..to {
+        w.push(ts(1, i.to_u8()), i * FRAME, i % gop == 0)?
+    }
+}
+
+priv fn text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn names(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { all.push(e.name.clone()) }
+    all.sort()
+    std.text.join(all, " ")
+}
+
+/// Why a call was refused, or "" if it was not.
+priv fn refused_push(mut w: Writer, data: [u8], time_ns: u64, key: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    try { w.push(data, time_ns, key)?; "" } catch { Error { reason } => reason, _ => ? }
+}
+
+priv fn refused_new(path: str, seconds: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = Writer.new(path, seconds)?; "" } catch { Error { reason } => reason, _ => ? }
+}
+
+priv fn refused_finish(mut w: Writer, end_ns: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { w.finish(end_ns)?; "" } catch { Error { reason } => reason, _ => ? }
+}
+
+const HEAD: str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+
+priv fn whole_stream(dir: str) needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let path = std.path.join(dir, "live.m3u8")
+    let w = Writer.new(path, 2)?
+    feed(mut w, 0, 4, 4)?
+    assert names(dir)? == ""
+    // The next keyframe closes the first segment.
+    feed(mut w, 4, 5, 4)?
+    let one = "$HEAD#EXTINF:2.000000,\nlive-00000.ts\n"
+    assert text(path)? == one
+    assert names(dir)? == "live-00000.ts live.m3u8"
+    feed(mut w, 5, 9, 4)?
+    let two = "$one#EXTINF:2.000000,\nlive-00001.ts\n"
+    assert text(path)? == two
+    w.finish(9 * FRAME)?
+    assert text(path)? == "$two#EXTINF:0.500000,\nlive-00002.ts\n#EXT-X-ENDLIST\n"
+    assert names(dir)? == "live-00000.ts live-00001.ts live-00002.ts live.m3u8"
+    let next: u64 = 0
+    for (n, frames) in [(0u64, 4u64), (1, 4), (2, 1)] {
+        let want: Vec<u8> = []
+        for _ in 0..frames {
+            want.push_bytes(ts(1, next.to_u8()))
+            next += 1
+        }
+        assert std.sys.Fs.read(std.path.join(dir, "live-0000$n.ts"))? == want
+    }
+}
+
+test "playlist grows with each segment and ends" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        whole_stream("/out")?
+    }
+}
+
+test "whole stream on the real file system" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hls")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        whole_stream(dir.path())?
+    }
+}
+
+/// Segment durations in the playlist, in half seconds.
+priv fn cuts(keys: Vec<u64>, end: u64, seconds: u64) -> Vec<u64>
+    fails { Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("/a.m3u8", seconds)?
+        for i in 0..end {
+            w.push(ts(1, 0), i * FRAME, keys.contains(i))?
+        }
+        w.finish(end * FRAME)?
+        let out: Vec<u64> = []
+        for line in text("/a.m3u8")?.lines() {
+            if line.starts_with("#EXTINF:") {
+                let t = line[8..line.len() - 1]
+                let dot = t.find(".") catch { std.NotFound { .. } => t.len() }
+                let half: u64 = if t[dot..t.len()] == ".500000" { 1 } else { 0 }
+                out.push(std.num.parse_u64(t[0..dot])? * 2 + half)
+            }
+        }
+        out
+    }
+}
+
+test "segments end at the keyframe closest to the wanted duration" {
+    // Keyframes every second, two and a half seconds and five seconds, and six seconds wanted.
+    assert cuts([0, 2, 4, 6, 8, 10, 12, 14], 16, 6)? == [12u64, 4]
+    assert cuts([0, 5, 10, 15, 20], 25, 6)? == [10u64, 10, 5]
+    assert cuts([0, 10, 20], 30, 6)? == [10u64, 10, 10]
+    // A keyframe never waits for a segment, but a segment waits for its keyframe.
+    assert cuts([0, 30], 32, 6)? == [30u64, 2]
+}
+
+test "a late keyframe cannot change a published target duration" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("/a.m3u8", 1)?
+        w.push(ts(1, 0), 0, true)?
+        w.push(ts(1, 0), 1000000000, true)?
+        assert text("/a.m3u8")?.contains("TARGETDURATION:1\n")
+        let original = text("/a.m3u8")?
+        let late: Option<()> = try w.push(ts(1, 0), 4500000000, true)
+        assert late.is_none()
+        assert text("/a.m3u8")? == original
+        assert !std.sys.Fs.exists("/a-00001.ts")?
+        let long = Writer.new("/b.m3u8", 1)?
+        long.push(ts(1, 0), 0, true)?
+        long.push(ts(1, 0), 3500000000, true)?
+        long.finish(4000000000)?
+        assert text("/b.m3u8")?.contains("TARGETDURATION:4\n")
+    }
+}
+
+test "rounded durations add up" {
+    provide { std.sys.MemFs } {
+        // Keyframes 1001/30000 of a second apart, starting late. Each is a segment.
+        let w = Writer.new("/a.m3u8", 1)?
+        for i in 0..31 {
+            w.push(ts(1, 0), 7000000000 + i * 30 * 1001000000 / 30, true)?
+        }
+        w.finish(7000000000 + 31 * 1001000000)?
+        let total: u64 = 0
+        for line in text("/a.m3u8")?.lines() {
+            if line.starts_with("#EXTINF:") {
+                let digits = line[8..line.len() - 1].clone().replace(".", "")
+                total += std.num.parse_u64(digits)?
+            }
+        }
+        assert total == 31031000
+    }
+}
+
+test "B-frames may go back in time but not past their keyframe" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("/a.m3u8", 1)?
+        w.push(ts(1, 0), 1000, true)?
+        w.push(ts(1, 0), 4000, false)?
+        w.push(ts(1, 0), 2000, false)?
+        assert refused_push(mut w, ts(1, 0), 999, false)? == "frame time precedes its segment"
+        assert refused_push(mut w, ts(1, 0), 3000, true)? == "keyframe time goes back"
+        assert refused_finish(mut w, 4000)? == "end time does not follow the last frame"
+        w.finish(5000)?
+        assert std.sys.Fs.read("/a-00000.ts")?.len() == 3 * TS_PACKET
+    }
+}
+
+test "bad input is refused and changes nothing" {
+    provide { std.sys.MemFs } {
+        for path in ["/a.ts", "/.m3u8", "", "/", "/a.m3u8/"] {
+            assert refused_new(path, 6)? == "playlist name must end with .m3u8"
+        }
+        assert refused_new("/a.m3u8", 0)? == "segment duration must be 1 to 3600 seconds"
+        assert refused_new("/a.m3u8", 3601)? == "segment duration must be 1 to 3600 seconds"
+        let w = Writer.new("/a.m3u8", 1)?
+        assert refused_finish(mut w, 1)? == "no video frames"
+        assert refused_push(mut w, ts(1, 0), 0, false)? == "video does not start with a keyframe"
+        assert refused_push(mut w, [], 0, true)? == "frame is not whole TS packets"
+        assert refused_push(mut w, [0x47u8, 0], 0, true)? == "frame is not whole TS packets"
+        let bad = ts(2, 0)
+        bad[TS_PACKET] = 0
+        assert refused_push(mut w, bad, 0, true)? == "TS packet lacks its sync byte"
+        assert names("/")? == ""
+        w.push(ts(1, 0), 0, true)?
+        w.finish(1)?
+        assert refused_push(mut w, ts(1, 0), 2, true)? == "HLS writer is closed"
+        assert refused_finish(mut w, 3)? == "HLS writer is closed"
+    }
+}
+
+test "segment memory is bounded" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("/a.m3u8", 3600)?
+        let most = MAX_SEGMENT / TS_PACKET
+        assert refused_push(mut w, ts(most + 1, 0), 0, true)? == "segment exceeds 64 MiB. Use more frequent keyframes"
+        w.push(ts(most, 0), 0, true)?
+        assert refused_push(mut w, ts(1, 0), 1, false)? == "segment exceeds 64 MiB. Use more frequent keyframes"
+        // A keyframe starts a new segment early when the old one is more than half full.
+        w.push(ts(1, 0), 2, true)?
+        assert w.count == 1
+        w.finish(3)?
+        assert std.sys.Fs.read("/a-00001.ts")?.len() == TS_PACKET
+    }
+}
+
+test "segment numbers are bounded" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("/a.m3u8", 1)?
+        w.push(ts(1, 0), 0, true)?
+        w.count = MAX_SEGMENTS
+        assert refused_finish(mut w, 1)? == "more than 100000 segments"
+        assert names("/")? == ""
+    }
+}
+
+test "times up to the largest are safe" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("/a.m3u8", 3600)?
+        w.push(ts(1, 0), 0, true)?
+        w.push(ts(1, 0), std.u64.MAX - 1, true)?
+        w.finish(std.u64.MAX)?
+        assert text("/a.m3u8")?.contains("#EXTINF:18446744073.709552,\n")
+    }
+}
+
+test "existing files are kept" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.m3u8", b"old")?
+        assert refused_new("/a.m3u8", 6)? == "playlist already exists: /a.m3u8"
+        std.sys.Fs.write("/b-00007.ts", b"old")?
+        assert refused_new("/b.m3u8", 6)? == "segment already exists: /b-00007.ts"
+        // Names that are only similar do not matter.
+        std.sys.Fs.write("/c-1.ts", b"old")?
+        std.sys.Fs.write("/c-0000x.ts", b"old")?
+        let _ = Writer.new("/c.m3u8", 6)?
+    }
+}
+
+/// How finishing a one-frame stream fails, or "".
+priv fn finish_error(mut w: Writer) -> str needs { std.sys.Fs } fails { Error } {
+    try { w.finish(1)?; "" } catch { std.sys.IoError { path, kind } => "$path: $kind", _ => ? }
+}
+
+test "files that appear later are kept too" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("/a.m3u8", 6)?
+        w.push(ts(1, 0), 0, true)?
+        std.sys.Fs.write("/a.m3u8", b"new")?
+        assert finish_error(mut w)?.starts_with("/a.m3u8: ")
+        assert names("/")? == "a.m3u8"
+        assert text("/a.m3u8")? == "new"
+        assert refused_finish(mut w, 1)? == "HLS writer is closed"
+
+        let v = Writer.new("/b.m3u8", 6)?
+        v.push(ts(1, 0), 0, true)?
+        std.sys.Fs.write("/b-00000.ts", b"new")?
+        assert finish_error(mut v)?.starts_with("/b-00000.ts: ")
+        assert names("/")? == "a.m3u8 b-00000.ts"
+        assert text("/b-00000.ts")? == "new"
+    }
+}
+
+test "segment names are safe in a URI" {
+    provide { std.sys.MemFs } {
+        let w = Writer.new("/my #1 café%.m3u8", 6)?
+        w.push(ts(1, 0), 0, true)?
+        w.finish(1)?
+        assert names("/")? == "my #1 café%.m3u8 my__1_caf__-00000.ts"
+        assert text("/my #1 café%.m3u8")?.contains(",\nmy__1_caf__-00000.ts\n")
+    }
+}
+
+/// A file system without hard links.
+priv layer std.sys.Fs.NoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to.display_safe())
+    }
+    ..
+}
+
+test "works without hard links" {
+    provide { std.sys.MemFs, std.sys.Fs.NoLinks } {
+        std.sys.Fs.make_dir_all("/out")?
+        whole_stream("/out")?
+        let w = Writer.new("/a.m3u8", 6)?
+        w.push(ts(1, 0), 0, true)?
+        std.sys.Fs.write("/a.m3u8", b"new")?
+        assert finish_error(mut w)?.starts_with("/a.m3u8: ")
+        assert text("/a.m3u8")? == "new"
+        assert names("/")? == "a.m3u8 out"
+    }
+}
+
+/// A file system that cannot replace files.
+priv layer std.sys.Fs.NoRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(_from: str, to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, to) }
+    fn rename_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to.display_safe())
+    }
+    ..
+}
+
+test "a failed update leaves the last playlist and its segments" {
+    provide { std.sys.MemFs, std.sys.Fs.NoRename } {
+        let w = Writer.new("/a.m3u8", 1)?
+        w.push(ts(1, 0), 0, true)?
+        w.push(ts(1, 0), 1000000000, true)?
+        let before = text("/a.m3u8")?
+        let failed = try { w.push(ts(1, 0), 2000000000, true)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+        assert failed
+        assert text("/a.m3u8")? == before
+        assert names("/")? == "a-00000.ts a.m3u8"
+        assert refused_push(mut w, ts(1, 0), 3000000000, true)? == "HLS writer is closed"
+    }
+}
+
+/// A full disk.
+priv layer std.sys.Fs.NoSpace: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(28, "disk") }
+    ..
+}
+
+test "a full disk leaves no partial files" {
+    provide { std.sys.MemFs, std.sys.Fs.NoSpace } {
+        let w = Writer.new("/a.m3u8", 1)?
+        w.push(ts(1, 0), 0, true)?
+        assert finish_error(mut w)?.starts_with("disk: ")
+        assert names("/")? == ""
+    }
+}

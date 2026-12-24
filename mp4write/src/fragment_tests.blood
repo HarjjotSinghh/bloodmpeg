@@ -1,0 +1,280 @@
+namespace mp4write_tests
+
+// The files here go to FFmpeg through a pipe as well, where it cannot seek.
+
+/// Runs a shell line inside `dir`. A warning from FFmpeg counts as a failure.
+fn shell(dir: str, line: str) -> str
+    needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed }
+{
+    let cmd = std.sys.command("sh")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, line)
+    let out = std.sys.run_bytes(cmd, 4000000)?
+    assert std.text.from_utf8(out.stderr)? == ""
+    std.text.from_utf8(out.stdout)?
+}
+
+/// Cuts a movie into fragments, whichever track is behind first. Frames last until the next one.
+fn fragments(m: mp4read.Movie) -> Vec<Vec<u8>> fails { mp4write.Error } {
+    let f = mp4write.Fragmenter.new(m.width, m.height, m.config, m.frame_ns, m.audio)?
+    let out: Vec<Vec<u8>> = [f.header()]
+    let sounds: u64 = 0
+    for i in 0..m.packets.len() + 1 {
+        if m.audio is .Some(a) {
+            while sounds < a.packets.len() && (i == m.packets.len() || a.times_ms[sounds] <= m.times_ms[i]) {
+                out.push(f.audio(a.packets[sounds])?)
+                sounds += 1
+            }
+        }
+        if i == m.packets.len() { break }
+        let gap = if i + 1 < m.packets.len() { (m.times_ms[i + 1] - m.times_ms[i]) * 1000000 } else { m.frame_ns }
+        // Milliseconds are too coarse for a constant rate.
+        let steady = gap < m.frame_ns + 1000000 && gap + 1000000 > m.frame_ns
+        out.push(f.video(m.packets[i], if steady { m.frame_ns } else { gap })?)
+    }
+    out
+}
+
+fn join(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// Fragments the file `name`, and has FFmpeg compare the result with it, from disk and from a pipe.
+fn refragment(dir: str, name: str) -> Vec<Vec<u8>>
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, mp4read.Error, mp4write.Error }
+{
+    let m = mp4read.parse(std.sys.Fs.read("$dir/$name")?)?
+    let parts = fragments(m)?
+    let out = "live-$name"
+    std.sys.Fs.write("$dir/$out", join(parts))?
+    let v = "-select_streams v -of csv=p=0 -show_entries"
+    let questions: Vec<str> = [
+        "ffprobe -v warning $v stream=codec_name,codec_tag_string,profile,width,height,has_b_frames,r_frame_rate",
+        "ffprobe -v warning $v packet=pts_time,dts_time,duration_time,size,flags",
+        "ffprobe -v warning $v frame=pts_time,pict_type,key_frame",
+    ]
+    for q in questions {
+        let want = shell(dir, "$q $name")?
+        assert want != ""
+        assert shell(dir, "$q $out")? == want
+        assert shell(dir, "cat $out | $q -i pipe:0")? == want
+    }
+    for how in ["-map 0:v -c copy", "-map 0:v -fps_mode passthrough"] {
+        let want = shell(dir, "ffmpeg -v warning -i $name $how -f hash -")?
+        assert shell(dir, "ffmpeg -v warning -xerror -i $out $how -f hash -")? == want
+        assert shell(dir, "cat $out | ffmpeg -v warning -xerror -i pipe:0 $how -f hash -")? == want
+    }
+    if m.audio.is_some() {
+        // In fragmented files FFmpeg skips the delay without marking the packet, and ignores the
+        // padding, so the samples are cut to the right number here.
+        let end: u64 = 0
+        if m.audio is .Some(s) {
+            end = s.packets.len() * 1024 - (s.delay_ns * s.rate + 500000000) / 1000000000 - (s.padding_ns * s.rate + 500000000) / 1000000000
+        }
+        let a = "-select_streams a -of csv=p=0 -show_entries"
+        for q in [
+            "ffprobe -v warning FILE $a stream=codec_name,profile,sample_rate,channels,channel_layout,start_time",
+            "ffprobe -v warning FILE $a packet=pts,dts,duration,size | sed s/,$//",
+            "ffprobe -v warning FILE $a packet_side_data=skip_samples -read_intervals %+#1",
+            "ffmpeg -v warning -i FILE -map 0:a -c copy -f hash -",
+            "ffmpeg -v warning -i FILE -map 0:a -af atrim=end_sample=$end -f hash -",
+        ] {
+            let want = shell(dir, q.replace("FILE", name))?
+            assert want != ""
+            assert shell(dir, q.replace("FILE", out))? == want
+            assert shell(dir, "cat $out | ${q.replace("FILE", "pipe:0")}")? == want
+        }
+    }
+    parts
+}
+
+test "fragments play like the ordinary file, also from a pipe" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for rate in ["24", "25", "60", "24000/1001", "30000/1001"] {
+            let name = "${rate.replace("/", "-")}.mp4"
+            let _ = make(dir, "$SOURCE $BASELINE -vf fps=$rate -g 20 -frames:v 90", name)?
+            let parts = refragment(dir, name)?
+            assert parts.len() == 91
+        }
+    }
+}
+
+test "fragmented sound keeps its delay and padding" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for rate_number in [48000u64, 44100] {
+            let rate = "$rate_number"
+            let name = "$rate.mp4"
+            let sine = "-f lavfi -i sine=frequency=440:sample_rate=$rate"
+            let _ = make(dir, "$SOURCE $sine $BASELINE -c:a aac -t 2.1", name)?
+            let parts = refragment(dir, name)?
+            let head = parts[0].view_of()
+            // The edit skips the delay and ends before the padding.
+            let audio = head[find(head, "mp4a") - 600..head.len()]
+            let elst = find(audio, "elst")
+            assert be32(audio, elst + 12) == rate_number * 21 / 10
+            assert be32(audio, elst + 16) == 1024
+        }
+    }
+}
+
+test "pauses between frames survive" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let _ = make(dir, "$SOURCE $BASELINE -vf select=not(between(n\\,10\\,29)) -fps_mode passthrough -frames:v 40", "gap.mp4")?
+        let _ = refragment(dir, "gap.mp4")?
+    }
+}
+
+/// A stream of one parameter set each, and its frames.
+fn tiny_config() -> Vec<u8> { [1, 66, 0, 30, 0xff, 0xe1, 0, 2, 0x67, 1, 1, 0, 2, 0x68, 2] }
+
+const FIRST: [u8; 6] = [0, 0, 0, 2, 0x65, 1]
+const LATER: [u8; 6] = [0, 0, 0, 2, 0x41, 1]
+
+/// 48 kHz stereo.
+fn tiny_audio(move times_ms: Vec<u64>, delay_ns: u64, padding_ns: u64) -> mp4read.Audio {
+    mp4read.Audio { config: [0x11, 0x90], rate: 48000, channels: 2, packets: [], times_ms, delay_ns, padding_ns }
+}
+
+fn tiny(frame_ns: u64, audio: Option<mp4read.Audio>) -> mp4write.Fragmenter fails { mp4write.Error } {
+    mp4write.Fragmenter.new(64, 48, tiny_config(), frame_ns, audio)?
+}
+
+/// The decode time and duration in a fragment.
+fn timing(d: [u8]) -> (u64, u64) {
+    let time = find(d, "tfdt") + 8
+    (be32(d, time) * 0x100000000 + be32(d, time + 4), be32(d, find(d, "trun") + 16))
+}
+
+test "a fragment holds one sample and can be placed anywhere" {
+    let f = tiny(40000000, .None)?
+    for i in 0u64..3 {
+        let d = f.video(if i == 0 { FIRST } else { LATER }, 40000000)?
+        let size = be32(d, 0)
+        assert find(d, "moof") == 4
+        assert be32(d, find(d, "mfhd") + 8) == i + 1
+        assert find(d, "mdat") == size + 4
+        assert be32(d, size) == 14
+        let trun = find(d, "trun")
+        assert be32(d, trun + 8) == 1
+        assert be32(d, trun + 12) == size + 8
+        assert be32(d, trun + 20) == 6
+        assert be32(d, trun + 24) == if i == 0 { 0x2000000 } else { 0x1010000 }
+        assert d[size + 8..d.len()] == if i == 0 { FIRST[0..6] } else { LATER[0..6] }
+        assert timing(d) == (i * 12800 / 25, 512)
+    }
+}
+
+test "rounded durations do not drift" {
+    // 30000/1001 frames per second, rounded either way.
+    for ns in [33366666u64, 33366667] {
+        let f = tiny(ns, .None)?
+        let d: Vec<u8> = f.video(FIRST, ns)?
+        for _ in 0..30000 { d = f.video(LATER, ns)? }
+        assert timing(d) == (30000 * 1001, 1001)
+        // A frame that stays three times as long.
+        d = f.video(LATER, ns * 3)?
+        assert timing(d) == (30001 * 1001, 3003)
+    }
+    // Thirds of a tick are carried over: 1000 frames of 7 ms, at 15360 ticks per second.
+    let f = tiny(33333333, .None)?
+    let d: Vec<u8> = f.video(FIRST, 7000000)?
+    for _ in 0..1000 { d = f.video(LATER, 7000000)? }
+    let (time, _) = timing(d)
+    assert time == 7 * 15360
+    // No fraction fits this duration.
+    let odd = tiny(1234567891, .None)?
+    d = odd.video(FIRST, 1234567891)?
+    for _ in 0..1000 { d = odd.video(LATER, 1234567891)? }
+    let (late, _) = timing(d)
+    assert late == 1234567891 * 90000 / 1000000
+}
+
+test "live sound goes on without an end" {
+    let f = tiny(40000000, .Some(tiny_audio([], 21333333, 0)))?
+    let head = f.header()
+    let audio = head[find(head, "soun") - 300..head.len()]
+    let elst = find(audio, "elst")
+    assert be32(audio, elst + 12) == 0
+    assert be32(audio, elst + 16) == 1024
+    for i in 0u64..1000 { assert timing(f.audio([33, 1])?) == (i * 1024, 1024) }
+}
+
+test "packet times give gaps, an end and a limit" {
+    // The third packet is 100 ms late, and 576 samples of it are padding.
+    let f = tiny(40000000, .Some(tiny_audio([0, 21, 143], 21333333, 12000000)))?
+    let head = f.header()
+    let audio = head[find(head, "soun") - 300..head.len()]
+    assert timing(f.audio([33, 1])?) == (0, 1024)
+    let (second, wait) = timing(f.audio([33, 1])?)
+    assert second == 1024
+    let (third, last) = timing(f.audio([33, 1])?)
+    assert third == 1024 + wait
+    assert third / 48 == 143 || third / 48 == 142
+    assert last == 448
+    assert be32(audio, find(audio, "elst") + 12) == third + 448 - 1024
+    let why = try { let _ = f.audio([33, 1])?; "" } catch { mp4write.Error { reason } => reason }
+    assert why == "more audio packets than times"
+}
+
+fn refusal(frame_ns: u64, audio: Option<mp4read.Audio>) -> str {
+    try { let _ = tiny(frame_ns, audio)?; "accepted" } catch { mp4write.Error { reason } => reason }
+}
+
+fn video_refusal(mut f: mp4write.Fragmenter, packet: [u8], ns: u64) -> str {
+    try { let _ = f.video(packet, ns)?; "accepted" } catch { mp4write.Error { reason } => reason }
+}
+
+fn audio_refusal(mut f: mp4write.Fragmenter, packet: [u8]) -> str {
+    try { let _ = f.audio(packet)?; "accepted" } catch { mp4write.Error { reason } => reason }
+}
+
+test "bad fragment input is refused and changes nothing" {
+    assert refusal(0, .None) == "bad frame duration"
+    assert refusal(10000000000001, .None) == "bad frame duration"
+    assert refusal(40000000, .Some(tiny_audio([], 0, 1000000))) == "audio padding needs the packet times"
+    assert refusal(40000000, .Some(tiny_audio([], std.u64.MAX, 0))) == "audio delay is too long"
+    assert refusal(40000000, .Some(tiny_audio([0], 21333333, 1000000))) == "nothing left of the audio"
+    assert refusal(40000000, .Some(tiny_audio([0, 50, 20], 0, 0))) == "audio times do not increase"
+
+    let f = tiny(40000000, .None)?
+    assert video_refusal(mut f, LATER, 40000000) == "video does not start with an IDR picture"
+    assert video_refusal(mut f, [], 40000000) == "empty frame"
+    assert video_refusal(mut f, FIRST[0..5], 40000000) == "NAL unit runs past its frame"
+    assert video_refusal(mut f, FIRST, 0) == "bad frame duration"
+    assert video_refusal(mut f, FIRST, 1) == "bad frame duration"
+    assert video_refusal(mut f, FIRST, std.u64.MAX) == "bad frame duration"
+    assert audio_refusal(mut f, [33]) == "file has no audio track"
+    let fresh = tiny(40000000, .None)?
+    assert f.video(FIRST, 40000000)? == fresh.video(FIRST, 40000000)?
+
+    let sound = tiny(40000000, .Some(tiny_audio([], 0, 0)))?
+    assert audio_refusal(mut sound, []) == "empty audio packet"
+    assert timing(sound.audio([33])?) == (0, 1024)
+}
+
+test "any duration is refused or keeps the running time" {
+    // The edges of the clock search and of the 64-bit sums.
+    for frame_ns in [1u64, 999, 1000, 1001, 11111, 1000000, 16683333, 41708333, 999999999, 1000000000, 1001000000, 9999999999999, 10000000000000] {
+        let f = tiny(frame_ns, .None)?
+        let first = true
+        for ns in [frame_ns, 1, 100000, 33000000, 1000000000, 10000000000000, frame_ns] {
+            let (at, length) = try { timing(f.video(if first { FIRST } else { LATER }, ns)?) } catch { mp4write.Error { .. } => (0u64, 0u64) }
+            if length == 0 { continue }
+            assert first == (at == 0)
+            first = false
+        }
+    }
+}
