@@ -1,0 +1,148 @@
+namespace ac3enc
+
+/// The highest exponent, for a line that is as good as nothing.
+const DEEPEST: i64 = 24
+
+/// The exponent of a line: how often it doubles before it reaches half of full scale.
+@inline
+fn exponent_of(line: f64) -> i64 {
+    let power = (std.f64.to_bits(line) >> 52 & 0x7FF).to_i64()
+    std.num.clamp(1022 - power, 0, DEEPEST)
+}
+
+/// The groups of three exponents that a strategy needs for a voice.
+fn group_count(v: Voice, first: bool, send: u64) -> u64 {
+    let step = 3u64 << (send - 1)
+    if first { (v.end - v.start) / step } else { (v.end - 1 + step - 3) / step }
+}
+
+/// Bits of the exponents of a voice; the first of a frame is the coupling channel.
+fn exponent_bits(v: Voice, first: bool, send: u64) -> u64 { 4 + 7 * group_count(v, first, send) }
+
+/// Lowers exponents to what the strategy `send` can say: one for each step of lines, no more than
+/// 2 from the one before. The first line of a voice that starts at 0 has one of its own.
+fn coarsen(mut e: [i64; 256], start: u64, end: u64, send: u64) {
+    let step = 1u64 << (send - 1)
+    let from = if start == 0 { 1u64 } else { start }
+    let groups = [0i64; 256]
+    let count: u64 = 0
+    let k = from
+    while k < end {
+        let least = e[k]
+        for i in k + 1..std.num.min(k + step, end) { least = std.num.min(least, e[i]) }
+        groups[count] = least
+        count += 1
+        k += step
+    }
+    for i in 1..count {
+        let g = count - 1 - i
+        groups[g] = std.num.min(groups[g], groups[g + 1] + 2)
+    }
+    if start == 0 {
+        e[0] = std.num.min(std.num.min(e[0], 15), groups[0] + 2)
+        groups[0] = std.num.min(groups[0], e[0] + 2)
+    }
+    for g in 1..count { groups[g] = std.num.min(groups[g], groups[g - 1] + 2) }
+    for i in from..end { e[i] = groups[(i - from) / step] }
+}
+
+/// Bits of a mantissa in each kind of a decoder, as shares of a group.
+const KIND_COSTS: [f64; 16] = [0.0, 1.667, 2.333, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0]
+
+/// The setting of the model for all frames, the same as in FFmpeg's encoder: codes 2, 1, 1, 3 and
+/// 7 of the tables.
+fn hearing_model() -> ac3.Model {
+    ac3.Model {
+        slow_decay: ac3.SLOW_DECAY[2], fast_decay: ac3.FAST_DECAY[1], slow_gain: ac3.SLOW_GAIN[1]
+        level_step: ac3.LEVEL_STEP[3], floor: ac3.FLOOR[7]
+    }
+}
+
+/// How much a level masks above its own band: code 4.
+const FAST_GAIN: i64 = 640
+
+fn voice_ear(f: Frame, c: u64) -> ac3.Ear {
+    ac3.Ear {
+        start: f.voices[c].start, end: f.voices[c].end, offset: 0, gain: FAST_GAIN
+        fast_leak: (f.leaks[0].to_i64() << 8) + 768, slow_leak: (f.leaks[1].to_i64() << 8) + 768
+        low: c > f.full, rate_code: f.rate_code, halvings: 0
+    }
+}
+
+/// The offset of the noise at `level`, from 0 to 1023.
+fn level_offset(level: u64) -> i64 { (level.to_i64() - 240) << 2 }
+
+/// Chooses which blocks of a voice send exponents, and how finely, so that exponents and
+/// mantissas together take the fewest bits with the noise at `level`.
+fn choose_exponents(mut f: Frame, c: u64, level: u64) {
+    let model = hearing_model()
+    let ear = voice_ear(f, c)
+    let start = f.voices[c].start
+    let end = f.voices[c].end
+    let raw: Vec<[i64; 256]> = []
+    let noise: Vec<[i64; 256]> = []
+    for b in 0..BLOCKS {
+        let e = [DEEPEST; 256]
+        for k in start..end { e[k] = exponent_of(f.voices[c].lines[b * 256 + k]) }
+        raw.push(e)
+        let fine = e
+        coarsen(mut fine, start, end, 1)
+        let mask = ac3.mask_of(model, ear, fine[..])
+        let floors = [0i64; 256]
+        for k in start..end { floors[k] = ac3.noise_level(mask.bands[ac3.band_of(k)], level_offset(level), model.floor) }
+        noise.push(floors)
+    }
+    // best[b] is the least cost of the blocks before b.
+    let best = [0f64; 7]
+    let from = [0u64; 7]
+    let sends = [0u64; 7]
+    for last in 1..=BLOCKS { best[last] = 1.0e30 }
+    let finest: u64 = if c > f.full { 1 } else { 3 }
+    for first in 0..BLOCKS {
+        let least = raw[first]
+        for last in first + 1..=BLOCKS {
+            if last > first + 1 { for k in start..end { least[k] = std.num.min(least[k], raw[last - 1][k]) } }
+            for send in 1..=finest {
+                let e = least
+                coarsen(mut e, start, end, send)
+                let cost = best[first] + exponent_bits(f.voices[c], c == 0, send).to_f64()
+                for b in first..last { for k in start..end { cost += KIND_COSTS[ac3.kind_at(e[k], noise[b][k]).to_u64()] } }
+                if cost < best[last] {
+                    best[last] = cost
+                    from[last] = first
+                    sends[last] = send
+                }
+            }
+        }
+    }
+    f.voices[c].sends = [0; 6]
+    let last = BLOCKS
+    while last > 0 {
+        f.voices[c].sends[from[last]] = sends[last]
+        last = from[last]
+    }
+    send_exponents(mut f, c)
+}
+
+/// Works out the exponents and the masks of a voice from its choice of strategies.
+fn send_exponents(mut f: Frame, c: u64) {
+    let model = hearing_model()
+    let ear = voice_ear(f, c)
+    let start = f.voices[c].start
+    let end = f.voices[c].end
+    f.voices[c].masks = []
+    let first: u64 = 0
+    while first < BLOCKS {
+        let last = first + 1
+        while last < BLOCKS && f.voices[c].sends[last] == 0 { last += 1 }
+        let e = [DEEPEST; 256]
+        for b in first..last { for k in start..end { e[k] = std.num.min(e[k], exponent_of(f.voices[c].lines[b * 256 + k])) } }
+        coarsen(mut e, start, end, f.voices[c].sends[first])
+        let mask = ac3.mask_of(model, ear, e[..])
+        for b in first..last {
+            for k in start..end { f.voices[c].exponents[b * 256 + k] = e[k] }
+            f.voices[c].masks.push(mask)
+        }
+        first = last
+    }
+}
