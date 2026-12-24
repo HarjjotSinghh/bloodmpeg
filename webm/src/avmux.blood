@@ -1,0 +1,216 @@
+// Video and Opus audio in one WebM file. Nothing is decoded or encoded again.
+namespace webm
+
+/// Sound that a decoder needs before a seek target to settle, 80 ms.
+const SEEK_PRE_ROLL_NS: u64 = 80000000
+/// The size of a DiscardPadding element. Its value is signed, and four bytes hold 120 ms with room.
+const DISCARD_SIZE: u64 = 7
+
+/// Which Opus packets are written. Times are in samples.
+@derive(Copy)
+priv struct Kept {
+    count: u64
+    /// To drop at the end of the last packet, and less than that packet lasts.
+    padding: u64
+    /// What is heard.
+    length: u64
+}
+
+/// One block of the file. Times are in milliseconds.
+@derive(Copy)
+priv struct Item {
+    video: bool
+    index: u64
+    size: u64
+    key: bool
+    at: u64
+    /// Where an Opus packet ends. Not used for video.
+    end: u64
+    /// Nanoseconds to drop at the end of an Opus packet.
+    discard: u64
+}
+
+/// The items of one cluster. `cue` is the time of the keyframe it was opened for.
+@derive(Copy)
+priv struct Group { first: u64, end: u64, cue: Option<u64> }
+
+/// Puts the VP9 or AV1 video of an IVF file and the sound of an Ogg Opus file into one WebM file.
+/// Both start at time zero, once the Opus pre-skip is dropped. Neither is cut or extended to match
+/// the other, so the file lasts as long as the longer one.
+pub fn mux_opus(ivf: [u8], ogg: [u8]) -> Vec<u8> fails { Error } {
+    let v = read_ivf(ivf)?
+    let audio = try { opus.demux(ogg)? } catch { opus.Error { reason } => fail Error { reason: "Opus: $reason" } }
+    write_av(v, audio)?
+}
+
+priv fn write_av(v: Video, audio: opus.Packets) -> Vec<u8> fails { Error } {
+    let kept = kept_packets(audio)?
+    let frames = prepare(v)?
+    let items = interleave(frames, v.rate, audio, kept)
+    let groups = group_items(items)
+
+    let heard = kept.length.to_f64() / OPUS_RATE.to_f64()
+    let shown = video_seconds(v)
+    let info = segment_info(if heard > shown { heard } else { shown })
+    let tracks = std.bytes.Bytes.new()
+    push_binary(mut tracks, 0xAE, video_entry(v, frames.config))
+    push_binary(mut tracks, 0xAE, audio_entry(audio.head, audio.skip))
+
+    // Every position counts from the start of the segment's payload.
+    let tracks_at = SEEK_HEAD + element_len(4, info.len())
+    let cues_at = tracks_at + element_len(4, tracks.len())
+    let cues = std.bytes.Bytes.new()
+    let sizes: Vec<u64> = []
+    for g in groups {
+        let size = uint_len(1, items[g.first].at)
+        for i in g.first..g.end { size += item_len(items[i]) }
+        if g.cue is .Some(at) { push_cue(mut cues, at, cues_at) }
+        cues_at += element_len(4, size)
+        sizes.push(size)
+    }
+    let size = cues_at + element_len(4, cues.len())
+
+    let out = std.bytes.Bytes.with_capacity(size + 64)
+    push_front(mut out, size, tracks_at, cues_at, info, tracks)
+    for n in 0..groups.len() {
+        let g = groups[n]
+        let start = items[g.first].at
+        push_header(mut out, 0x1F43B675, sizes[n])
+        push_uint(mut out, 0xE7, start)
+        for i in g.first..g.end {
+            let item = items[i]
+            if item.video {
+                push_item(mut out, item, start, frames.packets[item.index])
+            } else {
+                push_item(mut out, item, start, audio.packets[item.index])
+            }
+        }
+    }
+    push_binary(mut out, 0x1C53BB6B, cues)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Checks the sound and leaves out the packets at the end that are nothing but padding, because
+/// DiscardPadding cannot reach past its own block.
+priv fn kept_packets(audio: opus.Packets) -> Kept fails { Error } {
+    check(audio.head.len() >= 19 && audio.head[0..8] == b"OpusHead", "bad Opus header")?
+    // Players take the pre-skip from either place.
+    check(le(audio.head, 10, 2) == audio.skip, "Opus header has another pre-skip")?
+    check(audio.packets.len() == audio.samples.len(), "bad Opus packet list")?
+    let total: u64 = 0
+    for i in 0..audio.packets.len() {
+        check(!audio.packets[i].is_empty(), "empty Opus packet")?
+        check(audio.samples[i] != 0 && audio.samples[i] <= OPUS_MOST, "bad Opus packet length")?
+        total += audio.samples[i]
+    }
+    check(audio.padding < total && audio.skip < total - audio.padding, "no Opus audio")?
+    let count = audio.packets.len()
+    let padding = audio.padding
+    while padding >= audio.samples[count - 1] {
+        count -= 1
+        padding -= audio.samples[count]
+    }
+    Kept { count, padding, length: total - audio.padding - audio.skip }
+}
+
+/// Orders the blocks by time. Sound comes before a frame of the same time. The timestamps of Opus
+/// blocks include the pre-skip, which players subtract again as CodecDelay.
+priv fn interleave(frames: Frames, rate: Rate, audio: opus.Packets, kept: Kept) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let frame: u64 = 0
+    let packet: u64 = 0
+    // Summed in samples, so that rounding does not add up.
+    let heard: u64 = 0
+    while frame < frames.packets.len() || packet < kept.count {
+        let at = sample_ms(heard)
+        if packet < kept.count && (frame == frames.packets.len() || at <= frame_ms(rate, frame)) {
+            heard += audio.samples[packet]
+            let discard = if packet + 1 == kept.count { samples_ns(kept.padding) } else { 0 }
+            out.push(Item { video: false, index: packet, size: audio.packets[packet].len(), key: false, at, end: sample_ms(heard), discard })
+            packet += 1
+        } else {
+            out.push(Item { video: true, index: frame, size: frames.packets[frame].len(), key: frames.keys[frame], at: frame_ms(rate, frame), end: 0, discard: 0 })
+            frame += 1
+        }
+    }
+    out
+}
+
+/// Splits the blocks into clusters by the rules of `plan`. The Opus packet that sounds while a
+/// keyframe appears goes into the keyframe's cluster, so that a seek to it finds both.
+priv fn group_items(items: [Item]) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let now = Group { first: 0, end: 0, cue: .None }
+    for i in 0..items.len() {
+        let span = items[i].at - items[now.first].at
+        if items[i].key && (now.cue.is_none() || span >= CLUSTER_MS) {
+            let start = i
+            while start > now.first && !items[start - 1].video && items[start - 1].end > items[i].at {
+                start -= 1
+            }
+            if start > now.first {
+                out.push(Group { first: now.first, end: start, cue: now.cue })
+            }
+            now = Group { first: start, end: 0, cue: .Some(items[i].at) }
+        } else if span >= CLUSTER_MOST_MS {
+            out.push(Group { first: now.first, end: i, cue: now.cue })
+            now = Group { first: i, end: 0, cue: .None }
+        }
+    }
+    out.push(Group { first: now.first, end: items.len(), cue: now.cue })
+    out
+}
+
+/// The payload of the audio track's TrackEntry.
+priv fn audio_entry(head: [u8], skip: u64) -> std.bytes.Bytes {
+    let audio = std.bytes.Bytes.new()
+    push_header(mut audio, 0xB5, 8) // SamplingFrequency
+    audio.push_u64_be(OPUS_RATE.to_f64().to_bits())
+    push_uint(mut audio, 0x9F, head[9].to_u64()) // Channels
+
+    let entry = std.bytes.Bytes.new()
+    push_uint(mut entry, 0xD7, 2) // TrackNumber
+    push_uint(mut entry, 0x73C5, 2) // TrackUID
+    push_uint(mut entry, 0x83, 2) // TrackType: audio
+    push_uint(mut entry, 0x9C, 0) // FlagLacing
+    push_text(mut entry, 0x22B59C, "und") // Language
+    push_text(mut entry, 0x86, "A_OPUS")
+    push_binary(mut entry, 0x63A2, head) // CodecPrivate
+    push_uint(mut entry, 0x56AA, samples_ns(skip)) // CodecDelay
+    push_uint(mut entry, 0x56BB, SEEK_PRE_ROLL_NS)
+    push_binary(mut entry, 0xE1, audio)
+    entry
+}
+
+/// Only a BlockGroup can carry DiscardPadding. Every other block is a SimpleBlock.
+priv fn push_item(mut out: std.bytes.Bytes, item: Item, start: u64, data: [u8]) {
+    if item.discard != 0 {
+        push_header(mut out, 0xA0, element_len(1, 4 + item.size) + DISCARD_SIZE)
+    }
+    push_header(mut out, if item.discard != 0 { 0xA1 } else { 0xA3 }, 4 + item.size)
+    out.push_byte(if item.video { 0x81 } else { 0x82 }) // track 1 or 2
+    out.push_u16_be((item.at - start).to_u16())
+    // Every Opus packet counts as a keyframe. A Block says so by naming no other block.
+    out.push_byte(if item.discard == 0 && (item.key || !item.video) { 0x80 } else { 0 })
+    out.push_bytes(data)
+    if item.discard != 0 {
+        push_header(mut out, 0x75A2, 4)
+        push_be(mut out, item.discard, 4)
+    }
+}
+
+/// The length of what `push_item` writes.
+priv fn item_len(item: Item) -> u64 {
+    let block = element_len(1, 4 + item.size)
+    if item.discard != 0 { element_len(1, block + DISCARD_SIZE) } else { block }
+}
+
+/// Samples at 48 kHz in milliseconds, to the nearest.
+priv fn sample_ms(samples: u64) -> u64 {
+    (samples * 1000 + OPUS_RATE / 2) / OPUS_RATE
+}
+
+/// Samples at 48 kHz in nanoseconds, to the nearest.
+priv fn samples_ns(samples: u64) -> u64 {
+    (samples * NS_PER_S + OPUS_RATE / 2) / OPUS_RATE
+}

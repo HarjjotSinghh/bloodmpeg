@@ -1,0 +1,225 @@
+namespace mkvread
+
+/// Frames in a file whose video stays on disk.
+const MAX_INDEX_FRAMES: u64 = 1000000
+/// Bytes in one video packet.
+const MAX_PACKET: u64 = 256 * 1024 * 1024
+/// Bytes in the EBML header, Info or Tracks element, each of which is held in memory while it is read.
+const MAX_HEADER: u64 = 16 * 1024 * 1024
+/// Bytes in a BlockGroup, which holds one AAC packet.
+const MAX_GROUP: u64 = 1024 * 1024
+/// Bytes in all audio packets together.
+const MAX_AUDIO: u64 = 256 * 1024 * 1024
+/// Elements that are looked at, counting top-level ones and those directly inside clusters.
+const MAX_ELEMENTS: u64 = 8000000
+/// Enough for an element id (4), its size (8), a track number (8), and a block's time and flags (3).
+const PEEK: u64 = 32
+
+/// A movie whose video packets stay in the file. The other fields are those of `Movie`, with all
+/// audio in memory.
+pub struct Index {
+    pub width: u64
+    pub height: u64
+    pub config: Vec<u8>
+    /// Where each FFV1 packet is, in file order. `Index.packet` reads one.
+    pub packets: Vec<mp4read.Span>
+    pub times_ms: Vec<u64>
+    pub frame_ns: u64
+    pub audio: Option<mp4read.Audio>
+    priv path: str
+    /// The file as it was when it was indexed.
+    priv seen: std.sys.Stat
+}
+
+/// What has been found so far.
+priv struct Gathered {
+    /// Its `packets` stay empty.
+    movie: Movie
+    /// The video track's number, or zero before the track list.
+    number: u64
+    sound: Sound
+    spans: Vec<mp4read.Span>
+    /// Bytes of audio read.
+    heard: u64
+    /// Elements looked at.
+    count: u64
+}
+
+/// Turns an offset in a buffer that was read from `base` into one in the file.
+priv fn in_file(e: Error, base: u64) -> Error { Error { at: e.at + base, reason: e.reason.clone() } }
+
+/// Opens a regular file. Not blocking keeps a pipe from hanging before it is refused.
+priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open(path, .ReadNonBlock)?
+}
+
+priv fn read_exact(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let got = std.sys.Fs.read_at(fd, at, size, mut bytes)?
+    if got != size { fail Error { at: at + got, reason: "file ends early" } }
+    bytes.into_vec()
+}
+
+/// The element at `at` and the first bytes of it. Its offsets count from `at`, as those bytes do.
+priv fn peek(fd: std.os.Fd, at: u64, limit: u64) -> (Element, Vec<u8>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    if at >= limit { fail Error { at, reason: "truncated number" } }
+    let d = read_exact(fd, at, std.num.min(limit - at, PEEK))?
+    let e = try { element(d, 0, limit - at)? } catch { why => fail in_file(why, at) }
+    (e, d)
+}
+
+/// All of the element `e` that `peek` found at `at`.
+priv fn read_header(fd: std.os.Fd, at: u64, e: Element) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if e.end > MAX_HEADER { fail Error { at, reason: "header is too large" } }
+    read_exact(fd, at, e.end)?
+}
+
+priv fn count_element(at: u64, mut count: u64) -> () fails { Error } {
+    if count >= MAX_ELEMENTS { fail Error { at, reason: "too many elements" } }
+    count += 1
+}
+
+/// Refuses more audio than may be held in memory, before it is read.
+priv fn count_audio(at: u64, size: u64, mut heard: u64) -> () fails { Error } {
+    if size > MAX_AUDIO - heard { fail Error { at, reason: "too much audio" } }
+    heard += size
+}
+
+/// `read_cluster` for a cluster on disk: it notes where video packets are and reads only the audio.
+/// `cluster` is what `peek` found at `from`. Returns where the cluster ends in the file.
+priv fn index_cluster(fd: std.os.Fd, from: u64, cluster: Element, mut g: Gathered) -> u64
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let number = g.number
+    let base: Option<u64> = .None
+    let end = from + cluster.end
+    let at = from + cluster.start
+    while at < end {
+        let (e, d) = peek(fd, at, end)?
+        // A cluster of unknown size ends at the next top-level element; those ids take 4 bytes.
+        if cluster.unknown && e.id >= 0x10000000 { return at }
+        if e.unknown { fail Error { at, reason: "unexpected unknown size" } }
+        count_element(at, mut g.count)?
+        if e.id == 0xE7 {
+            let t = try { uint(d, e)? } catch { why => fail in_file(why, at) }
+            if t > MAX_CLUSTER_MS { fail Error { at, reason: "timestamp too large" } }
+            base = .Some(t)
+        } else if e.id == 0xAF || (e.id == 0xA0 && g.sound.number == 0) {
+            fail Error { at, reason: "only SimpleBlock is supported" }
+        } else if e.id == 0xA0 {
+            if e.end > MAX_GROUP { fail Error { at, reason: "block group is too large" } }
+            count_audio(at, e.end, mut g.heard)?
+            let whole = read_exact(fd, at, e.end)?
+            try { read_group(whole, e, base, number, mut g.sound)? } catch { why => fail in_file(why, at) }
+        } else if e.id == 0xA3 {
+            let b = try { read_block(d, e, base, number, g.sound.number)? } catch { why => fail in_file(why, at) }
+            let size = b.end - b.start
+            if b.track == number {
+                let n = g.movie.times_ms.len()
+                if n > 0 && b.time < g.movie.times_ms[n - 1] { fail Error { at, reason: "timestamps go backwards" } }
+                if n >= MAX_INDEX_FRAMES { fail Error { at, reason: "too many frames" } }
+                if size > MAX_PACKET { fail Error { at, reason: "frame is too large" } }
+                g.spans.push(mp4read.Span { at: at + b.start, size })
+                g.movie.times_ms.push(b.time)
+            } else {
+                count_audio(at, size, mut g.heard)?
+                let data = read_exact(fd, at + b.start, size)?
+                push_sound(data, at, Block { track: b.track, time: b.time, start: 0, end: size }, 0, mut g.sound.audio)?
+            }
+        }
+        at += e.end
+    }
+    end
+}
+
+/// Opens a Matroska file of any length that `parse` would accept, without reading its video packets.
+///
+/// One video packet may take 256 MiB, all audio packets together 256 MiB, and each header 16 MiB.
+/// There may be a million frames.
+pub fn open_index(path: str) -> Index needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let seen = std.sys.Fs.stat_fd(fd)?
+    if !(seen.kind is .File) { fail Error { at: 0, reason: "not a regular file" } }
+    let len = seen.len
+    let g = Gathered {
+        movie: Movie { width: 0, height: 0, config: [], packets: [], times_ms: [], frame_ns: 0, audio: .None },
+        number: 0,
+        sound: no_sound(),
+        spans: [],
+        heard: 0,
+        count: 0,
+    }
+
+    let (head, _) = peek(fd, 0, len)?
+    if head.unknown { fail Error { at: 0, reason: "unexpected unknown size" } }
+    if head.id != EBML { fail Error { at: 0, reason: "not an EBML file" } }
+    check_header(read_header(fd, 0, head)?, head)?
+
+    let top = head.end
+    let (segment, _) = peek(fd, top, len)?
+    while segment.id == VOID && !segment.unknown {
+        count_element(top, mut g.count)?
+        top += segment.end
+        let (following, _) = peek(fd, top, len)?
+        segment = following
+    }
+    if segment.id != SEGMENT { fail Error { at: top, reason: "no segment" } }
+    let end = top + segment.end
+    if end != len { fail Error { at: end, reason: "data after the segment" } }
+
+    let at = top + segment.start
+    while at < end {
+        let (e, _) = peek(fd, at, end)?
+        if e.unknown && e.id != CLUSTER { fail Error { at, reason: "unexpected unknown size" } }
+        count_element(at, mut g.count)?
+        let next = at + e.end
+        if e.id == INFO {
+            let d = read_header(fd, at, e)?
+            try { check_info(d, e)? } catch { why => fail in_file(why, at) }
+        } else if e.id == TRACKS {
+            if g.number != 0 { fail Error { at, reason: "second track list" } }
+            let d = read_header(fd, at, e)?
+            let (t, s) = try { read_tracks(d, e)? } catch { why => fail in_file(why, at) }
+            g.sound = s
+            // `check_trim` reports this offset.
+            g.sound.at += at
+            g.number = t.number
+            g.movie.width = t.width
+            g.movie.height = t.height
+            g.movie.frame_ns = t.frame_ns
+            g.movie.config = t.config
+        } else if e.id == CLUSTER {
+            if g.number == 0 { fail Error { at, reason: "cluster before tracks" } }
+            next = index_cluster(fd, at, e, mut g)?
+        }
+        at = next
+    }
+    if g.spans.is_empty() { fail Error { at: top, reason: "no video packets" } }
+    let Gathered { movie, sound, spans, .. } = move g
+    let Movie { width, height, config, times_ms, frame_ns, .. } = move movie
+    let audio: Option<mp4read.Audio> = .None
+    if sound.number != 0 {
+        check_trim(sound)?
+        audio = .Some(sound.audio)
+    }
+    Index { width, height, config, packets: spans, times_ms, frame_ns, audio: move audio, path: path.clone(), seen }
+}
+
+/// Reads video packet `i`, as `Movie.packets` holds it. It opens the file again each time and refuses
+/// one that was replaced or written to since `open_index`.
+pub fn Index.packet(idx: Index, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if i >= idx.packets.len() { fail Error { at: 0, reason: "no such packet" } }
+    let at = idx.packets[i].at
+    let size = idx.packets[i].size
+    let fd = open_file(idx.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let now = std.sys.Fs.stat_fd(fd)?
+    let seen = idx.seen
+    if now.file_id() != seen.file_id() || now.len != seen.len || now.modified != seen.modified {
+        fail Error { at: 0, reason: "file changed after it was opened" }
+    }
+    read_exact(fd, at, size)?
+}

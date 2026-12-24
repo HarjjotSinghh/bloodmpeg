@@ -1,0 +1,104 @@
+namespace mkvwrite
+
+/// The caller's `read` did not deliver a packet. `reason` is the caller's own text.
+@derive(Show)
+pub struct InputError {
+    pub reason: str
+}
+
+/// What `read` returns for a packet it cannot deliver.
+pub enum ReadFailure {
+    Input(InputError)
+    Disk(std.sys.IoError)
+}
+
+/// Writes the file that `mux` or `mux_audio` would make to a new file at `path`, for videos too large
+/// for memory. There is one frame for each entry of `times_ms`, and `read(i)` returns frame `i`.
+///
+/// The sizes come before the frames in the file, so `read` is called twice for every frame: first for
+/// all of them in order to learn their lengths, then again in order to copy them. It must return the
+/// same bytes both times. Nothing is created until the first round has passed.
+///
+/// Memory holds one cluster at a time, which is 5 MiB or a single larger frame, besides that frame
+/// itself, about 100 bytes per packet, the cues and the audio.
+///
+/// Fails if anything exists at `path`, and leaves it alone. A file that cannot be completed is
+/// removed again.
+pub fn stream(
+    path: str, width: u64, height: u64, config: [u8], times_ms: [u64], frame_ns: u64, audio: Option<Audio>,
+    read: (u64) -> Result<Vec<u8>, ReadFailure>,
+) -> ()
+    needs { std.sys.Fs } fails { Error, InputError, std.sys.IoError }
+{
+    let count = times_ms.len()
+    validate_head(width, height, config, count, count)?
+    for i in 0..count { validate_time(times_ms, i)? }
+    validate_end(times_ms, frame_ns)?
+
+    let tracks = std.bytes.Bytes.new()
+    push_video_track(mut tracks, width, height, config, frame_ns)
+    let end_ms = video_end_ms(times_ms, frame_ns)
+    let sounds: Vec<Block> = []
+    if audio is .Some(a) {
+        let samples = packet_samples(a)?
+        validate_audio(a, samples)?
+        push_audio_track(mut tracks, a, samples)
+        sounds = audio_blocks(a, samples)
+        let audio_end = audible_end_ms(a, samples)
+        if audio_end > end_ms { end_ms = audio_end }
+    }
+
+    // Creating the file checks this again. Here it saves the first round.
+    if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    let pictures: Vec<Block> = []
+    for i in 0..count {
+        let packet = packet_of(read(i))?
+        if packet.is_empty() { fail Error.EmptyPacket { index: i } }
+        pictures.push(video_block(i, times_ms[i], packet.len()))
+    }
+    let blocks = interleave(pictures, sounds)
+    let plan = lay_out(tracks, blocks, end_ms)
+
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer remove_quiet(path)
+    try {
+        std.sys.Fs.write_all(fd, plan.head)?
+        for c in plan.clusters {
+            let out = std.bytes.Bytes.with_capacity(element_len(4, c.size))
+            push_cluster_head(mut out, blocks, c)
+            for i in c.first..c.end {
+                let b = blocks[i]
+                let cluster_ms = blocks[c.first].time_ms
+                if b.track == VIDEO {
+                    let packet = packet_of(read(b.index))?
+                    // The sizes are in the file already.
+                    same_len(b, packet.len())?
+                    push_block(mut out, b, cluster_ms, packet)
+                } else if audio is .Some(a) {
+                    push_block(mut out, b, cluster_ms, a.packets[b.index])
+                }
+            }
+            std.sys.Fs.write_all(fd, out.view_of())?
+        }
+        std.sys.Fs.write_all(fd, plan.tail)?
+    } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn packet_of(move r: Result<Vec<u8>, ReadFailure>) -> Vec<u8> fails { InputError, std.sys.IoError } {
+    match r {
+        .Ok(packet) => packet,
+        .Err(.Input(e)) => fail e,
+        .Err(.Disk(e)) => fail e,
+    }
+}
+
+priv fn same_len(b: Block, len: u64) -> () fails { Error } {
+    if len != b.len { fail Error.PacketChanged { index: b.index } }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return }
+}

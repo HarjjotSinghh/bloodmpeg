@@ -542,6 +542,26 @@ def new_video():
     subprocess.run([sys.executable, suites / "new_video.py", binary], check=True)
 
 
+def mixing():
+    subprocess.run([sys.executable, suites / "mixing.py", binary], check=True)
+
+
+def live_hls():
+    subprocess.run([sys.executable, suites / "live_hls.py", binary], check=True)
+
+
+def large_mkv():
+    subprocess.run([sys.executable, suites / "large_mkv.py", binary], check=True)
+
+
+def webm_audio():
+    subprocess.run([sys.executable, suites / "webm_audio.py", binary], check=True)
+
+
+def encode_next():
+    subprocess.run([sys.executable, suites / "encode_next.py", binary], check=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -562,5 +582,10 @@ with tempfile.TemporaryDirectory() as tmp:
     timeline()
     workflows()
     audio_expansion()
+    mixing()
+    live_hls()
+    large_mkv()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
+        webm_audio()
+        encode_next()

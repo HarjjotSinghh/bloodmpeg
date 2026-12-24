@@ -1,0 +1,161 @@
+namespace app
+
+/// Tries for each download, with a longer pause after each failure.
+const HLS_TRIES: u64 = 3
+const HLS_PAUSE_MS: u64 = 500
+/// Longest time for one download while the stream is live. An ended one may take `netinput.MAX_MS`.
+const HLS_LIVE_MS: u64 = 60000
+/// A live stream with nothing new for this long, or for five target durations, has stopped.
+const HLS_STALL_MS: u64 = 30000
+/// Longest target duration of a live playlist, in seconds.
+const HLS_MAX_TARGET: u64 = 3600
+/// A live capture starts this many segments before the end of the first playlist, as FFmpeg does.
+const HLS_LIVE_START: u64 = 3
+
+/// Where a capture gets its files and its pauses.
+service HlsSource {
+    fn get(url: str, limit: u64, timeout_ms: u64) -> Vec<u8> fails { netinput.Error };
+    fn wait(ms: u64) -> ();
+}
+
+layer HlsSource.Net: HlsSource needs { netinput.Native } {
+    fn get(url: str, limit: u64, timeout_ms: u64) -> Vec<u8> fails { netinput.Error } {
+        netinput.fetch_within(url, limit, timeout_ms)?
+    }
+    fn wait(ms: u64) -> () {
+        let left = ms
+        while left > 0 {
+            let step = std.num.min(left, 1000)
+            netinput.wait_ms(step)
+            left -= step
+        }
+    }
+}
+
+/// Copies an HLS stream to a new transport stream file, or to standard output for `-`, writing each
+/// segment as it arrives. A live playlist is read again until it ends.
+///
+/// A positive `duration_ns` stops after the segment that reaches it. If the stream fails, the
+/// segments already written stay.
+fn capture(url: str, output: str, duration_ns: u64)
+    needs { netinput.Native, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    provide { HlsSource.Net } { capture_from(url, output, duration_ns)? }
+}
+
+fn capture_from(url: str, output: str, duration_ns: u64)
+    needs { HlsSource, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let folder = playlist_folder(url)?
+    let pipe = output == "-" || output == "pipe:1"
+    if !pipe && std.sys.Fs.exists(output)? { fail Problem { message: "output already exists: $output" } }
+    let stream = Stream { fd: .None, path: output.clone(), stdout: pipe, format: "mpegts", segment: 0 }
+    defer Stream.close(move stream)
+    let join = TsJoin.new()
+    let seen = HlsSeen { first: 0, names: [] }
+    let written: u64 = 0
+    let held: u64 = 0
+    let idle: u64 = 0
+    loop {
+        let window = playlist_window(hls_get(url, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?)?
+        hls_need(window.ended || !window.vod, "HLS VOD playlist has no end")?
+        hls_need(window.ended || window.target <= HLS_MAX_TARGET, "HLS target duration is longer than an hour")?
+        let start = seen.advance(window)?
+        let count = window.names.len()
+        for i in start..count {
+            let name = window.names[i].clone()
+            let data = hls_get("$folder$name", join.room()?, if window.ended { netinput.MAX_MS } else { HLS_LIVE_MS })?
+            try { join.add(data)? } catch {
+                Problem { message } => fail Problem { message: "HLS segment $name: $message" }
+            }
+            let bytes = join.take()
+            save_segment(mut stream, bytes, written)?
+            written += bytes.len()
+            if duration_ns > 0 {
+                held += std.num.min(window.lengths[i], duration_ns - held)
+                if held == duration_ns {
+                    report_capture(output, pipe, written)
+                    return
+                }
+            }
+        }
+        if window.ended { break }
+        // RFC 8216 section 6.3.4: wait a target duration after a change and half of one otherwise.
+        if start < count {
+            idle = 0
+            HlsSource.wait(window.target * 1000)
+        } else {
+            let half = window.target * 500
+            idle += half
+            hls_need(idle <= std.num.max(HLS_STALL_MS, window.target * 5000), "live HLS stopped without an end, no new segments arrive")?
+            HlsSource.wait(half)
+        }
+    }
+    hls_need(written > 0, "HLS playlist has no segments")?
+    report_capture(output, pipe, written)
+}
+
+priv fn report_capture(output: str, pipe: bool, written: u64) needs { std.sys.Stdio } {
+    if !pipe { std.sys.Stdio.eprintln("wrote $output ($written bytes)") }
+}
+
+priv fn hls_get(url: str, limit: u64, timeout_ms: u64) -> Vec<u8> needs { HlsSource } fails { Problem } {
+    for i in 1..HLS_TRIES {
+        try { return HlsSource.get(url, limit, timeout_ms)? } catch {
+            netinput.Error { .. } => HlsSource.wait(i * HLS_PAUSE_MS)
+        }
+    }
+    try { HlsSource.get(url, limit, timeout_ms)? } catch {
+        netinput.Error { reason } => fail Problem { message: "$url: $reason" }
+    }
+}
+
+/// Appends a segment. If that fails, the file goes back to its `kept` bytes of whole segments, or
+/// away if there are none. A file that this capture did not create is never touched.
+priv fn save_segment(mut stream: Stream, data: [u8], kept: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    try { stream.write(data)? } catch {
+        std.sys.IoError { path, kind } => {
+            if stream.fd.take() is .Some(file) {
+                if kept > 0 { truncate_quiet(file, kept) }
+                std.sys.Fs.close_quiet(move file)
+                if kept == 0 { remove_quiet(stream.path) }
+            }
+            fail std.sys.IoError { path, kind }
+        }
+    }
+}
+
+priv fn truncate_quiet(file: std.os.Fd, len: u64) needs { std.sys.Fs } {
+    try { std.sys.Fs.truncate(file, len)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return }
+}
+
+/// The last playlist that listed segments. Everything in it has been dealt with.
+struct HlsSeen {
+    first: u64
+    names: Vec<str>
+}
+
+/// Moves on to a newer playlist and answers the index of its first new segment, which is the number
+/// of segments if there is none. Fails if segments were missed or the playlist contradicts the last.
+fn HlsSeen.advance(mut seen: HlsSeen, window: HlsWindow) -> u64 fails { Problem } {
+    let count = window.names.len()
+    if count == 0 { return 0 }
+    let start: u64 = 0
+    if seen.names.is_empty() {
+        if !window.ended && count > HLS_LIVE_START { start = count - HLS_LIVE_START }
+    } else {
+        let next = seen.first + seen.names.len()
+        hls_need(window.first >= seen.first && window.first + count >= next, "HLS media sequence goes back")?
+        hls_need(window.first <= next, "HLS segments were missed, expected number $next but the playlist starts at ${window.first}")?
+        start = next - window.first
+        for i in 0..start {
+            hls_need(window.names[i] == seen.names[window.first - seen.first + i], "HLS segment ${window.first + i} has a new name")?
+        }
+    }
+    seen.first = window.first
+    seen.names = window.names.clone()
+    start
+}
