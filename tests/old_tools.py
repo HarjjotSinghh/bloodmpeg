@@ -57,11 +57,12 @@ def survives(path, out, *options):
     return result.returncode
 
 
-def frames(path, *flags, video="null"):
+def frames(path, *flags, video="null", exact=False):
     """[(milliseconds, md5)] of the decoded pictures in 4:2:0, in display order. Flags go to the decoder,
-    `video` is a filter."""
-    text = ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-vf", video, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p",
-                  "-f", "framemd5", "-").decode()
+    `video` is a filter. FFmpeg rounds the times to whole frame periods unless they are to be `exact`."""
+    clock = ["-enc_time_base", "1/90000"] if exact else []
+    text = ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-vf", video, "-fps_mode", "passthrough", *clock,
+                  "-pix_fmt", "yuv420p", "-f", "framemd5", "-").decode()
     base, rows = Fraction(1), []
     for line in text.splitlines():
         if line.startswith("#tb 0:"):
