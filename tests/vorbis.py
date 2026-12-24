@@ -211,6 +211,22 @@ def edits(tmp):
     return count + 6
 
 
+def webm(tmp):
+    """Beside WebM video the sound becomes Opus."""
+    made = encode(tmp, "w.ogg", 2, 44100, 1.0, 90)
+    video, out = tmp / "v.webm", tmp / "both.webm"
+    ffmpeg("-f", "lavfi", "-i", "testsrc=s=64x48:r=10:d=1", "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", video)
+    bmpeg("-i", video, "-i", made, "-c:v", "copy", out)
+    names = command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", out)
+    assert names.split() == [b"vp9", b"opus"], names
+    heard = ffmpeg("-i", out, "-map", "0:a", "-f", "s16le", "-ac", "1", "-ar", "48000", "-")
+    assert abs(len(heard) // 2 - 48000) <= 960, len(heard)
+    levels = array.array("h", heard)
+    assert max(levels) > 1000, max(levels)
+    bmpeg("-i", video, "-i", made, "-c:v", "copy", "-c:a", "copy", tmp / "copied.webm", reject="requires Opus")
+    return 2
+
+
 def refusals(tmp):
     made = encode(tmp, "r.ogg", 2, 44100, 1.2, 80, "-page_duration", "200000")
     good = made.read_bytes()
@@ -248,7 +264,7 @@ def refusals(tmp):
 binary = os.path.abspath(sys.argv[1])
 with tempfile.TemporaryDirectory() as directory:
     total = 0
-    for part in (decoding, edits, refusals):
+    for part in (decoding, edits, webm, refusals):
         count = part(Path(directory))
         print(f"{part.__name__}: {count}")
         total += count
