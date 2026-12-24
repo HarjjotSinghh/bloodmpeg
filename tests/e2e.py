@@ -14,6 +14,14 @@ from pathlib import Path
 
 binary = Path(sys.argv[1]).resolve()
 suites = Path(__file__).resolve().parent
+failed = []
+
+
+def suite(name):
+    """Runs one test file. A failure does not stop the others, so one run shows every failure."""
+    if subprocess.run([sys.executable, suites / name, binary]).returncode:
+        print("FAIL", name, flush=True)
+        failed.append(name)
 
 
 def command(*args):
@@ -532,211 +540,211 @@ def errors():
 
 
 def timeline():
-    subprocess.run([sys.executable, suites / "timeline.py", binary], check=True)
+    suite("timeline.py")
 
 
 def workflows():
-    subprocess.run([sys.executable, suites / "workflows.py", binary], check=True)
+    suite("workflows.py")
 
 
 def audio_expansion():
-    subprocess.run([sys.executable, suites / "audio_expansion.py", binary], check=True)
+    suite("audio_expansion.py")
 
 
 def new_video():
-    subprocess.run([sys.executable, suites / "new_video.py", binary], check=True)
+    suite("new_video.py")
 
 
 def mixing():
-    subprocess.run([sys.executable, suites / "mixing.py", binary], check=True)
+    suite("mixing.py")
 
 
 def live_hls():
-    subprocess.run([sys.executable, suites / "live_hls.py", binary], check=True)
+    suite("live_hls.py")
 
 
 def large_mkv():
-    subprocess.run([sys.executable, suites / "large_mkv.py", binary], check=True)
+    suite("large_mkv.py")
 
 
 def webm_audio():
-    subprocess.run([sys.executable, suites / "webm_audio.py", binary], check=True)
+    suite("webm_audio.py")
 
 
 def encode_next():
-    subprocess.run([sys.executable, suites / "encode_next.py", binary], check=True)
+    suite("encode_next.py")
 
 
 def hls_master():
-    subprocess.run([sys.executable, suites / "hls_master.py", binary], check=True)
+    suite("hls_master.py")
 
 
 def multi_input():
-    subprocess.run([sys.executable, suites / "multi_input.py", binary], check=True)
+    suite("multi_input.py")
 
 
 def long_audio():
-    subprocess.run([sys.executable, suites / "long_audio.py", binary], check=True)
+    suite("long_audio.py")
 
 
 def large_cuts():
-    subprocess.run([sys.executable, suites / "large_cuts.py", binary], check=True)
+    suite("large_cuts.py")
 
 
 def hevc_mp4():
-    subprocess.run([sys.executable, suites / "hevc_mp4.py", binary], check=True)
+    suite("hevc_mp4.py")
 
 
 def mp4_edits():
-    subprocess.run([sys.executable, suites / "mp4_edits.py", binary], check=True)
+    suite("mp4_edits.py")
 
 
 def mp4_tracks():
-    subprocess.run([sys.executable, suites / "mp4_tracks.py", binary], check=True)
+    suite("mp4_tracks.py")
 
 
 def hevc_decode():
-    subprocess.run([sys.executable, suites / "hevc_decode.py", binary], check=True)
+    suite("hevc_decode.py")
 
 
 def filters():
-    subprocess.run([sys.executable, suites / "filters.py", binary], check=True)
+    suite("filters.py")
 
 
 def graphs():
-    subprocess.run([sys.executable, suites / "graphs.py", binary], check=True)
+    suite("graphs.py")
 
 
 def xfade():
-    subprocess.run([sys.executable, suites / "xfade.py", binary], check=True)
+    suite("xfade.py")
 
 
 def more_filters():
-    subprocess.run([sys.executable, suites / "more_filters.py", binary], check=True)
+    suite("more_filters.py")
 
 
 def hevc_inter():
-    subprocess.run([sys.executable, suites / "hevc_inter.py", binary], check=True)
+    suite("hevc_inter.py")
 
 
 def hevc_main10():
-    subprocess.run([sys.executable, suites / "hevc_main10.py", binary], check=True)
+    suite("hevc_main10.py")
 
 
 def h264_streams():
-    subprocess.run([sys.executable, suites / "h264_streams.py", binary], check=True)
+    suite("h264_streams.py")
 
 
 def mov():
-    subprocess.run([sys.executable, suites / "mov.py", binary], check=True)
+    suite("mov.py")
 
 
 def mov_output():
-    subprocess.run([sys.executable, suites / "mov_output.py", binary], check=True)
+    suite("mov_output.py")
 
 
 def fragmented_input():
-    subprocess.run([sys.executable, suites / "fragmented_input.py", binary], check=True)
+    suite("fragmented_input.py")
 
 
 def edit_cuts():
-    subprocess.run([sys.executable, suites / "edit_cuts.py", binary], check=True)
+    suite("edit_cuts.py")
 
 
 def ts_input():
-    subprocess.run([sys.executable, suites / "ts_input.py", binary], check=True)
+    suite("ts_input.py")
 
 
 def mkv_codecs():
-    subprocess.run([sys.executable, suites / "mkv_codecs.py", binary], check=True)
+    suite("mkv_codecs.py")
 
 
 def large_ts():
-    subprocess.run([sys.executable, suites / "large_ts.py", binary], check=True)
+    suite("large_ts.py")
 
 
 def hls_fmp4():
-    subprocess.run([sys.executable, suites / "hls_fmp4.py", binary], check=True)
+    suite("hls_fmp4.py")
 
 
 def mkv_subtitles():
-    subprocess.run([sys.executable, suites / "mkv_subtitles.py", binary], check=True)
+    suite("mkv_subtitles.py")
 
 
 def audio_formats():
-    subprocess.run([sys.executable, suites / "audio_formats.py", binary], check=True)
+    suite("audio_formats.py")
 
 
 def he_aac():
-    subprocess.run([sys.executable, suites / "he_aac.py", binary], check=True)
+    suite("he_aac.py")
 
 
 def ac3():
-    subprocess.run([sys.executable, suites / "ac3.py", binary], check=True)
+    suite("ac3.py")
 
 
 def alac():
-    subprocess.run([sys.executable, suites / "alac.py", binary], check=True)
+    suite("alac.py")
 
 
 def vorbis():
-    subprocess.run([sys.executable, suites / "vorbis.py", binary], check=True)
+    suite("vorbis.py")
 
 
 def audio_filters():
-    subprocess.run([sys.executable, suites / "audio_filters.py", binary], check=True)
+    suite("audio_filters.py")
 
 
 def audio_dynamics():
-    subprocess.run([sys.executable, suites / "audio_dynamics.py", binary], check=True)
+    suite("audio_dynamics.py")
 
 
 def timing_filters():
-    subprocess.run([sys.executable, suites / "timing_filters.py", binary], check=True)
+    suite("timing_filters.py")
 
 
 def h264_encode():
-    subprocess.run([sys.executable, suites / "h264_encode.py", binary], check=True)
+    suite("h264_encode.py")
 
 
 def images():
-    subprocess.run([sys.executable, suites / "images.py", binary], check=True)
+    suite("images.py")
 
 
 def avi():
-    subprocess.run([sys.executable, suites / "avi.py", binary], check=True)
+    suite("avi.py")
 
 
 def mjpeg():
-    subprocess.run([sys.executable, suites / "mjpeg.py", binary], check=True)
+    suite("mjpeg.py")
 
 
 def mpeg2():
-    subprocess.run([sys.executable, suites / "mpeg2.py", binary], check=True)
+    suite("mpeg2.py")
 
 
 def mpeg4():
-    subprocess.run([sys.executable, suites / "mpeg4.py", binary], check=True)
+    suite("mpeg4.py")
 
 
 def prores():
-    subprocess.run([sys.executable, suites / "prores.py", binary], check=True)
+    suite("prores.py")
 
 
 def draw_text():
-    subprocess.run([sys.executable, suites / "draw_text.py", binary], check=True)
+    suite("draw_text.py")
 
 
 def ass_subtitles():
-    subprocess.run([sys.executable, suites / "ass_subtitles.py", binary], check=True)
+    suite("ass_subtitles.py")
 
 
 def cli_options():
-    subprocess.run([sys.executable, suites / "cli_options.py", binary], check=True)
+    suite("cli_options.py")
 
 
 def ffprobe_output():
-    subprocess.run([sys.executable, suites / "ffprobe_output.py", binary], check=True)
+    suite("ffprobe_output.py")
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -809,3 +817,6 @@ with tempfile.TemporaryDirectory() as tmp:
         new_video()
         webm_audio()
         encode_next()
+
+if failed:
+    sys.exit(f"{len(failed)} test files failed: {', '.join(failed)}")
