@@ -120,6 +120,20 @@ def check_not_into_mov(work, kind):
 SETTLED = {"flac": 0, "wav": 0, "mp3": 2, "opus": 2, "ac3": 400}
 
 
+def check_aac_stays(work, ext):
+    """A copy never decodes, so AAC goes into no file of another kind of sound."""
+    film, song = work / f"stays.{ext}", work / f"stays.song.{ext}"
+    ffmpeg(*PICTURE, *TONE, "-t", "1", *AVC, "-c:a", "aac", str(film))
+    ffmpeg("-i", str(film), "-vn", "-c", "copy", str(song))
+    for path in (film, song):
+        for target in ("wav", "flac", "mp3", "opus", "ogg", "ac3"):
+            for flag in ("-c", "-c:a"):
+                refused(work / f"stays.refused.{target}", "-i", str(path), flag, "copy")
+        out = work / f"{path.stem}.{ext}.m4a"
+        bmpeg("-i", str(path), "-vn", "-c:a", "copy", str(out))
+        assert payloads(out, "0:a:0") == payloads(film, "0:a:0"), "packets of the copy differ"
+
+
 def check_raw_cut(work, kind, ext):
     """A cut plays exactly the samples of that part of the source, to the sample."""
     src, out = raw(work, kind), work / f"{kind}.cut.{ext}"
@@ -521,6 +535,8 @@ def tests(work):
         yield f"{kind} into MOV and back", lambda k=kind: check_into(work, k, "mov")
     for kind in ("opus", "flac"):
         yield f"{kind} into MOV is refused", lambda k=kind: check_not_into_mov(work, k)
+    for ext in ("mp4", "mov"):
+        yield f"AAC of a {ext} goes into no other kind of sound", lambda e=ext: check_aac_stays(work, e)
     for kind in ("mp3", "opus", "flac", "wav"):
         yield f"{kind} in MP4 decoded", lambda k=kind: check_decode(work, k)
     for kind in ("mp3", "opus", "flac", "ac3"):
