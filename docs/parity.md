@@ -13,10 +13,10 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Fragmented MP4 output | done | `e2e.py` streaming | |
 | Fragmented MP4 input | done | `fragmented_input.py`, `workflows.py` | Local or from a URL. Read into memory, up to 256 MiB |
 | MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |
-| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | HEVC copies whole files only. Opus, MP3 and FLAC do not go to MP4 |
+| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | HEVC converts to H.264, or copies whole files only. Opus, MP3 and FLAC do not go to MP4 |
 | MOV input and output | partial | `mov.py`, `mov_output.py`, `mjpeg.py`, `prores.py` | Up to 256 MiB, no tags, no float PCM. H.264 or MJPEG output |
 | MPEG-TS output | done | `e2e.py` streaming | |
-| MPEG-TS input | partial | `ts_input.py` | Read into memory, up to 256 MiB. HEVC copies to MP4 only |
+| MPEG-TS input | partial | `ts_input.py` | Read into memory, up to 256 MiB. HEVC converts to H.264, or copies to MP4 only |
 | WebM with VP9, AV1 and Opus | partial | `new_video.py`, `webm_audio.py` | Opt-in, needs codec libraries |
 | AVI input and output | partial | `avi.py` | Up to 256 MiB. Output needs a constant frame rate and takes H.264 or MJPEG without B-frames, with PCM or MP3 |
 | FLV, Ogg video | missing | | |
@@ -41,7 +41,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping and scaling matrices work. No interlacing, long-term references, 10-bit or 4:2:2. 2 to 9 times slower than FFmpeg above 720p |
 | H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | Needs about 32% more bits than x264 medium at equal PSNR |
 | HEVC decoding, 8-bit 4:2:0 | done | `hevc_decode.py`, `hevc_inter.py` | Intra, P and B pictures |
-| HEVC Main 10 decoding | missing | | macOS uses VideoToolbox |
+| HEVC Main 10 decoding | done | `hevc_main10.py` | 4:2:0. Stays 10-bit in Y4M, becomes 8-bit for filters and encoders |
 | HEVC encoding | partial | `encode_next.py` | macOS only, not verified on Linux |
 | VP9 and AV1 | partial | `new_video.py`, `encode_next.py` | Opt-in, through C libraries |
 | FFV1 | done | `e2e.py` video | |
