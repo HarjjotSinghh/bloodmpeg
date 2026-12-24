@@ -6,6 +6,7 @@ import re
 import subprocess
 from html import escape
 from pathlib import Path
+from statistics import median
 
 REPO = "https://github.com/HarjjotSinghh/bloodmpeg"
 PUBLIC = Path("docs/progress.html")
@@ -97,7 +98,85 @@ def history(current, live):
     return '<ol class="plot">\n' + "\n".join(bars) + '\n</ol>'
 
 
-def render(revision=None):
+def timings(data):
+    """Compute all display values from integer samples, including disjoint-range highlights."""
+    if data["schema"] != 1 or data["runs"] != 8 or len(data["results"]) != 4:
+        raise ValueError("incomplete benchmark run")
+    if not re.fullmatch("[a-f0-9]{64}", data["bmpeg_sha256"]):
+        raise ValueError("missing binary fingerprint")
+    rows = []
+    for job in data["results"]:
+        a, b = (job["ns"][key] for key in ("bmpeg", "ffmpeg"))
+        if not re.fullmatch("[a-f0-9]{64}", job["output_sha256"]) or any(
+            len(series) != data["runs"] or any(type(n) is not int or n <= 0 for n in series)
+            for series in (a, b)
+        ):
+            raise ValueError("missing output digest or invalid timing samples")
+        x, y = median(a) / 1e6, median(b) / 1e6
+        lead = ""
+        if max(a) < min(b) and y / x >= 1.2:
+            lead = f"bmpeg {y/x:.2f}×"
+        elif max(b) < min(a) and x / y >= 1.2:
+            lead = f"FFmpeg {x/y:.2f}×"
+        rows.append((escape(job["label"]), x, y, lead))
+    return rows
+
+
+def benchmark_svg(data):
+    rows = timings(data)
+    peak = max(max(a, b) for _, a, b, _ in rows)
+    blue, grey = "#165ac9", "#526176"
+    cpu = data["cpu"]
+    if len(cpu) > 32:
+        cpu = cpu[:31] + "…"
+    title = f'2 s at 320×180 · {data["runs"]} runs · {escape(cpu)}'
+    items = [
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 276" width="760" height="276" role="img">',
+        '<title>Median time in milliseconds, including startup. Lower is better.</title>',
+        '<rect width="760" height="276" rx="12" fill="#f6f8fb"/>',
+        '<g font-family="system-ui, sans-serif" fill="#192438" font-size="16">',
+        '<text x="20" y="30" font-weight="600">Median time · lower is better</text>',
+        f'<text x="480" y="30" text-anchor="end" fill="{blue}">bmpeg</text>',
+        f'<text x="590" y="30" text-anchor="end" fill="{grey}">FFmpeg</text>',
+        '<text x="738" y="30" text-anchor="end">Clear lead</text>',
+    ]
+    for index, (name, x, y, lead) in enumerate(rows):
+        top = 45 + index * 47
+        items.append(f'<path d="M20 {top}H738" stroke="#dce2eb"/>')
+        items.append(f'<text x="20" y="{top+29}">{name}</text>')
+        for value, offset, right, color in ((x, 13, 480, blue), (y, 25, 590, grey)):
+            items.append(f'<rect x="154" y="{top+offset}" width="{218*value/peak:.2f}" height="8" rx="3" fill="{color}"/>')
+            items.append(f'<text x="{right}" y="{top+29}" text-anchor="end" fill="{color}">{value:.2f} ms</text>')
+        items.append(f'<text x="738" y="{top+29}" text-anchor="end" font-weight="600">{lead or "—"}</text>')
+    items.append(f'<text x="20" y="258" fill="{grey}" font-size="14">{title} · FFmpeg {escape(data["ffmpeg"])} · {escape(data["measured_utc"][:10])}</text>')
+    items.append('</g></svg>')
+    return "\n".join(items) + "\n"
+
+
+def benchmark_section(data, fresh):
+    rows = timings(data)
+    peak = max(max(a, b) for _, a, b, _ in rows)
+    html = ['<section class="bench"><h2>bmpeg vs FFmpeg</h2>',
+            '<p class="lede">Median time for a two-second clip at 320×180. Lower is better. '
+            'These short jobs include startup and file I/O.</p>',
+            '<div class="scroll"><table><thead><tr><th scope="col">Task</th><th scope="col">bmpeg</th>'
+            '<th scope="col">FFmpeg</th><th scope="col">Clear lead</th></tr></thead><tbody>']
+    for label, a, b, lead in rows:
+        html.append(f'<tr><th scope="row">{label}</th>')
+        for t in (a, b):
+            html.append(f'<td>{t:.2f} ms<i style="width:{100*t/peak:.2f}%" aria-hidden="true"></i></td>')
+        html.append(f'<td>{lead or "—"}</td></tr>')
+    tag = "Measured" if fresh else "Saved run"
+    html.append('</tbody></table></div>')
+    html.append(f'<p>{tag} · {escape(data["measured_utc"][:10])} · {escape(data["cpu"])} · '
+                f'bmpeg binary <code>{data["bmpeg_sha256"][:10]}</code> · FFmpeg {escape(data["ffmpeg"])}</p>')
+    html.append(f'<p>We checked every output. A clear lead requires a speed ratio of at least 1.20× '
+                f'and no overlap across {data["runs"]} runs per tool. '
+                f'<a href="{REPO}/blob/main/docs/benchmarks.md">How we measured</a></p></section>')
+    return "\n".join(html)
+
+
+def render(revision=None, measurements=None):
     live = revision == "HEAD"
     groups = cli_groups(read("tests/e2e.py", revision))
     roadmap = json.loads(read("docs/workflows.json", revision))
@@ -109,7 +188,14 @@ def render(revision=None):
     tests = test_count(revision)
     version = git("rev-parse", "--short", "HEAD").strip() if live else "Project roadmap"
     period = "recent commits" if live else "recent changes in count"
+    bench = json.loads(measurements.read_text() if measurements else read("docs/benchmarks.json", revision))
+    if measurements and bench.get("revision") != git("rev-parse", "HEAD").strip():
+        raise ValueError("Benchmark revision differs from HEAD")
+    svg = benchmark_svg(bench)
+    if revision == "" and svg != read("docs/benchmarks.svg", revision):
+        raise ValueError("Run make progress and stage docs/benchmarks.svg")
     data = dict(
+        benchmarks=benchmark_section(bench, measurements is not None),
         revision=version, tests=tests, groups=len(groups), covered=covered, total=total,
         filters=len(filters[1].split(",")), bars=bars, history=history(tests, live),
         caption=f"Blood test declarations across {period}, oldest first. Check CI for pass or fail results.",
@@ -118,7 +204,7 @@ def render(revision=None):
               f'<a href="{REPO}/blob/main/docs/guide.md">User guide</a>',
     )
     template = read("tools/progress.html.in", revision)
-    return re.sub(r"@@(\w+)@@", lambda m: str(data[m[1]]), template)
+    return re.sub(r"@@(\w+)@@", lambda m: str(data[m[1]]), template), svg
 
 
 def main():
@@ -127,18 +213,25 @@ def main():
     mode.add_argument("--check", action="store_true", help="verify the checked-in snapshot")
     mode.add_argument("--live", action="store_true", help="write the HEAD report under out/")
     mode.add_argument("--staged", action="store_true", help="print the Git index snapshot")
+    parser.add_argument("--measurements", type=Path, help="fresh benchmark JSON for the local report")
     args = parser.parse_args()
+    if args.measurements and not args.live:
+        parser.error("--measurements requires --live")
     if args.staged:
-        print(render(""), end="")
+        print(render("")[0], end="")
         return
-    html = render("HEAD" if args.live else None)
+    html, svg = render("HEAD" if args.live else None, args.measurements)
+    chart = (LIVE if args.live else PUBLIC).with_name("benchmarks.svg")
     if args.check:
+        if chart.read_text(encoding="utf-8") != svg:
+            raise SystemExit("Stale README graphic. Run make progress and stage docs/benchmarks.svg.")
         if PUBLIC.read_text(encoding="utf-8") != html:
             raise SystemExit("Stale progress page. Run make progress and stage docs/progress.html.")
         return
     path = LIVE if args.live else PUBLIC
     path.parent.mkdir(exist_ok=True)
     path.write_text(html, encoding="utf-8")
+    chart.write_text(svg, encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ def test_hooks():
     for folder in ("tools", "docs", "tests", "app"):
         Path(folder).mkdir()
     shutil.copytree(root / ".githooks", ".githooks")
-    for path in ("tools/progress.py", "tools/progress.html.in"):
+    for path in ("tools/progress.py", "tools/progress.html.in", "docs/benchmarks.json", "docs/benchmarks.svg"):
         shutil.copy(root / path, path)
 
     sample = Path("app/options.blood")
