@@ -19,6 +19,7 @@ agree within 0.1 LU, and the signal-to-noise ratio between them must exceed 40 d
 import json
 import math
 import os
+import platform
 import random
 import re
 import struct
@@ -115,6 +116,11 @@ def all_of(name, sources, bodies, tolerance=1):
 
 def dynamics():
     both = ["d.wav", "m.wav"]
+    # For s= FFmpeg turns a number that is too large into an integer. ARM and x86 give another result
+    # for that, and with it another curve. bmpeg follows x86.
+    squeezed = ["s=5", "r=0.2:s=3", "n=0:s=5", "b=1:s=3:g=4:f=100", "f=300:g=61:n=0:c=1:s=4"]
+    if platform.machine() not in ("x86_64", "AMD64"):
+        squeezed = []
     return (
         all_of("acompressor", both, ["", "threshold=0.05:ratio=8:makeup=2", "detection=peak:threshold=0.05",
                                      "link=maximum:threshold=0.05:mix=0.4:knee=1", "mode=upward",
@@ -124,8 +130,7 @@ def dynamics():
         + all_of("alimiter", both, ["", "limit=0.3", "limit=0.2:level=0", "limit=0.3:asc=1:asc_level=0.9",
                                     "limit=0.3:latency=1", "level_in=2:level_out=0.5:attack=20:release=200"])
         # The default window of 31 frames is longer than the fixtures, g=5:f=100 is much shorter.
-        + all_of("dynaudnorm", both, ["", "g=5:f=100", "g=13:p=0.5:m=3", "s=5", "r=0.2:s=3", "c=1", "n=0:s=5",
-                                      "b=1", "b=1:s=3:g=4:f=100", "f=300:g=61:n=0:c=1:s=4"]))
+        + all_of("dynaudnorm", both, ["", "g=5:f=100", "g=13:p=0.5:m=3", "c=1", "b=1"] + squeezed))
 
 
 def tempo():
