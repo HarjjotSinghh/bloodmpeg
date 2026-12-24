@@ -1,0 +1,242 @@
+namespace ac3enc
+
+/// Writes bits, the first one highest.
+struct Bits { data: Vec<u8>, word: u64, held: u64 }
+
+fn Bits.new() -> Bits { Bits { data: [], word: 0, held: 0 } }
+
+/// Appends the lowest `count` bits of `value`, at most 32, which must fit in them.
+@inline
+fn Bits.put(mut b: Bits, value: u64, count: u64) {
+    b.word = b.word << count | value
+    b.held += count
+    while b.held >= 8 {
+        b.held -= 8
+        b.data.push((b.word >> b.held & 255).to_u8())
+    }
+    b.word &= (1u64 << b.held) - 1
+}
+
+@inline
+fn Bits.flag(mut b: Bits, value: bool) { b.put(if value { 1 } else { 0 }, 1) }
+
+fn Bits.count(b: Bits) -> u64 { b.data.len() * 8 + b.held }
+
+/// Writes everything before the first block; the first checksum comes later.
+fn write_head(mut b: Bits, f: Frame, size_code: u64, dialnorm: u64) {
+    b.put(0x0B77, 16)
+    b.put(0, 16)
+    b.put(f.rate_code, 2)
+    b.put(size_code, 6)
+    // Version 8, a complete main service.
+    b.put(8, 5)
+    b.put(0, 3)
+    b.put(f.mode, 3)
+    // A mix to stereo takes the middle at -4.5 dB and the speakers behind at -6 dB, as in FFmpeg.
+    if f.mode % 2 == 1 && f.mode != 1 { b.put(1, 2) }
+    if f.mode >= 4 { b.put(1, 2) }
+    if f.mode == 2 { b.put(0, 2) }
+    b.flag(f.low)
+    b.put(dialnorm, 5)
+    // No range control, language or room; not protected, an original; no times and nothing else.
+    b.put(0, 4)
+    b.put(1, 1)
+    b.put(0, 3)
+}
+
+/// Writes block `i` up to its mantissas.
+fn write_side(mut b: Bits, f: Frame, i: u64) {
+    for c in 1..=f.full { b.flag(f.voices[c].splits[i]) }
+    // Lines without bits become noise, but not where it could sound before an attack.
+    for c in 1..=f.full { b.flag(!f.voices[c].splits[i]) }
+    b.flag(false)
+    b.flag(i == 0)
+    if i == 0 { write_coupling(mut b, f) }
+    if f.coupling { write_shares(mut b, f, i) }
+    if f.mode == 2 {
+        b.flag(i == 0)
+        if i == 0 { for band in 0..sum_bands(f) { b.flag(f.sums[band]) } }
+    }
+    let first: u64 = if f.coupling { 0 } else { 1 }
+    for c in first..f.voices.len() { b.put(f.voices[c].sends[i], if c > f.full { 1 } else { 2 }) }
+    for c in 1..=f.full {
+        if f.voices[c].sends[i] > 0 && !f.voices[c].coupled { b.put((f.voices[c].end - 73) / 3, 6) }
+    }
+    for c in first..f.voices.len() {
+        if f.voices[c].sends[i] == 0 { continue }
+        write_exponents(mut b, f.voices[c], c == 0, i)
+        if c > 0 && c <= f.full { b.put(0, 2) }
+    }
+    b.flag(i == 0)
+    // The codes of hearing_model.
+    if i == 0 { b.put(2 << 9 | 1 << 7 | 1 << 5 | 3 << 3 | 7, 11) }
+    b.flag(i == 0)
+    if i == 0 {
+        b.put(f.level >> 4, 6)
+        for _ in first..f.voices.len() { b.put((f.level & 15) << 3 | 4, 7) }
+    }
+    if f.coupling {
+        b.flag(i == 0)
+        if i == 0 { b.put(f.leaks[0] << 3 | f.leaks[1], 6) }
+    }
+    // No changes to the mask and nothing to skip.
+    b.put(0, 2)
+}
+
+priv fn write_coupling(mut b: Bits, f: Frame) {
+    b.flag(f.coupling)
+    if !f.coupling { return }
+    for c in 1..=f.full { b.flag(f.voices[c].coupled) }
+    if f.mode == 2 { b.flag(true) }
+    b.put(f.first_band, 4)
+    b.put(f.last_band - 3, 4)
+    for joins in f.joins { b.flag(joins) }
+}
+
+/// Writes the factors of the coupled channels that have new ones in block `i`.
+priv fn write_shares(mut b: Bits, f: Frame, i: u64) {
+    let any = false
+    for c in 1..=f.full {
+        if !f.voices[c].coupled { continue }
+        b.flag(f.voices[c].renews[i])
+        if !f.voices[c].renews[i] { continue }
+        any = true
+        let index: u64 = 0
+        for before in 0..i { if f.voices[c].renews[before] { index += 1 } }
+        b.put(f.voices[c].shares[index].master, 2)
+        for band in 0..f.sizes.len() {
+            b.put(f.voices[c].shares[index].exponents[band], 4)
+            b.put(f.voices[c].shares[index].parts[band], 4)
+        }
+    }
+    if f.mode == 2 && any { for turned in f.turns { b.flag(turned) } }
+}
+
+/// Writes the exponents of a voice as steps of -2 to 2, three to a group.
+priv fn write_exponents(mut b: Bits, v: Voice, first: bool, i: u64) {
+    let step = 1u64 << (v.sends[i] - 1)
+    let e = v.exponents[i * 256..i * 256 + 256]
+    let at = if first { v.start } else { 1 }
+    let last = if first { e[at] / 2 * 2 } else { e[0] }
+    b.put((if first { last / 2 } else { last }).to_u64(), 4)
+    for _ in 0..group_count(v, first, v.sends[i]) {
+        let group: i64 = 0
+        for _ in 0..3u64 {
+            // The last group may go past the end.
+            let next = if at < v.end { e[at] } else { last }
+            group = group * 5 + next - last + 2
+            last = next
+            at += step
+        }
+        b.put(group.to_u64(), 7)
+    }
+}
+
+/// Codes of one kind that share groups, and how many of them are written.
+struct Shared { codes: Vec<u64>, at: u64 }
+
+/// Writes a group when the first of its `count` codes is due.
+priv fn put_shared(mut b: Bits, mut s: Shared, count: u64, steps: u64, bits: u64) {
+    if s.at % count == 0 {
+        let group: u64 = 0
+        for i in s.at..s.at + count { group = group * steps + (if i < s.codes.len() { s.codes[i] } else { steps / 2 }) }
+        b.put(group, bits)
+    }
+    s.at += 1
+}
+
+/// The code of a line among `steps` even steps from -1 to 1, for a line times 2 to its exponent.
+@inline
+priv fn step_code(value: f64, steps: u64) -> u64 {
+    std.num.clamp(std.f64.floor((value + 1.0) * steps.to_f64() / 2.0).to_i64(), 0, steps.to_i64() - 1).to_u64()
+}
+
+/// Steps of the kinds of mantissas below 6.
+const STEPS: [u64; 6] = [0, 3, 5, 7, 11, 15]
+
+/// Writes the mantissas of block `i`.
+priv fn write_mantissas(mut b: Bits, f: Frame, i: u64) {
+    let order: Vec<u64> = []
+    let shared = false
+    for c in 1..f.voices.len() {
+        order.push(c)
+        if f.voices[c].coupled && !shared {
+            order.push(0)
+            shared = true
+        }
+    }
+    let kinds: Vec<u8> = []
+    let codes: Vec<u64> = []
+    let groups: Vec<Shared> = [Shared { codes: [], at: 0 } for _ in 0..5u64]
+    let found = [0u8; 256]
+    for c in order {
+        find_kinds(f, c, i, f.level, mut found)
+        for k in f.voices[c].start..f.voices[c].end {
+            if found[k] == 0 { continue }
+            let kind = found[k].to_u64()
+            let value = f.voices[c].lines[i * 256 + k] * (1u64 << f.voices[c].exponents[i * 256 + k].to_u64()).to_f64()
+            let code = if kind < 6 { step_code(value, STEPS[kind]) } else { whole_code(value, ac3.KIND_BITS[kind]) }
+            if kind < 5 && kind != 3 { groups[kind].codes.push(code) }
+            kinds.push(found[k])
+            codes.push(code)
+        }
+    }
+    for at in 0..kinds.len() {
+        match kinds[at] {
+            1 => put_shared(mut b, mut groups[1], 3, 3, 5)
+            2 => put_shared(mut b, mut groups[2], 3, 5, 7)
+            4 => put_shared(mut b, mut groups[4], 2, 11, 7)
+            _ => b.put(codes[at], ac3.KIND_BITS[kinds[at].to_u64()])
+        }
+    }
+}
+
+/// A number from -1 to 1 in two's complement of `bits` bits.
+@inline
+priv fn whole_code(value: f64, bits: u64) -> u64 {
+    let half = 1i64 << (bits - 1).to_i64()
+    let code = std.num.clamp(std.f64.round(value * half.to_f64()).to_i64(), 0 - half, half - 1)
+    (if code < 0 { code + 2 * half } else { code }).to_u64()
+}
+
+/// Writes a settled frame.
+fn write_frame(f: Frame, size_code: u64, dialnorm: u64, checks: Vec<u64>) -> Vec<u8> {
+    let b = Bits.new()
+    write_head(mut b, f, size_code, dialnorm)
+    for i in 0..BLOCKS {
+        write_side(mut b, f, i)
+        write_mantissas(mut b, f, i)
+    }
+    if b.held > 0 { b.put(0, 8 - b.held) }
+    let out = move b.data
+    if f.size > out.len() { out.resize_u8(f.size, 0) }
+    seal(mut out, checks)
+    out
+}
+
+/// The checksum of some bytes after `crc`.
+priv fn check(crc: u64, data: [u8], checks: Vec<u64>) -> u64 {
+    let sum = crc
+    for byte in data { sum = (sum << 8 & 0xFFFF) ^ checks[sum >> 8 ^ byte.to_u64()] }
+    sum
+}
+
+/// Sets both checksums. The first stands before the bytes it covers.
+priv fn seal(mut out: Vec<u8>, checks: Vec<u64>) {
+    let part = first_part(out.len())
+    let size = out.len()
+    let wanted = check(0, out[4..part], checks)
+    // Going back a bit through the checksum divides by x.
+    for _ in 0..(part - 4) * 8 + 16 { wanted = if wanted % 2 == 1 { (wanted ^ 0x18005) >> 1 } else { wanted >> 1 } }
+    // The word itself goes through 16 more bits than the register starts with.
+    out[2] = (wanted >> 8).to_u8()
+    out[3] = (wanted & 255).to_u8()
+    let rest = check(0, out[part..size - 2], checks)
+    if rest == 0x0B77 {
+        // This would look like the start of a frame. The spare bit before it is free.
+        out[size - 3] ^= 1
+        rest = check(0, out[part..size - 2], checks)
+    }
+    out[size - 2] = (rest >> 8).to_u8()
+    out[size - 1] = (rest & 255).to_u8()
+}
