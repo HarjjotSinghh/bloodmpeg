@@ -8,7 +8,10 @@ AAC and AC-3 sound. AVI keeps no display times, so a file with B pictures has to
 shows it. One file is longer than 1 GiB, where AVI needs its second index.
 """
 import re
+import resource
+import subprocess
 
+import old_tools
 from old_tools import (TONE, bmpeg, command, damage, ffmpeg, ffmpeg_samples, frames, main, picture, same_frames,
                        same_samples, samples, streams, survives)
 
@@ -176,6 +179,32 @@ def refusals(folder):
     bmpeg("-i", folder / "none.avi", folder / "x.mp4", reject="bmpeg:")
 
 
+def long_file(folder):
+    """More than 1 GiB in and out: both files need the segments of OpenDML. The memory that bmpeg may
+    write to is far smaller than the file."""
+    part, big, short, out = folder / "part.avi", folder / "big.avi", folder / "short.avi", folder / "out.avi"
+    noise = "testsrc2=size=1920x1080:rate=25:duration=1,noise=alls=60:allf=t:all_seed=7"
+    ffmpeg("-f", "lavfi", "-i", noise, *TONE, "-t", "1", "-c:v", "mjpeg", "-q:v", "2", "-c:a", "pcm_s16le", part)
+    loops = (1100 << 20) // part.stat().st_size
+    ffmpeg("-stream_loop", loops, "-i", part, "-c", "copy", big)
+    assert big.stat().st_size > 1 << 30, big.stat().st_size
+    bmpeg("-i", part, "-c:v", "mjpeg", "-q:v", "2", "-c:a", "copy", short)
+
+    def small():
+        resource.setrlimit(resource.RLIMIT_DATA, (700 << 20, 700 << 20))
+    subprocess.run([old_tools.binary, "-i", big, "-c:v", "mjpeg", "-q:v", "2", "-c:a", "copy", out], preexec_fn=small,
+                   check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=600)
+    big.unlink()
+    assert out.stat().st_size > 1 << 30, out.stat().st_size
+    sums = [[line.split(",")[-1].strip() for line in
+             ffmpeg("-i", path, "-map", "0:v", "-c", "copy", "-f", "framemd5", "-").decode().splitlines() if line[0] != "#"]
+            for path in (short, out)]
+    assert len(sums[0]) == 25 and sums[1] == sums[0] * (loops + 1), (len(sums[1]), loops)
+    # The last pictures are found through the index of the last segment.
+    late = ffmpeg("-ss", loops, "-i", out, "-map", "0:v", "-c", "copy", "-f", "framemd5", "-").decode().splitlines()
+    assert [line.split(",")[-1].strip() for line in late if line[0] != "#"] == sums[0], "seeking"
+
+
 def damaged(folder):
     source, bad, out = folder / "a.avi", folder / "bad.avi", folder / "x.mp4"
     ffmpeg(*picture(seconds="0.2"), *TONE, "-map", "0:v", "-map", "1:a", "-t", "0.2", "-c:v", "mjpeg", "-c:a", "pcm_s16le", source)
@@ -190,5 +219,5 @@ def damaged(folder):
 
 
 if __name__ == "__main__":
-    main([h264_out, h264_copy, gaps, b_pictures, uneven, h264_in, sound_in, packed_sounds, second_input,
+    main([h264_out, h264_copy, gaps, b_pictures, uneven, h264_in, sound_in, packed_sounds, second_input, long_file,
           refusals, damaged], __doc__)
