@@ -1,0 +1,85 @@
+"""Fast checks for the saved chart, correctness gate and local build fingerprint."""
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from xml.etree import ElementTree
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import benchmark
+import progress
+
+SAVED = json.loads((ROOT / "docs/benchmarks.json").read_text())
+
+
+class Benchmarks(unittest.TestCase):
+    def test_outputs_and_suite_match(self):
+        rows = progress.timings(SAVED)
+        self.assertEqual(len(rows), len(benchmark.JOBS))
+        self.assertEqual(SAVED["fixture"], benchmark.FIXTURE)
+        for item, (label, source, options, output, frames) in zip(SAVED["results"], benchmark.JOBS):
+            self.assertEqual(item["label"], label)
+            self.assertEqual(item["args"], ["-i", source, *options, output])
+            self.assertEqual(item["frames"], frames)
+        ElementTree.fromstring(progress.benchmark_svg(SAVED))
+
+    def test_either_side_can_win(self):
+        sample = copy.deepcopy(SAVED)
+        series = sample["results"][0]["ns"]
+        series.update(bmpeg=[1000000]*8, ffmpeg=[1500000]*8)
+        self.assertEqual(progress.timings(sample)[0][-1], "bmpeg 1.50×")
+        series["bmpeg"][0] = 1500000
+        self.assertFalse(progress.timings(sample)[0][-1])  # Overlap hides the lead.
+        series["bmpeg"] = [1600000]*8
+        self.assertFalse(progress.timings(sample)[0][-1])  # Small gap.
+        series["bmpeg"] = [3000000]*8
+        self.assertEqual(progress.timings(sample)[0][-1], "FFmpeg 2.00×")
+        series["ffmpeg"].pop()
+        with self.assertRaises(ValueError):
+            progress.benchmark_svg(sample)
+
+    def test_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.y4m"
+            data = b"YUV4MPEG2 W320 H180 F25:1 C420jpeg\nFRAME\n" + bytes(86400)
+            path.write_bytes(data)
+            expected = benchmark.signature(path, 1)
+            path.write_bytes(data[:-1] + b"x")
+            self.assertNotEqual(benchmark.signature(path, 1), expected)
+            for bad in (data[:-1], data + b"x", data.replace(b"F25", b"F30")):
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    benchmark.signature(path, 1)
+
+    def test_stale_build_cannot_publish(self):
+        script = ROOT / "tools/benchmark.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            source = root / "app.blood"
+            source.write_text("one")
+            subprocess.run(["git", "add", "app.blood"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=t@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "-qm", "seed"], cwd=root, check=True)
+            binary = root / "bmpeg"
+            binary.write_text("original")
+            target = root / "benchmarks.json"
+            target.write_text("previous")
+            subprocess.run([sys.executable, script, "--record-build", binary], cwd=root, check=True)
+            for changed in (binary, source):
+                original = changed.read_text()
+                changed.write_text("modified")
+                run = subprocess.run([sys.executable, script, "--if-current", binary, target],
+                                     cwd=root, capture_output=True)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(b"No matching build", run.stderr)
+                self.assertEqual(target.read_text(), "previous")
+                changed.write_text(original)
+
+
+if __name__ == "__main__":
+    unittest.main()

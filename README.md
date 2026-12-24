@@ -16,6 +16,12 @@ bmpeg -i clip.mp4 -vn audio.wav
 
 Start with a trusted H.264 MP4 with stereo AAC-LC. Use a fresh output name each time. This prototype supports a [subset of FFmpeg workflows](docs/guide.md#compatibility-and-limits).
 
+## Short clips vs FFmpeg
+
+[![Elapsed time for MP4 copy, Y4M flip, H.264 trim and decode](docs/benchmarks.svg)](docs/benchmarks.md)
+
+These two-second jobs include startup. [See the checks and raw timings](docs/benchmarks.md) or run `make benchmark` on your machine.
+
 ## Build on Apple silicon
 
 Install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and the Xcode Command Line Tools. From the repository root, run

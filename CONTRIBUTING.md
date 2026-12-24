@@ -24,7 +24,7 @@ git config --local core.hooksPath .githooks
 make progress-live
 ```
 
-The pre-commit hook reads the Git index and stages only the generated public dashboard when its contents change. The post-commit hook writes the local report without changing tracked files. To opt out, run `git config --local --unset core.hooksPath` if you set it as above.
+The pre-commit hook reads the Git index and stages only the generated public dashboard when its contents change. The post-commit hook writes the local report without changing tracked files. If it finds a matching release from `make build`, it also runs the [four short benchmarks](docs/benchmarks.md). To opt out, run `git config --local --unset core.hooksPath` if you set it as above.
 
 When a task gains coverage, add its CLI test and set its [workflow entry](docs/workflows.json) to the name of the group called by the test runner. Use `null` for a proposed task. Reviewers should check the assertions and the task description together.
 
