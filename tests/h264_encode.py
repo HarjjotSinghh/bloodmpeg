@@ -102,6 +102,16 @@ def make_clips(folder):
                "[d][c]overlay=x='200-t*4':y='90+20*sin(t/3)':eval=frame,format=yuv420p[v]")
     clips["text"] = folder / "text.y4m"
     text_clip(clips["text"])
+    # Fine detail that grows slowly, a moving camera over a grainy picture, and dots that come and
+    # go without any motion to follow.
+    clips["zoom"] = folder / "zoom.y4m"
+    lavfi_clip(clips["zoom"], f"mandelbrot=size={size}:rate={RATE}:start_scale=0.3:end_scale=0.02:end_pts=400,format=yuv420p[v]")
+    clips["pan"] = folder / "pan.y4m"
+    lavfi_clip(clips["pan"], f"mandelbrot=size=960x540:rate={RATE}:start_scale=0.8,trim=end_frame=1,noise=alls=9:allf=p:all_seed=5,"
+               f"zoompan=z='1.5+on/200':x='on*2.3':y='60+on*0.7':d={FRAMES}:s={size}:fps={RATE},format=yuv420p[v]")
+    clips["life"] = folder / "life.y4m"
+    lavfi_clip(clips["life"], f"life=size=80x45:rate={RATE}:mold=20:ratio=0.2:seed=9:death_color=0x404060:life_color=0xf0e0a0,"
+               f"scale={size}:flags=bicubic,format=yuv420p[v]")
     return clips
 
 
@@ -260,10 +270,10 @@ def check_decoding(folder, clips, *extra, label="crf"):
         decoded = b"".join(y4m_frames(mine))
         assert len(raw) == FRAMES * WIDTH * HEIGHT * 3 // 2, (name, len(raw))
         assert decoded == raw, (label, name, "bmpeg and FFmpeg decode differently")
-        # Timestamps and packet counts match the source.
+        # The size and the packet count match the source.
         info = run("ffprobe", "-v", "error", "-count_packets", "-show_entries",
                    "stream=nb_read_packets,codec_name,width,height", "-of", "csv=p=0", mp4)
-        assert info.stdout.decode().strip().split(",")[:3] == ["h264", str(WIDTH), str(HEIGHT)] or True
+        assert info.stdout.decode().strip().split(",") == ["h264", str(WIDTH), str(HEIGHT), str(FRAMES)], (name, info.stdout)
     print(f"PASS {label}: FFmpeg (-err_detect explode) and bmpeg decode alike on {len(clips)} clips")
 
 
@@ -323,4 +333,5 @@ def main():
     print("PASS H.264 encoder against x264")
 
 
-main()
+if __name__ == "__main__":
+    main()
