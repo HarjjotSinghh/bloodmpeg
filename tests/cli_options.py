@@ -106,6 +106,11 @@ same("slow_in", ["-t", "1", "-i", "av.mp4", "-vf", "setpts=2*PTS"], slack=0.05)
 same("one_input", ["-t", "1", "-i", "av.mp4", "-i", "a.wav", "-map", "0:v", "-map", "1:a", "-c:a", "aac"])
 same("other_input", ["-i", "av.mp4", "-ss", "1", "-i", "a.wav", "-map", "0:v", "-map", "1:a", "-c:a", "aac"])
 
+same("sseof", ["-sseof", "-1", "-i", "av.mp4"])
+same("sseof_to", ["-sseof", "-1.4", "-to", "0.6", "-i", "av.mp4"])
+same("sseof_early", ["-sseof", "-20", "-i", "av.mp4", "-t", "1"])
+same("sseof_second", ["-i", "av.mp4", "-sseof", "-1", "-i", "a.wav", "-map", "0:v", "-map", "1:a", "-c:a", "aac"])
+
 # A fade counts from the start of the file when -ss follows the inputs, and from the cut before them.
 for name, args in [("fade_out", ["-i", "av.mp4", "-af", "afade=t=in:d=2", "-ss", "1", "-t", "1", "-vn"]),
                    ("fade_in", ["-ss", "1", "-t", "1", "-i", "av.mp4", "-af", "afade=t=in:d=2", "-vn"])]:
@@ -213,6 +218,9 @@ for args in [["-to", "0"], ["-ss", "2", "-to", "1"], ["-to", "1", "-to", "2"], [
     refuse("-i", "av.mp4", *args, "bad.mp4", output="bad.mp4")
 refuse("-ss", "2", "-to", "1", "-i", "av.mp4", "bad.mp4", output="bad.mp4")
 refuse("-t", "1", "-i", "av.mp4", "-ss", "1", "bad.mp4", output="bad.mp4")
+refuse("-sseof", "1", "-i", "av.mp4", "bad.mp4", output="bad.mp4", say=b"negative")
+refuse("-i", "av.mp4", "-sseof", "-1", "bad.mp4", output="bad.mp4", say=b"-sseof")
+refuse("-sseof", "-1", "-i", "-", "bad.mp4", output="bad.mp4", say=b"local input")
 refuse("-s", "80x48", "-i", "av.mp4", "bad.mp4", output="bad.mp4")
 refuse("-i", "av.mp4", "-c", "copy", "-frames:v", "5", "bad.mkv", output="bad.mkv")
 refuse("-i", "av.mp4", "-ss", "18446744073709551615", "bad.mp4", output="bad.mp4")
