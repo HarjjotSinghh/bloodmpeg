@@ -76,8 +76,18 @@ fn macroblock(mut p: Picture, dec: Decoder, lists: Lists, s: avchead.Slice, mut 
     let y = addr / (w / 16) * 16
     let arith = dec.config.cabac
     let absent = History { skipped: true, direct: true, pattern: 15 }
-    let a = if x == 0 { absent } else { p.history[addr-1] }
-    let b = if y == 0 { absent } else { p.history[addr-w/16] }
+    if p.owner[addr] != 0 { fail Error { reason: "macroblock is in two slices" } }
+    // Neighbours count only when the current slice decoded them, 6.4.8.
+    let mbs = w / 16
+    let in_a = x > 0 && p.owner[addr-1] == p.slice
+    let in_b = y > 0 && p.owner[addr-mbs] == p.slice
+    let in_c = y > 0 && x + 16 < w && p.owner[addr-mbs+1] == p.slice
+    let in_d = x > 0 && y > 0 && p.owner[addr-mbs-1] == p.slice
+    p.owner[addr] = p.slice
+    p.left = in_a
+    p.top = in_b
+    let a = if in_a { p.history[addr-1] } else { absent }
+    let b = if in_b { p.history[addr-mbs] } else { absent }
     let skipped = skip_run
     if arith && (s.is_p || s.is_b) {
         let base = if s.is_b { 24u64 } else { 11u64 }
@@ -92,6 +102,15 @@ fn macroblock(mut p: Picture, dec: Decoder, lists: Lists, s: avchead.Slice, mut 
     let intra = kind >= offset
     let imode = if intra { kind-offset } else { 0u64 }
     let large = imode > 0
+    p.history[addr].intra = intra
+    // With constrained_intra_pred, intra prediction does not read inter macroblocks.
+    let cip = dec.config.constrained_intra
+    let edges = intrapred.Edges {
+        left: in_a && (!cip || a.intra)
+        top: in_b && (!cip || b.intra)
+        corner: in_d && (!cip || p.history[addr-mbs-1].intra)
+        right: in_c && (!cip || p.history[addr-mbs+1].intra)
+    }
     let eight = false
     let allow8 = false
     let chroma_mode: u64 = 0
@@ -118,17 +137,14 @@ fn macroblock(mut p: Picture, dec: Decoder, lists: Lists, s: avchead.Slice, mut 
             return
         }
         if large {
-            predict(mut p.pixels, w, x, y, 16, (imode - 1) % 4)?
+            predict(mut p.pixels, w, x, y, 16, (imode - 1) % 4, edges)?
         } else {
             eight = dec.config.transform8 && transform_flag(arith, mut r, s.data, mut pos, a, b)?
             for i in 0..16 {
                 if eight && i%4 != 0 { continue }
                 let at = (y / 4 + by(i)) * (w / 4) + x / 4 + bx(i)
-                let mode = if arith {
-                    let pred = if at < w/4 || at % (w/4) == 0 { 2u8 }
-                        else { std.num.min(p.modes[at-1], p.modes[at-w/4]) }
-                    cabac.mode(mut r, s.data, pred)?
-                } else { mode4(s.data, mut pos, p.modes, at, w / 4)? }
+                let pred = mode_pred(p.modes, at, w/4, has_left(at, w/4, 4, edges.left), has_top(at, w/4, 4, edges.top))
+                let mode = if arith { cabac.mode(mut r, s.data, pred)? } else { mode4(s.data, mut pos, pred)? }
                 p.modes[at] = mode
                 if eight {
                     p.modes[at+1] = mode
@@ -157,52 +173,79 @@ fn macroblock(mut p: Picture, dec: Decoder, lists: Lists, s: avchead.Slice, mut 
     p.history[addr].pattern = cbp
     p.history[addr].eight = eight
     p.history[addr].chroma = chroma_mode
-    let mb = Macro { x, y, w, intra, large, eight, arith, pattern: cbp, chroma_mode, qp }
-    luma(mut p, mb, s.data, mut pos, mut r)?
+    let mb = Macro { x, y, w, intra, large, eight, arith, pattern: cbp, chroma_mode, qp, edges, left: in_a, top: in_b }
+    let weights = dec.config.weights[0..dec.config.weights.len()]
+    luma(mut p, mb, s.data, mut pos, mut r, weights)?
     let qpc = chroma_qp(qp, dec.config.chroma_offset)
     let u: Vec<i64> = []
     let v: Vec<i64> = []
+    let cb = weights[0..0]
+    let cr = weights[0..0]
+    if !weights.is_empty() {
+        cb = weights[list4(mb, 1)..list4(mb, 1) + 16]
+        cr = weights[list4(mb, 2)..list4(mb, 2) + 16]
+    }
     if cbp >= 16 {
-        u = chroma_dc(dc_block(mut p, mb, s.data, mut pos, mut r, 1)?, qpc)
-        v = chroma_dc(dc_block(mut p, mb, s.data, mut pos, mut r, 2)?, qpc)
+        let su = dc_block(mut p, mb, s.data, mut pos, mut r, 1)?
+        let sv = dc_block(mut p, mb, s.data, mut pos, mut r, 2)?
+        u = if cb.is_empty() { chroma_dc(su, qpc) } else { chroma_dc_scaled(su, qpc, cb[0]) }
+        v = if cr.is_empty() { chroma_dc(sv, qpc) } else { chroma_dc_scaled(sv, qpc, cr[0]) }
     }
     let area = w * h
     let mid = area + area / 4
-    chroma(mut p.pixels[area..mid], mut p.cb, mb, s.data, mut pos, qpc, u, mut r)?
-    chroma(mut p.pixels[mid..], mut p.cr, mb, s.data, mut pos, qpc, v, mut r)?
+    chroma(mut p.pixels[area..mid], mut p.cb, mb, s.data, mut pos, qpc, u, mut r, cb)?
+    chroma(mut p.pixels[mid..], mut p.cr, mb, s.data, mut pos, qpc, v, mut r, cr)?
     record(mut p, lists, x, y, w, qp, intra, eight)
 }
 
-fn reconstruct(dec: Decoder, s: avchead.Slice) -> Reference fails { Error, cabac.Error } {
+// Decodes one macroblock and says which one went wrong.
+fn one(mut p: Picture, dec: Decoder, lists: Lists, s: avchead.Slice, mut r: cabac.Reader,
+       mut pos: u64, mut qp: i64, addr: u64, skip_run: bool) fails { Error } {
+    try { macroblock(mut p, dec, lists, s, mut r, mut pos, mut qp, addr, skip_run)? }
+    catch {
+        Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
+        cabac.Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
+        interpred.Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
+        high8.Error { reason } => fail Error { reason: "macroblock $addr: $reason" }
+    }
+}
+
+// The macroblocks of one slice, 7.3.4. `number` counts slices from 1 and tags every macroblock the
+// slice decodes. `rules` gets the deblocking settings of each of them.
+fn decode_slice(mut p: Picture, dec: Decoder, s: avchead.Slice, number: u64, mut rules: [deblock.Rule])
+    fails { Error, cabac.Error } {
     let ls = lists(dec, s)?
-    let w = dec.config.coded_w
-    let h = dec.config.coded_h
-    let p = picture(w, h, s.is_b)
+    let count = dec.config.coded_w * dec.config.coded_h / 256
     let pos = s.pos
     let qp = s.qp
-    let count = w*h/256
     let arith = dec.config.cabac
     let r = if arith { cabac.start(s.data, pos, qp, !s.is_b && !s.is_p, s.cabac_init)? } else { cabac.idle() }
-    let run: u64 = 0
-    let read_run = true
-    for addr in 0..count {
-        if !arith && (s.is_p || s.is_b) && read_run {
-            run = ue(s.data, mut pos)?
-            if run > count-addr { fail Error { reason: "skip run extends beyond picture" } }
+    let rule = deblock.Rule { alpha: s.alpha, beta: s.beta, filter: s.deblock, across: s.across, slice: number }
+    let stop = stop_bit(s.data)
+    p.slice = number
+    p.prev_delta = false
+    let addr = s.first_mb
+    let more = true
+    while more {
+        if !arith && (s.is_p || s.is_b) {
+            let run = ue(s.data, mut pos)?
+            if run > count - addr { fail Error { reason: "skip run extends beyond picture" } }
+            for _ in 0..run {
+                one(mut p, dec, ls, s, mut r, mut pos, mut qp, addr, true)?
+                rules[addr] = rule
+                addr += 1
+            }
+            // A run can end the slice. Otherwise a macroblock follows it.
+            if run > 0 && pos >= stop { break }
         }
-        read_run = run == 0
-        try { macroblock(mut p, dec, ls, s, mut r, mut pos, mut qp, addr, run != 0)? }
-        catch {
-            Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
-            cabac.Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
-            interpred.Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
-            high8.Error { reason } => fail Error { reason: "macroblock $addr: $reason" }
-        }
-        if run != 0 { run -= 1 }
+        if addr >= count { fail Error { reason: "slice runs past the end of the picture" } }
+        one(mut p, dec, ls, s, mut r, mut pos, mut qp, addr, false)?
+        rules[addr] = rule
+        addr += 1
         if arith {
-            let end = cabac.terminate(mut r, s.data)? == 1
-            if end != (addr+1 == count) { fail Error { reason: "unexpected CABAC termination at macroblock $addr" } }
-        }
+            if cabac.terminate(mut r, s.data)? == 1 { more = false }
+            else if addr == count { fail Error { reason: "unexpected CABAC termination at macroblock ${addr - 1}" } }
+        } else { more = pos < stop }
     }
     if arith {
         // The engine consumes the stop bit. x264 sometimes also sets bit 0
@@ -215,11 +258,27 @@ fn reconstruct(dec: Decoder, s: avchead.Slice) -> Reference fails { Error, cabac
             if bits(s.data, mut pos, 1)? != 0 { fail Error { reason: "bad CABAC padding" } }
         }
     } else { finish_slice(s.data, mut pos)? }
-    if s.deblock {
-        try { deblock.filter(mut p.pixels, w, h, p.info, s.alpha, s.beta, dec.config.chroma_offset)? }
+}
+
+fn reconstruct(dec: Decoder, slices: [avchead.Slice]) -> Reference fails { Error, cabac.Error } {
+    let w = dec.config.coded_w
+    let h = dec.config.coded_h
+    let count = w*h/256
+    let bipred = false
+    for s in slices { if s.is_b { bipred = true } }
+    let p = picture(w, h, bipred)
+    let rules = Vec.filled(count, deblock.Rule { alpha: 0, beta: 0, filter: false, across: true, slice: 0 })
+    for n in 0..slices.len() { decode_slice(mut p, dec, slices[n], n + 1, mut rules)? }
+    for owner in p.owner {
+        if owner == 0 { fail Error { reason: "the slices do not cover the picture" } }
+    }
+    let filtered = false
+    for rule in rules { if rule.filter { filtered = true } }
+    if filtered {
+        try { deblock.filter_ex(mut p.pixels, w, h, p.info, rules, dec.config.chroma_offset)? }
         catch { deblock.Error { reason } => fail Error { reason } }
     }
-    Reference { number: s.frame_num, poc: ls.poc, pixels: p.pixels, motion: p.motion }
+    Reference { number: slices[0].frame_num, poc: order(dec, slices[0]), pixels: p.pixels, motion: p.motion }
 }
 
 // Reference pictures include coded padding. Only crop when returning the visible image.
@@ -229,10 +288,11 @@ fn visible(c: avchead.Config, pixels: [u8]) -> Vec<u8> {
     for channel in 0..3 {
         let sub: u64 = if channel == 0 { 1 } else { 2 }
         if c.width == c.coded_w {
-            out.push_bytes(pixels[base..base + (c.height / sub) * (c.width / sub)])
+            let start = base + c.crop_y / sub * (c.coded_w / sub)
+            out.push_bytes(pixels[start..start + (c.height / sub) * (c.width / sub)])
         } else {
             for y in 0..(c.height / sub) {
-                let start = base + y * (c.coded_w / sub)
+                let start = base + (c.crop_y / sub + y) * (c.coded_w / sub) + c.crop_x / sub
                 out.push_bytes(pixels[start..start + c.width / sub])
             }
         }
@@ -241,10 +301,27 @@ fn visible(c: avchead.Config, pixels: [u8]) -> Vec<u8> {
     out
 }
 
-pub fn Decoder.decode(mut decoder: Decoder, sample: [u8]) -> Vec<u8> fails { Error } {
-    let s = try { avchead.slice(decoder.config, sample)? }
+/// Takes the parameter sets in a sample. A stream may change them between pictures, but not the
+/// size of the picture, which the caller has fixed.
+fn Decoder.follow(mut decoder: Decoder, sample: [u8]) fails { Error } {
+    let next = try { avchead.follow(decoder.config, sample)? }
         catch { avchead.Error { reason } => fail Error { reason } }
-    let frame = try { reconstruct(decoder, s)? }
+    if next is .Some(c) {
+        let old = decoder.config
+        if c.width != old.width || c.height != old.height || c.crop_x != old.crop_x || c.crop_y != old.crop_y
+            || c.coded_w != old.coded_w || c.coded_h != old.coded_h {
+            fail Error { reason: "picture size changes inside the stream" }
+        }
+        decoder.config = c
+    }
+}
+
+pub fn Decoder.decode(mut decoder: Decoder, sample: [u8]) -> Vec<u8> fails { Error } {
+    decoder.follow(sample)?
+    let slices = try { avchead.slices(decoder.config, sample)? }
+        catch { avchead.Error { reason } => fail Error { reason } }
+    let s = slices[0]
+    let frame = try { reconstruct(decoder, slices)? }
         catch { cabac.Error { reason } => fail Error { reason }, Error { reason } => fail Error { reason } }
     let image = visible(decoder.config, frame.pixels)
     remember(mut decoder, s, move frame)?

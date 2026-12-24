@@ -145,7 +145,10 @@ def mp4_errors():
     data = bytearray(Path("motion.mp4").read_bytes())
     data[-12:] = bytes(12)
     Path("broken.mp4").write_bytes(data)
-    for name in ["constrained", "slices", "tracks", "alac", "broken"]:
+    for name in ["constrained", "slices"]:
+        convert("-i", name + ".mp4", name + ".mkv")
+        assert pixels(name + ".mkv") == pixels(name + ".mp4"), name
+    for name in ["tracks", "alac", "broken"]:
         convert("-i", name + ".mp4", "bad.mkv", reject=True)
         assert not Path("bad.mkv").exists()
     for source in ["alac.mp4", "tracks.mp4"]:
@@ -153,7 +156,7 @@ def mp4_errors():
         convert("-i", source, "-an", "-c:v", "copy", target)
         verify_copy(source, target, "v")
         assert not packets(target, "a")
-    print("PASS unsupported prediction, slices, unwanted audio tracks and damaged video")
+    print("PASS several slices, constrained intra, unwanted audio tracks and damaged video")
 
 
 def audio():

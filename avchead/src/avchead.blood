@@ -1,7 +1,8 @@
 /// Reads H.264 headers as MP4 and Matroska store them: the avcC record, then length-prefixed NAL
-/// units. It accepts what x264 writes for Baseline, Main and High: 8-bit progressive 4:2:0 with one
-/// slice per picture, CAVLC or CABAC, I, P and B slices, several references, weighted prediction and
-/// the 8x8 transform. Everything else is refused.
+/// units. It accepts what x264 writes for Baseline, Main and High: 8-bit 4:2:0 frame pictures with
+/// one or several slices, CAVLC or CABAC, I, P and B slices, several references, weighted
+/// prediction, the 8x8 transform, scaling matrices and constrained intra prediction. Field pictures,
+/// macroblock-adaptive frame and field coding and everything else is refused.
 namespace avchead
 
 /// Why the input was refused.
@@ -11,9 +12,11 @@ pub struct Error {
 }
 
 pub struct Config {
-    /// The size to show. The decoded picture is cropped on the right and at the bottom only.
+    /// The size to show, cut from the decoded picture at `crop_x`, `crop_y` (both even).
     pub width: u64
     pub height: u64
+    pub crop_x: u64
+    pub crop_y: u64
     /// The decoded size, in whole macroblocks.
     pub coded_w: u64
     pub coded_h: u64
@@ -35,9 +38,16 @@ pub struct Config {
     pub max_poc_lsb: u64
     /// How B slices are weighted: 0 not at all, 1 by the slice's tables, 2 by picture distance.
     pub weighted_bipred: u64
+    /// constrained_intra_pred_flag: intra macroblocks predict only from intra neighbours.
+    pub constrained_intra: bool
+    /// Scaling lists, or empty when every weight is 16. Six lists of 16 weights for 4x4 blocks
+    /// (intra Y, Cb, Cr, then inter Y, Cb, Cr) start at `list * 16`. Two lists of 64 weights for
+    /// 8x8 blocks (intra Y, inter Y) start at `96 + k * 64`. Weights are in zigzag order, the order
+    /// that levels arrive in, so the weight of the i-th level of a block is `weights[start + i]`.
+    pub weights: Vec<i64>
     priv length_size: u64
-    priv sps: Vec<u8>
-    priv pps: Vec<u8>
+    /// Every parameter set the stream has sent so far, so that a picture may name any of them.
+    priv held: Vec<Held>
     priv sps_id: u64
     priv pps_id: u64
     priv frame_num_bits: u64
@@ -52,6 +62,8 @@ pub struct Config {
     priv weighted: bool
     priv qp: i64
     priv deblock_control: bool
+    /// Every picture is a frame, so slice headers carry no field flags.
+    priv frame_only: bool
 }
 
 /// Explicit weights of one reference, for Y, Cb and Cr. A plane without its own weight has the
@@ -101,6 +113,18 @@ pub struct Slice {
     /// FilterOffsetA and FilterOffsetB, already doubled. Zero when `deblock` is false.
     pub alpha: i64
     pub beta: i64
+    /// Address of the slice's first macroblock, in raster order.
+    pub first_mb: u64
+    /// Edges between this slice's macroblocks and earlier slices are filtered too. False for
+    /// disable_deblocking_filter_idc 2, which `deblock` still counts as filtering.
+    pub across: bool
+}
+
+/// A parameter set as sent, kept by its kind (7 for an SPS, 8 for a PPS) and id.
+priv struct Held {
+    kind: u8
+    id: u64
+    nal: Vec<u8>
 }
 
 /// Largest picture of any H.264 level, in macroblocks, and the longest side that level allows.
@@ -198,37 +222,184 @@ priv fn next_nal(d: [u8], mut at: u64, n: u64) -> u64 fails { Error } {
     start
 }
 
-priv fn only_set(d: [u8], mut at: u64, mask: u8, kind: u8) -> Vec<u8> fails { Error } {
-    refuse(at >= d.len(), "truncated avcC")?
-    refuse(d[at] & mask != 1, "avcC needs exactly one SPS and one PPS")?
-    at += 1
-    let start = next_nal(d, mut at, 2)?
-    refuse(d[start] & 31 != kind, "wrong parameter set type in avcC")?
-    std.slice.to_vec(d[start..at])
+/// The id of a parameter set, and for a PPS the id of the SPS it uses.
+priv fn set_ids(nal: [u8]) -> (u64, u64) fails { Error } {
+    let r = unescape(nal, false)?
+    if nal[0] & 31 == 7 {
+        let _ = r.take(24)?
+        return (r.ue(31)?, 0)
+    }
+    let id = r.ue(255)?
+    (id, r.ue(31)?)
 }
 
-/// Parses the payload of an avcC box, or a Matroska V_MPEG4/ISO/AVC CodecPrivate.
-/// VUI is not read, so colour and timing must come from the container.
+/// Where `held` has the parameter set of this kind and id, or `held.len()` when it has none.
+priv fn find(held: [Held], kind: u8, id: u64) -> u64 {
+    for i in 0..held.len() {
+        if held[i].kind == kind && held[i].id == id { return i }
+    }
+    held.len()
+}
+
+/// Keeps a parameter set, replacing an earlier one with the same id. Says whether `held` changed.
+priv fn keep(mut held: Vec<Held>, nal: [u8]) -> bool fails { Error } {
+    let kind = nal[0] & 31
+    let (id, _) = set_ids(nal)?
+    let at = find(held, kind, id)
+    if at < held.len() {
+        if std.bytes.eq(held[at].nal, nal) { return false }
+        held[at].nal = std.slice.to_vec(nal)
+        return true
+    }
+    refuse(held.len() >= 32 + 256, "too many parameter sets")?
+    held.push(Held { kind, id, nal: std.slice.to_vec(nal) })
+    true
+}
+
+/// Weights of the 4x4 and 8x8 scaling lists, 6 of 16 then 2 of 64, all 16 as in a stream that has
+/// no scaling matrix.
+priv fn flat_lists() -> Vec<i64> { Vec.filled<i64>(LISTS_LEN, 16) }
+
+priv fn all_flat(lists: [i64]) -> bool {
+    for w in lists {
+        if w != 16 { return false }
+    }
+    true
+}
+
+const LISTS_LEN: u64 = 224
+
+/// Default_4x4_Intra, Default_4x4_Inter, Default_8x8_Intra and Default_8x8_Inter of Tables 7-3 and
+/// 7-4, in zigzag order.
+const DEFAULT_4X4_INTRA: [i64; 16] = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42]
+const DEFAULT_4X4_INTER: [i64; 16] = [10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34]
+const DEFAULT_8X8_INTRA: [i64; 64] = [
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+]
+const DEFAULT_8X8_INTER: [i64; 64] = [
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+]
+
+/// Where list `i` starts in `Config.weights`, and how many weights it has.
+priv fn list_start(i: u64) -> u64 { if i < 6 { i * 16 } else { 96 + (i - 6) * 64 } }
+priv fn list_size(i: u64) -> u64 { if i < 6 { 16 } else { 64 } }
+
+/// Sets list `i` to the default for its kind.
+priv fn use_default(mut lists: Vec<i64>, i: u64) {
+    let start = list_start(i)
+    for j in 0..list_size(i) {
+        lists[start + j] = if i < 3 { DEFAULT_4X4_INTRA[j] }
+            else if i < 6 { DEFAULT_4X4_INTER[j] }
+            else if i == 6 { DEFAULT_8X8_INTRA[j] }
+            else { DEFAULT_8X8_INTER[j] }
+    }
+}
+
+/// Fills list `i` that the stream does not send, by the fall-back rules of Table 7-2. The first
+/// list of each kind comes from `outer` (the SPS lists, for a PPS) or the default when `outer` is
+/// empty. The others copy the list before them.
+priv fn inherit(mut lists: Vec<i64>, i: u64, outer: [i64]) {
+    if i != 0 && i != 3 && i < 6 {
+        for j in 0..16 { lists[i * 16 + j] = lists[(i - 1) * 16 + j] }
+    } else if outer.is_empty() {
+        use_default(mut lists, i)
+    } else {
+        let start = list_start(i)
+        for j in 0..list_size(i) { lists[start + j] = outer[start + j] }
+    }
+}
+
+/// Reads one scaling_list(): delta coded weights, where a zero weight repeats the one before it
+/// and ends the list, and a zero first weight asks for the default list.
+priv fn read_list(mut r: Bits, mut lists: Vec<i64>, i: u64) -> () fails { Error } {
+    let start = list_start(i)
+    let last: i64 = 8
+    let next: i64 = 8
+    let fallback = false
+    for j in 0..list_size(i) {
+        if next != 0 {
+            next = (last + r.se(-128, 127)? + 256) % 256
+            if j == 0 && next == 0 { fallback = true }
+        }
+        if next != 0 { last = next }
+        lists[start + j] = last
+    }
+    if fallback { use_default(mut lists, i) }
+}
+
+/// Reads `count` scaling_list_present_flags and the lists they announce, then fills the lists
+/// after `count` and the ones left out by the fall-back rules.
+priv fn read_lists(mut r: Bits, mut lists: Vec<i64>, count: u64, outer: [i64]) -> () fails { Error } {
+    for i in 0u64..8 {
+        if i < count && r.flag()? { read_list(mut r, mut lists, i)? } else { inherit(mut lists, i, outer) }
+    }
+}
+
+/// The settings for pictures that use PPS `pps_id`, with the SPS it names.
+priv fn build(held: Vec<Held>, length_size: u64, pps_id: u64) -> Config fails { Error } {
+    let p = find(held, 8, pps_id)
+    refuse(p == held.len(), "slice names a missing PPS")?
+    let (_, sps_id) = set_ids(held[p].nal)?
+    let q = find(held, 7, sps_id)
+    refuse(q == held.len(), "PPS names a missing SPS")?
+    settings(held[q].nal, held[p].nal, length_size, held)?
+}
+
+/// Parses the payload of an avcC box, or a Matroska V_MPEG4/ISO/AVC CodecPrivate. The pictures
+/// start with the first PPS in it. VUI is not read, so colour and timing must come from the
+/// container.
 pub fn parse(config: [u8]) -> Config fails { Error } {
     refuse(config.len() < 7, "truncated avcC")?
     refuse(config[0] != 1, "unknown avcC version")?
     let length_size = (config[4] & 3).to_u64() + 1
     refuse(length_size == 3, "bad NAL length size")?
-    let at: u64 = 5
-    let sps = only_set(config, mut at, 0x1F, 7)?
-    let pps = only_set(config, mut at, 0xFF, 8)?
+    let held: Vec<Held> = []
+    let at: u64 = 6
+    for _ in 0..(config[5] & 0x1F) {
+        let start = next_nal(config, mut at, 2)?
+        refuse(config[start] & 31 != 7, "wrong parameter set type in avcC")?
+        let _ = keep(mut held, config[start..at])?
+    }
+    refuse(held.is_empty(), "avcC needs an SPS and a PPS")?
+    refuse(at >= config.len(), "truncated avcC")?
+    let first: u64 = 256
+    let count = config[at]
+    at += 1
+    for _ in 0..count {
+        let start = next_nal(config, mut at, 2)?
+        refuse(config[start] & 31 != 8, "wrong parameter set type in avcC")?
+        if first == 256 { first = set_ids(config[start..at])?.0 }
+        let _ = keep(mut held, config[start..at])?
+    }
+    refuse(first == 256, "avcC needs an SPS and a PPS")?
+    build(held, length_size, first)?
+}
 
+/// Reads one SPS and the PPS that goes with it.
+priv fn settings(sps: [u8], pps: [u8], length_size: u64, held: Vec<Held>) -> Config fails { Error } {
     let r = unescape(sps, false)?
     let profile = r.take(8)?
     refuse(profile != 66 && profile != 77 && profile != 100,
         "only the Baseline, Main and High profiles are supported")?
     let _ = r.take(16)?
     let sps_id = r.ue(31)?
+    // The lists of the SPS, filled in by `read_lists` when it has any.
+    let seq = flat_lists()
+    let sps_flat = true
     if profile == 100 {
         refuse(r.ue(3)? != 1, "only 4:2:0 chroma is supported")?
         refuse(r.ue(6)? != 0 || r.ue(6)? != 0, "only 8-bit video is supported")?
         refuse(r.flag()?, "lossless transform bypass is not supported")?
-        refuse(r.flag()?, "scaling matrices are not supported")?
+        if r.flag()? {
+            read_lists(mut r, mut seq, 8, [])?
+            sps_flat = false
+        }
     }
     let frame_num_bits = r.ue(12)? + 4
     let poc_type = r.ue(2)?
@@ -239,22 +410,32 @@ pub fn parse(config: [u8]) -> Config fails { Error } {
     let mbs_w = r.ue(MAX_SIDE_MBS - 1)? + 1
     let mbs_h = r.ue(MAX_SIDE_MBS - 1)? + 1
     refuse(mbs_w * mbs_h > MAX_MBS, "picture is too large")?
-    refuse(!r.flag()?, "interlaced video is not supported")?
+    // A stream that allows field pictures counts picture height in pairs of macroblock rows. Its
+    // frame pictures decode like progressive ones. Field pictures and MBAFF do not.
+    let frame_only = r.flag()?
+    if !frame_only { refuse(r.flag()?, "macroblock-adaptive frame and field coding is not supported")? }
+    let rows = if frame_only { 1u64 } else { 2u64 }
+    refuse(mbs_w * mbs_h * rows > MAX_MBS, "picture is too large")?
     let direct8 = r.flag()?
     let coded_w = mbs_w * 16
-    let coded_h = mbs_h * 16
+    let coded_h = mbs_h * 16 * rows
     let width = coded_w
     let height = coded_h
+    let crop_x: u64 = 0
+    let crop_y: u64 = 0
     if r.flag()? {
         // Offsets count chroma samples, so two luma samples each.
         let left = r.ue(coded_w)?
         let right = r.ue(coded_w)?
         let top = r.ue(coded_h)?
         let bottom = r.ue(coded_h)?
-        refuse(left != 0 || top != 0, "cropping at the left or top is not supported")?
-        refuse(right * 2 >= coded_w || bottom * 2 >= coded_h, "cropping removes the whole picture")?
-        width = coded_w - right * 2
-        height = coded_h - bottom * 2
+        // Vertical offsets count two rows of chroma samples when the stream may hold field pictures.
+        let unit = 2 * rows
+        refuse((left + right) * 2 >= coded_w || (top + bottom) * unit >= coded_h, "cropping removes the whole picture")?
+        crop_x = left * 2
+        crop_y = top * unit
+        width = coded_w - (left + right) * 2
+        height = coded_h - (top + bottom) * unit
     }
     if !r.flag()? { refuse(r.pos != r.end, "data after the SPS")? }
 
@@ -276,50 +457,126 @@ pub fn parse(config: [u8]) -> Config fails { Error } {
     let _ = p.se(-26, 25)?
     let chroma_offset = p.se(-12, 12)?
     let deblock_control = p.flag()?
-    refuse(p.flag()?, "constrained intra prediction is not supported")?
+    let constrained_intra = p.flag()?
     refuse(p.flag()?, "redundant pictures are not supported")?
     let transform8 = false
+    let lists = seq.clone()
     if p.pos != p.end {
         refuse(profile != 100, "PPS extensions need the High profile")?
         transform8 = p.flag()?
-        refuse(p.flag()?, "scaling matrices are not supported")?
+        if p.flag()? {
+            // Lists that the PPS leaves out come from the SPS when it has lists, else from the
+            // defaults.
+            lists = flat_lists()
+            let outer: Vec<i64> = if sps_flat { [] } else { seq.clone() }
+            read_lists(mut p, mut lists, if transform8 { 8 } else { 6 }, outer)?
+        }
         refuse(p.se(-12, 12)? != chroma_offset, "different Cb and Cr QP offsets are not supported")?
         refuse(p.pos != p.end, "data after the PPS")?
     }
 
+    let weights: Vec<i64> = if all_flat(lists) { [] } else { lists }
     Config {
-        width, height, coded_w, coded_h, chroma_offset, cabac, transform8, direct8, max_refs,
+        weights, width, height, crop_x, crop_y, coded_w, coded_h, chroma_offset, cabac, transform8, direct8, max_refs,
         max_frame_num: 1u64 << frame_num_bits, poc_type,
         max_poc_lsb: if poc_type == 0 { 1u64 << poc_bits } else { 0 }, weighted_bipred,
-        length_size, sps, pps, sps_id, pps_id, frame_num_bits, poc_bits, poc_delta,
-        baseline: profile == 66, refs0, refs1, weighted, qp, deblock_control
+        constrained_intra, length_size, held: held.clone(), sps_id, pps_id, frame_num_bits, poc_bits, poc_delta,
+        baseline: profile == 66, refs0, refs1, weighted, qp, deblock_control, frame_only
     }
 }
 
+/// The id of the PPS that the first slice of a sample names.
+priv fn slice_pps(nal: [u8], cabac: bool) -> u64 fails { Error } {
+    let r = unescape(nal, cabac)?
+    let _ = r.ue(MAX_MBS)?
+    let _ = r.ue(9)?
+    r.ue(255)?
+}
+
+/// How many parameter sets of this kind are held.
+priv fn count(held: [Held], kind: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..held.len() {
+        if held[i].kind == kind { n += 1 }
+    }
+    n
+}
+
+/// The settings for the pictures of one sample, or `None` when they are those of `c`. Parameter sets in the sample replace those held
+/// with the same id, and the first slice picks the PPS to use, so a stream may change or switch
+/// between parameter sets at any picture. `c` comes from `parse` or an earlier call. The picture
+/// size is not checked here: a decoder that cannot change it must compare it with the first.
+pub fn follow(c: Config, sample: [u8]) -> Option<Config> fails { Error } {
+    let held = c.held.clone()
+    let changed = false
+    let pps_id = c.pps_id
+    let peeked = false
+    let at: u64 = 0
+    while at < sample.len() {
+        let start = next_nal(sample, mut at, c.length_size)?
+        let nal = sample[start..at]
+        let kind = nal[0] & 31
+        if kind == 7 || kind == 8 {
+            if keep(mut held, nal)? { changed = true }
+        } else if (kind == 1 || kind == 5) && !peeked {
+            peeked = true
+            // The PPS only matters here when there is a choice, and the cabac flag only decides how
+            // much trailing padding to allow while this one number is read.
+            if count(held, 8) > 1 { pps_id = slice_pps(nal, c.cabac)? }
+        }
+    }
+    if !changed && pps_id == c.pps_id { return .None }
+    .Some(build(held, c.length_size, pps_id)?)
+}
+
 /// Finds the one slice in a sample and reads its header. Every accepted slice covers a whole
-/// picture. Whether the pictures it refers to exist is for the decoder to check. Parameter sets
-/// may be repeated but not changed.
+/// picture. Whether the pictures it refers to exist is for the decoder to check. The slice must
+/// use the PPS that `c` describes, so pass the result of `follow`.
 pub fn slice(c: Config, sample: [u8]) -> Slice fails { Error } {
-    let found: Option<Slice> = .None
+    let all = scan(c, sample, false)?
+    all[0].clone()
+}
+
+/// Finds every slice of one picture in a sample, in the order they are coded, and reads their
+/// headers. The slices must agree on the picture they belong to. Whether they cover the picture,
+/// and whether the pictures they refer to exist, is for the decoder to check. The slices must use
+/// the PPS that `c` describes, so pass the result of `follow`.
+pub fn slices(c: Config, sample: [u8]) -> Vec<Slice> fails { Error } {
+    scan(c, sample, true)?
+}
+
+/// What every slice of a picture shares: the picture's number, order and reference marking.
+priv fn same_picture(a: Slice, b: Slice) -> bool {
+    if a.frame_num != b.frame_num || a.poc_lsb != b.poc_lsb || a.idr != b.idr || a.is_ref != b.is_ref
+        || a.adaptive != b.adaptive || a.remove.len() != b.remove.len() { return false }
+    for i in 0..a.remove.len() {
+        if a.remove[i] != b.remove[i] { return false }
+    }
+    true
+}
+
+priv fn scan(c: Config, sample: [u8], many: bool) -> Vec<Slice> fails { Error } {
+    let found: Vec<Slice> = []
     let at: u64 = 0
     while at < sample.len() {
         let start = next_nal(sample, mut at, c.length_size)?
         let nal = sample[start..at]
         let kind = nal[0] & 31
         if kind == 1 || kind == 5 {
-            refuse(found.is_some(), "more than one slice in a picture")?
-            found = .Some(header(c, nal)?)
-        } else if kind == 7 {
-            refuse(!std.bytes.eq(nal, c.sps), "SPS changes inside the stream")?
-        } else if kind == 8 {
-            refuse(!std.bytes.eq(nal, c.pps), "PPS changes inside the stream")?
+            refuse(!many && !found.is_empty(), "more than one slice in a picture")?
+            let s = header(c, nal, many)?
+            if !found.is_empty() {
+                refuse(!same_picture(found[0], s), "slices of different pictures in one sample")?
+            }
+            found.push(s)
         } else {
-            // SEI, access unit delimiter, end of sequence, end of stream and filler.
-            refuse(kind != 6 && (kind < 9 || kind > 12), "unsupported NAL unit type")?
+            // Parameter sets were handled by `follow`. SEI, access unit delimiter, end of sequence,
+            // end of stream and filler need nothing.
+            refuse(kind != 6 && kind != 7 && kind != 8 && (kind < 9 || kind > 12), "unsupported NAL unit type")?
         }
     }
-    let .Some(s) = found else { fail Error { reason: "no slice in the sample" } }
-    s
+    refuse(found.is_empty(), "no slice in the sample")?
+    found
 }
 
 /// Changes to one reference list of `refs` entries.
@@ -374,12 +631,14 @@ priv fn Bits.removals(mut r: Bits, c: Config) -> Vec<u64> fails { Error } {
     out
 }
 
-priv fn header(c: Config, nal: [u8]) -> Slice fails { Error } {
+priv fn header(c: Config, nal: [u8], many: bool) -> Slice fails { Error } {
     let idr = nal[0] & 31 == 5
     let is_ref = nal[0] & 0x60 != 0
     refuse(idr && !is_ref, "IDR picture is not a reference")?
     let r = unescape(nal, c.cabac)?
-    refuse(r.ue(MAX_MBS)? != 0, "slice does not start at the first macroblock")?
+    let first_mb = r.ue(MAX_MBS)?
+    refuse(!many && first_mb != 0, "slice does not start at the first macroblock")?
+    refuse(first_mb >= c.coded_w / 16 * (c.coded_h / 16), "slice starts outside the picture")?
     let kind = r.ue(9)? % 5
     refuse(kind > 2, "only I, P and B slices are supported")?
     let is_p = kind == 0
@@ -390,6 +649,7 @@ priv fn header(c: Config, nal: [u8]) -> Slice fails { Error } {
     refuse(inter && c.max_refs == 0, "P or B slice in a stream without references")?
     refuse(r.ue(255)? != c.pps_id, "slice names a missing PPS")?
     let frame_num = r.take(c.frame_num_bits)?
+    if !c.frame_only { refuse(r.flag()?, "field pictures are not supported")? }
     if idr {
         refuse(frame_num != 0, "IDR picture with a frame number")?
         let _ = r.ue(65535)?
@@ -441,11 +701,13 @@ priv fn header(c: Config, nal: [u8]) -> Slice fails { Error } {
     let qp = c.qp + r.se(-51, 51)?
     refuse(qp < 0 || qp > 51, "slice QP out of range")?
     let deblock = true
+    let across = true
     let alpha: i64 = 0
     let beta: i64 = 0
     if c.deblock_control {
-        // Mode 2 only skips slice edges, and one slice has none inside the picture.
-        deblock = r.ue(2)? != 1
+        let idc = r.ue(2)?
+        deblock = idc != 1
+        across = idc != 2
         if deblock {
             alpha = r.se(-6, 6)? * 2
             beta = r.se(-6, 6)? * 2
@@ -455,6 +717,6 @@ priv fn header(c: Config, nal: [u8]) -> Slice fails { Error } {
     Slice {
         data: r.data, pos: r.pos, qp, is_p, is_b, idr, is_ref, frame_num, poc_lsb, direct_spatial,
         refs0, refs1, mods0, mods1, adaptive, remove, cabac_init, weights0, weights1,
-        deblock, alpha, beta
+        deblock, alpha, beta, first_mb, across
     }
 }
