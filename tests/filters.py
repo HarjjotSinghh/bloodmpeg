@@ -37,7 +37,9 @@ def fixture(kind, size):
 
 
 def raw(path, vf=None):
-    args = ["-i", str(path)] + (["-vf", vf] if vf else [])
+    # One filter thread: FFmpeg 9.1 gblur gives wrong rows on planes under about 11 rows when it
+    # slices the picture across threads, and the one-thread result is the filter's real definition.
+    args = ["-filter_threads", "1", "-i", str(path)] + (["-vf", vf] if vf else [])
     return ffmpeg(*args, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
 
 
@@ -125,6 +127,60 @@ CASES = [
     ("hflip,vflip", None, 0, 0),
     ("gray", "lutyuv=u=128:v=128", 0, 0),
     ("negate", None, 0, 0),
+    ("lutyuv=y=negval", None, 0, 0),
+    ("lutyuv=y=clipval:u=negval:v=clipval", None, 0, 0),
+    ("lutyuv=y=val*1.5:u=val/2+64", None, 0, 0),
+    ("lutyuv=y=gammaval(0.7)", None, 0, 0),
+    ("lutyuv=y=gammaval(1.8):u=128:v=maxval-val+minval", None, 0, 0),
+    ("lutyuv=y=if(gt(val\\,100)\\,0\\,val)", None, 0, 0),
+    ("lutyuv=y=pow(val\\,2)/255", None, 0, 0),
+    ("lutyuv=y=1/3*val:u=255.9:v=0.99", None, 0, 0),
+    ("lutyuv=y=-5:u=1e3", None, 0, 0),
+    ("lutyuv=y=min(val\\,w*2)+h", None, 0, 0),
+    ("lutyuv=y=clip(val*2\\,40\\,200)", None, 0, 0),
+    ("lutyuv=c0=val:c1=negval:c2=val", None, 0, 0),
+    ("lutyuv", None, 0, 0),
+    ("hue", None, 0, 0),
+    ("hue=h=30", None, 0, 0),
+    ("hue=h=-90:s=0.3:b=-0.7", None, 0, 0),
+    ("hue=s=0", None, 0, 0),
+    ("hue=s=2", None, 0, 0),
+    ("hue=s=0.5:b=0.5", None, 0, 0),
+    ("hue=H=PI/3", None, 0, 0),
+    ("hue=H=0.5:s=1.7", None, 0, 0),
+    ("hue=h=450", None, 0, 0),
+    ("hue=h=90*2:b=1.7", None, 0, 0),
+    ("hue=b=2", None, 0, 0),
+    ("hue=b=-3", None, 0, 0),
+    ("hue=b=0.04", None, 0, 0),
+    ("hue=b=-0.04", None, 0, 0),
+    ("hue=s=11", None, 0, 0),
+    ("hue=s=-10:b=10", None, 0, 0),
+    ("hue=s=-11:b=11", None, 0, 0),
+    ("hue=h=1e1:s=10", None, 0, 0),
+    ("unsharp", None, 0, 0),
+    ("unsharp=5:5:1.5:5:5:0", None, 0, 0),
+    ("unsharp=3:3:-1", None, 0, 0),
+    ("unsharp=7:5:0.8", None, 0, 0),
+    ("unsharp=3:7:2", None, 0, 0),
+    ("unsharp=13:9:1:3:13:1", None, 0, 0),
+    ("unsharp=lx=9:ly=3:la=-1.5:cx=5:cy=5:ca=1", None, 0, 0),
+    ("unsharp=luma_msize_x=7:luma_msize_y=7:luma_amount=5:chroma_amount=-2", None, 0, 0),
+    ("unsharp=5:5:0:3:3:0", None, 0, 0),
+    ("unsharp=23:3:1:23:3:1", None, 0, 0),
+    ("unsharp=5:5:0.3:5:5:0.7:5:5:1", None, 0, 0),
+    ("gblur", None, 0, 0),
+    ("gblur=sigma=1", None, 0, 0),
+    ("gblur=sigma=2.5:steps=2", None, 0, 0),
+    ("gblur=sigma=4:steps=6", None, 0, 0),
+    ("gblur=sigma=3:sigmaV=0.5", None, 0, 0),
+    ("gblur=sigma=2:sigmaV=0", None, 0, 0),
+    ("gblur=sigma=0", None, 0, 0),
+    ("gblur=sigma=2:planes=1", None, 0, 0),
+    ("gblur=sigma=2:planes=6", None, 0, 0),
+    ("gblur=sigma=2:planes=0", None, 0, 0),
+    ("gblur=sigma=30:steps=3", None, 0, 0),
+    ("gblur=1.5:2:15:0.7", None, 0, 0),
 ]
 
 REFUSALS = [
@@ -137,6 +193,13 @@ REFUSALS = [
     "boxblur=-1", "boxblur=500", "boxblur=2:1:2:1:2", "boxblur=bogus=1",
     "eq=contrast=-1", "eq=gamma_r=2", "eq=saturation=4", "eq=brightness=2", "eq=eval=frame", "eq=bogus=1",
     "setsar=2", "setdar=16/9", "setsar=1:2:3", "setsar=bogus=1", "hflip=1", "scale=64:32,", "scale='iw/2",
+    "hue=h=30:H=1", "hue=bogus=1", "hue=h=n",
+    "lutyuv=y=val/0", "lutyuv=y=sqrt(-val)", "lutyuv=y=val*", "lutyuv=y=nope", "lutyuv=a=val*2",
+    "lutyuv=bogus=1",
+    "unsharp=4:4:1", "unsharp=2", "unsharp=25", "unsharp=5:5:6", "unsharp=5:5:-3", "unsharp=13:25:1",
+    "unsharp=bogus=1", "unsharp=lx=x",
+    "gblur=sigma=1025", "gblur=sigma=-1", "gblur=steps=0", "gblur=steps=7", "gblur=planes=16",
+    "gblur=sigmaV=-2", "gblur=sigmaV=1025", "gblur=bogus=1",
 ]
 
 
