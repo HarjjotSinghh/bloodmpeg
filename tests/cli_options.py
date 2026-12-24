@@ -269,6 +269,30 @@ for rate in ["24", "30000/1001", "50"]:
     assert abs(video(same(name, ["-i", f"{name}.hevc"], audio=False))[-1] - (1 - 1 / eval(rate))) < 0.05, rate
 
 
+# Copies between containers take the same general options as conversions.
+ffmpeg("-i", "av.mp4", "-c", "copy", "carry.mkv")
+ffmpeg("-i", "av.mp4", "-c", "copy", "carry.ts")
+for source in ["carry.mkv", "carry.ts"]:
+    for target in ["carried.mkv", "carried.ts", "carried.mp4"]:
+        if Path(target).exists():
+            os.remove(target)
+        ok("-i", source, "-c", "copy", target)
+        first = Path(target).read_bytes()
+        assert len(picture_hashes(target)) == len(picture_hashes(source)), (source, target)
+        refuse("-i", source, "-c", "copy", target)
+        assert Path(target).read_bytes() == first, (source, target, "a refused copy changed the file")
+        Path(target).write_bytes(b"old")
+        run = ok("-y", "-loglevel", "error", "-i", source, "-c", "copy", target)
+        assert Path(target).read_bytes() == first, (source, target, "-y wrote something else")
+        assert run.stderr == b"", (source, target, run.stderr)
+    held = Path(source).read_bytes()
+    refuse("-y", "-i", source, "-c", "copy", source, say=b"same file")
+    assert Path(source).read_bytes() == held, (source, "the input was changed")
+    ok("-i", source, "-c", "copy", "two.mkv", "-c", "copy", "two.ts", "-y")
+    for target in ["two.mkv", "two.ts"]:
+        assert len(picture_hashes(target)) == len(picture_hashes(source)), (source, target)
+
+
 def full_disk():
     """Lets every file grow to 1000 bytes only."""
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
