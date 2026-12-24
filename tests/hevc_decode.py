@@ -138,17 +138,21 @@ def check(name, size, frames, x265, **kw):
 
 
 RANGE_LPS = None
-NEXT_LPS = None
+# transIdxLps of table 9-53. The decoder joins it with the other transitions in one table.
+NEXT_LPS = [
+    0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12,
+    13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24,
+    24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33,
+    33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
+]
 
 
 def cabac_tables():
-    global RANGE_LPS, NEXT_LPS
+    global RANGE_LPS
     if RANGE_LPS is None:
         text = (Path(__file__).resolve().parent.parent / "hevcdec/src/tables.blood").read_text()
         body = re.search(r"RANGE_LPS: \[\[u8; 4\]; 64\] = \[(.*?)\n\]", text, re.S).group(1)
         RANGE_LPS = [[int(v) for v in row.split(",")] for row in re.findall(r"\[([^\]]*)\]", body)]
-        body = re.search(r"NEXT_LPS: \[u8; 64\] = \[(.*?)\n\]", text, re.S).group(1)
-        NEXT_LPS = [int(v) for v in body.replace("\n", " ").split(",") if v.strip()]
         assert len(RANGE_LPS) == 64 and len(NEXT_LPS) == 64
     return RANGE_LPS, NEXT_LPS
 
