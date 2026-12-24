@@ -249,6 +249,22 @@ def check_stream_copy(work, source, label):
     return stream
 
 
+def check_trailing_units(work, stream, source):
+    """Units after the last picture do not make a picture, and do not stop the copy."""
+    data = stream.read_bytes()
+    sets = b"".join(b"\0\0\0\1" + u for u in nal_units(data) if u[0] >> 1 in (32, 33, 34))
+    plain = work / "trailing.plain.mp4"
+    bmpeg("-i", str(stream), "-c", "copy", str(plain))
+    for name, tail in [("sets", sets), ("delimiter", b"\0\0\1\x46\1\x50"), ("sei", b"\0\0\1\x4e\1\5\1\0\x80")]:
+        path, out = work / f"trailing_{name}.hevc", work / f"trailing_{name}.mp4"
+        path.write_bytes(data + tail)
+        bmpeg("-i", str(path), "-c", "copy", str(out))
+        assert payloads(out)[:-1] == payloads(plain)[:-1], f"{name}: packets differ"
+        assert probe(out)[1][-1]["pts"] == probe(plain)[1][-1]["pts"], f"{name}: times differ"
+        assert len(payloads(out)) == len(payloads(plain)), f"{name}: another packet appeared"
+        assert pixels(out) == pixels(source), f"{name}: pixels differ"
+
+
 def ffprobe_ok(path):
     command("ffprobe", "-v", "error", str(path))
 
@@ -394,6 +410,7 @@ def tests(work):
         ffprobe_ok(out)
 
     yield "Annex B copy with a separate audio file", stream_with_audio
+    yield "Annex B copy with units after the last picture", lambda: check_trailing_units(work, streams["s_bframes"], ordered)
     yield "refusals", lambda: check_refusals(work, ordered, hvc1, streams["s_bframes"])
 
 
