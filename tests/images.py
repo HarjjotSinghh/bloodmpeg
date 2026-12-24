@@ -100,11 +100,55 @@ def check_png_refusals(work):
     assert not (work / "refuse_two.png").exists()
 
 
+def quant_table_of(path):
+    """The first quantization table (zigzag order, 8-bit) of a JPEG file."""
+    data = Path(path).read_bytes()
+    i = 2
+    while i + 4 <= len(data):
+        assert data[i] == 0xFF, (path, i)
+        marker, length = data[i + 1], data[i + 2] * 256 + data[i + 3]
+        if marker == 0xDB:
+            assert data[i + 4] >> 4 == 0
+            return list(data[i + 5:i + 69])
+        if marker == 0xDA:
+            break
+        i += 2 + length
+    raise AssertionError(f"{path}: no quantization table")
+
+
+def check_jpeg_output(work):
+    for name in ("test", "mandel"):
+        video = work / f"{name}.mp4"
+        reference = ffmpeg("-ss", "1", "-i", str(video), "-frames:v", "1", "-pix_fmt", "rgb24",
+                           "-f", "rawvideo", "-")
+        for quality in (2, 5, 8, 15, 31):
+            ours = work / f"{name}_q{quality}.jpg"
+            theirs = work / f"{name}_ffmpeg_q{quality}.jpg"
+            bmpeg("-i", str(video), "-ss", "1", "-frames:v", "1", "-q:v", str(quality), str(ours))
+            ffmpeg("-ss", "1", "-i", str(video), "-frames:v", "1", "-q:v", str(quality), str(theirs))
+            assert size_of(ours) == (W, H)
+            assert quant_table_of(ours) == quant_table_of(theirs), (name, quality)
+            got, want = psnr(rgb(ours), reference), psnr(rgb(theirs), reference)
+            assert got >= want - 0.75, (name, quality, got, want)
+            assert ours.stat().st_size <= theirs.stat().st_size * 11 // 10, \
+                (name, quality, ours.stat().st_size, theirs.stat().st_size)
+        # The default quality and a numbered sequence.
+        default = work / f"{name}_default.jpg"
+        bmpeg("-i", str(video), "-frames:v", "1", str(default))
+        assert psnr(rgb(default), ffmpeg("-i", str(video), "-frames:v", "1", "-pix_fmt", "rgb24",
+                                         "-f", "rawvideo", "-")) > 30
+        bmpeg("-i", str(video), "-frames:v", "3", str(work / f"{name}_frame_%03d.jpg"))
+        for n in (1, 2, 3):
+            assert size_of(work / f"{name}_frame_{n:03d}.jpg") == (W, H)
+        assert not (work / f"{name}_frame_004.jpg").exists()
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_png_output(work)
         check_png_refusals(work)
+        check_jpeg_output(work)
     print("ok: images")
 
 
