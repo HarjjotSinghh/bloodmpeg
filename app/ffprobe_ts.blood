@@ -1,0 +1,351 @@
+namespace app
+
+// MPEG-TS and M2TS for `ffprobe`. Every PES packet of video is one packet; AAC is split into its
+// ADTS frames. Limits: files up to 256 MiB, H.264, HEVC and AAC with ADTS headers.
+
+/// One elementary stream while its packets are collected.
+struct FfpTsTrack {
+    pid: u64
+    /// The stream type in the program map.
+    kind: u64
+    out: FfpStream
+    /// The PES packet being collected, and where its first and last transport packets start.
+    open: Vec<u8> = []
+    at: u64 = 0
+    last: u64 = 0
+    stamp: Option<u64> = .None
+    described: bool = false
+    /// Whether the header says how far pictures are reordered.
+    known: bool = false
+    /// The end of the last ADTS frame that is not complete yet, and the time after the last whole one.
+    rest: Vec<u8> = []
+    next: Option<i64> = .None
+    frames: u64 = 0
+    average: i64 = 0
+    /// Where each packet is read, for the order of packets.
+    keys: Vec<u64> = []
+}
+
+/// The header of an ADTS frame.
+@derive(Copy)
+struct FfpAdts { size: u64, object: u64, rate_at: u64, rate: u64, channels: u64 }
+
+fn ffp_adts(d: [u8], at: u64) -> Option<FfpAdts> {
+    if at + 7 > d.len() || d[at] != 255 || d[at + 1] & 0xF6 != 0xF0 { return .None }
+    let rate_at = ((d[at + 2] >> 2) & 15).to_u64()
+    let size = (ffp_be(d, at + 3, 3) >> 5) & 0x1FFF
+    if rate_at >= FFP_AAC_RATES.len() || size < 8 { return .None }
+    let channels = ((d[at + 2] & 1).to_u64() << 2) | (d[at + 3] >> 6).to_u64()
+    .Some(FfpAdts { size, object: (d[at + 2] >> 6).to_u64() + 1, rate_at, rate: FFP_AAC_RATES[rate_at], channels })
+}
+
+/// Describes an AAC stream from an ADTS header.
+fn ffp_adts_stream(mut s: FfpStream, h: FfpAdts) fails { Problem } {
+    let config = ((h.object << 11) | (h.rate_at << 7) | (h.channels << 3))
+    ffp_aac(mut s, [(config >> 8).to_u8(), (config & 255).to_u8()])?
+    s.extradata = 0
+}
+
+/// Takes a frame into a running average of the bit rate, the way FFmpeg's ADTS parser does.
+fn ffp_adts_average(average: i64, frames: u64, h: FfpAdts) -> i64 {
+    let now = (h.size * 8 * h.rate / 1024).to_i64()
+    if frames <= 1 { now } else { average + (now - average) / frames.to_i64() }
+}
+
+/// The time one step after `at` on a clock of `rate` ticks, when steps of `num/den` seconds do not
+/// fit it. The error does not add up.
+fn ffp_step(at: i64, rate: u64, num: u64, den: u64) -> i64 {
+    let old = ffp_scaled_time(at, den, rate * num)
+    at + ffp_scaled_time(old + 1, rate * num, den) - ffp_scaled_time(old, rate * num, den)
+}
+
+/// Offsets just after every `00 00 01` in Annex B data.
+fn ffp_marks(d: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 2
+    while i < d.len() {
+        if d[i] > 1 { i += 3 }
+        else if d[i] == 1 && d[i - 1] == 0 && d[i - 2] == 0 { out.push(i + 1); i += 3 }
+        else { i += 1 }
+    }
+    out
+}
+
+/// What the NAL units of one picture say.
+@derive(Copy)
+struct FfpPicture { key: bool, extradata: u64, sps: u64, end: u64 }
+
+/// Looks through the NAL units `marks[from..to]` of `d`.
+fn ffp_picture(d: [u8], marks: [u64], from: u64, to: u64, hevc: bool) -> FfpPicture {
+    let p = FfpPicture { key: false, extradata: 0, sps: 0, end: 0 }
+    for i in from..to {
+        let at = marks[i]
+        let end = if i + 1 < marks.len() { marks[i + 1] - 3 } else { d.len() }
+        if at >= end { continue }
+        let kind = ffp_nal_kind(d[at], hevc)
+        let set = if hevc { kind >= 32 && kind <= 34 } else { kind == 7 || kind == 8 }
+        if set { p.extradata += end - at + 4 }
+        if kind == (if hevc { 33u64 } else { 7 }) && p.sps == 0 { p.sps = at; p.end = end }
+        if hevc { if kind >= 16 && kind <= 23 { p.key = true } }
+        // A recovery point message makes a picture without an IDR slice a key frame too.
+        else if kind == 5 || (kind == 6 && end - at > 2 && d[at + 1] == 6) { p.key = true }
+    }
+    p
+}
+
+fn ffp_nal_kind(first: u8, hevc: bool) -> u64 { if hevc { ((first >> 1) & 63).to_u64() } else { (first & 31).to_u64() } }
+
+/// Describes H.264 or HEVC in Annex B form from one picture. Returns whether the reordering is
+/// known and the frame rate, 0/1 when the header has none.
+fn ffp_annexb(mut s: FfpStream, d: [u8], p: FfpPicture, hevc: bool) -> (bool, ProbeRatio) fails { Problem } {
+    s.extradata = p.extradata
+    if hevc {
+        let rate = ffp_hevc_sps(mut s, d[p.sps..p.end])?
+        s.mime = ""
+        s.field("view_ids_available", "")
+        s.field("view_pos_available", "")
+        return (true, rate)
+    }
+    let (known, fields) = ffp_avc_sps(mut s, d[p.sps..p.end])?
+    s.field("is_avc", "false")
+    s.field("nal_length_size", "0")
+    (known, if fields.num > 0 { probe_ratio(fields.num, fields.den * 2) } else { fields })
+}
+
+/// A stamp on the 90 kHz clock, counted on past the point where 33 bits wrap.
+priv fn ffp_ts_time(last: Option<u64>, raw: Option<u64>) -> Option<u64> {
+    if raw is .Some(v) { return .Some(ts_in_unwrap(last, v)) }
+    .None
+}
+
+priv fn ffp_ts_signed(v: Option<u64>) -> Option<i64> {
+    if v is .Some(at) { return .Some(at.to_i64() - TS_IN_CLOCK.to_i64()) }
+    .None
+}
+
+/// Takes the PES packet a track has collected.
+priv fn ffp_ts_unit(mut t: FfpTsTrack) fails { Problem } {
+    let pes = std.mem.replace(mut t.open, [])
+    let .Some(unit) = ts_in_unit(pes) else { return }
+    let first = ffp_ts_time(t.stamp, if unit.dts is .Some(_) { unit.dts } else { unit.pts })
+    let shown = if unit.dts is .None { first } else { ffp_ts_time(first, unit.pts) }
+    if first is .Some(_) { t.stamp = first }
+    let id = pes[3].to_u64()
+    if t.kind == 0x1B || t.kind == 0x24 {
+        let hevc = t.kind == 0x24
+        let marks = ffp_marks(unit.data)
+        let p = ffp_picture(unit.data, marks, 0, marks.len(), hevc)
+        if !t.described && p.sps > 0 {
+            let (known, rate) = ffp_annexb(mut t.out, unit.data, p, hevc)?
+            t.known = known
+            t.out.avg_rate = rate
+            t.described = true
+        }
+        t.keys.push(t.at)
+        t.out.packet(FfpPacket { pts: ffp_ts_signed(shown), dts: ffp_ts_signed(first), size: unit.data.len(), at: .Some(t.at), key: p.key, pes: id })?
+        return
+    }
+    let before = t.rest.len()
+    t.rest.push_bytes(unit.data)
+    let at: u64 = 0
+    let fresh = true
+    while at + 7 <= t.rest.len() {
+        let .Some(h) = ffp_adts(t.rest, at) else { at += 1; continue }
+        if at + h.size > t.rest.len() { break }
+        if !t.described { ffp_adts_stream(mut t.out, h)?; t.described = true }
+        let place: Option<u64> = .None
+        // The time and place of a PES packet belong to the first frame that starts in it.
+        if at >= before && fresh {
+            fresh = false
+            place = .Some(t.at)
+            if shown is .Some(_) { t.next = ffp_ts_signed(shown) }
+        }
+        t.frames += 1
+        t.average = ffp_adts_average(t.average, t.frames, h)
+        t.keys.push(t.last)
+        t.out.packet(FfpPacket { pts: t.next, dts: t.next, duration: 1024 * 90000 / h.rate, size: h.size, at: place, pes: id })?
+        if t.next is .Some(now) { t.next = .Some(ffp_step(now, 90000, 1024, h.rate)) }
+        at += h.size
+    }
+    t.rest = std.slice.to_vec(t.rest[at..t.rest.len()])
+}
+
+/// The transport stream's number and the language each stream has in the program maps, by PID.
+priv fn ffp_ts_languages(data: [u8], places: [u64], maps: [u64]) -> (u64, Map<u64, str>) {
+    let out: Map<u64, str> = Map.new()
+    let number: Option<u64> = .None
+    let t = TsInTables { programs: [], streams: [], done: Set.new(), open: Map.new(), associated: true }
+    let left = maps.len() / 2
+    for at in places {
+        if left == 0 { break }
+        let d = data[at..at + TS_IN_PACKET]
+        let pid = ts_in_pid(d)
+        if pid == 0 && number is .None {
+            let s = ts_in_section(mut t, pid, d)
+            if !s.is_empty() { number = .Some(ffp_be(s, 3, 2)) }
+        }
+        let wanted = false
+        for i in 0..maps.len() / 2 { if maps[i * 2 + 1] == pid { wanted = true } }
+        if !wanted { continue }
+        let s = ts_in_section(mut t, pid, d)
+        if s.is_empty() || s[0] != 2 || t.done.contains(pid) { continue }
+        let _ = t.done.insert(pid)
+        left -= 1
+        let q = 12 + (ffp_be(s, 10, 2) & 0xFFF)
+        while q + 5 <= s.len() - 4 {
+            let stream = ffp_be(s, q + 1, 2) & 0x1FFF
+            let end = q + 5 + (ffp_be(s, q + 3, 2) & 0xFFF)
+            if end > s.len() - 4 { break }
+            let r = q + 5
+            while r + 2 <= end {
+                let size = s[r + 1].to_u64()
+                if r + 2 + size > end { break }
+                if s[r] == 0x0A && size >= 4 { let _ = out.insert(stream, ffp_text(s[r + 2..r + 5])) }
+                r += 2 + size
+            }
+            q = end
+        }
+    }
+    (number ?? 0, out)
+}
+
+/// Where every transport packet starts, at its sync byte. Damage is stepped over.
+priv fn ffp_ts_places(data: [u8], size: u64, head: u64, first: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = first + head
+    while at + TS_IN_PACKET <= data.len() {
+        if data[at] == 0x47 { out.push(at); at += size; continue }
+        at += 1
+        while at + TS_IN_PACKET <= data.len() && !ts_in_synced(data, at, size) { at += 1 }
+    }
+    out
+}
+
+/// The time between pictures, when the header does not say: the smallest step in decoding order.
+priv fn ffp_ts_step(packets: [FfpPacket]) -> u64 {
+    let best: u64 = 0
+    let last: Option<i64> = .None
+    for p in packets {
+        if p.dts is .Some(now) {
+            if last is .Some(before) && now > before {
+                let step = (now - before).to_u64()
+                if best == 0 || step < best { best = step }
+            }
+            last = .Some(now)
+        }
+    }
+    best
+}
+
+/// Fills in what needs all packets of a video stream.
+priv fn ffp_ts_video(mut t: FfpTsTrack) {
+    if t.out.avg_rate.num == 0 {
+        let step = ffp_ts_step(t.out.packets)
+        if step > 0 { t.out.avg_rate = probe_ratio(90000, step) }
+    }
+    let rate = t.out.avg_rate
+    t.out.r_rate = rate
+    let one = if rate.num > 0 { 90000 * rate.den / rate.num } else { 0 }
+    let times: Vec<i64> = []
+    let low: Option<i64> = .None
+    let high: i64 = 0
+    for i in 0..t.out.packets.len() {
+        t.out.packets[i].duration = one
+        if t.out.packets[i].pts is .Some(at) {
+            times.push(at)
+            low = .Some(std.num.min(low ?? at, at))
+            high = std.num.max(if times.len() == 1 { at } else { high }, at)
+        }
+    }
+    if !t.known { t.out.reorder = ffp_depth(times) }
+    if low is .Some(from) { t.out.start = low; t.out.length = .Some((high - from).to_u64() + one) }
+    // A picture is only handed on once the next one has been seen, and its packet the one after.
+    let keys: Vec<u64> = []
+    for i in 0..t.keys.len() { keys.push(if i + 2 < t.keys.len() { t.keys[i + 2] } else { 0xFFFF_FFFF_FFFF }) }
+    t.keys = keys
+}
+
+priv fn ffp_ts_audio(mut t: FfpTsTrack) {
+    if t.average > 0 { t.out.bit_rate = t.average.to_u64() }
+    let from: Option<i64> = .None
+    let to: i64 = 0
+    // FFmpeg measures up to the last packet that carries a time of its own.
+    for p in t.out.packets {
+        if p.pts is .Some(at) && p.at is .Some(_) {
+            if from is .None { from = .Some(at) }
+            to = at + p.duration.to_i64()
+        }
+    }
+    if from is .Some(start) {
+        t.out.start = from
+        if to > start { t.out.length = .Some((to - start).to_u64()) }
+    }
+}
+
+/// The tag FFmpeg gives a stream type: the registered letters for HEVC, the number for the others.
+priv fn ffp_ts_tag(kind: u64) -> u64 { if kind == 0x24 { ffp_tag("HEVC") } else { kind } }
+
+fn ffp_ts(data: [u8]) -> FfpFile fails { Problem } {
+    let (size, head, first) = ts_in_layout(data)?
+    let tables = ts_in_tables(data)?
+    let places = ffp_ts_places(data, size, head, first)
+    let (number, languages) = ffp_ts_languages(data, places, tables.programs)
+    let tracks: Vec<FfpTsTrack> = []
+    let by_pid: Map<u64, u64> = Map.new()
+    for i in 0..tables.streams.len() / 3 {
+        let kind = tables.streams[i * 3 + 1]
+        let pid = tables.streams[i * 3 + 2]
+        if by_pid.lookup(pid) is .Some(_) { continue }
+        let codec = match kind { 0x1B => "h264", 0x24 => "hevc", 0x0F | 0x06 => "aac", _ => "" }
+        if codec.is_empty() { fail Problem { message: "MPEG-TS: streams of type 0x${ffp_hex(kind, 2)} are not supported" } }
+        let s = ffp_stream(if codec == "aac" { "audio" } else { "video" }, codec)
+        s.tag = ffp_ts_tag(kind)
+        s.id = .Some(pid)
+        s.tick = ProbeRatio { num: 1, den: 90000 }
+        let _ = by_pid.insert(pid, tracks.len())
+        tracks.push(FfpTsTrack { pid, kind, out: s })
+    }
+    if tracks.is_empty() { fail Problem { message: "MPEG-TS: no streams found" } }
+    for at in places {
+        let d = data[at..at + TS_IN_PACKET]
+        let which: Option<u64> = by_pid.lookup(ts_in_pid(d))
+        let .Some(k) = which else { continue }
+        if d[1] & 0x80 != 0 { continue }
+        if d[3] >> 6 != 0 { fail Problem { message: "MPEG-TS: scrambled streams are not supported" } }
+        let from = ts_in_payload(d)
+        if from >= TS_IN_PACKET { continue }
+        if d[1] & 0x40 != 0 {
+            if !tracks[k].open.is_empty() { ffp_ts_unit(mut tracks[k])? }
+            tracks[k].open = []
+            tracks[k].at = at - head
+        } else if tracks[k].open.is_empty() { continue }
+        if tracks[k].open.len() > TS_IN_MAX_PES { fail Problem { message: "MPEG-TS: a PES packet is too large" } }
+        tracks[k].open.push_bytes(d[from..TS_IN_PACKET])
+        tracks[k].last = at - head
+    }
+    let c = FfpFile { name: "mpegts", long: "MPEG-TS (MPEG-2 Transport Stream)", score: 50, programs: tables.programs.len() / 2, streams: [] }
+    for k in 0..tracks.len() {
+        if !tracks[k].open.is_empty() { ffp_ts_unit(mut tracks[k])? }
+        if !tracks[k].described { fail Problem { message: "MPEG-TS: stream 0x${ffp_hex(tracks[k].pid, 1)} has no ${tracks[k].out.codec} header" } }
+        if tracks[k].out.kind == "video" { ffp_ts_video(mut tracks[k]) } else { ffp_ts_audio(mut tracks[k]) }
+        tracks[k].out.field("ts_id", "$number")
+        tracks[k].out.field("ts_packetsize", "$size")
+        let language: Option<str> = languages.lookup(tracks[k].pid)
+        if language is .Some(name) { tracks[k].out.tag_text("language", name) }
+    }
+    let next = Vec.from_fn<u64>(tracks.len(), { _ => 0 })
+    while true {
+        let best: Option<u64> = .None
+        let low: u64 = 0
+        for k in 0..tracks.len() {
+            if next[k] >= tracks[k].keys.len() { continue }
+            let here = tracks[k].keys[next[k]]
+            if best is .None || here < low { best = .Some(k); low = here }
+        }
+        let .Some(k) = best else { break }
+        c.order.push(k)
+        next[k] += 1
+    }
+    for t in tracks { c.streams.push(t.out.clone()) }
+    c
+}
