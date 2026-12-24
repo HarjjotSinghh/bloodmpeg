@@ -1,0 +1,236 @@
+namespace mpeg4
+
+// Global motion compensation: one movement of the whole picture, which any macroblock of an S
+// picture may follow. It is given by the way one, two or three corners of the picture move. The
+// numbers are those of FFmpeg, down to its rounding.
+
+/// The movement of a whole picture. A sample of the picture lies in the reference at `offset` plus
+/// its column times the first and its row times the second factor of each pair.
+@derive(Copy)
+struct Warp {
+    /// Positions are in units of 1 / 2^(accuracy + 1) samples.
+    accuracy: i64
+    /// The picture only shifts, and `offset` is in those units. Otherwise the positions have 16
+    /// more bits.
+    shift_only: bool
+    /// x and y for luma, then for chroma.
+    offset: [i64; 4]
+    /// What a step to the right and a step down add to x, then to y.
+    across: [i64; 2]
+    down: [i64; 2]
+}
+
+fn warp_none() -> Warp {
+    Warp { accuracy: 0, shift_only: true, offset: [0; 4], across: [2, 0], down: [0, 2] }
+}
+
+/// Reads one number of a corner's movement.
+fn read_corner(mut b: mpeg2.Bits, d: [u8], sizes: mpeg2.Codes) -> i64 fails { mpeg2.Error } {
+    b.more(d)
+    let size = b.code(sizes)
+    mpeg2.refuse(size > 14, "a global motion vector is damaged")?
+    if size == 0 { return 0 }
+    let bits = b.read(d, size).to_i64()
+    if bits >> (size - 1).to_i64() == 1 { bits } else { bits - (1i64 << size.to_i64()) + 1 }
+}
+
+/// Reads how the corners move, x and y for each of `points` corners.
+fn read_corners(mut b: mpeg2.Bits, d: [u8], points: u64) -> [i64; 6] fails { mpeg2.Error } {
+    let sizes = mpeg2.codes_of(CORNER_SIZES, 12)
+    let out: [i64; 6] = [0; 6]
+    for i in 0..points {
+        out[i * 2] = read_corner(mut b, d, sizes)?
+        let _ = b.flag(d)
+        out[i * 2 + 1] = read_corner(mut b, d, sizes)?
+        let _ = b.flag(d)
+    }
+    out
+}
+
+/// Turns the movement of the corners into the one of the samples, for a picture of `width` by
+/// `height` samples. The names follow the standard: the picture is first made as large as the next
+/// powers of two, so that no division per sample is needed.
+fn warp_of(corners: [i64; 6], points: u64, accuracy: i64, width: i64, height: i64) -> Warp fails { mpeg2.Error } {
+    let unit = 2i64 << accuracy
+    let rho = 3 - accuracy
+    let r = 16 / unit
+    let alpha: i64 = 1
+    let beta: i64 = 0
+    while (1i64 << alpha) < width { alpha += 1 }
+    while (1i64 << beta) < height { beta += 1 }
+    let w2 = 1i64 << alpha
+    let h2 = 1i64 << beta
+    let half = unit / 2
+    // Where the upper left, the upper right and the lower left corner go.
+    let x0 = half * corners[0]
+    let y0 = half * corners[1]
+    let x1 = half * (2 * width + corners[0] + corners[2])
+    let y1 = half * (corners[1] + corners[3])
+    let x2 = half * (corners[0] + corners[4])
+    let y2 = half * (2 * height + corners[1] + corners[5])
+    let g = Warp { accuracy, shift_only: true, offset: [x0, y0, halved_wide(x0), halved_wide(y0)], across: [unit, 0], down: [0, unit] }
+    if points < 2 { return g }
+    // The same for the corners of the larger picture, relative to the first one.
+    let right_x = 16 * w2 + rounded((width - w2) * r * x0 + w2 * (r * x1 - 16 * width), width) - r * x0
+    let right_y = rounded((width - w2) * r * y0 + w2 * r * y1, width) - r * y0
+    let shift = alpha + rho
+    let wide = w2
+    if points == 2 {
+        g.across = [right_x, right_y]
+        g.down = [-right_y, right_x]
+    } else {
+        let down_x = rounded((height - h2) * r * x0 + h2 * r * x2, height) - r * x0
+        let down_y = 16 * h2 + rounded((height - h2) * r * y0 + h2 * (r * y2 - 16 * height), height) - r * y0
+        let least = std.num.min(alpha, beta)
+        let w3 = w2 >> least
+        let h3 = h2 >> least
+        g.across = [right_x * h3, right_y * h3]
+        g.down = [down_x * w3, down_y * w3]
+        shift = alpha + beta + rho - least
+        wide = w2 * h3
+    }
+    for i in 0u64..2 {
+        let from = if i == 0 { x0 } else { y0 }
+        g.offset[i] = (from << shift) + (1i64 << (shift - 1))
+        g.offset[2 + i] = g.across[i] + g.down[i] + 2 * wide * r * from - 16 * wide + (1i64 << (shift + 1))
+    }
+    g.simplified(shift, unit)?
+}
+
+@inline
+fn halved_wide(v: i64) -> i64 { (v >> 1) | (v & 1) }
+
+/// Finds out whether the picture only shifts, and brings the numbers to 16 bits after the point.
+/// `shift` is how many they have for luma; chroma has two more.
+priv fn Warp.simplified(move g: Warp, shift: i64, unit: i64) -> Warp fails { mpeg2.Error } {
+    let one = unit << shift
+    if g.across[0] == one && g.across[1] == 0 && g.down[0] == 0 && g.down[1] == one {
+        for i in 0u64..2 {
+            g.offset[i] = g.offset[i] >> shift
+            g.offset[2 + i] = g.offset[2 + i] >> (shift + 2)
+        }
+        g.across = [unit, 0]
+        g.down = [0, unit]
+        return g
+    }
+    mpeg2.refuse(shift > 14, "the global motion of a picture is too fine")?
+    let more = 16 - shift
+    g.shift_only = false
+    for i in 0u64..2 {
+        let far = g.offset[i].abs() >= WARP_LIMIT >> more || g.offset[2 + i].abs() >= WARP_LIMIT >> (more - 2)
+        mpeg2.refuse(far || g.across[i].abs() >= WARP_LIMIT >> more || g.down[i].abs() >= WARP_LIMIT >> more, "the global motion of a picture is too large")?
+        g.offset[i] = g.offset[i] << more
+        g.offset[2 + i] = g.offset[2 + i] << (more - 2)
+        g.across[i] = g.across[i] << more
+        g.down[i] = g.down[i] << more
+    }
+    g
+}
+
+const WARP_LIMIT: i64 = 0x7FFFFFFF
+
+/// Divides by 2^n and rounds to the nearest whole number, halves away from zero.
+fn shifted_down(v: i64, n: i64) -> i64 {
+    let half = (1i64 << n) >> 1
+    if v > 0 { (v + half) >> n } else { (v + half - 1) >> n }
+}
+
+/// The mean vector of the macroblock at (x, y), x for `n` 0 and y for 1, in the unit of the other
+/// vectors. Later macroblocks predict theirs from it.
+fn Warp.mean(g: Warp, x: u64, y: u64, n: u64, quarter: bool, size: u8) -> i32 {
+    let fine: i64 = if quarter { 1 } else { 0 }
+    let sum: i64 = 0
+    if g.shift_only {
+        sum = shifted_down(g.offset[n] << fine, g.accuracy)
+    } else {
+        let one = (2i64 << g.accuracy) << 16
+        let dx = g.across[n] - if n == 0 { one } else { 0 }
+        let dy = g.down[n] - if n == 1 { one } else { 0 }
+        let start = g.offset[n] + dx * x.to_i64() * 16 + dy * y.to_i64() * 16
+        for row in 0i64..16 {
+            let v = start + dy * row
+            for _ in 0u64..16 {
+                sum += v >> 16
+                v += dx
+            }
+        }
+        sum = shifted_down(sum, g.accuracy + 8 - fine)
+    }
+    let limit = 16i64 << size.to_i64()
+    std.num.clamp(sum, -limit, limit - 1).to_i32()
+}
+
+/// Predicts the macroblock at (x, y) with the movement of the whole picture.
+fn Mover.predict_global(m: Mover, mut dst: [u8], src: [u8], x: u64, y: u64) {
+    for i in 0u64..3 {
+        let size: u64 = if i == 0 { 16 } else { 8 }
+        let from = if i == 0 { 0u64 } else { 2 }
+        if m.warp.shift_only {
+            m.shift_block(mut dst, src, i, x * size, y.to_i64() * size.to_i64(), size, m.warp.offset[from], m.warp.offset[from + 1])
+        } else {
+            m.warp_block(mut dst, src, i, x * size, y.to_i64() * size.to_i64(), size, m.warp.offset[from], m.warp.offset[from + 1])
+        }
+    }
+}
+
+/// Predicts a block of `size` by `size` samples of plane `i` that moved by (dx, dy) as a whole.
+@overflow(wrap)
+priv fn Mover.shift_block(m: Mover, mut dst: [u8], src: [u8], i: u64, x: u64, y: i64, size: u64, dx: i64, dy: i64) {
+    let g = m.warp
+    let s = m.plane(i)
+    let (width, height) = if i == 0 { (m.width, m.height) } else { (m.width >> 1, m.height >> 1) }
+    let wide = size.to_i64()
+    let left = std.num.clamp(x.to_i64() + (dx >> (g.accuracy + 1)), -wide, width)
+    let top = std.num.clamp(y + (dy >> (g.accuracy + 1)), -wide, height)
+    let fx = if left == width { 0 } else { ((dx << (3 - g.accuracy)) & 15).to_i32() }
+    let fy = if top == height { 0 } else { ((dy << (3 - g.accuracy)) & 15).to_i32() }
+    let e: [u8; 576] = [0; 576]
+    reach(mut e, src, frame_of(s), left, top, size + 1, size + 1)
+    let round: i32 = if m.down { 127 } else { 128 }
+    let (a, b, c, d) = ((16 - fx) * (16 - fy), fx * (16 - fy), (16 - fx) * fy, fx * fy)
+    for r in 0..size {
+        let to = s.offset + x + r * s.stride
+        for k in 0..size {
+            let at = r * 24 + k
+            let v = a * e[at].to_i32() + b * e[at + 1].to_i32() + c * e[at + 24].to_i32() + d * e[at + 25].to_i32()
+            dst[to + k] = ((v + round) >> 8).to_u8()
+        }
+    }
+}
+
+/// Predicts a block of `size` by `size` samples of plane `i`, each from a position of its own that
+/// starts at (ox, oy) for the first sample of the picture.
+priv fn Mover.warp_block(m: Mover, mut dst: [u8], src: [u8], i: u64, x: u64, y: i64, size: u64, ox: i64, oy: i64) {
+    let g = m.warp
+    let s = m.plane(i)
+    let bits = g.accuracy + 1
+    let one = 1i64 << bits
+    let round = (1i64 << (2 * g.accuracy + 1)) - if m.down { 1 } else { 0 }
+    let right = s.width.to_i64() - 1
+    let bottom = s.height.to_i64() - 1
+    for r in 0..size {
+        let line = y + r.to_i64()
+        let vx = ox + g.across[0] * x.to_i64() + g.down[0] * line
+        let vy = oy + g.across[1] * x.to_i64() + g.down[1] * line
+        let to = s.offset + x + r * s.stride
+        for k in 0..size {
+            let px = vx >> 16
+            let py = vy >> 16
+            let fx = px & (one - 1)
+            let fy = py & (one - 1)
+            let sx = px >> bits
+            let sy = py >> bits
+            // Outside of the picture its last samples repeat.
+            if sx < 0 || sx >= right { fx = 0 }
+            if sy < 0 || sy >= bottom { fy = 0 }
+            let at = s.offset + std.num.clamp(sx, 0, right).to_u64() + std.num.clamp(sy, 0, bottom).to_u64() * s.stride
+            let next = if fx == 0 { 0u64 } else { 1 }
+            let under = if fy == 0 { 0u64 } else { s.stride }
+            let upper = src[at].to_i64() * (one - fx) + src[at + next].to_i64() * fx
+            let lower = src[at + under].to_i64() * (one - fx) + src[at + under + next].to_i64() * fx
+            dst[to + k] = ((upper * (one - fy) + lower * fy + round) >> (2 * bits)).to_u8()
+            vx += g.across[0]
+            vy += g.across[1]
+        }
+    }
+}
