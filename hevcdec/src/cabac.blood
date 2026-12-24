@@ -1,40 +1,56 @@
 namespace hevcdec
 
 /// The arithmetic decoder of clause 9.3 with its context states. A state byte holds
-/// `pStateIdx << 1 | valMps`. Bytes past the end read as zero; `Cabac.overrun` tells.
+/// `pStateIdx << 1 | valMps`. `value` is the offset register of the standard followed by `ahead`
+/// bits read in advance, so it is compared with `range << ahead`. Every call leaves at least
+/// `CABAC_LOW` bits in advance, which covers the most any bin can take. Bytes past the end read
+/// as zero; `Cabac.overrun` tells.
 struct Cabac {
     data: Vec<u8>
     pos: u64 = 0
     range: u64 = 510
     value: u64 = 0
-    need: i64 = -8
+    ahead: u64 = 0
     ctx: Vec<u8> = []
 }
 
-@inline
-fn Cabac.byte(mut c: Cabac) -> u64 {
-    let b: u64 = if c.pos < c.data.len() { c.data[c.pos].to_u64() } else { 0 }
-    c.pos += 1
-    b
+/// The fewest bits in advance between two calls, and the most bypass bins taken in one step.
+const CABAC_LOW: u64 = 16
+
+/// Appends four bytes to the window, which holds at most 9 + 15 bits before.
+@overflow(wrap)
+fn Cabac.refill(mut c: Cabac) {
+    let at = c.pos
+    let word: u64 = 0
+    if at + 4 <= c.data.len() {
+        let b = c.data[at..at + 4]
+        word = b[0].to_u64() << 24 | b[1].to_u64() << 16 | b[2].to_u64() << 8 | b[3].to_u64()
+    } else {
+        for i in at..at + 4 { word = word << 8 | (if i < c.data.len() { c.data[i].to_u64() } else { 0 }) }
+    }
+    c.value = c.value << 32 | word
+    c.pos = at + 4
+    c.ahead += 32
 }
 
 /// Starts the engine on the bytes at `at`.
 fn Cabac.start(mut c: Cabac, at: u64) {
     c.pos = at
     c.range = 510
-    c.need = -8
-    let hi = c.byte()
-    let lo = c.byte()
-    c.value = hi << 8 | lo
+    c.value = 0
+    c.ahead = 0
+    c.refill()
+    c.ahead -= 9
+    // A first value of 510 or 511 is forbidden; keep the window below the range on such data.
+    c.value = std.num.min(c.value, (c.range << c.ahead) - 1)
 }
 
-/// The first byte after a terminating bin equal to 1. The engine holds `-1 - need` bits beyond
-/// the ones the standard's decoder has read, which puts the end of the arithmetic code in the last
-/// byte the engine took, so the next aligned data starts at `pos`.
-fn Cabac.aligned(c: Cabac) -> u64 { c.pos }
+/// The first byte after a terminating bin equal to 1. The standard's decoder has then read all but
+/// `ahead` of the bits taken from the data, and the arithmetic code ends in the byte of the last one.
+fn Cabac.aligned(c: Cabac) -> u64 { c.pos - (c.ahead >> 3) }
 
-/// True when the engine has read more bytes than the data holds.
-fn Cabac.overrun(c: Cabac) -> bool { c.pos > c.data.len() + 2 }
+/// True when the engine has used more bytes than the data holds.
+fn Cabac.overrun(c: Cabac) -> bool { c.aligned() > c.data.len() + 2 }
 
 /// Sets every context from the table of `init_type` (0 for I slices, 1 and 2 for the two inter
 /// tables) for the slice quantizer.
@@ -51,76 +67,75 @@ fn Cabac.reset(mut c: Cabac, qp: i64, init_type: u64) {
 }
 
 /// Decodes one bin with context `i`.
+@overflow(wrap)
 fn Cabac.bin(mut c: Cabac, i: u64) -> u64 {
     let s = c.ctx[i].to_u64()
-    let st = s >> 1
-    let lps = RANGE_LPS[st][(c.range >> 6) & 3].to_u64()
-    c.range -= lps
-    let scaled = c.range << 7
-    if c.value < scaled {
-        if st < 62 { c.ctx[i] = (s + 2).to_u8() }
-        if scaled < 32768 {
-            c.range = scaled >> 6
-            c.value = c.value << 1
-            c.need += 1
-            if c.need == 0 {
-                c.need = -8
-                c.value = c.value | c.byte()
-            }
-        }
-        s & 1
-    } else {
-        let n = RENORM[lps >> 3].to_u64()
-        c.value = (c.value - scaled) << n
-        c.range = lps << n
-        let mps = if st == 0 { 1 - (s & 1) } else { s & 1 }
-        c.ctx[i] = (NEXT_LPS[st].to_u64() * 2 + mps).to_u8()
-        c.need += n.to_i64()
-        if c.need >= 0 {
-            c.value = c.value | c.byte() << c.need.to_u64()
-            c.need -= 8
-        }
-        1 - (s & 1)
-    }
+    let lps = RANGE_LPS[(s >> 1) & 63][(c.range >> 6) & 3].to_u64()
+    let mps = c.range - lps
+    let scaled = mps << c.ahead
+    let low = c.value >= scaled
+    let r = if low { lps } else { mps }
+    c.value = if low { c.value - scaled } else { c.value }
+    // The range goes back to 9 bits.
+    let n = r.leading_zeros() - 55
+    c.range = r << n
+    c.ctx[i] = NEXT_STATE[(s & 127) + (if low { 128 } else { 0 })]
+    c.ahead -= n
+    if c.ahead < CABAC_LOW { c.refill() }
+    (s & 1) ^ (if low { 1 } else { 0 })
 }
 
 /// Decodes one bypass bin.
+@overflow(wrap)
 fn Cabac.bypass(mut c: Cabac) -> u64 {
-    c.value = c.value << 1
-    c.need += 1
-    if c.need >= 0 {
-        c.need = -8
-        c.value = c.value | c.byte()
-    }
-    let scaled = c.range << 7
-    if c.value >= scaled {
-        c.value -= scaled
-        1
-    } else {
-        0
-    }
+    c.ahead -= 1
+    let scaled = c.range << c.ahead
+    let one = c.value >= scaled
+    c.value = if one { c.value - scaled } else { c.value }
+    if c.ahead < CABAC_LOW { c.refill() }
+    if one { 1 } else { 0 }
 }
 
 /// Decodes `n` bypass bins, first one most significant.
 fn Cabac.bits(mut c: Cabac, n: u64) -> u64 {
     let v: u64 = 0
-    for _ in 0..n { v = v << 1 | c.bypass() }
+    let left = n
+    while left > CABAC_LOW {
+        v = v << CABAC_LOW | c.few_bits(CABAC_LOW)
+        left -= CABAC_LOW
+    }
+    v << left | c.few_bits(left)
+}
+
+/// Decodes up to `CABAC_LOW` bypass bins: together they are the quotient of the window by the range.
+@inline @overflow(wrap)
+fn Cabac.few_bits(mut c: Cabac, n: u64) -> u64 {
+    c.ahead -= n
+    let v: u64 = 0
+    if n < 4 {
+        for k in 0..n {
+            let scaled = c.range << (c.ahead + n - 1 - k)
+            let one = c.value >= scaled
+            c.value = if one { c.value - scaled } else { c.value }
+            v = v << 1 | (if one { 1 } else { 0 })
+        }
+    } else {
+        let scaled = c.range << c.ahead
+        v = c.value / scaled
+        c.value -= v * scaled
+    }
+    if c.ahead < CABAC_LOW { c.refill() }
     v
 }
 
-/// Decodes a terminating bin. After a 1 the next aligned data starts at byte `c.pos`.
+/// Decodes a terminating bin. After a 1 the next aligned data starts at `Cabac.aligned`.
 fn Cabac.terminate(mut c: Cabac) -> bool {
     c.range -= 2
-    let scaled = c.range << 7
-    if c.value >= scaled { return true }
-    if scaled < 32768 {
-        c.range = scaled >> 6
-        c.value = c.value << 1
-        c.need += 1
-        if c.need == 0 {
-            c.need = -8
-            c.value = c.value | c.byte()
-        }
+    if c.value >= c.range << c.ahead { return true }
+    if c.range < 256 {
+        c.range = c.range << 1
+        c.ahead -= 1
+        if c.ahead < CABAC_LOW { c.refill() }
     }
     false
 }
