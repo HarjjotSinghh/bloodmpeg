@@ -388,6 +388,25 @@ def hevc():
     print("PASS HEVC: MP4 to Matroska, Matroska to MP4 and Matroska to Matroska copy, with and without B-frames")
 
 
+def rotation():
+    """A turned HEVC movie: the display matrix that FFprobe reads back, and the pictures as shown."""
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25", "-t", "0.4", "-c:v", "libx265",
+           "-x265-params", "pools=none:log-level=error:frame-threads=1", "upright.mp4")
+    for name, flags in (("90", ["-display_rotation", "90"]), ("270", ["-display_rotation", "270"]),
+                        ("180", ["-display_rotation", "180"]), ("flip", ["-display_hflip"])):
+        ffmpeg(*flags, "-i", "upright.mp4", "-c", "copy", f"turned-{name}.mp4")
+        ffmpeg("-i", f"turned-{name}.mp4", "-c", "copy", f"turned-{name}.ref.mkv")
+        convert("-i", f"turned-{name}.mp4", "-c", "copy", f"turned-{name}.mkv")
+        convert("-i", f"turned-{name}.mkv", "-c", "copy", f"turned-{name}.again.mkv")
+        shown = [json.loads(command("ffprobe", "-v", "error", "-of", "json", "-show_entries",
+                                    "stream_side_data=displaymatrix,rotation", path))["streams"][0]
+                 for path in (f"turned-{name}.ref.mkv", f"turned-{name}.mkv", f"turned-{name}.again.mkv")]
+        assert shown[0]["side_data_list"], (name, shown)
+        assert shown[0] == shown[1] == shown[2], (name, shown)
+        assert pixels(f"turned-{name}.mkv") == pixels(f"turned-{name}.ref.mkv"), name
+    print("PASS a turned HEVC movie stays turned in Matroska")
+
+
 def payload(path, selector):
     """Size and hash of every packet, in order, with no times: Ogg, MP3 and FLAC files time their
     packets by their own rules."""
@@ -517,16 +536,12 @@ def refusals():
 
 
 def main():
+    groups = [h264_aac, layouts, decode, hevc, rotation, audio_codecs, several, cuts, refusals]
+    chosen = [g for g in groups if g.__name__ in sys.argv[2:]] or groups
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp)
-        h264_aac()
-        layouts()
-        decode()
-        hevc()
-        audio_codecs()
-        several()
-        cuts()
-        refusals()
+        for group in chosen:
+            group()
 
 
 main()
