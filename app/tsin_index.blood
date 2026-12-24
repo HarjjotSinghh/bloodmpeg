@@ -1,0 +1,697 @@
+/// Reads transport streams of any size. One pass over the file notes where every picture and sound
+/// frame is. A second pass then reads single frames when an output asks for them. Memory holds a
+/// window of the file per track and 64 bytes per frame.
+namespace app
+
+/// Bytes of the file that are read at once.
+const TS_IX_WINDOW: u64 = 1048576
+/// Streams that are followed at the same time.
+const TS_IX_MAX_VIDEOS: u64 = 4
+const TS_IX_MAX_SOUNDS: u64 = 16
+/// Largest PES packet of a sound stream. Its length field allows 64 KiB.
+const TS_IX_MAX_SOUND_PES: u64 = 1048576
+/// Frames of all streams together. This is more than ten hours of video with two sound tracks.
+const TS_IX_MAX_UNITS: u64 = 4000000
+/// Dependent substreams that belong to one E-AC-3 frame.
+const TS_IX_MAX_DEPENDENTS: u64 = 8
+
+/// What a stream holds.
+@derive(Copy, Eq, Show)
+enum TsIxKind { Avc, Hevc, Aac, Mpeg, Ac3, Eac3, Private }
+
+fn TsIxKind.is_video(k: TsIxKind) -> bool { k == .Avc || k == .Hevc }
+
+/// A picture or a sound frame. Times are on the 90 kHz clock without wraparound.
+@derive(Copy)
+struct TsIxUnit {
+    pts: u64
+    dts: u64
+    /// Offset in the file of the transport packet that starts its PES packet.
+    at: u64
+    /// Where it starts in the payload of that PES packet, and its bytes there. A sound frame may go
+    /// on in the next PES packet.
+    off: u64
+    raw: u64
+    /// Bytes of the packet that `TsIxReader.read` gives.
+    len: u64
+    /// Length of a sound frame, 0 for a picture.
+    dur: u64
+    key: bool
+}
+
+/// A stream of the file.
+struct TsIxTrack {
+    pid: u64
+    program: u64
+    kind: TsIxKind
+    /// Three letters, or empty when the file does not say.
+    language: str = ""
+    /// The avcC or hvcC record, or the AudioSpecificConfig of AAC.
+    config: Vec<u8> = []
+    width: u64 = 0
+    height: u64 = 0
+    rate: u64 = 0
+    channels: u64 = 0
+    /// The layer of MPEG audio.
+    layer: u64 = 0
+    units: Vec<TsIxUnit> = []
+}
+
+/// What is in a transport stream.
+struct TsIndex {
+    path: str
+    size: u64
+    head: u64
+    /// In the order of the program maps. Streams without a frame that can be read are left out.
+    tracks: Vec<TsIxTrack>
+}
+
+// ---------------------------------------------------------------------------------------------
+// The file
+
+/// The packets of a file from some place on, through a window.
+struct TsIxFile {
+    path: str
+    len: u64
+    size: u64
+    head: u64
+    pos: u64
+    window: Vec<u8>
+    window_at: u64
+}
+
+/// Up to `size` bytes of a file at `at`, less at its end.
+priv fn ts_ix_pull(path: str, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let _ = try { std.sys.Fs.read_at(fd, at, size, mut bytes)? } catch {
+        std.sys.IoError { path, kind } => { std.sys.Fs.close_quiet(move fd); fail std.sys.IoError { path, kind } }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    bytes.into_vec()
+}
+
+fn ts_ix_open(path: str) -> TsIxFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let info = std.sys.Fs.stat(path)?
+    ts_in_need(info.kind is .File, "expected a regular file")?
+    let window = ts_ix_pull(path, 0, TS_IX_WINDOW)?
+    let (size, head, start) = ts_in_layout(window)?
+    TsIxFile { path: path.clone(), len: info.len, size, head, pos: start, window: move window, window_at: 0 }
+}
+
+/// Makes the window hold `size` bytes at `at`, as far as the file goes. Answers whether it does.
+priv fn TsIxFile.hold(mut f: TsIxFile, at: u64, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at >= f.window_at && at + size <= f.window_at + f.window.len() { return true }
+    // The end of the file can be in the window already.
+    if at >= f.window_at && f.window_at + f.window.len() >= f.len { return false }
+    if at >= f.len { return false }
+    f.window = ts_ix_pull(f.path, at, TS_IX_WINDOW)?
+    f.window_at = at
+    // A file that shrinks while it is read ends where it ends now.
+    if f.window.len() < TS_IX_WINDOW { f.len = at + f.window.len() }
+    size <= f.window.len()
+}
+
+/// The place of the next packet's 188 bytes in the window, or None at the end. It searches for the
+/// sync byte again when it is lost.
+fn TsIxFile.next(mut f: TsIxFile) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    while f.hold(f.pos, f.size)? {
+        let p = f.pos - f.window_at + f.head
+        if f.window[p] == 0x47 {
+            f.pos += f.size
+            return .Some(p)
+        }
+        f.pos += 1
+        while f.hold(f.pos, f.size)? {
+            // Three packets settle it. Near the end of the file there may be fewer.
+            let _ = f.hold(f.pos, 3 * f.size)?
+            if ts_in_synced(f.window, f.pos - f.window_at + f.head, f.size) { break }
+            f.pos += 1
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Program tables
+
+/// The streams that a checked program map lists.
+priv fn ts_ix_read_map(s: [u8], mut tracks: Vec<TsIxTrack>) {
+    if s[0] != 2 || s[5] & 1 == 0 { return }
+    let program = number_be(s, 3, 2)
+    let end = s.len() - 4
+    let at = 12 + (number_be(s, 10, 2) & 0xFFF)
+    while at + 5 <= end {
+        let pid = number_be(s, at + 1, 2) & 0x1FFF
+        let next = at + 5 + (number_be(s, at + 3, 2) & 0xFFF)
+        if next > end { return }
+        let track = ts_ix_stream(s[at], s[at + 5..next])
+        track.pid = pid
+        track.program = program
+        let videos: u64 = 0
+        let sounds: u64 = 0
+        let known = false
+        for t in tracks {
+            if t.kind.is_video() { videos += 1 } else { sounds += 1 }
+            if t.pid == pid { known = true }
+        }
+        let room = if track.kind.is_video() { videos < TS_IX_MAX_VIDEOS } else { sounds < TS_IX_MAX_SOUNDS }
+        if track.width == 0 && room && !known { tracks.push(track) }
+        at = next
+    }
+}
+
+/// A big-endian number of `size` bytes, which have to exist.
+priv fn number_be(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + size { v = (v << 8) | d[i].to_u64() }
+    v
+}
+
+/// A stream from its type and descriptors. The width is 1 for one that is not supported.
+priv fn ts_ix_stream(type_: u8, more: [u8]) -> TsIxTrack {
+    let t = TsIxTrack { pid: 0, program: 0, kind: .Private }
+    let at: u64 = 0
+    let private = type_ == 6
+    while at + 2 <= more.len() {
+        let tag = more[at]
+        let size = more[at + 1].to_u64()
+        at += 2
+        if size > more.len() - at { break }
+        let body = more[at..at + size]
+        if tag == 0x0A && size >= 4 { t.language = ts_ix_language(body[0..3]) }
+        if private && tag == 0x6A { t.kind = .Ac3 }
+        if private && tag == 0x7A { t.kind = .Eac3 }
+        if private && tag == 5 && std.bytes.eq(body, b"AC-3") { t.kind = .Ac3 }
+        if private && tag == 5 && std.bytes.eq(body, b"EAC3") { t.kind = .Eac3 }
+        if private && tag == 5 && std.bytes.eq(body, b"HEVC") { t.kind = .Hevc }
+        // Subtitles, teletext and other data that is not sound.
+        if private && (tag == 0x56 || tag == 0x59 || tag == 0x45 || tag == 0x7F) { t.width = 1 }
+        at += size
+    }
+    if type_ == 0x1B { t.kind = .Avc }
+    else if type_ == 0x24 { t.kind = .Hevc }
+    else if type_ == 0x0F { t.kind = .Aac }
+    else if type_ == 3 || type_ == 4 { t.kind = .Mpeg }
+    else if type_ == 0x81 { t.kind = .Ac3 }
+    else if type_ == 0x87 { t.kind = .Eac3 }
+    else if !private { t.width = 1 }
+    t
+}
+
+/// A language code of three lower case letters, or nothing.
+priv fn ts_ix_language(d: [u8]) -> str {
+    for b in d { if b < 'a' || b > 'z' { return "" } }
+    let s = try { std.text.from_utf8_slice(d)? } catch { std.Malformed => return "" }
+    if s == "und" { return "" }
+    s.clone()
+}
+
+/// The streams of all programs, read from the start of the file.
+priv fn ts_ix_tables(path: str) -> Vec<TsIxTrack> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = TsInTables { programs: [], streams: [], done: Set.new(), open: Map.new(), associated: false }
+    let f = ts_ix_open(path)?
+    // The maps by program, so that the streams come in the order of the association table.
+    let maps: Map<u64, Vec<u8>> = Map.new()
+    let left = TS_IN_TABLE_SCAN / TS_IN_PACKET
+    while left > 0 && f.next()? is .Some(p) {
+        left -= 1
+        let d = f.window[p..p + TS_IN_PACKET]
+        if d[1] & 0x80 != 0 { continue }
+        let pid = ts_in_pid(d)
+        let is_map = false
+        for i in 0..t.programs.len() / 2 { if t.programs[i * 2 + 1] == pid { is_map = true } }
+        if pid != 0 && !is_map { continue }
+        let s = ts_in_section(mut t, pid, d)
+        if s.is_empty() { continue }
+        if pid == 0 { ts_in_read_association(mut t, s) }
+        else if s[0] == 2 && s[5] & 1 == 1 {
+            let program = number_be(s, 3, 2)
+            if !maps.contains(program) { maps.insert(program, s) }
+        }
+        if t.associated && maps.len() >= t.programs.len() / 2 { break }
+    }
+    ts_in_need(t.associated, "MPEG-TS has no program association table")?
+    let tracks: Vec<TsIxTrack> = []
+    for i in 0..t.programs.len() / 2 {
+        if maps.lookup(t.programs[i * 2]) is .Some(s) { ts_ix_read_map(s, mut tracks) }
+    }
+    tracks
+}
+
+// ---------------------------------------------------------------------------------------------
+// The first pass
+
+/// The PES packet of a stream that is being collected, and what is left of the one before.
+struct TsIxFlow {
+    open: Vec<u8> = []
+    /// Offset in the file of the packet that started it.
+    at: u64 = 0
+    bad: bool = false
+    count: u64 = 16
+    /// The last time stamp, to follow the clock over its wraparound.
+    last: Option<u64> = .None
+    /// The start of a sound frame that goes on in the next PES packet, and where that start is.
+    rest: Vec<u8> = []
+    rest_at: u64 = 0
+    rest_off: u64 = 0
+    /// Time of the last stamped sound frame, and samples since then.
+    anchor: Option<u64> = .None
+    samples: u64 = 0
+    /// Parameter sets and the first key picture were found.
+    ready: bool = false
+    sps: Vec<Vec<u8>> = []
+    pps: Vec<Vec<u8>> = []
+}
+
+/// The state of the first pass.
+struct TsIxPass {
+    tracks: Vec<TsIxTrack>
+    flows: Vec<TsIxFlow>
+    /// The first time stamp of the file. All streams count from the same turn of the clock.
+    first: Option<u64> = .None
+    units: u64 = 0
+}
+
+/// Reads the whole file once and lists the frames of every stream that can be copied.
+fn ts_ix_index(path: str) -> TsIndex needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let tracks = ts_ix_tables(path)?
+    ts_in_need(!tracks.is_empty(), "MPEG-TS has no video or sound stream that is supported")?
+    let flows: Vec<TsIxFlow> = []
+    // One more than the number of the track, by PID.
+    let slots = Vec.from_fn<u64>(8192, { _ => 0 })
+    for i in 0..tracks.len() {
+        slots[tracks[i].pid] = i + 1
+        flows.push(TsIxFlow {})
+    }
+    let s = TsIxPass { tracks, flows }
+    let f = ts_ix_open(path)?
+    while f.next()? is .Some(p) {
+        let d = f.window[p..p + TS_IN_PACKET]
+        let slot = slots[ts_in_pid(d)]
+        if slot != 0 { s.feed(slot - 1, d, f.window_at + p)? }
+    }
+    for i in 0..s.flows.len() { s.end_packet(i, true)? }
+    let found: Vec<TsIxTrack> = []
+    for i in 0..s.tracks.len() {
+        if !s.tracks[i].units.is_empty() { found.push(ts_ix_take(mut s.tracks[i])) }
+    }
+    TsIndex { path: path.clone(), size: f.size, head: f.head, tracks: found }
+}
+
+priv fn ts_ix_take(mut t: TsIxTrack) -> TsIxTrack {
+    std.mem.replace(mut t, TsIxTrack { pid: 0, program: 0, kind: .Private })
+}
+
+/// Takes one transport packet of the track `i`.
+fn TsIxPass.feed(mut s: TsIxPass, i: u64, d: [u8], at: u64) fails { Problem } {
+    if d[1] & 0x80 != 0 {
+        // The error flag: whatever this packet carried is gone.
+        s.flows[i].bad = true
+        s.flows[i].count = 16
+        return
+    }
+    ts_in_need(d[3] >> 6 == 0, "encrypted MPEG-TS is not supported")?
+    let from = ts_in_payload(d)
+    let count = (d[3] & 15).to_u64()
+    let last = s.flows[i].count
+    // A packet can say that its count does not follow the one before.
+    let jump = (d[3] >> 4) & 3 == 3 && d[4] > 0 && d[5] & 0x80 != 0
+    if d[3] & 0x10 == 0 { return }
+    if last < 16 && count == last && !jump { return }
+    if last < 16 && !jump && count != (last + 1) % 16 { s.flows[i].bad = true }
+    s.flows[i].count = count
+    if from >= TS_IN_PACKET { return }
+    if d[1] & 0x40 != 0 {
+        s.end_packet(i, false)?
+        s.flows[i].at = at
+    } else if s.flows[i].open.is_empty() { return }
+    let limit = if s.tracks[i].kind.is_video() { TS_IN_MAX_PES } else { TS_IX_MAX_SOUND_PES }
+    ts_in_need(s.flows[i].open.len() + TS_IN_PACKET <= limit, "MPEG-TS PES packet is too large")?
+    s.flows[i].open.push_bytes(d[from..TS_IN_PACKET])
+}
+
+/// Takes the PES packet that has been collected. `last` marks the end of the stream.
+fn TsIxPass.end_packet(mut s: TsIxPass, i: u64, last: bool) fails { Problem } {
+    let open = std.mem.replace(mut s.flows[i].open, [])
+    let bad = std.mem.replace(mut s.flows[i].bad, false)
+    let video = s.tracks[i].kind.is_video()
+    let unit: Option<TsInUnit> = if bad || open.is_empty() { .None } else { ts_in_unit(open) }
+    if bad { s.flows[i].rest = []; s.flows[i].anchor = .None }
+    let pts: Option<u64> = .None
+    let dts: Option<u64> = .None
+    let data: Vec<u8> = []
+    if unit is .Some(u) {
+        if u.pts is .Some(raw) {
+            let near: Option<u64> = if s.flows[i].last is .Some(t) { .Some(t) } else { s.first }
+            let t = ts_in_unwrap(near, raw)
+            if s.first is .Some(first) { ts_in_span(first, t)? } else { s.first = .Some(t) }
+            s.flows[i].last = .Some(t)
+            pts = .Some(t)
+            dts = .Some(if u.dts is .Some(v) { ts_in_unwrap(.Some(t), v) } else { t })
+        }
+        data = u.data
+    } else if !last { return }
+    if video {
+        if !data.is_empty() { ts_ix_picture(mut s.tracks[i], mut s.flows[i], data, pts, dts ?? 0)? }
+    } else { ts_ix_sound(mut s.tracks[i], mut s.flows[i], data, pts, last)? }
+    ts_in_need(s.tracks[i].units.len() <= TS_IX_MAX_UNITS, "MPEG-TS has too many frames")?
+    if last {
+        s.units = 0
+        for t in s.tracks { s.units += t.units.len() }
+        ts_in_need(s.units <= TS_IX_MAX_UNITS, "MPEG-TS has too many frames")?
+    }
+}
+
+/// Lists a picture, which is all of a PES packet. Pictures before the first key frame cannot be
+/// decoded and are left out.
+priv fn ts_ix_picture(mut t: TsIxTrack, mut f: TsIxFlow, data: [u8], pts: Option<u64>, dts: u64) fails { Problem } {
+    let hevc_ = t.kind == .Hevc
+    let marks = ts_in_nals(data)
+    let len: u64 = 0
+    let key = false
+    let picture = false
+    let delimiters: u64 = 0
+    for k in 0..marks.len() / 2 {
+        let nal = data[marks[k * 2]..marks[k * 2 + 1]]
+        let name = if hevc_ { "HEVC" } else { "H.264" }
+        ts_in_need(nal[0] & 0x80 == 0, "damaged $name NAL unit")?
+        len += 4 + nal.len()
+        let kind = if hevc_ { (nal[0] >> 1) & 63 } else { nal[0] & 31 }
+        if kind == (if hevc_ { 35 } else { 9 }) { delimiters += 1 }
+        ts_in_need(delimiters <= 1, "several $name pictures in one PES packet are not supported")?
+        if hevc_ {
+            if kind >= 16 && kind <= 23 { key = true }
+            if kind < 32 { picture = true }
+        } else {
+            if kind == 5 { key = true }
+            if kind >= 1 && kind <= 5 { picture = true }
+            if !f.ready && kind == 7 && f.sps.is_empty() { f.sps.push(nal.to_vec()) }
+            if !f.ready && kind == 8 && f.pps.is_empty() { f.pps.push(nal.to_vec()) }
+        }
+    }
+    if !picture { return }
+    if !f.ready {
+        if !key { return }
+        if hevc_ {
+            let d = try { hevc.describe(data)? } catch { hevc.Error { .. } => return }
+            t.config = d.config
+            t.width = d.width
+            t.height = d.height
+        } else {
+            if f.sps.is_empty() || f.pps.is_empty() { return }
+            let info = ts_in_sps(f.sps[0])?
+            t.config = ts_in_config(f.sps, f.pps, info)?
+            t.width = info.width
+            t.height = info.height
+        }
+        f.ready = true
+    }
+    let name = if hevc_ { "HEVC" } else { "H.264" }
+    let .Some(time) = pts else { fail Problem { message: "$name picture without a time stamp" } }
+    ts_in_need(dts <= time, "$name picture decoded after it is shown")?
+    t.units.push(TsIxUnit { pts: time, dts, at: f.at, off: 0, raw: data.len(), len, dur: 0, key })
+}
+
+/// The header of a sound frame.
+@derive(Copy)
+struct TsIxFrame {
+    /// Bytes of the whole frame, and those of an ADTS header that is not part of the packet.
+    size: u64
+    head: u64
+    samples: u64
+    rate: u64
+    channels: u64
+    /// The AudioSpecificConfig of AAC in two bytes, or the layer of MPEG audio.
+    config: u64
+    /// An E-AC-3 substream that belongs to the frame before.
+    dependent: bool
+}
+
+/// Bytes that are enough to read any of the headers below.
+const TS_IX_HEADER: u64 = 7
+
+/// Lists the sound frames that end in this PES packet and keeps the start of one that does not.
+priv fn ts_ix_sound(mut t: TsIxTrack, mut f: TsIxFlow, data: [u8], pts: Option<u64>, last: bool) fails { Problem } {
+    let buf = std.mem.replace(mut f.rest, [])
+    let old = buf.len()
+    let old_at = f.rest_at
+    let old_off = f.rest_off
+    buf.push_bytes(data)
+    let stamp = pts
+    let p: u64 = 0
+    while p < buf.len() {
+        // The stamp of a PES packet is that of the first frame that starts in it.
+        if p >= old && stamp is .Some(time) {
+            f.anchor = .Some(time)
+            f.samples = 0
+            stamp = .None
+        }
+        let whole = false
+        let size: u64 = 0
+        if buf.len() - p >= TS_IX_HEADER {
+            if t.kind == .Private { t.kind = ts_ix_probe(buf[p..]) }
+            let .Some(h) = ts_ix_frame(t.kind, buf[p..]) else { p += 1; continue }
+            size = h.size
+            whole = size <= buf.len() - p
+            let parts: u64 = 0
+            // Without the next header it is not known whether the frame goes on.
+            while whole && t.kind == .Eac3 {
+                let next = p + size
+                if buf.len() - next < TS_IX_HEADER { whole = last; break }
+                let .Some(n) = ts_ix_frame(.Eac3, buf[next..]) else { break }
+                if !n.dependent { break }
+                parts += 1
+                ts_in_need(parts <= TS_IX_MAX_DEPENDENTS, "E-AC-3 frame has too many substreams")?
+                size += n.size
+                whole = size <= buf.len() - p
+            }
+            if whole {
+                ts_ix_add(mut t, mut f, h, size, if p < old { old_at } else { f.at }, if p < old { old_off + p } else { p - old })
+                p += size
+                continue
+            }
+        }
+        if !last {
+            f.rest = buf[p..].to_vec()
+            f.rest_at = if p < old { old_at } else { f.at }
+            f.rest_off = if p < old { old_off + p } else { p - old }
+        }
+        return
+    }
+}
+
+/// Lists one sound frame. The first one says what the track holds. Frames of another format are
+/// left out, because a file has room for one format.
+priv fn ts_ix_add(mut t: TsIxTrack, mut f: TsIxFlow, h: TsIxFrame, size: u64, at: u64, off: u64) {
+    if t.rate == 0 {
+        t.rate = h.rate
+        t.channels = h.channels
+        if t.kind == .Aac { t.config = [(h.config >> 8).to_u8(), (h.config & 255).to_u8()] }
+        if t.kind == .Mpeg { t.layer = h.config }
+    }
+    // Sound before the first stamp has no place in time.
+    let .Some(anchor) = f.anchor else { return }
+    let start = anchor + (f.samples * 90000 + h.rate / 2) / h.rate
+    f.samples += h.samples
+    let end = anchor + (f.samples * 90000 + h.rate / 2) / h.rate
+    let same = if t.kind == .Aac { h.config == number_be(t.config, 0, 2) } else { t.kind != .Mpeg || h.config == t.layer }
+    if h.rate != t.rate || !same { return }
+    t.units.push(TsIxUnit {
+        pts: start, dts: start, at, off: off + h.head, raw: size - h.head, len: size - h.head, dur: end - start, key: true
+    })
+}
+
+/// What a private stream holds, by the header of its first frame.
+priv fn ts_ix_probe(d: [u8]) -> TsIxKind {
+    if ts_ix_frame(.Aac, d).is_some() { return .Aac }
+    if d[0] == 0x0B && d[1] == 0x77 { return if d[5] >> 3 > 10 { .Eac3 } else { .Ac3 } }
+    .Private
+}
+
+/// Reads the header at the start of `d`, which holds `TS_IX_HEADER` bytes at least.
+priv fn ts_ix_frame(kind: TsIxKind, d: [u8]) -> Option<TsIxFrame> {
+    match kind {
+        .Aac => ts_ix_adts(d),
+        .Mpeg => ts_ix_mpeg(d),
+        .Ac3 => ts_ix_ac3(d),
+        .Eac3 => ts_ix_ac3(d),
+        _ => .None,
+    }
+}
+
+const TS_IX_AAC_RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+priv fn ts_ix_adts(d: [u8]) -> Option<TsIxFrame> {
+    // Twelve sync bits, layer 0.
+    if d[0] != 0xFF || d[1] & 0xF6 != 0xF0 { return .None }
+    let head: u64 = if d[1] & 1 == 1 { 7 } else { 9 }
+    let profile = (d[2] >> 6).to_u64() + 1
+    let index = ((d[2] >> 2) & 15).to_u64()
+    let channels = (d[2] & 1).to_u64() * 4 + (d[3] >> 6).to_u64()
+    let size = (number_be(d, 3, 3) >> 5) & 0x1FFF
+    // Several blocks in a frame and channel layouts inside the data are not supported.
+    if index >= 13 || channels == 0 || d[6] & 3 != 0 || size <= head { return .None }
+    .Some(TsIxFrame {
+        size, head, samples: 1024, rate: TS_IX_AAC_RATES[index], channels: if channels == 7 { 8 } else { channels },
+        config: (profile << 11) | (index << 7) | (channels << 3), dependent: false
+    })
+}
+
+/// Kilobits per second of MPEG-1 layers I, II and III, then MPEG-2 layer I and layers II and III.
+const TS_IX_MPEG_BITS: [[u64; 15]; 5] = [
+    [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+    [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+]
+const TS_IX_MPEG_RATES: [u64; 3] = [44100, 48000, 32000]
+
+priv fn ts_ix_mpeg(d: [u8]) -> Option<TsIxFrame> {
+    if d[0] != 0xFF || d[1] & 0xE0 != 0xE0 { return .None }
+    let version = (d[1] >> 3) & 3
+    let layer = 4 - ((d[1] >> 1) & 3).to_u64()
+    let bits = (d[2] >> 4).to_u64()
+    let index = ((d[2] >> 2) & 3).to_u64()
+    if version == 1 || layer == 4 || bits == 0 || bits == 15 || index == 3 { return .None }
+    let full = version == 3
+    let shift: u64 = if full { 0 } else if version == 2 { 1 } else { 2 }
+    let rate = TS_IX_MPEG_RATES[index] >> shift
+    let row: u64 = if full { layer - 1 } else if layer == 1 { 3 } else { 4 }
+    let speed = TS_IX_MPEG_BITS[row][bits] * 1000
+    let pad = ((d[2] >> 1) & 1).to_u64()
+    let samples: u64 = if layer == 1 { 384 } else if layer == 3 && !full { 576 } else { 1152 }
+    let size = if layer == 1 { (12 * speed / rate + pad) * 4 } else { samples / 8 * speed / rate + pad }
+    .Some(TsIxFrame {
+        size, head: 0, samples, rate, channels: if d[3] >> 6 == 3 { 1 } else { 2 }, config: layer, dependent: false
+    })
+}
+
+const TS_IX_AC3_BITS: [u64; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+const TS_IX_AC3_RATES: [u64; 3] = [48000, 44100, 32000]
+const TS_IX_AC3_CHANNELS: [u64; 8] = [2, 1, 2, 3, 3, 4, 4, 5]
+
+/// AC-3 or E-AC-3: the version field, at the same place in both, tells them apart.
+priv fn ts_ix_ac3(d: [u8]) -> Option<TsIxFrame> {
+    if d[0] != 0x0B || d[1] != 0x77 { return .None }
+    let version = d[5] >> 3
+    let code = (d[4] >> 6).to_u64()
+    if version > 16 { return .None }
+    if version > 10 {
+        let size = ((number_be(d, 2, 2) & 0x7FF) + 1) * 2
+        let blocks: u64 = 6
+        let rate: u64 = 0
+        let half = ((d[4] >> 4) & 3).to_u64()
+        if code == 3 {
+            if half == 3 { return .None }
+            rate = TS_IX_AC3_RATES[half] / 2
+        } else {
+            rate = TS_IX_AC3_RATES[code]
+            blocks = if half == 3 { 6 } else { half + 1 }
+        }
+        let channels = TS_IX_AC3_CHANNELS[((d[4] >> 1) & 7).to_u64()] + (d[4] & 1).to_u64()
+        if size < TS_IX_HEADER { return .None }
+        return .Some(TsIxFrame { size, head: 0, samples: blocks * 256, rate, channels, config: 0, dependent: d[2] >> 6 == 1 })
+    }
+    let index = (d[4] & 63).to_u64()
+    if code == 3 || index >= 38 { return .None }
+    let speed = TS_IX_AC3_BITS[index / 2]
+    let size: u64 = if code == 0 { speed * 4 } else if code == 1 { (speed * 320 / 147 + index % 2) * 2 } else { speed * 6 }
+    let mode = (d[6] >> 5).to_u64()
+    // The flag of the low channel follows the mix levels that the mode calls for.
+    let skip: u64 = 3
+    if mode & 1 == 1 && mode != 1 { skip += 2 }
+    if mode & 4 != 0 { skip += 2 }
+    if mode == 2 { skip += 2 }
+    let bits = d[6].to_u64() * 256 + (if d.len() > 7 { d[7].to_u64() } else { 0 })
+    let low = (bits >> (15 - skip)) & 1
+    let slow: u64 = if version > 8 { (version - 8).to_u64() } else { 0 }
+    .Some(TsIxFrame {
+        size, head: 0, samples: 1536, rate: TS_IX_AC3_RATES[code] >> slow, channels: TS_IX_AC3_CHANNELS[mode] + low,
+        config: 0, dependent: false
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The second pass
+
+/// Reads single frames. Each track has a window of its own, so frames of several tracks can be read
+/// in turn. It is fast when the frames of a track are read in order.
+struct TsIxReader {
+    files: Vec<TsIxFile>
+    /// Payload of the PES packets from the one at `at` on, by track.
+    held: Vec<TsIxHeld>
+}
+
+struct TsIxHeld {
+    at: u64 = 0xFFFFFFFFFFFFFFFF
+    data: Vec<u8> = []
+    count: u64 = 16
+}
+
+fn TsIxReader.new(x: TsIndex) -> TsIxReader needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = std.sys.Fs.stat(x.path)?.len
+    let r = TsIxReader { files: [], held: [] }
+    for _ in x.tracks {
+        r.files.push(TsIxFile { path: x.path.clone(), len, size: x.size, head: x.head, pos: 0, window: [], window_at: 0 })
+        r.held.push(TsIxHeld {})
+    }
+    r
+}
+
+/// The frame `u` of the track `i`: pictures with a length of four bytes in front of every NAL unit,
+/// AAC without its ADTS header, other sound as it is in the file.
+fn TsIxReader.read(mut r: TsIxReader, x: TsIndex, i: u64, u: TsIxUnit) -> Vec<u8>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let end = u.off + u.raw
+    if r.held[i].at != u.at {
+        r.held[i] = TsIxHeld { at: u.at }
+        r.files[i].pos = u.at - x.head
+    }
+    ts_ix_collect(mut r.files[i], mut r.held[i], x.tracks[i].pid, end)?
+    let data = r.held[i].data
+    ts_in_need(data.len() >= end, "MPEG-TS file changed while it was read")?
+    let part = data[u.off..end]
+    if !x.tracks[i].kind.is_video() { return part.to_vec() }
+    let marks = ts_in_nals(part)
+    let out: Vec<u8> = Vec.with_capacity(u.len)
+    for k in 0..marks.len() / 2 {
+        let nal = part[marks[k * 2]..marks[k * 2 + 1]]
+        out.push_u32_be(nal.len().to_u32())
+        out.push_bytes(nal)
+    }
+    ts_in_need(out.len() == u.len, "MPEG-TS file changed while it was read")?
+    out
+}
+
+/// Reads PES packets from the place of the file on until there are `want` bytes of payload.
+priv fn ts_ix_collect(mut f: TsIxFile, mut held: TsIxHeld, pid: u64, want: u64) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let open: Vec<u8> = []
+    while held.data.len() < want {
+        // The packet after the last one of a PES packet is needed to know that it is the last.
+        let back = f.pos
+        let .Some(p) = f.next()? else { break }
+        let d = f.window[p..p + TS_IN_PACKET]
+        if ts_in_pid(d) != pid || d[3] & 0x10 == 0 { continue }
+        let count = (d[3] & 15).to_u64()
+        let jump = (d[3] >> 4) & 3 == 3 && d[4] > 0 && d[5] & 0x80 != 0
+        if held.count == count && !jump { continue }
+        let from = ts_in_payload(d)
+        if d[1] & 0x40 != 0 && !open.is_empty() {
+            f.pos = back
+            ts_ix_put(mut held, open)
+            open = []
+            continue
+        }
+        held.count = count
+        if from >= TS_IN_PACKET || (open.is_empty() && d[1] & 0x40 == 0) { continue }
+        ts_in_need(open.len() + TS_IN_PACKET <= TS_IN_MAX_PES, "MPEG-TS PES packet is too large")?
+        open.push_bytes(d[from..TS_IN_PACKET])
+    }
+    if !open.is_empty() { ts_ix_put(mut held, open) }
+}
+
+priv fn ts_ix_put(mut held: TsIxHeld, open: [u8]) {
+    if ts_in_unit(open) is .Some(u) { held.data.push_bytes(u.data) }
+}

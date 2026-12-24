@@ -1,0 +1,153 @@
+/// Text subtitles of a Matroska file as a file of their own: SubRip and WebVTT to `.srt` or `.vtt`,
+/// ASS and SSA to `.ass` or `.ssa`. Other codecs, and ASS to SubRip or WebVTT, are refused.
+///
+/// The settings that a `S_TEXT/WEBVTT` block keeps in its additions are not carried.
+namespace app
+
+/// Text that one subtitle track may hold in all.
+const MKV_SUBS_MAX: u64 = 1 << 26
+
+/// Subtitle events are ordered and numbered as they show. One line of an ASS file.
+priv struct MkvEvent { order: u64, layer: str, rest: str, start: u64, end: u64 }
+
+/// Writes the subtitle track that the job names, or the first one.
+fn mkv_subs_file(job: CarryJob) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let o = job.o
+    let m = mkv_open(o.input)?
+    let i = mkv_subs_pick(m, job.maps)?
+    let t = m.tracks[i]
+    let is_ass = t.codec == "S_TEXT/ASS" || t.codec == "S_TEXT/SSA" || t.codec == "S_ASS" || t.codec == "S_SSA"
+    let is_vtt = t.codec == "S_TEXT/WEBVTT" || t.codec.starts_with("D_WEBVTT/")
+    if !is_ass && !is_vtt && t.codec != "S_TEXT/UTF8" { fail Problem { message: "subtitle codec ${t.codec} cannot be extracted" } }
+    if is_ass != (o.format == "ass") { fail Problem { message: "subtitle codec ${t.codec} cannot be written to this format" } }
+    let cues = mkv_subs_cues(m, i, o)?
+    let out = std.bytes.Bytes.new()
+    if is_ass {
+        out = mkv_subs_ass(mkv_subs_text(t.private)?, cues)?
+    } else {
+        let head: Vec<str> = []
+        if is_vtt {
+            if t.codec.starts_with("D_WEBVTT/") { for c in mut cues { mkv_subs_split(mut c) } }
+            let first = mkv_subs_text(t.private)?
+            let lines = sub_lines(first)
+            let block = sub_join(lines, 0, lines.len())
+            head.push(if block.starts_with("WEBVTT") { block } else if block.is_empty() { "WEBVTT" } else { "WEBVTT\n\n$block" })
+        }
+        let subs = Subtitles { vtt: is_vtt, head, cues }
+        out = if o.format == "srt" { write_srt(subs) } else { write_vtt(subs) }
+    }
+    if o.to_pipe() { std.sys.Stdio.write_out(out.view_of())?; return }
+    let sink = CarrySink.open(o.output, false)?
+    errdefer carry_remove(o.output)
+    defer CarrySink.close(move sink)
+    sink.push(out.view_of())?
+    sink.flush()?
+    carry_said(o)?
+}
+
+priv fn mkv_subs_pick(m: mkvread.Mkv, maps: [CarryMap]) -> u64 fails { Problem } {
+    let found: Vec<CarryTrack> = []
+    for i in 0..m.tracks.len() { found.push(carry_mkv_track(m, i)) }
+    let mapped = carry_pick(found, maps, false, false)?
+    let picks: Vec<u64> = [i for i in mapped if m.tracks[i].kind == 17]
+    if picks.is_empty() { fail Problem { message: "no subtitle track" } }
+    if picks.len() > 1 { fail Problem { message: "a subtitle file holds one track, choose it with -map 0:s:N" } }
+    picks[0]
+}
+
+/// The time of a block in milliseconds of the file.
+priv fn mkv_subs_at(t: mkvread.MkvTrack, k: u64) -> i64 { mkv_ms(t.frames[k].time_ns).to_i64() }
+
+/// The start of the clock: the first picture or sound, or text less than a second before it. Sound
+/// counts from its block, not from the codec delay before it, which nobody hears.
+priv fn mkv_subs_origin(m: mkvread.Mkv) -> i64 {
+    let none: i64 = 0x3FFFFFFFFFFFFFFF
+    let media = none
+    let text = none
+    for t in m.tracks {
+        for k in 0..t.frames.len() {
+            if t.kind == 17 { text = std.num.min(text, mkv_subs_at(t, k)) } else { media = std.num.min(media, mkv_subs_at(t, k)) }
+        }
+    }
+    if media == none || (text < media && media - text < 1000) { text } else { media }
+}
+
+/// The blocks inside the cut as cues, in the order in which they start.
+priv fn mkv_subs_cues(m: mkvread.Mkv, i: u64, o: Options) -> Vec<Cue> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = m.tracks[i]
+    let origin = mkv_subs_origin(m)
+    let from = sub_ms(o.start_ns).to_i64()
+    let until: i64 = if o.duration_ns == 0 { 0x3FFFFFFFFFFFFFFF } else { sub_ms(o.start_ns + o.duration_ns).to_i64() }
+    let cues: Vec<Cue> = []
+    let size: u64 = 0
+    for k in 0..t.frames.len() {
+        let at = mkv_subs_at(t, k) - origin
+        if at < from || at >= until { continue }
+        size += m.packet_len(i, k)
+        if size > MKV_SUBS_MAX { fail Problem { message: "subtitle track exceeds 64 MiB" } }
+        let data = try { m.packet(i, k)? } catch {
+            mkvread.Error { at: byte, reason } => fail Problem { message: "Matroska byte $byte: $reason" },
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let start = (at - from).to_u64()
+        let length = if t.frames[k].duration_ns != 0 { t.frames[k].duration_ns } else { t.default_ns }
+        cues.push(Cue { start, end: start + mkv_ms(length), text: mkv_subs_text(data)? })
+    }
+    cues.sort_by({ a, b => mkv_subs_order(a.start, b.start) })
+    cues
+}
+
+priv fn mkv_subs_order(a: u64, b: u64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// UTF-8 without the zero bytes that some writers end a block with.
+priv fn mkv_subs_text(data: [u8]) -> str fails { Problem } {
+    let end = data.len()
+    while end > 0 && data[end - 1] == 0 { end -= 1 }
+    let text = try { std.text.from_utf8_slice(data[0..end])? } catch { _ => fail Problem { message: "subtitles must be UTF-8" } }
+    if text.contains("\0") { fail Problem { message: "damaged subtitle text" } }
+    text.clone()
+}
+
+/// Takes the name and the settings off a WebM cue: they are its first two lines.
+priv fn mkv_subs_split(mut c: Cue) {
+    let lines = sub_lines(c.text)
+    if lines.len() < 2 { return }
+    c.id = lines[0].clone()
+    c.tail = lines[1].clone()
+    c.text = sub_join(lines, 2, lines.len())
+}
+
+/// `H:MM:SS.cc`, the clock of ASS, rounded to the nearest hundredth.
+priv fn mkv_subs_clock(ms: u64) -> str {
+    let c = (ms + 5) / 10
+    "${c / 360000}:${sub_pad(c / 6000 % 60, 2)}:${sub_pad(c / 100 % 60, 2)}.${sub_pad(c % 100, 2)}"
+}
+
+/// An ASS file: the header of the track, then one line per event in the order that the blocks number.
+priv fn mkv_subs_ass(head: str, cues: [Cue]) -> std.bytes.Bytes fails { Problem } {
+    let events: Vec<MkvEvent> = []
+    for c in cues {
+        let text = c.text
+        let a = text.find(",") ?? text.len()
+        if a == text.len() { fail Problem { message: "damaged ASS subtitle" } }
+        let tail = text[a + 1..text.len()].clone()
+        let b = tail.find(",") ?? tail.len()
+        if b == tail.len() { fail Problem { message: "damaged ASS subtitle" } }
+        let order = try { number(text[0..a])? } catch { Problem { .. } => fail Problem { message: "damaged ASS subtitle" } }
+        let rest = tail[b + 1..tail.len()].clone()
+        // A line end inside the text would start a line of its own in the file.
+        let lines = sub_lines(rest)
+        events.push(MkvEvent { order, layer: tail[0..b].clone(), rest: std.text.join(lines, "\\N"), start: c.start, end: c.end })
+    }
+    events.sort_by({ a, b => mkv_subs_order(a.order, b.order) })
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    if !head.is_empty() && !head.ends_with("\n") { out.push_str("\r\n") }
+    if !head.contains("[Events]") {
+        out.push_str("[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n")
+    }
+    for e in events {
+        out.push_str("Dialogue: ${e.layer},${mkv_subs_clock(e.start)},${mkv_subs_clock(e.end)},${e.rest}\n")
+    }
+    out
+}

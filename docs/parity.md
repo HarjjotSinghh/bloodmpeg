@@ -13,10 +13,12 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Fragmented MP4 output | done | `e2e.py` streaming | |
 | Fragmented MP4 input | done | `fragmented_input.py`, `workflows.py` | Local or from a URL. Read into memory, up to 256 MiB |
 | MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |
-| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | HEVC converts to H.264, or copies whole files only. Opus, MP3 and FLAC do not go to MP4 |
+| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | Opus, MP3 and FLAC do not go to MP4. Attachments are lost |
+| MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only |
 | MOV input and output | partial | `mov.py`, `mov_output.py`, `mjpeg.py`, `prores.py` | Up to 256 MiB, no tags, no float PCM. H.264 or MJPEG output |
 | MPEG-TS output | done | `e2e.py` streaming | |
-| MPEG-TS input | partial | `ts_input.py` | Read into memory, up to 256 MiB. HEVC converts to H.264, or copies to MP4 only |
+| MPEG-TS input | done | `ts_input.py`, `large_ts.py` | Files of any size and stdin. Time stamps that go back are refused |
+| HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 do not go to MP4 |
 | WebM with VP9, AV1 and Opus | partial | `new_video.py`, `webm_audio.py` | Opt-in, needs codec libraries |
 | AVI input and output | partial | `avi.py` | Up to 256 MiB. Output needs a constant frame rate and takes H.264 or MJPEG without B-frames, with PCM or MP3 |
 | FLV, Ogg video | missing | | |
@@ -27,11 +29,11 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| HLS output | done | `e2e.py` streaming | TS segments, EVENT playlist |
+| HLS output | done | `e2e.py` streaming, `hls_fmp4.py` | EVENT, VOD and sliding playlists. No master playlist with several variants |
 | HLS input, finished and live | done | `workflows.py`, `live_hls.py` | |
-| HLS master playlists | partial | `hls_master.py` | Separate audio renditions are refused |
+| HLS master playlists | partial | `hls_master.py`, `hls_fmp4.py` | One separate audio rendition is read, none is written |
 | HLS discontinuities, AES-128, byte ranges | done | `hls_master.py` | The joined timeline is continuous and differs from FFmpeg's |
-| HLS with fragmented MP4 segments | missing | | |
+| HLS with fragmented MP4 segments | partial | `hls_fmp4.py` | Input up to 256 MiB, with one initialization segment |
 | DASH, RTMP, RTSP, SRT, UDP | missing | | |
 
 ## Video codecs
@@ -104,7 +106,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | ffprobe style output | done | `ffprobe_output.py` | Streams, format and packets as JSON, CSV or default text. HLS input is refused |
 | SRT and WebVTT | done | `workflows.py` | |
 | Standalone ASS files | done | `ass_subtitles.py` | To and from SRT and WebVTT. SSA v4 styles are refused |
-| Embedded subtitles | missing | | |
+| Embedded subtitles | partial | `mkv_subtitles.py` | Kept in MKV and extracted to SRT, WebVTT or ASS. Not in MP4, MPEG-TS or HLS |
 
 ## Needs a person
 
