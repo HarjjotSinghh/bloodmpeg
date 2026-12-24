@@ -1,0 +1,367 @@
+namespace app
+
+// Lays out and draws one ASS event the way libass does: the font size is the height of a line, lines
+// wrap into even lengths, spaces at line ends do not count, and vertical sizes scale with the
+// height of the picture while positions scale in both directions. No kerning (unless the script
+// asks for it), no ligatures and no right-to-left text.
+
+/// Glyphs drawn together. It keeps the outline of a run below the rasterizer's limit.
+priv const SUB_MAX_RUN: u64 = 48
+/// Rounds of evening out the lines of one event.
+priv const SUB_MAX_EVEN: u64 = 256
+priv const SUB_MAX_PIXELS: f64 = 16384.0
+/// The largest outline in pixels.
+priv const SUB_MAX_BORDER: f64 = 256.0
+/// The slant libass gives to a font without an italic style.
+priv const SUB_SLANT: f64 = 0.33984375
+
+struct SubImage { mask: glyph.Mask, ink: TextInk }
+
+/// The scale from script to picture. `edge_x` and `edge_y` are those of outlines and shadows.
+@derive(Copy)
+struct SubScale { x: f64, y: f64, edge_x: f64, edge_y: f64 }
+
+/// One character. `x` is where it starts, `step` the room it takes, `up` and `down` its line's part
+/// above and below the baseline.
+@derive(Copy)
+priv struct SubGlyph { code: u32, look: u64, font: u64, id: u64, x: f64, step: f64, up: f64, down: f64, starts: bool, soft: bool }
+
+/// A laid-out event. `lines` holds the place after the last glyph of each line and its baseline.
+struct SubLayout {
+    glyphs: Vec<SubGlyph>, ends: Vec<u64>, bases: Vec<f64>
+    left: f64, top: f64, right: f64, bottom: f64
+}
+
+/// The fonts of a script. `known` maps `family|bold|italic` to a place in `list`.
+struct SubFonts { list: Vec<TextFont>, known: Map<str, u64> }
+
+fn sub_font_key(s: AssStyle) -> str { "${s.font}|${s.bold}|${s.italic}" }
+
+fn SubFonts.of(f: SubFonts, s: AssStyle) -> u64 { f.known.get_cloned(sub_font_key(s)) ?? 0 }
+
+fn sub_round(v: f64) -> f64 { std.f64.floor(v + 0.5) }
+
+priv fn sub_up(f: glyph.Font) -> i64 { if f.win_ascent + f.win_descent > 0 { f.win_ascent } else { f.ascent } }
+
+/// The height of a line in font units. It is what the font size stands for.
+priv fn sub_tall(f: glyph.Font) -> i64 {
+    let v = if f.win_ascent + f.win_descent > 0 { f.win_ascent + f.win_descent } else { f.ascent - f.descent }
+    if v > 0 { v } else { f.units }
+}
+
+/// Pixels for one font unit.
+priv fn sub_unit(f: glyph.Font, s: AssStyle, scale: SubScale) -> f64 {
+    std.f64.min(s.size * scale.y, SUB_MAX_PIXELS) / sub_tall(f).to_f64()
+}
+
+/// Makes the last visible slanted glyph at the end of `gs` as wide as it is drawn, so that it does
+/// not touch the upright glyph that follows. Spaces between the two stay as they are.
+priv fn sub_lean(mut gs: Vec<SubGlyph>, e: SubText, fonts: SubFonts, scale: SubScale) fails { glyph.Error } {
+    let i = gs.len()
+    while i > 0 && e.looks[gs[i - 1].look].italic {
+        i -= 1
+        let g = gs[i]
+        let s = e.looks[g.look].clone()
+        let f = fonts.list[g.font].font
+        let o = f.outline(g.id)?
+        if o.xs.is_empty() { continue }
+        let wide = sub_unit(f, s, scale) * std.f64.min(s.scale_x, 10000.0) / 100.0
+        o.transform(wide, 0.0, sub_slant(f, s) * wide, wide, 0.0, 0.0)
+        gs[i].step = std.f64.max(g.step, o.bounds().right)
+        return
+    }
+}
+
+priv fn sub_slant(f: glyph.Font, s: AssStyle) -> f64 { if s.italic && !f.italic { SUB_SLANT } else { 0.0 } }
+
+priv fn sub_glyphs(e: SubText, script: AssScript, fonts: SubFonts, scale: SubScale) -> Vec<SubGlyph> fails { Problem } {
+    let picked: Vec<u64> = []
+    for s in e.looks { picked.push(fonts.of(s)) }
+    let out = Vec.with_capacity<SubGlyph>(e.chars.len())
+    for i in 0..e.chars.len() {
+        let look = e.which[i]
+        let font = picked[look]
+        let code = e.chars[i]
+        let id = fonts.list[font].font.glyph(if code == 160 || code == 10 { 32 } else { code })
+        let unit = sub_unit(fonts.list[font].font, e.looks[look], scale)
+        let wide = unit * std.f64.min(e.looks[look].scale_x, 10000.0) / 100.0
+        let high = unit * std.f64.min(e.looks[look].scale_y, 10000.0) / 100.0
+        let up = sub_up(fonts.list[font].font)
+        let step = if code == 10 { 0.0 } else {
+            fonts.list[font].font.advance(id).to_f64() * wide + e.looks[look].spacing * scale.x * e.looks[look].scale_x / 100.0 }
+        if script.kerning && i > 0 && out[i - 1].font == font && out[i - 1].look == look {
+            out[i - 1].step += fonts.list[font].font.kern(out[i - 1].id, id).to_f64() * wide
+        }
+        if i > 0 && e.looks[out[i - 1].look].italic && !e.looks[look].italic {
+            try { sub_lean(mut out, e, fonts, scale)? } catch { glyph.Error { reason } => fail Problem { message: "subtitles: $reason" } }
+        }
+        out.push(SubGlyph { code, look, font, id, x: 0.0, step, up: up.to_f64() * high,
+            down: (sub_tall(fonts.list[font].font) - up).to_f64() * high, starts: i == 0, soft: false })
+    }
+    let x = 0.0
+    for i in 0..out.len() {
+        out[i].x = x
+        x += out[i].step
+    }
+    out
+}
+
+/// Starts a new line after each line break and wherever a line would pass `room`. A space may pass it.
+priv fn sub_wrap(mut gs: Vec<SubGlyph>, room: f64, soft: bool) {
+    let from: u64 = 0
+    let space: Option<u64> = .None
+    for i in 0..gs.len() {
+        let cut: Option<u64> = .None
+        if gs[i].code == 10 { cut = .Some(i) }
+        else if soft && gs[i].code != 32 && gs[i].x + gs[i].step - gs[from].x >= room { cut = space }
+        if cut is .Some(at) {
+            if at + 1 < gs.len() {
+                gs[at + 1].starts = true
+                gs[at + 1].soft = gs[i].code != 10
+            }
+            from = std.num.min(at + 1, gs.len() - 1)
+            space = .None
+        }
+        if gs[i].code == 32 && i >= from { space = .Some(i) }
+    }
+}
+
+priv fn sub_span(gs: Vec<SubGlyph>, from: u64, to: u64) -> f64 { gs[to].x + gs[to].step - gs[from].x }
+
+/// Moves the last word of a line to the next one while that makes the two more alike.
+priv fn sub_even(mut gs: Vec<SubGlyph>) {
+    for _ in 0..SUB_MAX_EVEN {
+        let moved = false
+        let starts: Vec<u64> = []
+        for i in 0..gs.len() { if gs[i].starts { starts.push(i) } }
+        for k in 1..starts.len() {
+            let a = starts[k - 1]
+            let b = starts[k]
+            let end = if k + 1 < starts.len() { starts[k + 1] } else { gs.len() }
+            if !gs[b].soft { continue }
+            let w = b - 1
+            while w > a && gs[w].code == 32 { w -= 1 }
+            while w > a && gs[w].code != 32 { w -= 1 }
+            let last = w
+            while last > a && gs[last].code == 32 { last -= 1 }
+            if gs[w].code == 32 { w += 1 }
+            if w <= a || w >= b { continue }
+            let now = std.f64.abs(sub_span(gs, a, b - 1) - sub_span(gs, b, end - 1))
+            let then = std.f64.abs(sub_span(gs, a, last) - sub_span(gs, w, end - 1))
+            if then < now {
+                gs[w].starts = true
+                gs[w].soft = true
+                gs[b].starts = false
+                gs[b].soft = false
+                starts[k] = w
+                moved = true
+            }
+        }
+        if !moved { return }
+    }
+}
+
+/// Lays out `e` on the picture `g`, not yet moved out of the way of other events.
+fn sub_layout(e: SubText, script: AssScript, fonts: SubFonts, g: Geometry, scale: SubScale) -> SubLayout fails { Problem } {
+    let gs = sub_glyphs(e, script, fonts, scale)?
+    let room = g.w.to_f64() - (e.left + e.right) * scale.x
+    sub_wrap(mut gs, room, e.wrap != 2)
+    if e.wrap != 1 && e.wrap != 2 { sub_even(mut gs) }
+    let l = SubLayout { glyphs: [], ends: [], bases: [], left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    let side = (e.align + 2) % 3
+    let anchor = if e.placed is .Some(p) { p.x * scale.x } else {
+        e.left * scale.x + (if side == 0 { 0.0 } else if side == 1 { room / 2.0 } else { room }) }
+    let y = 0.0
+    let first = 0.0
+    let last_up = 0.0
+    let last_down = 0.0
+    let from: u64 = 0
+    while from < gs.len() {
+        let to = from + 1
+        while to < gs.len() && !gs[to].starts { to += 1 }
+        let a = from
+        let b = to
+        while b > a && (gs[b - 1].code == 32 || gs[b - 1].code == 10) { b -= 1 }
+        while a < b && gs[a].code == 32 { a += 1 }
+        let up = 0.0
+        let down = 0.0
+        for i in from..to { up = std.f64.max(up, gs[i].up); down = std.f64.max(down, gs[i].down) }
+        if a == b && from > 0 { up = last_up / 2.0; down = last_down / 2.0 }
+        last_up = up
+        last_down = down
+        if from == 0 { first = up }
+        let wide = if a < b { sub_span(gs, a, b - 1) } else { 0.0 }
+        let left = anchor - (if side == 0 { 0.0 } else if side == 1 { wide / 2.0 } else { wide })
+        l.left = if from == 0 { left } else { std.f64.min(l.left, left) }
+        l.right = if from == 0 { left + wide } else { std.f64.max(l.right, left + wide) }
+        let shift = if a < b { left - gs[a].x } else { 0.0 }
+        for i in a..b { gs[i].x += shift; l.glyphs.push(gs[i]) }
+        l.ends.push(l.glyphs.len())
+        l.bases.push(y + up)
+        y += up + down
+        from = to
+    }
+    let band = (e.align - 1) / 3
+    let top = if e.placed is .Some(p) { p.y * scale.y - (if band == 0 { y } else if band == 1 { y / 2.0 } else { 0.0 }) }
+        else if band == 0 { g.h.to_f64() - e.vertical * scale.y - y }
+        else if band == 1 { (g.h.to_f64() - y) / 2.0 } else { e.vertical * scale.y }
+    // libass puts the first baseline on a whole pixel.
+    top = sub_round(top + first) - first
+    for i in 0..l.bases.len() { l.bases[i] += top }
+    l.top = top
+    l.bottom = top + y
+    l
+}
+
+/// Adds a rectangle to an outline, whose y axis points up. The corners go clockwise like a glyph's.
+priv fn sub_bar(mut o: glyph.Outline, left: f64, top: f64, right: f64, bottom: f64) {
+    for p in [(left, top), (right, top), (right, bottom), (left, bottom)] {
+        o.xs.push(p.0)
+        o.ys.push(0.0 - p.1)
+        o.on.push(true)
+    }
+    o.ends.push(o.xs.len())
+}
+
+priv fn sub_eighth(v: f64) -> f64 { std.f64.floor(v * 8.0 + 0.5) / 8.0 }
+
+/// The outline of the glyphs `from..to`, which share a look, on the baseline `base`.
+priv fn sub_outline(l: SubLayout, f: glyph.Font, s: AssStyle, from: u64, to: u64, base: f64, scale: SubScale)
+    -> glyph.Outline fails { Problem } {
+    let unit = sub_unit(f, s, scale)
+    let wide = unit * std.f64.min(s.scale_x, 10000.0) / 100.0
+    let high = unit * std.f64.min(s.scale_y, 10000.0) / 100.0
+    let slant = sub_slant(f, s) * wide
+    let heavy = sub_heavy(f, s, scale)
+    let all = glyph.Outline.new()
+    for i in from..to {
+        let x = sub_eighth(l.glyphs[i].x)
+        if x > 100000.0 || x < -100000.0 { continue }
+        let o = try { f.outline(l.glyphs[i].id)? } catch { glyph.Error { reason } => fail Problem { message: "subtitles: $reason" } }
+        o.transform(wide, 0.0, slant, high, x + heavy, heavy - base)
+        all.append(o)
+    }
+    let left = l.glyphs[from].x
+    let right = l.glyphs[to - 1].x + l.glyphs[to - 1].step
+    let thick = f.underline_size.to_f64() * high / 2.0
+    if s.under && thick > 0.0 {
+        let y = base - f.underline_at.to_f64() * high
+        sub_bar(mut all, left, y - thick, right, y + thick)
+    }
+    if s.strike {
+        // DejaVu's place and width of the line. The reader does not give the font's own.
+        let y = base - 0.259 * f.units.to_f64() * high
+        let half = 0.025 * f.units.to_f64() * high
+        sub_bar(mut all, left, y - half, right, y + half)
+    }
+    all
+}
+
+/// How far a font without a bold style grows on each side, as FreeType's emboldening does it.
+priv fn sub_heavy(f: glyph.Font, s: AssStyle, scale: SubScale) -> f64 {
+    if s.bold && !f.bold { sub_unit(f, s, scale) * f.units.to_f64() / 128.0 } else { 0.0 }
+}
+
+priv fn sub_mask(o: glyph.Outline, across: f64, down: f64, g: Geometry) -> glyph.Mask fails { Problem } {
+    try { o.flatten()?.render_wide(across, down, text_frame(g)) } catch { glyph.Error { reason } => fail Problem { message: "subtitles: $reason" } }
+}
+
+/// Takes the glyphs out of their outline, as libass does under see-through text.
+priv fn sub_hollow(mut edge: glyph.Mask, fill: glyph.Mask) {
+    for y in 0..fill.height {
+        let row = fill.top + y.to_i64() - edge.top
+        if row < 0 || row >= edge.height.to_i64() { continue }
+        for x in 0..fill.width {
+            let column = fill.left + x.to_i64() - edge.left
+            if column < 0 || column >= edge.width.to_i64() { continue }
+            let at = row.to_u64() * edge.width + column.to_u64()
+            let g = fill.data[y * fill.width + x]
+            let o = edge.data[at]
+            edge.data[at] = if o > g { o - g / 2 } else { 0 }
+        }
+    }
+}
+
+fn sub_ink(color: u64) -> TextInk {
+    text_rgb(((color & 255) << 16) | (color & 0xff00) | ((color >> 16) & 255), 255 - (color >> 24))
+}
+
+/// The outline's width in pixels at `scale`, which is `edge_x` or `edge_y`.
+fn sub_border(s: AssStyle, scale: f64) -> f64 { std.f64.min(s.border * scale, SUB_MAX_BORDER) }
+
+priv fn sub_shadow(s: AssStyle, scale: f64) -> f64 { sub_eighth(std.f64.min(s.shadow * scale, 4096.0)) }
+
+/// The images of an event: shadows first, then outlines and boxes, then the text.
+struct SubDrawn { shadows: Vec<SubImage>, edges: Vec<SubImage>, fills: Vec<SubImage>, bytes: u64 }
+
+priv fn SubDrawn.add(mut d: SubDrawn, move mask: glyph.Mask, color: u64, rank: u64) {
+    if mask.data.is_empty() || (color >> 24) == 255 { return }
+    d.bytes += mask.data.len()
+    let image = SubImage { mask, ink: sub_ink(color) }
+    if rank == 0 { d.shadows.push(move image) } else if rank == 1 { d.edges.push(move image) } else { d.fills.push(move image) }
+}
+
+/// Draws the glyphs `from..to` of one line. `fades` is true for an event with `\fad`, whose text is
+/// see-through part of the time.
+priv fn sub_paint_run(mut d: SubDrawn, l: SubLayout, f: glyph.Font, s: AssStyle, from: u64, to: u64, base: f64, g: Geometry,
+    scale: SubScale, fades: bool) fails { Problem } {
+    let across = sub_border(s, scale.edge_x)
+    let down = sub_border(s, scale.edge_y)
+    let heavy = sub_heavy(f, s, scale)
+    let shadow = (sub_shadow(s, scale.edge_x), sub_shadow(s, scale.edge_y))
+    let o = sub_outline(l, f, s, from, to, base, scale)?
+    let fill = sub_mask(o, heavy, heavy, g)?
+    let edge = glyph.Outline.new()
+    let grow: (f64, f64) = (0.0, 0.0)
+    let bordered = across > 0.0 && down > 0.0
+    let boxed = s.frame == 3 && bordered
+    if boxed {
+        sub_bar(mut edge, l.glyphs[from].x - across, base - l.glyphs[from].up - down,
+            l.glyphs[to - 1].x + l.glyphs[to - 1].step + across, base + l.glyphs[from].down + down)
+    } else { edge.append(o); grow = (heavy + across, heavy + down) }
+    let hollow = !boxed && bordered && (fades || (s.fill >> 24) > 0)
+    if shadow.0 + shadow.1 > 0.0 && s.frame != 4 {
+        let moved = glyph.Outline.new()
+        moved.append(edge)
+        moved.transform(1.0, 0.0, 0.0, 1.0, shadow.0, 0.0 - shadow.1)
+        let m = sub_mask(moved, grow.0, grow.1, g)?
+        if hollow {
+            o.transform(1.0, 0.0, 0.0, 1.0, shadow.0, 0.0 - shadow.1)
+            sub_hollow(mut m, sub_mask(o, heavy, heavy, g)?)
+        }
+        d.add(move m, s.back, 0)
+    }
+    if bordered {
+        let m = sub_mask(edge, grow.0, grow.1, g)?
+        if hollow { sub_hollow(mut m, fill) }
+        d.add(move m, s.edge, 1)
+    }
+    d.add(move fill, s.fill, 2)
+}
+
+/// Draws a laid-out event moved down by `shift` pixels.
+fn sub_draw(l: SubLayout, e: SubText, fonts: SubFonts, g: Geometry, scale: SubScale, shift: f64) -> SubDrawn fails { Problem } {
+    let d = SubDrawn { shadows: [], edges: [], fills: [], bytes: 0 }
+    if l.glyphs.is_empty() { return d }
+    let s = e.looks[0].clone()
+    if s.frame == 4 {
+        let grow = (sub_border(s, scale.edge_x), sub_border(s, scale.edge_y))
+        let more = (sub_round(s.shadow * scale.edge_x), sub_round(s.shadow * scale.edge_y))
+        let o = glyph.Outline.new()
+        sub_bar(mut o, sub_round(l.left - grow.0) - more.0, sub_round(l.top + shift - grow.1) - more.1,
+            sub_round(l.right + grow.0) + more.0, sub_round(l.bottom + shift + grow.1) + more.1)
+        d.add(sub_mask(o, 0.0, 0.0, g)?, s.back, 0)
+    }
+    let from: u64 = 0
+    for line in 0..l.ends.len() {
+        while from < l.ends[line] {
+            let to = from + 1
+            while to < l.ends[line] && to - from < SUB_MAX_RUN && l.glyphs[to].look == l.glyphs[from].look { to += 1 }
+            let look = e.looks[l.glyphs[from].look].clone()
+            sub_paint_run(mut d, l, fonts.list[l.glyphs[from].font].font, look, from, to, l.bases[line] + shift, g, scale,
+                e.fade_in > 0.0 || e.fade_out > 0.0)?
+            from = to
+        }
+    }
+    d
+}
