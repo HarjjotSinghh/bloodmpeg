@@ -73,17 +73,41 @@ CASES = [
     ("scale=iw*2:ih*2:flags=neighbor", None, 0, 0),
     ("scale=-2:32:flags=neighbor", None, 0, 0),
     ("scale=iw/2:ih/2:flags=neighbor", None, 0, 0),
-    ("scale=48:32:flags=bilinear", None, 5, 45),
-    ("scale=iw*2:ih*2:flags=bilinear", None, 5, 45),
-    ("scale=48:32", None, 6, 45),
-    ("scale=iw*2:ih*2", None, 6, 45),
-    ("scale=iw/2:ih/2", None, 6, 45),
-    ("scale=-2:32:flags=bicubic", None, 6, 45),
-    ("scale=64:64:force_original_aspect_ratio=decrease", None, 6, 45),
-    ("scale=48:32:flags=lanczos", None, 6, 45),
-    ("scale=iw*2:ih*2:flags=lanczos", None, 6, 45),
-    ("scale=w=32:h=ow/2", None, 6, 45),
-    ("scale=w=oh*2:h=32", None, 6, 45),
+    ("scale=48:32:flags=bilinear", None, 0, 0),
+    ("scale=iw*2:ih*2:flags=bilinear", None, 0, 0),
+    ("scale=48:32", None, 0, 0),
+    ("scale=iw*2:ih*2", None, 0, 0),
+    ("scale=iw/2:ih/2", None, 0, 0),
+    ("scale=-2:32:flags=bicubic", None, 0, 0),
+    ("scale=64:64:force_original_aspect_ratio=decrease", None, 0, 0),
+    ("scale=48:32:flags=lanczos", None, 0, 0),
+    ("scale=iw*2:ih*2:flags=lanczos", None, 0, 0),
+    ("scale=w=32:h=ow/2", None, 0, 0),
+    ("scale=w=oh*2:h=32", None, 0, 0),
+    ("scale=48:32:flags=area", None, 0, 0),
+    ("scale=48:32:flags=spline", None, 0, 0),
+    ("scale=48:32:flags=gauss", None, 0, 0),
+    ("scale=48:32:flags=sinc", None, 0, 0),
+    ("scale=48:32:flags=bicublin", None, 0, 0),
+    ("scale=iw*2:ih*2:flags=area", None, 0, 0),
+    ("scale=iw*2:ih*2:flags=spline", None, 0, 0),
+    ("scale=iw*2:ih*2:flags=gauss", None, 0, 0),
+    ("scale=iw*2:ih*2:flags=sinc", None, 0, 0),
+    ("scale=iw*2:ih*2:flags=bicublin", None, 0, 0),
+    ("scale=64:iw/2+8:flags=area", None, 0, 0),
+    ("scale=64:iw/2+8:flags=spline", None, 0, 0),
+    ("scale=64:iw/2+8:flags=gauss", None, 0, 0),
+    ("scale=64:iw/2+8:flags=sinc", None, 0, 0),
+    ("scale=64:iw/2+8:flags=bicublin", None, 0, 0),
+    ("scale=20:18", None, 0, 0),
+    ("scale=150:16", None, 0, 0),
+    ("scale=100:20:flags=bicubic+accurate_rnd", None, 0, 0),
+    ("scale=48:32:flags=lanczos+accurate_rnd+bitexact", None, 0, 0),
+    ("scale=48:32:flags=bitexact", None, 0, 0),
+    ("scale=iw:ih:flags=lanczos", None, 0, 0),
+    ("scale=iw:32", None, 0, 0),
+    ("scale=64:ih", None, 0, 0),
+    ("scale=48:32:flags=print_info+area+full_chroma_int", None, 0, 0),
     ("pad=iw+16:ih+8:8:4:color=red", None, 0, 0),
     ("pad=iw+20:ih+10:(ow-iw)/2:(oh-ih)/2", None, 0, 0),
     ("pad=iw+20:ih+10:-1:-1:color=0x3366cc", None, 0, 0),
@@ -204,7 +228,7 @@ CASES = [
 ]
 
 REFUSALS = [
-    "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=64:32:flags=sinc", "scale=0:0:0:0:0:0:0:0:0",
+    "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=64:32:flags=nosuch", "scale=64:32:flags=bicubic+lanczos", "scale=64:32:flags=experimental", "scale=0:0:0:0:0:0:0:0:0",
     "scale=iw*0.75:ih*0.75", "scale=64:32:force_original_aspect_ratio=maybe", "scale=1/0:32",
     "pad=iw-2:ih", "pad=iw+4:ih:0:0:color=nosuchcolour",
     "transpose=4", "transpose=sideways", "crop=iw+2:ih", "crop=16:16:1:0", "crop=16:16:500:0",
@@ -248,7 +272,7 @@ def check_graph_quoting():
                                 env={**os.environ, "PATH": "/nonexistent"}, capture_output=True, timeout=60)
         assert result.returncode == 0, (spec, result.stderr)
         worst, psnr = compare(raw(target), want)
-        assert worst <= 4, (spec, worst, psnr)
+        assert worst == 0, (spec, worst, psnr)
     for spec, reason in GRAPH_QUOTING_REFUSALS:
         target = work / "graph-refused.y4m"
         target.unlink(missing_ok=True)
@@ -260,13 +284,13 @@ def check_graph_quoting():
 
 # H.264 pictures have their chroma samples at the left of each pair, where y4m has them in the
 # centre, so the scaler takes other chroma weights. Luma does not depend on it.
-FILM_SCALES = [("scale=160:120", 4), ("scale=48:32", 4), ("scale=160:120:flags=bilinear", 4),
-               ("scale=64:64:flags=neighbor", 0), ("hflip,scale=128:96", 4), ("fps=5,scale=160:120", 4),
-               ("scale=128:64,trim=end_frame=2", 4)]
+FILM_SCALES = [("scale=160:120", 0), ("scale=48:32", 0), ("scale=160:120:flags=bilinear", 0),
+               ("scale=64:64:flags=neighbor", 0), ("hflip,scale=128:96", 0), ("fps=5,scale=160:120", 0),
+               ("scale=128:64,trim=end_frame=2", 0)]
 
 
 def check_film_scales():
-    """The chroma of H.264 pictures sits at the left. Within 4 of FFmpeg, and at least 55 dB."""
+    """The chroma of H.264 pictures sits at the left."""
     film = work / "film.mp4"
     ffmpeg("-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10", "-frames:v", "5", "-pix_fmt", "yuv420p",
            "-c:v", "libx264", "-bf", "0", str(film))
@@ -274,7 +298,7 @@ def check_film_scales():
     for spec, limit in FILM_SCALES:
         want, got = raw(film, spec), bmpeg_raw(film, spec)
         worst, psnr = compare(got, want)
-        if worst > limit or psnr < 55:
+        if worst > limit:
             failures.append((spec, worst, round(psnr, 1)))
     assert not failures, failures
     print(f"PASS {len(FILM_SCALES)} scales of an H.264 film")
