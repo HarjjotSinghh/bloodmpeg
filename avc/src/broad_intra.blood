@@ -1,0 +1,252 @@
+namespace avc
+
+// Intra prediction of the general decoder (8.3), on the samples of the frame itself.
+
+/// Predicts an intra macroblock and adds its residual. `mode` is that of an Intra_16x16 one.
+fn broad_intra(mut w: BroadWork, mode: u64) fails { Error } {
+    let planes: u64 = if w.c.chroma == 3 { 3 } else { 1 }
+    if w.mbs[w.at].kind == INTRA16 {
+        for p in 0..planes { broad_square(mut w, p, 16, 16, [2u64, 1, 0, 3][mode])? }
+        broad_add_luma(mut w, [2u64, 1, 0, 0][mode])
+    } else {
+        for p in 0..planes { broad_blocks(mut w, p)? }
+    }
+    if w.c.chroma == 3 { return }
+    let kind = w.mbs[w.at].chroma_mode
+    let (wide, high) = (w.chroma_w, w.chroma_h)
+    for p in 1..3u64 { broad_square(mut w, p, wide, high, kind)? }
+    broad_add_chroma(mut w, [0u64, 1, 2, 0][kind])
+}
+
+/// Predicts and completes the 4x4 or 8x8 blocks of a plane, one after the other.
+priv fn broad_blocks(mut w: BroadWork, p: u64) fails { Error } {
+    let eight = w.mbs[w.at].eight
+    let coded = w.mbs[w.at].cbp & 15 != 0
+    for i in 0..(if eight { 4u64 } else { 16u64 }) {
+        let (x, y) = if eight { (i % 2 * 2, i / 2 * 2) } else { (i % 2 + i / 4 % 2 * 2, i / 2 % 2 + i / 8 * 2) }
+        let mode = w.mbs[w.at].modes[y * 4 + x]
+        broad_block_intra(mut w, p, x, y, if eight { 8 } else { 4 }, mode)?
+        if coded { broad_add_one(mut w, p, i, eight, if mode == 0 { 2 } else if mode == 1 { 1 } else { 0 }) }
+    }
+}
+
+/// The samples around a block of `n` by `n`: the left ones from the bottom up, the corner, then the
+/// ones above from left to right, with the block to the upper right.
+struct BroadRim {
+    z: [i32; 25] = [0; 25]
+    left: bool = false
+    top: bool = false
+    corner: bool = false
+}
+
+/// Whether the block to the upper right of block (x, y) is decoded. All in 4x4 blocks.
+priv fn broad_has_right(w: BroadWork, x: u64, y: u64, n: u64) -> bool {
+    if n == 8 {
+        if y == 0 { return if x == 0 { w.near.use_above } else { w.near.use_right } }
+        return x == 0
+    }
+    if y == 0 { return if x < 3 { w.near.use_above } else { w.near.use_right } }
+    let inside: [u8; 4] = [0, 0b0101, 0b0111, 0b0101]
+    inside[y] >> x.to_u8() & 1 == 1
+}
+
+priv fn broad_rim(w: BroadWork, p: u64, x: u64, y: u64, n: u64) -> BroadRim {
+    let r = BroadRim {}
+    let (base, stride) = broad_base(w, w.row, w.col, broad_is_field(w), p)
+    let at = base + y * 4 * stride + x * 4
+    r.left = x > 0 || w.near.use_left[y / 2]
+    r.top = y > 0 || w.near.use_above
+    r.corner = if x > 0 { r.top } else if y > 0 { w.near.use_left[(y - 1) / 2] } else { w.near.use_corner }
+    let plane = w.frames[w.slot].planes[p]
+    if r.left { for k in 0..n { r.z[n - 1 - k] = plane[at + k * stride - 1].to_i32() } }
+    if r.corner { r.z[n] = plane[at - stride - 1].to_i32() }
+    if r.top {
+        for k in 0..n { r.z[n + 1 + k] = plane[at - stride + k].to_i32() }
+        let more = broad_has_right(w, x, y, n)
+        for k in n..2 * n { r.z[n + 1 + k] = if more { plane[at - stride + k].to_i32() } else { r.z[2 * n] } }
+    }
+    r
+}
+
+@inline
+priv fn broad_three(a: i32, b: i32, c: i32) -> i32 { (a + 2 * b + c + 2) >> 2 }
+
+/// Smooths the rim of an 8x8 block (8.3.2.2.1).
+priv fn broad_smooth(mut r: BroadRim) {
+    let z = r.z
+    if r.left {
+        r.z[0] = broad_three(z[0], z[0], z[1])
+        for k in 1..7u64 { r.z[k] = broad_three(z[k - 1], z[k], z[k + 1]) }
+        r.z[7] = broad_three(z[6], z[7], if r.corner { z[8] } else { z[7] })
+    }
+    if r.corner {
+        r.z[8] = broad_three(if r.left { z[7] } else { z[8] }, z[8], if r.top { z[9] } else { z[8] })
+    }
+    if r.top {
+        r.z[9] = broad_three(if r.corner { z[8] } else { z[9] }, z[9], z[10])
+        for k in 10..24u64 { r.z[k] = broad_three(z[k - 1], z[k], z[k + 1]) }
+        r.z[24] = broad_three(z[23], z[24], z[24])
+    }
+}
+
+/// The mean of the samples beside and above a block, or the middle of the range without any.
+priv fn broad_mean(r: BroadRim, n: u64, depth: u64) -> i32 {
+    let sum: i32 = 0
+    let count: i32 = 0
+    if r.left {
+        for k in 0..n { sum += r.z[k] }
+        count += n.to_i32()
+    }
+    if r.top {
+        for k in n + 1..2 * n + 1 { sum += r.z[k] }
+        count += n.to_i32()
+    }
+    if count == 0 { 1i32 << (depth - 1).to_i32() } else { (sum + count / 2) / count }
+}
+
+priv fn broad_block_intra(mut w: BroadWork, p: u64, x: u64, y: u64, n: u64, mode: u8) fails { Error } {
+    let r = broad_rim(w, p, x, y, n)
+    let fine = match mode {
+        0 | 3 | 7 => r.top
+        1 | 8 => r.left
+        2 => true
+        _ => r.left && r.top && r.corner
+    }
+    if !fine { fail Error { reason: "intra prediction from missing samples" } }
+    if n == 8 { broad_smooth(mut r) }
+    let mean = if mode == 2 { broad_mean(r, n, w.c.depth_luma) } else { 0i32 }
+    let (base, stride) = broad_base(w, w.row, w.col, broad_is_field(w), p)
+    let at = base + y * 4 * stride + x * 4
+    let slot = w.slot
+    for k in 0..n { for i in 0..n {
+        let v = if mode == 2 { mean } else { broad_angle(r.z, n, mode, i, k) }
+        w.frames[slot].planes[p][at + k * stride + i] = v.to_u16()
+    } }
+}
+
+/// One sample of a prediction along a direction. The samples left, corner and above form one line in
+/// `z`, with the corner at `n`.
+priv fn broad_angle(z: [i32; 25], n: u64, mode: u8, x: u64, y: u64) -> i32 {
+    let centre: u64 = 0
+    match mode {
+        0 => return z[n + 1 + x]
+        1 => return z[n - 1 - y]
+        3 => {
+            if x + y == 2 * n - 2 { return broad_three(z[3 * n - 1], z[3 * n], z[3 * n]) }
+            centre = n + 2 + x + y
+        }
+        4 => { centre = n + x - y }
+        5 => {
+            if 2 * x + 1 < y { centre = n + 1 + 2 * x - y } else {
+                centre = n + x - y / 2
+                if y % 2 == 0 { return (z[centre] + z[centre + 1] + 1) >> 1 }
+            }
+        }
+        6 => {
+            if 2 * y + 1 < x { centre = n + x - 2 * y - 1 } else {
+                centre = n + x / 2 - y
+                if x % 2 == 0 { return (z[centre] + z[centre - 1] + 1) >> 1 }
+            }
+        }
+        7 => {
+            centre = n + 2 + x + y / 2
+            if y % 2 == 0 { return (z[centre - 1] + z[centre] + 1) >> 1 }
+        }
+        _ => {
+            let k = y + x / 2
+            if x + 2 * y > 2 * n - 3 { return z[0] }
+            if x + 2 * y == 2 * n - 3 { return broad_three(z[1], z[0], z[0]) }
+            if x % 2 == 0 { return (z[n - 1 - k] + z[n - 2 - k] + 1) >> 1 }
+            centre = n - 2 - k
+        }
+    }
+    broad_three(z[centre - 1], z[centre], z[centre + 1])
+}
+
+/// Predicts a whole macroblock of a plane. `mode` is 0 for the mean, 1 along the lines, 2 down the
+/// columns and 3 for a plane. A chroma macroblock takes a mean for each 4x4 block.
+priv fn broad_square(mut w: BroadWork, p: u64, wide: u64, high: u64, mode: u64) fails { Error } {
+    let (at, stride) = broad_base(w, w.row, w.col, broad_is_field(w), p)
+    let slot = w.slot
+    let left = w.near.use_left[0] && w.near.use_left[1]
+    let top = w.near.use_above
+    let fine = match mode { 0 => true, 1 => left, 2 => top, _ => left && top && w.near.use_corner }
+    if !fine { fail Error { reason: "intra prediction from missing samples" } }
+    if mode == 1 {
+        for y in 0..high {
+            let v = w.frames[slot].planes[p][at + y * stride - 1]
+            for x in 0..wide { w.frames[slot].planes[p][at + y * stride + x] = v }
+        }
+        return
+    }
+    if mode == 2 {
+        for y in 0..high { for x in 0..wide {
+            w.frames[slot].planes[p][at + y * stride + x] = w.frames[slot].planes[p][at - stride + x]
+        } }
+        return
+    }
+    if mode == 3 {
+        broad_slope(mut w, p, at, stride, wide, high)
+        return
+    }
+    if p == 0 || w.c.chroma == 3 {
+        let v = broad_level(w, p, at, stride, left, top, 0, 0, 16)
+        broad_flat(mut w, p, at, stride, 16, v)
+        return
+    }
+    for y in 0..high / 4 { for x in 0..wide / 4 {
+        let beside = w.near.use_left[y * 8 / high]
+        // Blocks on one edge only prefer that edge.
+        let by = beside && !(x > 0 && y == 0 && top)
+        let over = top && !(x == 0 && y > 0 && beside)
+        let v = broad_level(w, p, at, stride, by, over, x * 4, y * 4, 4)
+        broad_flat(mut w, p, at + y * 4 * stride + x * 4, stride, 4, v)
+    } }
+}
+
+/// The mean of `n` samples beside and above the macroblock, from line `y` and column `x` on.
+priv fn broad_level(w: BroadWork, p: u64, at: u64, stride: u64, left: bool, top: bool, x: u64, y: u64, n: u64) -> u16 {
+    let plane = w.frames[w.slot].planes[p]
+    let sum: u64 = 0
+    let count: u64 = 0
+    if left {
+        for k in y..y + n { sum += plane[at + k * stride - 1].to_u64() }
+        count += n
+    }
+    if top {
+        for k in x..x + n { sum += plane[at - stride + k].to_u64() }
+        count += n
+    }
+    if count == 0 { return 1u16 << (w.c.depth_luma - 1).to_u16() }
+    ((sum + count / 2) / count).to_u16()
+}
+
+priv fn broad_flat(mut w: BroadWork, p: u64, at: u64, stride: u64, n: u64, v: u16) {
+    let slot = w.slot
+    for y in 0..n { std.slice.fill(mut w.frames[slot].planes[p][at + y * stride..at + y * stride + n], v) }
+}
+
+/// Plane prediction (8.3.3.4 and 8.3.4.4).
+priv fn broad_slope(mut w: BroadWork, p: u64, at: u64, stride: u64, wide: u64, high: u64) {
+    let slot = w.slot
+    let max = (1i64 << w.c.depth_luma.to_i64()) - 1
+    let across: i64 = 0
+    let down: i64 = 0
+    // Sample -1 of the line above and of the column to the left is the corner.
+    let over = at - stride - 1
+    let beside = at - stride - 1
+    let plane = w.frames[slot].planes[p]
+    for k in 1..wide / 2 + 1 {
+        across += k.to_i64() * (plane[over + wide / 2 + k].to_i64() - plane[over + wide / 2 - k].to_i64())
+    }
+    for k in 1..high / 2 + 1 {
+        down += k.to_i64() * (plane[beside + (high / 2 + k) * stride].to_i64() - plane[beside + (high / 2 - k) * stride].to_i64())
+    }
+    let a = 16 * (plane[beside + high * stride].to_i64() + plane[over + wide].to_i64())
+    let b = ((if wide == 16 { 5i64 } else { 34 }) * across + 32) >> 6
+    let c = ((if high == 16 { 5i64 } else { 34 }) * down + 32) >> 6
+    for y in 0..high { for x in 0..wide {
+        let v = a + b * (x.to_i64() - wide.to_i64() / 2 + 1) + c * (y.to_i64() - high.to_i64() / 2 + 1) + 16
+        w.frames[slot].planes[p][at + y * stride + x] = std.num.clamp(v >> 5, 0, max).to_u16()
+    } }
+}
