@@ -76,7 +76,13 @@ pub struct TrackInfo {
     pub length: u64
     /// How much of `wait` the file itself does not say. `TrackInfo.settle` sets it.
     pub early: u64 = 0
+    /// The four characters of the handler of a track that is neither pictures nor sound, such as `sbtl`,
+    /// `text` or `tmcd`. Empty for pictures and sound.
+    pub handler: Vec<u8> = []
 }
+
+/// Whether this is a picture track.
+pub fn TrackInfo.pictures(t: TrackInfo) -> bool { !t.sound && t.handler.is_empty() }
 
 /// A chapter mark.
 pub struct TrackChapter {
@@ -99,6 +105,10 @@ pub struct TrackTag {
 /// What a file holds, without the media data.
 pub struct TrackFile {
     pub tracks: Vec<TrackInfo>
+    /// The tracks with subtitles and with time codes, which have a `handler`. `TrackFile.join` moves
+    /// them to `tracks`. The titles of chapters are not among them, and neither are damaged ones,
+    /// because the pictures and the sound do not depend on them.
+    pub others: Vec<TrackInfo> = []
     pub tags: Vec<TrackTag>
     pub chapters: Vec<TrackChapter>
     /// Whether the file is a QuickTime file.
@@ -112,7 +122,8 @@ pub struct TrackFile {
 
 /// Reads the tables of an MP4 or MOV file of any length, plain or fragmented.
 ///
-/// Every video and sound track is returned, whatever its codec. Other tracks are left out. The moov
+/// Every video and sound track is returned, whatever its codec, and the tracks with subtitles and time
+/// codes of a file that is not fragmented are in `others`. The rest is left out. The moov
 /// box may take 64 MiB, and a track 4,000,000 samples. A track needs one sample description, and its
 /// edit list may hold one empty edit and one edit at normal speed. No two samples may share bytes.
 pub fn open_tracks(path: str) -> TrackFile needs { std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -136,9 +147,11 @@ pub fn open_tracks(path: str) -> TrackFile needs { std.sys.Fs } fails { Error, s
         (d, moov, base)
     }
     let file = try { track_all(d, moov, seen.len, place.quicktime)? } catch { e => fail in_file(e, base) }
-    let TrackParts { tracks, tags, chapters } = move file
+    let TrackParts { tracks, others, tags, chapters } = move file
     if fragmented { for i in 0..tracks.len() { track_late(mut tracks[i]) } }
-    TrackFile { tracks, tags, chapters, quicktime: place.quicktime, len: seen.len, path: path.clone(), seen: .Some(seen), held: [] }
+    // The index that is made from fragments has no subtitles.
+    let others: Vec<TrackInfo> = if fragmented { [] } else { others }
+    TrackFile { tracks, others, tags, chapters, quicktime: place.quicktime, len: seen.len, path: path.clone(), seen: .Some(seen), held: [] }
 }
 
 /// Sound that does not come from an MP4 or MOV file, held in memory. The spans of `info` count from
@@ -219,6 +232,7 @@ priv fn track_first(kind: u64) -> bool {
 /// What the moov box says.
 priv struct TrackParts {
     tracks: Vec<TrackInfo>
+    others: Vec<TrackInfo>
     tags: Vec<TrackTag>
     chapters: Vec<TrackChapter>
 }
@@ -240,6 +254,8 @@ priv fn track_late(mut t: TrackInfo) {
 priv fn track_all(d: [u8], moov: Atom, len: u64, quicktime: bool) -> TrackParts fails { Error } {
     let movie_scale = timescale(d, need(d, moov, "mvhd")?)?
     let tracks: Vec<TrackInfo> = []
+    let others: Vec<TrackInfo> = []
+    let titles = track_titles(d, moov)
     // No sample may use bytes that another one has, so this counts down what is left of the file.
     let left = len
     let count: u64 = 0
@@ -251,8 +267,12 @@ priv fn track_all(d: [u8], moov: Atom, len: u64, quicktime: bool) -> TrackParts 
         count += 1
         if count > MAX_TRACKS { fail Error { at: a.at, reason: "too many tracks" } }
         let kind = handler(d, a)?
+        if kind == tag("sbtl") || kind == tag("text") || kind == tag("subt") || kind == tag("tmcd") {
+            if track_other(d, a, kind, movie_scale, len, titles) is .Some(t) { others.push(move t) }
+            continue
+        }
         if kind != tag("vide") && kind != tag("soun") { continue }
-        tracks.push(track_read(d, a, kind == tag("soun"), movie_scale, len, mut left)?)
+        tracks.push(track_read(d, a, kind, movie_scale, len, mut left)?)
     }
     let tags: Vec<TrackTag> = []
     let chapters: Vec<TrackChapter> = []
@@ -262,12 +282,50 @@ priv fn track_all(d: [u8], moov: Atom, len: u64, quicktime: bool) -> TrackParts 
         track_strings(d, udta, mut tags)
         if track_child(d, udta, 0, "meta") is .Some(meta) { track_items(d, meta, mut tags) }
     }
-    TrackParts { tracks, tags, chapters }
+    TrackParts { tracks, others, tags, chapters }
 }
 
-priv fn track_read(d: [u8], trak: Atom, sound: bool, movie_scale: u64, len: u64, mut left: u64) -> TrackInfo
+/// The ids of the tracks that hold the titles of chapters.
+priv fn track_titles(d: [u8], moov: Atom) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = moov.start
+    while track_child(d, moov, at - moov.start, "trak") is .Some(trak) {
+        at = trak.end
+        let .Some(tref) = track_child(d, trak, 0, "tref") else { continue }
+        let .Some(chap) = track_child(d, tref, 0, "chap") else { continue }
+        let p = chap.start
+        while chap.end - p >= 4 && out.len() < MAX_TRACKS {
+            out.push(track_be(d, p, 4))
+            p += 4
+        }
+    }
+    out
+}
+
+/// A track of subtitles or time codes, or none when it is damaged or holds the titles of chapters.
+priv fn track_other(d: [u8], trak: Atom, kind: u64, movie_scale: u64, len: u64, titles: [u64]) -> Option<TrackInfo> {
+    let left = len
+    try {
+        let tkhd = need(d, trak, "tkhd")?
+        let id = field(d, tkhd, if wide(d, tkhd)? { 20 } else { 12 }, 4)?
+        for title in titles { if title == id { return .None } }
+        let hdlr = need(d, need(d, trak, "mdia")?, "hdlr")?
+        let handler = std.slice.to_vec(d[hdlr.start + 8..hdlr.start + 12])
+        let t = track_read(d, trak, kind, movie_scale, len, mut left)?
+        .Some(TrackInfo { handler, ..t })
+    } catch { Error { .. } => .None }
+}
+
+/// Puts the tracks with subtitles and time codes after the pictures and the sound.
+pub fn TrackFile.join(mut f: TrackFile) {
+    let more = std.mem.take(mut f.others)
+    for t in move more { f.tracks.push(move t) }
+}
+
+priv fn track_read(d: [u8], trak: Atom, kind: u64, movie_scale: u64, len: u64, mut left: u64) -> TrackInfo
     fails { Error }
 {
+    let sound = kind == tag("soun")
     let mdia = need(d, trak, "mdia")?
     let mdhd = need(d, mdia, "mdhd")?
     let scale = timescale(d, mdhd)?
@@ -303,7 +361,14 @@ priv fn track_read(d: [u8], trak: Atom, sound: bool, movie_scale: u64, len: u64,
         start: 0,
         length: 0,
     }
-    let children = if sound { track_sound(d, stbl, entry, scale, mut t)? } else { 78 }
+    let children: u64 = if sound {
+        track_sound(d, stbl, entry, scale, mut t)?
+    } else if kind == tag("vide") {
+        78
+    } else {
+        // Subtitles and time codes have entries of their own shape.
+        entry.end - entry.start
+    }
     if children > entry.end - entry.start { fail Error { at: entry.at, reason: "short box" } }
     track_setup(d, entry, children, 0, mut t)?
     if sound { t.mask = track_speakers(d, entry, children, t.channels) }
