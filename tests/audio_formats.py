@@ -256,7 +256,7 @@ def encode_cases(work):
     for layout, channels, low in SURROUND:
         source = str(Path(work, f"surround-{layout}.wav"))
         columns = surround_source(source, layout, channels, low)
-        for extension in (".m4a", ".aac"):
+        for extension in (".m4a", ".mp4", ".aac"):
             if layout == "6.1" and extension == ".aac":
                 # The header of ADTS has three bits for the layout, too few for number 11.
                 bmpeg("-i", source, "-c:a", "aac", str(Path(work, "e61.aac")), reject=True)
