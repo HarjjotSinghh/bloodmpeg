@@ -249,6 +249,25 @@ def level_cases():
                 gap = loudness(ours) - loudness(theirs)
                 assert abs(gap) < 0.3, (source.name, channels, suffix, gap)
                 count += 1
+    # The same from films, whose sound takes other readers.
+    video = ("-f", "lavfi", "-i", "testsrc2=size=64x64:rate=25:duration=1")
+    films = [(stereo, "a.mp4", "aac"), (stereo, "l.mp4", "alac"), (six, "d.mp4", "ac3"),
+             (stereo, "16.mov", "pcm_s16le"), (stereo, "f.mov", "pcm_f32le")]
+    for number, (wave, suffix, codec) in enumerate(films):
+        source = work / f"film{number}{suffix}"
+        made = ffmpeg(*video, "-f", "lavfi", "-i", f"aevalsrc={wave}:s=48000:d=1", "-c:v", "libx264",
+                      "-pix_fmt", "yuv420p", "-c:a", codec, source)
+        assert made.returncode == 0, made.stderr
+        for suffix in ["mp4"] + outputs:
+            ours, theirs = work / f"level.{suffix}", work / f"wanted.{suffix}"
+            ours.unlink(missing_ok=True)
+            plain = () if suffix == "mp4" else ("-vn",)
+            bmpeg("-i", source, *plain, "-ac", "1", ours)
+            done = ffmpeg("-i", source, *plain, "-ac", "1", theirs)
+            assert done.returncode == 0, done.stderr
+            gap = loudness(ours) - loudness(theirs)
+            assert abs(gap) < 0.3, (source.name, suffix, gap)
+            count += 1
     # A filter that reports runs on the mix of more than two channels.
     noted = bmpeg("-i", work / "level4" "16.wav", "-af", "volumedetect", "-ac", "2", work / "noted.m4a")
     assert b"max_volume" in noted.stderr, noted.stderr
