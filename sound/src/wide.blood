@@ -1,0 +1,362 @@
+namespace sound
+
+// Sound of any supported sample format and up to eight channels, held whole in memory.
+//
+// WAV files hold 16, 24 or 32-bit integer samples or 32-bit floats, in plain or extensible form,
+// and FLAC files 16 or 24 bits. Samples keep the coding they came in until `Wide.to` changes it, and
+// that follows FFmpeg's own conversions, which do not dither: 32-bit integers are the common
+// form, so a narrower one is a shift to the left and a wider one a shift to the right, a float
+// is scaled by 2^31 (or 2^15 for 16 bits), rounded to even and clipped.
+
+/// The most bytes of samples held at once, the same as for the 16-bit path.
+const WIDE_LIMIT: u64 = 256 * 1024 * 1024 - 128
+
+/// How the samples of a sound are coded.
+@derive(Copy, Show, Eq)
+pub enum Coding {
+    /// Signed 16-bit integers, two bytes a sample.
+    Int16
+    /// Signed 24-bit integers, three bytes a sample.
+    Int24
+    /// Signed 32-bit integers, four bytes a sample.
+    Int32
+    /// IEEE single-precision floats, four bytes a sample.
+    Float32
+}
+
+pub fn Coding.bytes(c: Coding) -> u64 {
+    match c {
+        .Int16 => 2,
+        .Int24 => 3,
+        .Int32 => 4,
+        .Float32 => 4,
+    }
+}
+
+pub fn Coding.bits(c: Coding) -> u64 { c.bytes() * 8 }
+
+/// Whole sound: interleaved little-endian samples, `channels` to a frame, and the speakers they
+/// feed as a bit mask in WAV's order, lowest bit first. Zero means that the layout is not known.
+pub struct Wide {
+    pub rate: u64
+    pub channels: u64
+    pub mask: u64
+    pub coding: Coding
+    pub bytes: Vec<u8>
+}
+
+/// Speaker bits of a channel mask.
+pub const SPEAKER_FL: u64 = 0x1
+pub const SPEAKER_FR: u64 = 0x2
+pub const SPEAKER_FC: u64 = 0x4
+pub const SPEAKER_LFE: u64 = 0x8
+pub const SPEAKER_BL: u64 = 0x10
+pub const SPEAKER_BR: u64 = 0x20
+pub const SPEAKER_FLC: u64 = 0x40
+pub const SPEAKER_FRC: u64 = 0x80
+pub const SPEAKER_BC: u64 = 0x100
+pub const SPEAKER_SL: u64 = 0x200
+pub const SPEAKER_SR: u64 = 0x400
+
+/// The layout FFmpeg assumes for a file that names none, for 1 to 8 channels.
+pub fn default_mask(channels: u64) -> u64 {
+    match channels {
+        1 => 0x4,
+        2 => 0x3,
+        3 => 0x7,
+        4 => 0x107,
+        5 => 0x607,
+        6 => 0x60f,
+        7 => 0x70f,
+        8 => 0x63f,
+        _ => 0,
+    }
+}
+
+/// A second sound with the same samples.
+pub fn Wide.duplicate(w: Wide) -> Wide {
+    Wide { rate: w.rate, channels: w.channels, mask: w.mask, coding: w.coding, bytes: std.slice.to_vec(w.bytes) }
+}
+
+/// The frames in the sound.
+pub fn Wide.frames(w: Wide) -> u64 { w.bytes.len() / (w.channels * w.coding.bytes()) }
+
+/// IEEE float subformat of WAVE_FORMAT_EXTENSIBLE.
+const FLOAT_GUID: [u8; 16] = [3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+
+/// What a `fmt ` chunk says.
+@derive(Copy)
+priv struct WavKind { rate: u64, channels: u64, coding: Coding, mask: u64 }
+
+priv fn wide_kind(body: [u8]) -> WavKind fails { Error } {
+    if body.len() < 16 { fail Error.Malformed }
+    let tag = le16(body, 0)
+    let channels = le16(body, 2)
+    let rate = le32(body, 4)
+    let bits = le16(body, 14)
+    let float = tag == 3
+    let mask: u64 = 0
+    if tag == 0xfffe {
+        if body.len() < 40 { fail Error.Malformed }
+        if le16(body, 18) != bits { fail Error.Unsupported }
+        mask = le32(body, 20)
+        let guid = body[24..40]
+        if std.bytes.eq(guid, FLOAT_GUID) { float = true } else if !std.bytes.eq(guid, PCM_GUID) { fail Error.Unsupported }
+    } else if tag != 1 && tag != 3 {
+        fail Error.Unsupported
+    }
+    if channels < 1 || channels > 8 || rate == 0 { fail Error.Unsupported }
+    // FLAC stores the sample rate in 20 bits.
+    if rate > 1048575 { fail Error.Unsupported }
+    let coding = if float {
+        if bits != 32 { fail Error.Unsupported }
+        Coding.Float32
+    } else if bits == 16 { Coding.Int16 } else if bits == 24 { Coding.Int24 } else if bits == 32 { Coding.Int32 }
+    else { fail Error.Unsupported }
+    if le16(body, 12) != channels * coding.bytes() { fail Error.Malformed }
+    if mask == 0 || popcount(mask) != channels { mask = default_mask(channels) }
+    WavKind { rate, channels, coding, mask }
+}
+
+priv fn popcount(x: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..32u64 { n += (x >> i) & 1 }
+    n
+}
+
+/// How a sound is made up, without its samples.
+@derive(Copy)
+pub struct Shape {
+    pub rate: u64
+    pub channels: u64
+    pub mask: u64
+    pub coding: Coding
+}
+
+/// Finds the format and the samples of a WAV file of 16, 24 or 32-bit integers or 32-bit floats,
+/// with 1 to 8 channels: the shape, and where the samples start and end.
+priv fn wide_locate(data: [u8]) -> (Shape, u64, u64) fails { Error } {
+    if data.len() < 12 { fail Error.Truncated }
+    if !tag_at(data, 0, "RIFF") || !tag_at(data, 8, "WAVE") { fail Error.Malformed }
+    let riff = le32(data, 4)
+    let end = if riff == STREAMED { data.len() } else { riff + 8 }
+    if end > data.len() { fail Error.Truncated }
+    let kind: Option<WavKind> = .None
+    let at: u64 = 12
+    while at < end {
+        if end - at < 8 { fail Error.Truncated }
+        let body = at + 8
+        let declared = le32(data, at + 4)
+        let is_data = tag_at(data, at, "data")
+        let size = if is_data && declared == STREAMED { end - body } else { declared }
+        if size > end - body { fail Error.Truncated }
+        if is_data {
+            let .Some(k) = kind else { fail Error.Malformed }
+            if size == 0 { fail Error.Empty }
+            if size % (k.channels * k.coding.bytes()) != 0 { fail Error.Malformed }
+            if size > WIDE_LIMIT { fail Error.TooLarge }
+            return (Shape { rate: k.rate, channels: k.channels, mask: k.mask, coding: k.coding }, body, body + size)
+        }
+        if tag_at(data, at, "fmt ") {
+            if kind.is_some() { fail Error.Malformed }
+            kind = .Some(wide_kind(data[body..body + size])?)
+        }
+        // Chunks start on even offsets.
+        at = body + size + size % 2
+    }
+    fail Error.Malformed
+}
+
+/// The shape of a WAV file, checking it as `wide_from_wav` does but without copying the samples.
+pub fn wav_shape(data: [u8]) -> Shape fails { Error } {
+    let (shape, _, _) = wide_locate(data)?
+    shape
+}
+
+/// The shape of a FLAC file of 16 or 24-bit samples.
+pub fn flac_shape(data: [u8]) -> Shape fails { Error } {
+    let info = try { flac.probe(data)? } catch { e => fail from_flac(e) }
+    let bits = info.format.bits_per_sample
+    let coding = if bits == 16 { Coding.Int16 } else if bits == 24 { Coding.Int24 } else { fail Error.Unsupported }
+    let channels = info.format.channels.to_u64()
+    if channels < 1 || channels > 8 { fail Error.Unsupported }
+    Shape { rate: info.format.sample_rate.to_u64(), channels, mask: default_mask(channels), coding }
+}
+
+/// Whether the file is a sound that only the wide readers take: valid, but not 16-bit mono or stereo.
+pub fn is_wide(data: [u8], flac: bool) -> bool {
+    let shape = try { if flac { flac_shape(data)? } else { wav_shape(data)? } } catch {
+        Error.Unsupported | Error.Malformed | Error.Truncated | Error.Empty | Error.TooLarge | Error.ChecksumMismatch => return false
+    }
+    !(shape.coding is .Int16 && shape.channels <= 2)
+}
+
+/// Reads a WAV file of 16, 24 or 32-bit integers or 32-bit floats, with 1 to 8 channels. Other
+/// chunks, such as tags, are dropped.
+pub fn wide_from_wav(data: [u8]) -> Wide fails { Error } {
+    let (s, from, to) = wide_locate(data)?
+    Wide { rate: s.rate, channels: s.channels, mask: s.mask, coding: s.coding, bytes: std.slice.to_vec(data[from..to]) }
+}
+
+/// Reads a FLAC file of 16 or 24-bit samples with 1 to 8 channels. Tags are dropped.
+pub fn wide_from_flac(data: [u8]) -> Wide fails { Error } {
+    let shape = flac_shape(data)?
+    let pcm: Vec<u8> = []
+    let _ = try { flac.decode_into(data, WIDE_LIMIT, mut pcm)? } catch { e => fail from_flac(e) }
+    if pcm.is_empty() { fail Error.Empty }
+    Wide { rate: shape.rate, channels: shape.channels, mask: shape.mask, coding: shape.coding, bytes: pcm }
+}
+
+// ---- Conversion
+
+/// The sample at `i` as a 32-bit integer, with the bits of a narrower sample at the top.
+priv fn wide_s32(bytes: [u8], coding: Coding, i: u64) -> i64 {
+    match coding {
+        .Int16 => std.bytes.load_i16_le(bytes, i * 2).to_i64() << 16,
+        .Int24 => {
+            let v = bytes[i * 3].to_i64() | (bytes[i * 3 + 1].to_i64() << 8) | (bytes[i * 3 + 2].to_i64() << 16)
+            (if v >= 0x800000 { v - 0x1000000 } else { v }) << 8
+        },
+        .Int32 => {
+            let v = bytes[i * 4].to_i64() | (bytes[i * 4 + 1].to_i64() << 8) | (bytes[i * 4 + 2].to_i64() << 16) |
+                (bytes[i * 4 + 3].to_i64() << 24)
+            if v >= 0x80000000 { v - 0x100000000 } else { v }
+        },
+        .Float32 => 0,
+    }
+}
+
+/// A 32-bit float read from its bits, as a double.
+priv fn float_of_bits(bits: u64) -> f64 {
+    let sign = if (bits >> 31) != 0 { -1.0 } else { 1.0 }
+    let exponent = (bits >> 23) & 0xff
+    let fraction = bits & 0x7fffff
+    if exponent == 0xff {
+        if fraction != 0 { return std.f64.from_bits(0x7ff8000000000000) }
+        return sign * std.f64.from_bits(0x7ff0000000000000)
+    }
+    if exponent == 0 { return sign * fraction.to_f64() * std.f64.exp2(-149.0) }
+    sign * (1.0 + fraction.to_f64() / 8388608.0) * std.f64.exp2((exponent.to_i64() - 127).to_f64())
+}
+
+/// The bits of a float that a 32-bit float holds exactly, or that need rounding.
+priv fn bits_of_float(x: f64) -> u64 {
+    if x != x { return 0x7fc00000 }
+    let y = x.to_f32().to_f64()
+    let b = y.to_bits()
+    let sign = (b >> 63) << 31
+    let exponent = ((b >> 52) & 0x7ff).to_i64()
+    let fraction = b & 0xfffffffffffff
+    if exponent == 0x7ff { return sign | 0x7f800000 }
+    if y == 0.0 { return sign }
+    let e = exponent - 1023 + 127
+    if e >= 255 { return sign | 0x7f800000 }
+    if e <= 0 {
+        // A denormal in single precision: the value in units of 2^-149.
+        return sign | std.f64.round_ties_even(std.f64.abs(y) * std.f64.exp2(149.0)).to_u64()
+    }
+    sign | (e.to_u64() << 23) | (fraction >> 29)
+}
+
+priv fn wide_float(bytes: [u8], i: u64) -> f64 {
+    float_of_bits(std.bytes.load_u32_le(bytes, i * 4).to_u64())
+}
+
+/// A float scaled to integers of `bits` bits, rounded to even and clipped.
+priv fn float_to_int(x: f64, bits: u64) -> i64 {
+    let top = (1u64 << (bits - 1)).to_f64()
+    if x != x { return 0 }
+    std.f64.clamp(std.f64.round_ties_even(x * top), -top, top - 1.0).to_i64()
+}
+
+priv fn push_int(mut out: Vec<u8>, v: i64, coding: Coding) {
+    let u = v.to_u64()
+    for k in 0..coding.bytes() { out.push(((u >> (8 * k)) & 0xff).to_u8()) }
+}
+
+/// The same sound in another coding, by the conversions of FFmpeg's libswresample.
+pub fn Wide.to(w: Wide, coding: Coding) -> Wide fails { Error } {
+    if coding == w.coding { return w.duplicate() }
+    let count = w.bytes.len() / w.coding.bytes()
+    if count * coding.bytes() > WIDE_LIMIT { fail Error.TooLarge }
+    let out = Vec.with_capacity<u8>(count * coding.bytes())
+    for i in 0..count {
+        if w.coding is .Float32 {
+            let x = wide_float(w.bytes, i)
+            match coding {
+                .Int16 => push_int(mut out, float_to_int(x, 16), .Int16),
+                .Int24 => push_int(mut out, float_to_int(x, 32) >> 8, .Int24),
+                .Int32 => push_int(mut out, float_to_int(x, 32), .Int32),
+                .Float32 => out.push_u32_le(bits_of_float(x).to_u32()),
+            }
+        } else {
+            let s = wide_s32(w.bytes, w.coding, i)
+            match coding {
+                .Int16 => push_int(mut out, s >> 16, .Int16),
+                .Int24 => push_int(mut out, s >> 8, .Int24),
+                .Int32 => push_int(mut out, s, .Int32),
+                .Float32 => out.push_u32_le(bits_of_float(s.to_f64() / 2147483648.0).to_u32()),
+            }
+        }
+    }
+    Wide { rate: w.rate, channels: w.channels, mask: w.mask, coding, bytes: out }
+}
+
+// ---- Output
+
+/// Writes a WAV file. Mono and stereo 16-bit sound gets the plain header that `pcm_to_wav` writes,
+/// anything else the extensible one, as FFmpeg does.
+pub fn wide_to_wav(w: Wide) -> Vec<u8> fails { Error } {
+    if w.bytes.is_empty() { fail Error.Empty }
+    if w.bytes.len() > WIDE_LIMIT { fail Error.TooLarge }
+    if w.channels < 1 || w.channels > 8 || w.rate == 0 || w.rate > 1048575 { fail Error.Unsupported }
+    let align = w.channels * w.coding.bytes()
+    if w.bytes.len() % align != 0 { fail Error.Malformed }
+    if w.coding is .Int16 && w.channels <= 2 { return pcm_to_wav(w.bytes, w.rate.to_u32(), w.channels.to_u8())? }
+    let float = w.coding is .Float32
+    // FFmpeg's rule: the extensible header for more than two channels, rates above 48 kHz and
+    // integers wider than 16 bits. Floats up to stereo at 48 kHz get tag 3 with a fact chunk.
+    let extensible = w.channels > 2 || w.rate > 48000 || (!float && w.coding.bits() > 16)
+    let fmt_size: u64 = if extensible { 40 } else { 18 }
+    let head = 12 + 8 + fmt_size + (if float && !extensible { 12 } else { 0 }) + 8
+    let v = std.bytes.Bytes.with_capacity(head + w.bytes.len())
+    v.push_str("RIFF")
+    let pad = w.bytes.len() % 2
+    v.push_u32_le((head - 8 + w.bytes.len() + pad).to_u32())
+    v.push_str("WAVEfmt ")
+    v.push_u32_le(fmt_size.to_u32())
+    v.push_u16_le(if extensible { 0xfffe } else { 3 })
+    v.push_u16_le(w.channels.to_u16())
+    v.push_u32_le(w.rate.to_u32())
+    v.push_u32_le((w.rate * align).to_u32())
+    v.push_u16_le(align.to_u16())
+    v.push_u16_le(w.coding.bits().to_u16())
+    if extensible {
+        v.push_u16_le(22)
+        v.push_u16_le(w.coding.bits().to_u16())
+        v.push_u32_le(w.mask.to_u32())
+        v.push_bytes(if float { FLOAT_GUID } else { PCM_GUID })
+    } else {
+        v.push_u16_le(0)
+        v.push_str("fact")
+        v.push_u32_le(4)
+        v.push_u32_le((w.bytes.len() / align).to_u32())
+    }
+    v.push_str("data")
+    v.push_u32_le(w.bytes.len().to_u32())
+    v.push_bytes(w.bytes)
+    if pad == 1 { v.push_bytes([0u8]) }
+    v.into_vec()
+}
+
+/// Writes a FLAC file of 16 or 24-bit samples. Wider integers and floats lose their low bits to 24,
+/// as they do when FFmpeg's encoder takes them.
+pub fn wide_to_flac(w: Wide) -> Vec<u8> fails { Error } {
+    if w.bytes.is_empty() { fail Error.Empty }
+    let narrow = if w.coding is .Int16 || w.coding is .Int24 { w.duplicate() } else { w.to(.Int24)? }
+    let format = flac.Format {
+        sample_rate: narrow.rate.to_u32(), channels: narrow.channels.to_u8(),
+        bits_per_sample: narrow.coding.bits().to_u8(),
+    }
+    try { flac.encode(format, narrow.bytes)? } catch { e => fail from_flac(e) }
+}
