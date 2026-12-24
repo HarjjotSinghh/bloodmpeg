@@ -522,6 +522,83 @@ def long_aac_decode():
         os.remove(name)
 
 
+def wide_wav(path, channels, mask, bits, rate, size, block):
+    """An extensible WAV of `size` bytes of sound made by repeating one block. 32 bits are integers."""
+    unit = channels * bits // 8
+    assert size % unit == 0 and len(block) % unit == 0
+    guid = bytes.fromhex("0100000000001000800000aa00389b71")
+    fmt = struct.pack("<HHIIHHHHI", 0xFFFE, channels, rate, rate * unit, unit, bits, 22, bits, mask) + guid
+    with open(path, "wb") as out:
+        out.write(b"RIFF" + struct.pack("<I", 60 + size) + b"WAVEfmt " + struct.pack("<I", 40) + fmt +
+                  b"data" + struct.pack("<I", size))
+        left = size
+        while left:
+            part = block[:left]
+            out.write(part)
+            left -= len(part)
+
+
+def sound_md5(path, codec, *args):
+    """FFmpeg's checksum of the samples of a file."""
+    return command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path, *args, "-map", "0:a",
+                   "-c:a", codec, "-f", "md5", "-").strip()
+
+
+def wide_block(channels, bits, rate, seed):
+    """Two seconds of tones with noise in the lowest bits, as little-endian integers."""
+    rng = random.Random(seed)
+    top = 1 << (bits - 1)
+    out = bytearray()
+    for i in range(rate * 2):
+        for c in range(channels):
+            v = 0.3 * top * math.sin(2 * math.pi * 220 * (c + 1) * i / rate) + rng.randrange(-200, 200)
+            out += round(v).to_bytes(bits // 8, "little", signed=True)
+    return bytes(out)
+
+
+def long_wide_files():
+    """Surround and wide samples over the old limit, in bounded memory, sample for sample as FFmpeg."""
+    rate, channels = 48000, 6
+    for bits, codec, seconds in ((24, "pcm_s24le", 340), (32, "pcm_s32le", 320)):
+        size = channels * bits // 8 * rate * seconds
+        assert size > OLD_LIMIT
+        wide_wav("wide.wav", channels, 0x3F, bits, rate, size, wide_block(channels, bits, rate, bits))
+        stored = "pcm_s24le"  # FLAC holds 24 bits at most here.
+        for target, coding in (("wide.flac", stored), ("wide.out.wav", "pcm_s16le")):
+            kib, secs = convert("-i", "wide.wav", *(["-c:a", "pcm_s16le"] if target.endswith("wav") else []), target)
+            assert kib < MEMORY_CEILING_KIB, (target, kib)
+            assert sound_md5(target, coding) == sound_md5("wide.wav", coding), (bits, target)
+            print(f"  5.1 {bits}-bit WAV of {size >> 20} MiB to {target}: peak {kib / 1024:.1f} MiB, {secs:.0f} s")
+        os.remove("wide.out.wav")
+        # The FLAC file is over the limit once it is decoded.
+        for extra, coding in (((), stored), (("-ac", "2"), None), (("-ss", "200.5", "-t", "7.25"), stored)):
+            # Without a codec, WAV gets 16 bits.
+            kib, secs = convert("-i", "wide.flac", *extra, *(["-c:a", coding] if coding else []), "wide.out.wav")
+            assert kib < MEMORY_CEILING_KIB, (extra, kib)
+            if coding:
+                assert sound_md5("wide.out.wav", coding) == sound_md5("wide.flac", coding, *extra), (bits, extra)
+            else:
+                shape = probe("wide.out.wav", "stream=channels,duration_ts")["streams"][0]
+                assert shape == {"channels": 2, "duration_ts": rate * seconds}, shape
+            os.remove("wide.out.wav")
+            print(f"  5.1 FLAC to WAV {' '.join(extra)}: peak {kib / 1024:.1f} MiB, {secs:.0f} s")
+        if bits == 24:
+            kib, secs = convert("-i", "wide.wav", "wide.m4a")
+            assert kib < MEMORY_CEILING_KIB, kib
+            shape = probe("wide.m4a", "stream=channels,channel_layout:format=duration")
+            assert shape["streams"][0] == {"channels": 6, "channel_layout": "5.1"}, shape
+            assert abs(float(shape["format"]["duration"]) - seconds) < 0.05, shape
+            os.remove("wide.m4a")
+            print(f"  5.1 WAV to AAC: peak {kib / 1024:.1f} MiB, {secs:.0f} s")
+        # Cut off in the middle of a frame: refused, and nothing stays behind.
+        with open("wide.wav", "r+b") as f:
+            f.truncate(size // 2 + 7)
+        convert("-i", "wide.wav", "wide.bad.flac", reject=True)
+        assert not os.path.exists("wide.bad.flac")
+        os.remove("wide.wav")
+        os.remove("wide.flac")
+
+
 def rf64():
     """A WAV over 4 GiB in an RF64 container is read in pieces, and a lie about its size is refused."""
     rate, channels = 8000, 1
@@ -598,6 +675,7 @@ def main():
     if os.environ.get("BMPEG_LONG", "1") != "0":
         long_files(made)
         long_aac_decode()
+        long_wide_files()
     print("ok")
 
 
