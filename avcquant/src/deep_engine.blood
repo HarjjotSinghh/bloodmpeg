@@ -1,0 +1,209 @@
+namespace avcquant
+
+/// Pictures are coded in groups: an anchor and the B pictures shown before it. The middle one of
+/// three is a reference for the other two. Groups overlap in time: while the anchor of one is
+/// coded, the B pictures of those before it are coded on other threads. What runs together is
+/// planned from the pictures alone, so the stream does not depend on the number of threads.
+struct DeepEngine {
+    /// 0 for the simple encoder, otherwise 1 (fast) to 5.
+    depth: u64
+    spec: DeepSpec
+    /// Whether output order can differ from decoding order.
+    reorder: bool
+    jobs: Vec<DeepJob>
+    store: Vec<DeepFrame>
+    /// The last anchors, newest first, and the last B picture that others refer to.
+    anchors: Vec<DeepRef>
+    middle: Option<DeepRef>
+    /// Number of the next picture in decoding order, and `frame_num` of it before the wrap.
+    serial: u64
+    num: i64
+    /// For tests: whether to keep the encoder's own pictures, and those with their times.
+    record: bool = false
+    made: Vec<(i64, Vec<u8>)> = []
+}
+
+/// A picture that others can refer to.
+@derive(Copy)
+struct DeepRef {
+    serial: u64
+    num: i64
+    poc: i64
+}
+
+struct DeepJob {
+    task: DeepTask
+    time: i64
+    serial: u64
+    /// References by serial number.
+    refs: [[u64; 4]; 2]
+    done: bool
+    data: Vec<u8>
+}
+
+fn DeepEngine.idle() -> DeepEngine {
+    DeepEngine {
+        depth: 0, spec: DeepSpec { w: 0, h: 0, cols: 0, rows: 0, high: false, refs: 1, depth: 0 }, reorder: false
+        jobs: [], store: [], anchors: [], middle: .None, serial: 0, num: 0
+    }
+}
+
+/// Anchors to keep: B pictures need one on each side.
+priv fn DeepEngine.kept(d: DeepEngine) -> u64 { if d.reorder { std.num.max(d.spec.refs, 2) } else { d.spec.refs } }
+
+/// Reference pictures a decoder has to keep.
+fn DeepEngine.room(d: DeepEngine, bframes: u64) -> u64 { d.kept() + (if bframes > 2 { 1 } else { 0 }) }
+
+/// Plans one picture. `lists` holds its references.
+priv fn DeepEngine.plan(mut d: DeepEngine, move source: Vec<u8>, time: i64, slice: u64, poc: i64, id: u64, kept: bool, qp: i64, move qps: Vec<i64>, lists: [Vec<DeepRef>; 2], move drops: Vec<i64>) -> DeepRef {
+    let refs: [[u64; 4]; 2] = [[0; 4]; 2]
+    let counts: [u64; 2] = [0; 2]
+    let order: Vec<i64> = []
+    if slice == KEY { d.num = 0 }
+    for l in 0..2 {
+        for i in 0..std.num.min(lists[l].len(), 4) {
+            refs[l][i] = lists[l][i].serial
+            counts[l] += 1
+        }
+    }
+    if slice == PREDICTED && d.middle is .Some(_) { for r in lists[0] { order.push(d.num - r.num) } }
+    let me = DeepRef { serial: d.serial, num: d.num, poc }
+    d.jobs.push(DeepJob {
+        task: DeepTask { slice, poc, frame_num: d.num.to_u64(), id, kept, qp, qps: move qps, source: move source, lists: [[0; 4]; 2], counts, order: move order, drops: move drops }
+        time, serial: d.serial, refs, done: false, data: []
+    })
+    d.serial += 1
+    if kept { d.num += 1 }
+    me
+}
+
+/// Plans a key picture, which starts a sequence.
+fn DeepEngine.key(mut d: DeepEngine, move source: Vec<u8>, time: i64, id: u64, qp: i64, move qps: Vec<i64>) {
+    d.middle = .None
+    let me = d.plan(move source, time, KEY, 0, id, true, qp, move qps, [[], []], [])
+    d.anchors = [me]
+}
+
+/// Plans an anchor.
+fn DeepEngine.anchor(mut d: DeepEngine, move source: Vec<u8>, time: i64, poc: i64, qp: i64, move qps: Vec<i64>) {
+    let list: Vec<DeepRef> = []
+    for i in 0..std.num.min(d.anchors.len(), d.spec.refs) { list.push(d.anchors[i]) }
+    let drops: Vec<i64> = []
+    if d.middle is .Some(m) { drops.push(d.num - m.num) }
+    let kept = d.kept()
+    for i in kept - 1..std.num.max(d.anchors.len(), kept - 1) { drops.push(d.num - d.anchors[i].num) }
+    let me = d.plan(move source, time, PREDICTED, poc, 0, true, qp, move qps, [list, []], move drops)
+    d.middle = .None
+    let anchors: Vec<DeepRef> = [me]
+    for i in 0..std.num.min(d.anchors.len(), kept - 1) { anchors.push(d.anchors[i]) }
+    d.anchors = anchors
+}
+
+/// Plans a B picture. The middle one of three is kept for the others.
+fn DeepEngine.between(mut d: DeepEngine, move source: Vec<u8>, time: i64, poc: i64, kept: bool, qp: i64, move qps: Vec<i64>) {
+    let all = d.anchors.clone()
+    if d.middle is .Some(m) { all.push(m) }
+    let past: Vec<DeepRef> = []
+    let future: Vec<DeepRef> = []
+    for i in 0..all.len() {
+        // The nearest one that is not taken yet, on each side.
+        let before: Option<DeepRef> = .None
+        let after: Option<DeepRef> = .None
+        for r in all {
+            if r.poc < poc && (past.is_empty() || r.poc < past[past.len() - 1].poc) {
+                if before is .Some(b) { if r.poc > b.poc { before = .Some(r) } } else { before = .Some(r) }
+            }
+            if r.poc > poc && (future.is_empty() || r.poc > future[future.len() - 1].poc) {
+                if after is .Some(b) { if r.poc < b.poc { after = .Some(r) } } else { after = .Some(r) }
+            }
+        }
+        if before is .Some(b) { if past.len() < std.num.min(d.spec.refs, 2) { past.push(b) } }
+        if after is .Some(b) { if future.is_empty() { future.push(b) } }
+    }
+    let me = d.plan(move source, time, BETWEEN, poc, 0, kept, qp, move qps, [past, future], [])
+    if kept { d.middle = .Some(me) }
+}
+
+priv fn DeepEngine.slot(d: DeepEngine, serial: u64) -> Option<u64> {
+    for i in 0..d.store.len() { if d.store[i].serial == serial { return .Some(i) } }
+    .None
+}
+
+/// Whether the references of a job are all coded. Enters their places if so.
+priv fn DeepEngine.settle(mut d: DeepEngine, j: u64) -> bool {
+    for l in 0..2 {
+        for i in 0..d.jobs[j].task.counts[l] {
+            if d.slot(d.jobs[j].refs[l][i]) is .Some(s) { d.jobs[j].task.lists[l][i] = s } else { return false }
+        }
+    }
+    true
+}
+
+priv fn DeepEngine.needed(d: DeepEngine, serial: u64) -> bool {
+    for a in d.anchors { if a.serial == serial { return true } }
+    if d.middle is .Some(m) { if m.serial == serial { return true } }
+    for j in d.jobs {
+        if j.done { continue }
+        for l in 0..2 { for i in 0..j.task.counts[l] { if j.refs[l][i] == serial { return true } } }
+    }
+    false
+}
+
+priv fn deep_attempt(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], base: i64, reorder: bool) -> Result<DeepShot, Error> {
+    try s.shoot(t, dpb, base, reorder)
+}
+
+/// The jobs whose references are all coded.
+priv fn DeepEngine.ready(mut d: DeepEngine) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    for j in 0..d.jobs.len() { if !d.jobs[j].done && d.settle(j) { ready.push(j) } }
+    ready
+}
+
+/// Codes all pictures whose references are ready, one after the other, and hands out what is
+/// complete in decoding order.
+fn DeepEngine.step(mut d: DeepEngine, base: i64, mut out: Vec<Coded>) fails { Error } {
+    let ready = d.ready()
+    let shots: Vec<Result<DeepShot, Error>> = []
+    for j in ready { shots.push(deep_attempt(d.spec, d.jobs[j].task, d.store, base, d.reorder)) }
+    d.collect(ready, move shots, mut out)?
+}
+
+/// Does the same as `step` on all threads.
+fn DeepEngine.step_together(mut d: DeepEngine, base: i64, mut out: Vec<Coded>) needs { std.tasks.Tasks } fails { Error } {
+    let ready = d.ready()
+    let spec = d.spec
+    let reorder = d.reorder
+    let shots = std.tasks.par_map_dynamic(ready, 1, |j| deep_attempt(spec, d.jobs[j].task, d.store, base, reorder))
+    d.collect(ready, move shots, mut out)?
+}
+
+/// Enters coded pictures and hands out what is complete.
+priv fn DeepEngine.collect(mut d: DeepEngine, ready: [u64], move shots: Vec<Result<DeepShot, Error>>, mut out: Vec<Coded>) fails { Error } {
+    let spec = d.spec
+    let i: u64 = 0
+    for shot in move shots {
+        let j = ready[i]
+        i += 1
+        let s = (move shot)?
+        let t = d.jobs[j].task
+        d.jobs[j].data = nal(if t.slice == KEY { 0x65 } else if t.kept { 0x61 } else { 0x01 }, s.data)
+        if d.record { d.made.push((d.jobs[j].time, s.pixels.clone())) }
+        if t.kept {
+            let f = DeepFrame.new(s.pixels, spec.w, spec.h, t.poc, s.motion.clone())
+            f.serial = d.jobs[j].serial
+            d.store.push(move f)
+        }
+        d.jobs[j].done = true
+        d.jobs[j].task.source = []
+    }
+    while d.jobs.len() > 0 && d.jobs[0].done {
+        let j = d.jobs.remove(0) ?? break
+        let data = Vec.with_capacity<u8>(j.data.len() + 4)
+        for shift in [24u64, 16, 8, 0] { data.push((j.data.len() >> shift).to_u8()) }
+        data.push_bytes(j.data)
+        out.push(Coded { data, time: j.time })
+    }
+    let n: u64 = 0
+    while n < d.store.len() { if d.needed(d.store[n].serial) { n += 1 } else { let _ = d.store.swap_remove(n) ?? break } }
+}

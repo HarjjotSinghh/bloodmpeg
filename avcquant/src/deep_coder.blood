@@ -1,0 +1,207 @@
+namespace avcquant
+
+// The arithmetic coder of the `Deep` encoder. The syntax writers are generic over `DeepBins`, so the
+// same code writes a slice (`DeepWriter`) and prices a choice without writing it (`DeepCounter`).
+
+/// Where the bins of the syntax go. Contexts are ctxIdx values.
+trait DeepBins {
+    fn bin(mut b: Self, ctx: u64, v: u64)
+    /// Codes the `n` lowest bits of `v` as equiprobable bins, the highest first.
+    fn bypass(mut b: Self, v: u64, n: u64)
+    /// Codes a 0 with the terminating context.
+    fn proceed(mut b: Self)
+}
+
+/// Writes bins (9.3.4). `low` holds 10 bits of the interval's lower end and the bits above them that
+/// are not in `out` yet, `queue` is how many of those there are beyond a byte, and `full` counts
+/// 0xFF bytes that a carry could still change.
+struct DeepWriter {
+    low: u64
+    range: u64
+    queue: i64
+    full: u64
+    out: Vec<u8>
+    states: [u8; 460]
+}
+
+/// Adds up the cost of bins in 1/256 bit.
+@derive(Copy)
+struct DeepCounter {
+    bits: u64
+    states: [u8; 460]
+}
+
+/// The initial context states of a slice. Slices that are not intra use `cabac_init_idc` 0.
+fn deep_states(qp: i64, intra: bool) -> [u8; 460] {
+    let column: u64 = if intra { 0 } else { 2 }
+    let out: [u8; 460] = [0; 460]
+    for ctx in 0..CONTEXTS {
+        if ctx == TERMINATE_CTX { continue }
+        out[ctx] = context_state(CABAC_INIT[ctx][column].to_i64(), CABAC_INIT[ctx][column + 1].to_i64(), qp)
+    }
+    out
+}
+
+fn DeepWriter.new(states: [u8; 460], room: u64) -> DeepWriter {
+    DeepWriter { low: 0, range: 510, queue: -9, full: 0, out: Vec.with_capacity(room), states }
+}
+
+/// Moves a finished byte out of `low`.
+@overflow(wrap)
+fn DeepWriter.settle(mut b: DeepWriter) {
+    if b.queue < 0 { return }
+    let shift = (b.queue + 10).to_u64()
+    let byte = b.low >> shift
+    b.low = b.low & ((1u64 << shift) - 1)
+    b.queue -= 8
+    if byte & 0xFF == 0xFF { b.full += 1; return }
+    let carry = byte >> 8
+    if carry > 0 && b.out.len() > 0 {
+        let last = b.out.len() - 1
+        b.out[last] = (b.out[last].to_u64() + carry).to_u8()
+    }
+    while b.full > 0 {
+        b.out.push(((0xFF + carry) & 0xFF).to_u8())
+        b.full -= 1
+    }
+    b.out.push((byte & 0xFF).to_u8())
+}
+
+@overflow(wrap)
+fn DeepWriter.scale(mut b: DeepWriter) {
+    if b.range >= 256 { return }
+    let shift = b.range.leading_zeros() - 55
+    b.range = b.range << shift
+    b.low = b.low << shift
+    b.queue += shift.to_i64()
+    b.settle()
+}
+
+impl DeepBins for DeepWriter {
+    @overflow(wrap)
+    fn bin(mut b: DeepWriter, ctx: u64, v: u64) {
+        let state = b.states[ctx].to_u64()
+        let lps = CABAC_RANGE[(state >> 1) & 63][(b.range >> 6) & 3].to_u64()
+        b.range -= lps
+        if v != state & 1 {
+            b.low += b.range
+            b.range = lps
+        }
+        b.states[ctx] = DEEP_NEXT[(state * 2 + v) & 255]
+        b.scale()
+    }
+
+    @overflow(wrap)
+    fn bypass(mut b: DeepWriter, v: u64, n: u64) {
+        let k = n
+        while k > 0 {
+            k -= 1
+            b.low = b.low << 1
+            if (v >> k) & 1 == 1 { b.low += b.range }
+            b.queue += 1
+            b.settle()
+        }
+    }
+
+    fn proceed(mut b: DeepWriter) {
+        b.range -= 2
+        b.scale()
+    }
+}
+
+/// Codes end_of_slice_flag 1 and flushes. The last bit of the result that is 1 is the
+/// rbsp_stop_one_bit.
+@overflow(wrap)
+fn DeepWriter.finish(mut b: DeepWriter) {
+    b.low += b.range - 2
+    b.low = (b.low | 1) << 9
+    b.queue += 9
+    b.settle()
+    b.settle()
+    b.low = b.low << (0 - b.queue).to_u64()
+    b.queue = 0
+    b.settle()
+    while b.full > 0 {
+        b.out.push(0xFF)
+        b.full -= 1
+    }
+}
+
+impl DeepBins for DeepCounter {
+    @inline(always)
+    @overflow(wrap)
+    fn bin(mut b: DeepCounter, ctx: u64, v: u64) {
+        let state = b.states[ctx].to_u64()
+        b.bits += DEEP_COST[(state ^ v) & 127].to_u64()
+        b.states[ctx] = DEEP_NEXT[(state * 2 + v) & 255]
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn bypass(mut b: DeepCounter, v: u64, n: u64) { b.bits += n * 256 }
+
+    fn proceed(mut b: DeepCounter) {}
+}
+
+/// Codes `value` as Exp-Golomb of order `order` with equiprobable bins (9.3.2.3).
+fn deep_golomb<B: DeepBins>(mut b: B, value: u64, order: u64) {
+    let k = order
+    let rest = value
+    while rest >= (1u64 << k) {
+        b.bypass(1, 1)
+        rest -= 1u64 << k
+        k += 1
+    }
+    b.bypass(rest, k + 1) // The highest of these bits is the 0 that ends the prefix.
+}
+
+/// The first contexts of the flags and levels of a block category, 5 being luma 8x8.
+const DEEP_SIGNIFICANT: [u64; 6] = [105, 120, 134, 149, 152, 402]
+const DEEP_LAST: [u64; 6] = [166, 181, 195, 210, 213, 417]
+const DEEP_LEVEL: [u64; 6] = [227, 237, 247, 257, 266, 426]
+
+/// The levels of a block in scan order, at least one of which is not zero, after its
+/// coded_block_flag.
+fn deep_levels<B: DeepBins>(mut b: B, cat: u64, levels: [i32]) {
+    let size = levels.len()
+    let last = size - 1
+    while last > 0 && levels[last] == 0 { last -= 1 }
+    let at_sig = DEEP_SIGNIFICANT[cat]
+    let at_last = DEEP_LAST[cat]
+    for i in 0..last {
+        if levels[i] == 0 { b.bin(at_sig + DEEP_SIG_AT[cat][i], 0) }
+        else {
+            b.bin(at_sig + DEEP_SIG_AT[cat][i], 1)
+            b.bin(at_last + DEEP_LAST_AT[cat][i], 0)
+        }
+    }
+    if last < size - 1 {
+        b.bin(at_sig + DEEP_SIG_AT[cat][last], 1)
+        b.bin(at_last + DEEP_LAST_AT[cat][last], 1)
+    }
+    let base = DEEP_LEVEL[cat]
+    let ones: u64 = 0
+    let larger: u64 = 0
+    let k = last + 1
+    while k > 0 {
+        k -= 1
+        let v = levels[k]
+        if v == 0 { continue }
+        let size_of: u64 = if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+        let first = if larger > 0 { 0 } else { std.num.min(4, 1 + ones) }
+        if size_of == 1 {
+            b.bin(base + first, 0)
+            ones += 1
+        } else {
+            b.bin(base + first, 1)
+            let ctx = base + 5 + std.num.min(larger, 4)
+            for _ in 2..std.num.min(size_of, 15) { b.bin(ctx, 1) }
+            if size_of < 15 { b.bin(ctx, 0) } else { deep_golomb(mut b, size_of - 15, 0) }
+            larger += 1
+        }
+        b.bypass(if v < 0 { 1 } else { 0 }, 1)
+    }
+}
+
+/// ctxIdx of the first coded_block_flag of each category. Luma 8x8 blocks have none.
+const DEEP_CODED: [u64; 5] = [85, 89, 93, 97, 101]
