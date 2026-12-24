@@ -92,6 +92,17 @@ def same_frames(got, want, name, times=True):
         assert not times or abs(a[0] - b[0]) <= 1.01 or i == 0 == a[0] or double, (name, "time of picture", i, a[0], b[0])
 
 
+def planes(path, pixels, *flags):
+    """All decoded samples in the layout `pixels`, with every coded picture once."""
+    return ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", pixels, "-f", "rawvideo", "-")
+
+
+def header(path):
+    """The words of the first line of a Y4M file."""
+    with open(path, "rb") as f:
+        return f.readline().decode().split()
+
+
 def difference(a, b):
     """(largest difference, mean square error) of two byte strings of the same length."""
     assert len(a) == len(b) and a, ("sizes", len(a), len(b))
