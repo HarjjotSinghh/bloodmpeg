@@ -12,15 +12,27 @@ const HLS_MAX_TARGET: u64 = 3600
 /// A live capture starts this many segments before the end of the first playlist, as FFmpeg does.
 const HLS_LIVE_START: u64 = 3
 
-/// Where a capture gets its files and its pauses.
+/// Longest key file that is read. A key has 16 bytes.
+const HLS_MAX_KEY: u64 = 64
+
+/// A file that was fetched, and the URL that it came from after any redirects.
+struct HlsFile {
+    data: Vec<u8>
+    url: str
+}
+
+/// Where a capture gets its files and its pauses. `get` reads `length` bytes from `from` of the file,
+/// or all of it when `length` is 0. A place that is not an http(s) URL is a local file.
 service HlsSource {
-    fn get(url: str, limit: u64, timeout_ms: u64) -> Vec<u8> fails { netinput.Error };
+    fn get(url: str, from: u64, length: u64, limit: u64, timeout_ms: u64) -> HlsFile fails { netinput.Error };
     fn wait(ms: u64) -> ();
 }
 
-layer HlsSource.Net: HlsSource needs { netinput.Native } {
-    fn get(url: str, limit: u64, timeout_ms: u64) -> Vec<u8> fails { netinput.Error } {
-        netinput.fetch_within(url, limit, timeout_ms)?
+layer HlsSource.Net: HlsSource needs { netinput.Native, std.sys.Fs } {
+    fn get(url: str, from: u64, length: u64, limit: u64, timeout_ms: u64) -> HlsFile fails { netinput.Error } {
+        if !netinput.is_url(url) { return hls_read_local(url, from, length, limit)? }
+        let fetched = netinput.fetch_part(url, from, length, limit, timeout_ms)?
+        HlsFile { data: move fetched.body, url: fetched.url.clone() }
     }
     fn wait(ms: u64) -> () {
         let left = ms
@@ -30,6 +42,19 @@ layer HlsSource.Net: HlsSource needs { netinput.Native } {
             left -= step
         }
     }
+}
+
+/// Reads a local file, or a part of it, as a fetch would.
+priv fn hls_read_local(path: str, from: u64, length: u64, limit: u64) -> HlsFile needs { std.sys.Fs } fails { netinput.Error } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch {
+        std.sys.IoError { kind, .. } => fail netinput.Error { reason: "cannot read $path: $kind" }
+    }
+    if size > limit && length == 0 { fail netinput.Error { reason: "$path is larger than $limit bytes" } }
+    if length > limit || from + length > size { fail netinput.Error { reason: "$path has no such byte range" } }
+    let all = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail netinput.Error { reason: "cannot read $path: $kind" }
+    }
+    HlsFile { data: if length == 0 { all } else { all[from..from + length].to_vec() }, url: path.clone() }
 }
 
 /// Copies an HLS stream to a new transport stream file, or to standard output for `-`, writing each
@@ -44,26 +69,55 @@ fn capture(url: str, output: str, duration_ns: u64)
 
 fn capture_from(url: str, output: str, duration_ns: u64)
     needs { HlsSource, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let folder = playlist_folder(url)?
+    if netinput.is_url(url) { let _ = playlist_folder(url)? }
     let pipe = output == "-" || output == "pipe:1"
     if !pipe && std.sys.Fs.exists(output)? { fail Problem { message: "output already exists: $output" } }
     let stream = Stream { fd: .None, path: output.clone(), stdout: pipe, format: "mpegts", segment: 0 }
     defer Stream.close(move stream)
     let join = TsJoin.new()
     let seen = HlsSeen { first: 0, names: [] }
+    let keys = Map.new<str, Vec<u8>>()
     let written: u64 = 0
     let held: u64 = 0
     let idle: u64 = 0
+    // The playlist that has been read and not used yet, and where it is.
+    let current = url.clone()
+    let pending = hls_first_playlist(url)?
+    current = pending.url.clone()
+    let waiting: Option<Vec<u8>> = .Some(pending.data.clone())
     loop {
-        let window = playlist_window(hls_get(url, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?)?
+        let body: Vec<u8> = []
+        if waiting is .Some(first) {
+            body = first.clone()
+            waiting = .None
+        } else {
+            let again = hls_get(current, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
+            current = again.url.clone()
+            body = again.data.clone()
+        }
+        let window = playlist_window(body)?
         hls_need(window.ended || !window.vod, "HLS VOD playlist has no end")?
         hls_need(window.ended || window.target <= HLS_MAX_TARGET, "HLS target duration is longer than an hour")?
         let start = seen.advance(window)?
         let count = window.names.len()
         for i in start..count {
             let name = window.names[i].clone()
-            let data = hls_get("$folder$name", join.room()?, if window.ended { netinput.MAX_MS } else { HLS_LIVE_MS })?
-            try { join.add(data)? } catch {
+            let place = hls_resolve(current, name)?
+            let timeout = if window.ended { netinput.MAX_MS } else { HLS_LIVE_MS }
+            let data = hls_get(place, window.starts[i], window.sizes[i], join.room()?, timeout)?.data.clone()
+            if window.keys[i] > 0 {
+                let key = window.key_list[window.keys[i] - 1]
+                let key_place = hls_resolve(current, key.uri)?
+                if !keys.contains(key_place) {
+                    keys.insert(key_place.clone(), hls_get(key_place, 0, 0, HLS_MAX_KEY, timeout)?.data.clone())
+                }
+                let iv = if key.iv.is_empty() { hls_sequence_iv(window.first + i) } else { key.iv.clone() }
+                let secret: Vec<u8> = keys.lookup(key_place) ?? []
+                data = try { hls_decrypt(data, secret, iv)? } catch {
+                    Problem { message } => fail Problem { message: "HLS segment $name: $message" }
+                }
+            }
+            try { join.add_segment(data, window.breaks[i])? } catch {
                 Problem { message } => fail Problem { message: "HLS segment $name: $message" }
             }
             let bytes = join.take()
@@ -93,17 +147,28 @@ fn capture_from(url: str, output: str, duration_ns: u64)
     report_capture(output, pipe, written)
 }
 
+/// Reads the playlist that was asked for. A multivariant one is followed once to the variant that
+/// `hls_choose_variant` picks, and what that variant says is answered.
+priv fn hls_first_playlist(url: str) -> HlsFile needs { HlsSource } fails { Problem } {
+    let top = hls_get(url, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
+    if !hls_is_master(top.data) { return top }
+    let variant = hls_choose_variant(top.data, top.url)?
+    let chosen = hls_get(variant, 0, 0, HLS_MAX_PLAYLIST, HLS_LIVE_MS)?
+    hls_need(!hls_is_master(chosen.data), "HLS variant is another multivariant playlist, which is not followed")?
+    chosen
+}
+
 priv fn report_capture(output: str, pipe: bool, written: u64) needs { std.sys.Stdio } {
     if !pipe { std.sys.Stdio.eprintln("wrote $output ($written bytes)") }
 }
 
-priv fn hls_get(url: str, limit: u64, timeout_ms: u64) -> Vec<u8> needs { HlsSource } fails { Problem } {
+priv fn hls_get(url: str, from: u64, length: u64, limit: u64, timeout_ms: u64) -> HlsFile needs { HlsSource } fails { Problem } {
     for i in 1..HLS_TRIES {
-        try { return HlsSource.get(url, limit, timeout_ms)? } catch {
+        try { return HlsSource.get(url, from, length, limit, timeout_ms)? } catch {
             netinput.Error { .. } => HlsSource.wait(i * HLS_PAUSE_MS)
         }
     }
-    try { HlsSource.get(url, limit, timeout_ms)? } catch {
+    try { HlsSource.get(url, from, length, limit, timeout_ms)? } catch {
         netinput.Error { reason } => fail Problem { message: "$url: $reason" }
     }
 }
@@ -135,6 +200,7 @@ priv fn remove_quiet(path: str) needs { std.sys.Fs } {
 /// The last playlist that listed segments. Everything in it has been dealt with.
 struct HlsSeen {
     first: u64
+    /// The identity of each segment (`HlsWindow.ids`), which is its file, range and key.
     names: Vec<str>
 }
 
@@ -152,10 +218,10 @@ fn HlsSeen.advance(mut seen: HlsSeen, window: HlsWindow) -> u64 fails { Problem 
         hls_need(window.first <= next, "HLS segments were missed, expected number $next but the playlist starts at ${window.first}")?
         start = next - window.first
         for i in 0..start {
-            hls_need(window.names[i] == seen.names[window.first - seen.first + i], "HLS segment ${window.first + i} has a new name")?
+            hls_need(window.ids[i] == seen.names[window.first - seen.first + i], "HLS segment ${window.first + i} has a new name")?
         }
     }
     seen.first = window.first
-    seen.names = window.names.clone()
+    seen.names = window.ids.clone()
     start
 }

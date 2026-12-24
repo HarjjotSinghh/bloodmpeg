@@ -1,0 +1,155 @@
+namespace app
+
+/// The AES-128 key of an HLS segment is 16 bytes, and so is an initialization vector.
+const HLS_KEY_BYTES: u64 = 16
+
+/// A key that a playlist names, and the vector that goes with it.
+struct HlsKey {
+    /// Reference to the key file, as written in the playlist.
+    uri: str
+    /// The explicit vector, or empty when the media sequence number stands for it.
+    iv: Vec<u8>
+}
+
+/// Lookup tables for AES-128 decryption, and its round keys.
+struct Aes {
+    sbox: Vec<u8>
+    inverse: Vec<u8>
+    m9: Vec<u8>
+    m11: Vec<u8>
+    m13: Vec<u8>
+    m14: Vec<u8>
+    /// 11 round keys of 16 bytes each.
+    round: Vec<u8>
+}
+
+priv fn aes_double(x: u8) -> u8 { ((x << 1) & 0xFF) ^ (if x & 0x80 != 0 { 0x1B } else { 0 }) }
+
+priv fn aes_times(a: u8, b: u8) -> u8 {
+    let result: u8 = 0
+    let x = a
+    for i in 0u64..8 {
+        if (b >> i.to_u8()) & 1 != 0 { result ^= x }
+        x = aes_double(x)
+    }
+    result
+}
+
+priv fn aes_turn(x: u8, n: u8) -> u8 { ((x << n) | (x >> (8 - n))) & 0xFF }
+
+/// Builds the tables from the field arithmetic of the standard (FIPS 197), and the round keys of `key`.
+fn Aes.new(key: [u8]) -> Aes fails { Problem } {
+    hls_need(key.len() == HLS_KEY_BYTES, "an HLS key has to be 16 bytes")?
+    let sbox: Vec<u8> = Vec.from_fn<u8>(256, { _ => 0u8 })
+    let p: u8 = 1
+    let q: u8 = 1
+    loop {
+        p = p ^ aes_double(p)
+        q ^= (q << 1) & 0xFF
+        q ^= (q << 2) & 0xFF
+        q ^= (q << 4) & 0xFF
+        if q & 0x80 != 0 { q ^= 0x09 }
+        sbox[p.to_u64()] = q ^ aes_turn(q, 1) ^ aes_turn(q, 2) ^ aes_turn(q, 3) ^ aes_turn(q, 4) ^ 0x63
+        if p == 1 { break }
+    }
+    sbox[0] = 0x63
+    let inverse: Vec<u8> = Vec.from_fn<u8>(256, { _ => 0u8 })
+    for i in 0u64..256 { inverse[sbox[i].to_u64()] = i.to_u8() }
+    let round: Vec<u8> = key.to_vec()
+    let rcon: u8 = 1
+    for word in 4u64..44 {
+        let t: Vec<u8> = round[word * 4 - 4..word * 4].to_vec()
+        if word % 4 == 0 {
+            let first = t[0]
+            t[0] = sbox[t[1].to_u64()] ^ rcon
+            t[1] = sbox[t[2].to_u64()]
+            t[2] = sbox[t[3].to_u64()]
+            t[3] = sbox[first.to_u64()]
+            rcon = aes_double(rcon)
+        }
+        for b in 0u64..4 { round.push(round[word * 4 - 16 + b] ^ t[b]) }
+    }
+    Aes {
+        sbox: move sbox, inverse: move inverse, round: move round,
+        m9: Vec.from_fn<u8>(256, { i => aes_times(i.to_u8(), 9) }),
+        m11: Vec.from_fn<u8>(256, { i => aes_times(i.to_u8(), 11) }),
+        m13: Vec.from_fn<u8>(256, { i => aes_times(i.to_u8(), 13) }),
+        m14: Vec.from_fn<u8>(256, { i => aes_times(i.to_u8(), 14) }),
+    }
+}
+
+/// Decrypts one block, which takes `state` as it is and leaves the plain block there.
+fn Aes.block(a: Aes, mut state: Vec<u8>) {
+    for i in 0u64..16 { state[i] ^= a.round[160 + i] }
+    let round: u64 = 10
+    while round > 0 {
+        round -= 1
+        // Inverse shift of the rows, and inverse substitution.
+        let t: Vec<u8> = state.clone()
+        for col in 0u64..4 {
+            for row in 0u64..4 {
+                state[((col + row) % 4) * 4 + row] = a.inverse[t[col * 4 + row].to_u64()]
+            }
+        }
+        for i in 0u64..16 { state[i] ^= a.round[round * 16 + i] }
+        if round == 0 { break }
+        for col in 0u64..4 {
+            let s0 = state[col * 4].to_u64()
+            let s1 = state[col * 4 + 1].to_u64()
+            let s2 = state[col * 4 + 2].to_u64()
+            let s3 = state[col * 4 + 3].to_u64()
+            state[col * 4] = a.m14[s0] ^ a.m11[s1] ^ a.m13[s2] ^ a.m9[s3]
+            state[col * 4 + 1] = a.m9[s0] ^ a.m14[s1] ^ a.m11[s2] ^ a.m13[s3]
+            state[col * 4 + 2] = a.m13[s0] ^ a.m9[s1] ^ a.m14[s2] ^ a.m11[s3]
+            state[col * 4 + 3] = a.m11[s0] ^ a.m13[s1] ^ a.m9[s2] ^ a.m14[s3]
+        }
+    }
+}
+
+/// Decrypts AES-128 in CBC mode with `iv` and takes off the PKCS 7 padding, as RFC 8216 section 4.3.2.4
+/// says. Data that is empty, not whole blocks, or badly padded is an error.
+fn hls_decrypt(data: [u8], key: [u8], iv: [u8]) -> Vec<u8> fails { Problem } {
+    hls_need(iv.len() == 16, "an HLS initialization vector has to be 16 bytes")?
+    hls_need(!data.is_empty() && data.len() % 16 == 0, "encrypted HLS data is not whole blocks")?
+    let aes = Aes.new(key)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let previous: Vec<u8> = iv.to_vec()
+    for n in 0..data.len() / 16 {
+        let block: Vec<u8> = data[n * 16..n * 16 + 16].to_vec()
+        let state: Vec<u8> = block.clone()
+        aes.block(mut state)
+        for i in 0u64..16 { out.push(state[i] ^ previous[i]) }
+        previous = block
+    }
+    let pad = out[out.len() - 1].to_u64()
+    hls_need(pad >= 1 && pad <= 16 && pad <= out.len(), "encrypted HLS data has bad padding")?
+    for i in out.len() - pad..out.len() { hls_need(out[i].to_u64() == pad, "encrypted HLS data has bad padding")? }
+    out[0..out.len() - pad].to_vec()
+}
+
+/// The vector of a segment without an explicit one: its media sequence number, in 16 big-endian bytes.
+fn hls_sequence_iv(sequence: u64) -> Vec<u8> {
+    let iv: Vec<u8> = Vec.from_fn<u8>(16, { _ => 0u8 })
+    for i in 0u64..8 { iv[15 - i] = ((sequence >> (8 * i)) & 255).to_u8() }
+    iv
+}
+
+/// A vector written as `0x` and 32 hex digits.
+fn hls_parse_iv(text: str) -> Vec<u8> fails { Problem } {
+    hls_need(text.len() == 34 && (text.starts_with("0x") || text.starts_with("0X")), "bad HLS initialization vector")?
+    let iv: Vec<u8> = []
+    for i in 0u64..16 {
+        let hi = hls_hex(text.byte(2 + i * 2))?
+        let lo = hls_hex(text.byte(3 + i * 2))?
+        iv.push(hi * 16 + lo)
+    }
+    iv
+}
+
+priv fn hls_hex(c: u8) -> u8 fails { Problem } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    hls_need(false, "bad HLS initialization vector")?
+    0
+}
