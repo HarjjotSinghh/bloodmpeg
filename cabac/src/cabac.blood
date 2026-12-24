@@ -1,0 +1,143 @@
+/// The CABAC arithmetic decoder of Rec. ITU-T H.264 (08/2021), clause 9.3, for 8-bit progressive
+/// 4:2:0 slices. It returns single bins. Binarization and the choice of ctxIdx are up to the caller.
+namespace cabac
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// The decoder for one slice. After any error it must not be used again.
+pub struct Reader {
+    /// The next unread bit of the data. The decoder reads no further than it has to, so once
+    /// `terminate` returns 1 the last bit read is the one before `pos`: rbsp_stop_one_bit after
+    /// end_of_slice_flag, or the bit before pcm_alignment_zero_bit after an I_PCM mb_type.
+    pub pos: u64
+    /// codIRange. 0 once `terminate` has returned 1.
+    priv range: u32
+    /// codIOffset, always below `range`.
+    priv offset: u32
+    /// pStateIdx * 2 + valMPS for each ctxIdx, or UNUSED.
+    priv states: [u8; 460]
+}
+
+const CONTEXTS: u64 = 460
+
+/// Marks a ctxIdx that has no initial value in this slice type.
+const UNUSED: u8 = 255
+
+/// ctxIdx 276 belongs to `terminate` and has no adaptive state.
+const TERMINATE: u64 = 276
+
+fn malformed(why: str) -> Error { Error { reason: "malformed CABAC data: $why" } }
+
+/// Reads up to 9 bits, which must all be inside the data.
+fn read(data: [u8], mut pos: u64, n: u32) -> u32 fails { Error } {
+    let size = data.len() * 8
+    if pos > size || n.to_u64() > size - pos { fail Error { reason: "CABAC data ends early" } }
+    let at = pos / 8
+    let low = if at + 1 < data.len() { data[at + 1].to_u32() } else { 0 }
+    let high = if at < data.len() { data[at].to_u32() } else { 0 }
+    let window = (high << 8) | low
+    let value = (window >> (16 - (pos % 8).to_u32() - n)) & ((1 << n) - 1)
+    pos += n.to_u64()
+    value
+}
+
+/// Sets up the arithmetic decoding engine (9.3.1.2).
+fn start_engine(mut r: Reader, data: [u8]) fails { Error } {
+    r.range = 510
+    r.offset = read(data, mut r.pos, 9)?
+    if r.offset >= 510 { fail malformed("codIOffset starts above 509") }
+}
+
+/// The initial state of one context variable (9-5).
+fn initial_state(m: i64, n: i64, qp: i64) -> u8 {
+    let pre = std.num.clamp(((m * std.num.clamp(qp, 0, 51)) >> 4) + n, 1, 126)
+    let packed = if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 }
+    packed.to_u8()
+}
+
+/// Starts a slice. `pos` is the first bit after slice_header, before any cabac_alignment_one_bit.
+/// `qp` is SliceQPY. `init` is cabac_init_idc, ignored when `intra` is set (I slices).
+pub fn start(data: [u8], pos: u64, qp: i64, intra: bool, init: u64) -> Reader fails { Error } {
+    if !intra && init > 2 { fail malformed("cabac_init_idc above 2") }
+    let r = Reader { pos, range: 0, offset: 0, states: [UNUSED; 460] }
+    let odd = (pos % 8).to_u32()
+    if odd != 0 {
+        let ones = read(data, mut r.pos, 8 - odd)?
+        if ones != (1 << (8 - odd)) - 1 { fail malformed("cabac_alignment_one_bit is 0") }
+    }
+    let column = if intra { 0 } else { init * 2 + 2 }
+    for ctx in 0..CONTEXTS {
+        // Table 9-11: I slices have no skip flags, inter types, motion or reference indices.
+        if ctx == TERMINATE || (intra && ctx >= 11 && ctx < 60) { continue }
+        r.states[ctx] = initial_state(INIT[ctx][column].to_i64(), INIT[ctx][column + 1].to_i64(), qp)
+    }
+    start_engine(mut r, data)?
+    r
+}
+
+/// Continues a slice after an I_PCM macroblock. Set `r.pos` to the first bit after the samples
+/// before the call. The context variables keep their states, as 9.3.1 requires.
+pub fn restart(mut r: Reader, data: [u8]) fails { Error } {
+    if r.pos % 8 != 0 { fail Error { reason: "CABAC restart is not byte aligned" } }
+    start_engine(mut r, data)?
+}
+
+fn check_running(r: Reader) fails { Error } {
+    if r.range == 0 { fail Error { reason: "CABAC decoding has already terminated" } }
+}
+
+/// RenormD (9.3.3.2.2), done in one step.
+fn renormalize(mut r: Reader, data: [u8]) fails { Error } {
+    if r.range >= 256 { return }
+    // The range has 9 bits when it is at least 256.
+    let shift = std.u32.leading_zeros(r.range) - 23
+    r.offset = (r.offset << shift) | read(data, mut r.pos, shift)?
+    r.range = r.range << shift
+}
+
+/// Decodes one bin with the context variable `ctx` (DecodeDecision, 9.3.3.2.1).
+pub fn bin(mut r: Reader, data: [u8], ctx: u64) -> u64 fails { Error } {
+    check_running(r)?
+    if ctx >= CONTEXTS || r.states[ctx] == UNUSED {
+        fail Error { reason: "ctxIdx is not available in this slice" }
+    }
+    let packed = r.states[ctx].to_u64()
+    let state = packed / 2
+    let mps = packed % 2
+    let lps_range = RANGE_LPS[state][((r.range >> 6) & 3).to_u64()].to_u32()
+    r.range -= lps_range
+    if r.offset < r.range {
+        r.states[ctx] = (std.num.min(state + 1, 62) * 2 + mps).to_u8()
+        renormalize(mut r, data)?
+        return mps
+    }
+    r.offset -= r.range
+    r.range = lps_range
+    let next_mps = if state == 0 { 1 - mps } else { mps }
+    r.states[ctx] = (NEXT_LPS[state].to_u64() * 2 + next_mps).to_u8()
+    renormalize(mut r, data)?
+    1 - mps
+}
+
+/// Decodes one equiprobable bin (DecodeBypass, 9.3.3.2.3).
+pub fn bypass(mut r: Reader, data: [u8]) -> u64 fails { Error } {
+    check_running(r)?
+    r.offset = (r.offset << 1) | read(data, mut r.pos, 1)?
+    if r.offset < r.range { return 0 }
+    r.offset -= r.range
+    1
+}
+
+/// Decodes end_of_slice_flag or the I_PCM bin of mb_type (DecodeTerminate, 9.3.3.2.4). After a 1
+/// only `restart` may follow.
+pub fn terminate(mut r: Reader, data: [u8]) -> u64 fails { Error } {
+    check_running(r)?
+    r.range -= 2
+    if r.offset >= r.range {
+        r.range = 0
+        return 1
+    }
+    renormalize(mut r, data)?
+    0
+}

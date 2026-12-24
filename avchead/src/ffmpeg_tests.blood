@@ -9,14 +9,48 @@ priv struct Clip {
 }
 
 /// What FFmpeg read from one slice header.
-@derive(Copy)
 priv struct Seen {
-    pos: u64
+    pos: u64 = 0
     qp: i64
-    is_p: bool
-    mode: i64
-    alpha: i64
-    beta: i64
+    kind: i64 = 2
+    idr: bool
+    is_ref: bool
+    frame_num: i64 = 0
+    poc_lsb: i64 = 0
+    spatial: bool = false
+    refs0: i64 = 0
+    refs1: i64 = 0
+    mods0: Vec<i64> = []
+    mods1: Vec<i64> = []
+    adaptive: bool = false
+    remove: Vec<i64> = []
+    cabac_init: i64 = 0
+    weights0: Vec<Weight> = []
+    weights1: Vec<Weight> = []
+    mode: i64 = 0
+    alpha: i64 = 0
+    beta: i64 = 0
+}
+
+/// How often each feature turned up, so that a test can tell that its clips had them.
+@derive(Show)
+priv struct Tally {
+    p: u64 = 0
+    b: u64 = 0
+    /// B slices that are references.
+    pyramid: u64 = 0
+    /// Slices that are not references.
+    dropped: u64 = 0
+    spatial: u64 = 0
+    temporal: u64 = 0
+    refs0: u64 = 0
+    refs1: u64 = 0
+    mods0: u64 = 0
+    mods1: u64 = 0
+    removed: u64 = 0
+    luma: u64 = 0
+    chroma: u64 = 0
+    escapes: u64 = 0
 }
 
 priv fn run(dir: str, program: str, args: str) -> std.sys.BytesOutput
@@ -53,18 +87,42 @@ priv fn clip(dir: str, source: str, params: str) -> Clip
     Clip { config: std.slice.to_vec(mp4[at + 4..at - 4 + size]), samples }
 }
 
-/// Every header field that FFmpeg reads from clip.mp4, checked against this module's answers.
-priv fn agrees(dir: str, k: Clip) -> (u64, u64)
+/// Weights that FFmpeg reads as `name[entry]` or `name[entry][plane]`.
+priv fn weigh(mut w: Vec<Weight>, name: str, v: i64, luma: i64, chroma: i64) {
+    if name.starts_with("luma_weight") && name.contains("_flag[") {
+        w.push(Weight {
+            denom: [luma, chroma, chroma],
+            scale: [1i64 << luma, 1i64 << chroma, 1i64 << chroma],
+            offset: [0, 0, 0]
+        })
+        return
+    }
+    if name.contains("_flag[") { return }
+    let last = w.len() - 1
+    let plane: u64 = if name.starts_with("luma") { 0 } else if name.ends_with("[0]") { 1 } else { 2 }
+    if name.contains("_weight_") { w[last].scale[plane] = v } else { w[last].offset[plane] = v }
+}
+
+/// Every header field that FFmpeg reads from a file, checked against this module's answers.
+priv fn agrees(dir: str, file: str, k: Clip) -> Tally
     needs { std.sys.Process, std.test.Asserts }
     fails { std.sys.IoError, std.Malformed, std.Overflow, Error }
 {
     let c = parse(k.config)?
-    let size = std.bytes.to_str(run(dir, "ffprobe", "-v error -show_entries stream=width,height -of csv=p=0 clip.mp4")?.stdout)?
+    let size = std.bytes.to_str(run(dir, "ffprobe", "-v error -show_entries stream=width,height -of csv=p=0 $file")?.stdout)?
     assert size.trim() == "${c.width},${c.height}"
 
-    let log = run(dir, "ffmpeg", "-hide_banner -nostats -i clip.mp4 -c copy -bsf:v trace_headers -f null -")?.stderr
+    let log = run(dir, "ffmpeg", "-hide_banner -nostats -i $file -c copy -bsf:v trace_headers -f null -")?.stderr
     let seen: Vec<Seen> = []
     let init_qp: i64 = 0
+    let default0: i64 = 0
+    let default1: i64 = 0
+    let ref_idc: i64 = 0
+    let op: i64 = 0
+    let list1 = false
+    let luma: i64 = 0
+    let chroma: i64 = 0
+    let transform8 = false
     let in_slice = false
     for line in std.bytes.to_str(log)?.lines() {
         if !line.starts_with("[trace_headers") || !line.contains(" = ") { continue }
@@ -75,44 +133,130 @@ priv fn agrees(dir: str, k: Clip) -> (u64, u64)
         let name = words[4]
         let v = std.num.parse_i64(words[7])?
         if name == "forbidden_zero_bit" { in_slice = false }
+        if name == "nal_ref_idc" { ref_idc = v }
         if name == "nal_unit_type" && (v == 1 || v == 5) {
             in_slice = true
-            seen.push(Seen { pos: 0, qp: init_qp, is_p: false, mode: 0, alpha: 0, beta: 0 })
+            seen.push(Seen { qp: init_qp, idr: v == 5, is_ref: ref_idc != 0 })
         }
         if name == "pic_init_qp_minus26" { init_qp = 26 + v }
+        if name == "num_ref_idx_l0_default_active_minus1" { default0 = v + 1 }
+        if name == "num_ref_idx_l1_default_active_minus1" { default1 = v + 1 }
         if name == "chroma_qp_index_offset" { assert c.chroma_offset == v }
+        if name == "second_chroma_qp_index_offset" { assert c.chroma_offset == v }
         if name == "pic_width_in_mbs_minus1" { assert c.coded_w.to_i64() == (v + 1) * 16 }
         if name == "pic_height_in_map_units_minus1" { assert c.coded_h.to_i64() == (v + 1) * 16 }
-        if in_slice {
+        if name == "entropy_coding_mode_flag" { assert c.cabac == (v == 1) }
+        if name == "transform_8x8_mode_flag" { transform8 = v == 1 }
+        if name == "direct_8x8_inference_flag" { assert c.direct8 == (v == 1) }
+        if name == "max_num_ref_frames" { assert c.max_refs.to_i64() == v }
+        if name == "log2_max_frame_num_minus4" { assert c.max_frame_num.to_i64() == 16i64 << v }
+        if name == "pic_order_cnt_type" { assert c.poc_type.to_i64() == v }
+        if name == "log2_max_pic_order_cnt_lsb_minus4" { assert c.max_poc_lsb.to_i64() == 16i64 << v }
+        if name == "weighted_bipred_idc" { assert c.weighted_bipred.to_i64() == v }
+        if in_slice && name != "cabac_alignment_one_bit" {
             let last = seen.len() - 1
             // FFmpeg counts from the NAL header.
             seen[last].pos = std.num.parse_u64(words[3])? + words[5].len() - 8
-            if name == "slice_type" { seen[last].is_p = v % 5 == 0 }
+            if name == "slice_type" {
+                seen[last].kind = v % 5
+                if v % 5 != 2 { seen[last].refs0 = default0 }
+                if v % 5 == 1 { seen[last].refs1 = default1 }
+            }
+            if name == "frame_num" { seen[last].frame_num = v }
+            if name == "pic_order_cnt_lsb" { seen[last].poc_lsb = v }
+            if name == "direct_spatial_mv_pred_flag" { seen[last].spatial = v == 1 }
+            if name == "num_ref_idx_l0_active_minus1" { seen[last].refs0 = v + 1 }
+            if name == "num_ref_idx_l1_active_minus1" { seen[last].refs1 = v + 1 }
+            if name == "ref_pic_list_modification_flag_l0" { list1 = false }
+            if name == "ref_pic_list_modification_flag_l1" { list1 = true }
+            if name == "modification_of_pic_nums_idc" { op = v }
+            if name == "abs_diff_pic_num_minus1" {
+                let delta = if op == 0 { -1 - v } else { v + 1 }
+                if list1 { seen[last].mods1.push(delta) } else { seen[last].mods0.push(delta) }
+            }
+            if name == "luma_log2_weight_denom" { luma = v }
+            if name == "chroma_log2_weight_denom" { chroma = v }
+            if name.contains("_l0") && name.contains("[") {
+                weigh(mut seen[last].weights0, name, v, luma, chroma)
+            }
+            if name.contains("_l1") && name.contains("[") {
+                weigh(mut seen[last].weights1, name, v, luma, chroma)
+            }
+            if name == "adaptive_ref_pic_marking_mode_flag" { seen[last].adaptive = v == 1 }
+            if name == "memory_management_control_operation" { assert v <= 1 }
+            if name == "difference_of_pic_nums_minus1" { seen[last].remove.push(v + 1) }
+            if name == "cabac_init_idc" { seen[last].cabac_init = v }
             if name == "slice_qp_delta" { seen[last].qp += v }
             if name == "disable_deblocking_filter_idc" { seen[last].mode = v }
             if name == "slice_alpha_c0_offset_div2" { seen[last].alpha = v * 2 }
             if name == "slice_beta_offset_div2" { seen[last].beta = v * 2 }
         }
     }
+    assert c.transform8 == transform8
     assert seen.len() == k.samples.len()
-    let inter: u64 = 0
-    let escapes: u64 = 0
+    let t = Tally {}
     for i in 0..seen.len() {
         let s = slice(c, k.samples[i])?
         assert s.pos == seen[i].pos
         assert s.qp == seen[i].qp
-        assert s.is_p == seen[i].is_p
+        assert s.is_p == (seen[i].kind == 0)
+        assert s.is_b == (seen[i].kind == 1)
+        assert s.idr == seen[i].idr
+        assert s.is_ref == seen[i].is_ref
+        assert s.frame_num.to_i64() == seen[i].frame_num
+        assert s.poc_lsb.to_i64() == seen[i].poc_lsb
+        assert s.direct_spatial == seen[i].spatial
+        assert s.refs0.to_i64() == seen[i].refs0
+        assert s.refs1.to_i64() == seen[i].refs1
+        assert std.slice.eq(s.mods0, seen[i].mods0)
+        assert std.slice.eq(s.mods1, seen[i].mods1)
+        assert s.adaptive == seen[i].adaptive
+        assert std.slice.eq([v.to_i64() for v in s.remove], seen[i].remove)
+        assert s.cabac_init.to_i64() == seen[i].cabac_init
+        assert same(s.weights0, seen[i].weights0)
+        assert same(s.weights1, seen[i].weights1)
         assert s.deblock == (seen[i].mode != 1)
         assert s.alpha == seen[i].alpha
         assert s.beta == seen[i].beta
-        if s.is_p { inter += 1 }
-        // The slice is the last NAL unit here, so escaping it again must give the sample's tail.
+        if s.is_p { t.p += 1 }
+        if s.is_b {
+            t.b += 1
+            if s.is_ref { t.pyramid += 1 }
+            if s.direct_spatial { t.spatial += 1 } else { t.temporal += 1 }
+        }
+        if !s.is_ref { t.dropped += 1 }
+        t.refs0 = std.num.max(t.refs0, s.refs0)
+        t.refs1 = std.num.max(t.refs1, s.refs1)
+        t.mods0 += s.mods0.len()
+        t.mods1 += s.mods1.len()
+        t.removed += s.remove.len()
+        for w in s.weights0 {
+            if w.scale[0] != 1i64 << w.denom[0] || w.offset[0] != 0 { t.luma += 1 }
+            if w.scale[1] != 1i64 << w.denom[1] || w.offset[1] != 0 { t.chroma += 1 }
+        }
+        // Escaping the slice again must give bytes of the sample. Only filler may come after them.
         let nal = escape(s.data)
         let sample = k.samples[i]
-        assert std.bytes.eq(sample[sample.len() - nal.len()..sample.len()], nal)
-        escapes += nal.len() - s.data.len()
+        let from = sample.len() - nal.len()
+        while from > 0 && !std.bytes.eq(sample[from..from + nal.len()], nal) { from -= 1 }
+        assert from > 0
+        let end = from + nal.len()
+        assert end == sample.len() || sample[end + c.length_size] == 12
+        t.escapes += nal.len() - s.data.len()
     }
-    (inter, escapes)
+    t
+}
+
+priv fn same(a: [Weight], b: [Weight]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        for j in 0..3 {
+            if a[i].denom[j] != b[i].denom[j] || a[i].scale[j] != b[i].scale[j] || a[i].offset[j] != b[i].offset[j] {
+                return false
+            }
+        }
+    }
+    true
 }
 
 priv fn escape(d: [u8]) -> Vec<u8> {
@@ -131,7 +275,7 @@ priv fn escape(d: [u8]) -> Vec<u8> {
 
 const SMALL: str = "testsrc2=size=70x50:rate=25:duration=0.4"
 
-test "ffmpeg reads the same headers from libx264 clips" {
+test "ffmpeg reads the same headers from Baseline clips" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("avchead")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -147,22 +291,97 @@ test "ffmpeg reads the same headers from libx264 clips" {
             ("ref=1:qp=51", 9),
             // Open GOPs start with an I slice that is not IDR.
             ("ref=1:keyint=4:min-keyint=1:open-gop=1:scenecut=0", 7),
-            ("ref=1:bitrate=60:vbv-maxrate=60:vbv-bufsize=30", 9)
+            ("ref=1:bitrate=60:vbv-maxrate=60:vbv-bufsize=30", 9),
+            ("ref=5", 9)
         ] {
             let k = clip(dir, SMALL, "$base $params")?
-            let (got, _) = agrees(dir, k)?
-            assert got == inter
+            let t = agrees(dir, "clip.mp4", k)?
+            assert t.b == 0 && t.p == inter
         }
         for size in ["16x16", "64x48", "130x98", "1920x1080"] {
             let k = clip(dir, "testsrc2=size=$size:rate=25:duration=0.2", "$base ref=1")?
-            let (got, _) = agrees(dir, k)?
-            assert got == 4
+            let t = agrees(dir, "clip.mp4", k)?
+            assert t.b == 0 && t.p == 4
         }
         // Enough data to need emulation prevention.
         let noise = "nullsrc=size=640x360:rate=25:duration=0.4,geq=random(1)*255:128:128"
         let k = clip(dir, noise, "$base ref=1:qp=4")?
-        let (_, escapes) = agrees(dir, k)?
-        assert escapes > 0
+        assert agrees(dir, "clip.mp4", k)?.escapes > 0
+    }
+}
+
+const FADE: str = "testsrc2=size=70x50:rate=25:duration=2,fade=t=in:d=1:color=red"
+
+test "ffmpeg reads the same headers from Main and High clips" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("avchead")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        // The first clip has every default of libx264.
+        let k = clip(dir, FADE, "-threads 0")?
+        let c = parse(k.config)?
+        assert c.cabac && c.transform8 && c.direct8 && c.weighted_bipred == 2 && c.poc_type == 0
+        let d = agrees(dir, "clip.mp4", k)?
+        assert d.p > 0 && d.b > 0 && d.pyramid > 0 && d.dropped > 0 && d.spatial == d.b
+        assert d.refs0 > 1 && d.mods0 > 0 && d.removed > 0 && d.luma > 0 && d.chroma > 0
+
+        let all: Vec<Tally> = []
+        for params in [
+            "-preset ultrafast",
+            "-preset veryfast",
+            "-preset veryslow",
+            "-preset placebo -x264-params bframes=16:b-adapt=0",
+            "-profile:v main",
+            "-profile:v main -x264-params cabac=0:direct=temporal",
+            "-x264-params cabac=0:8x8dct=0",
+            "-x264-params 8x8dct=0:weightb=0:weightp=1",
+            "-x264-params weightp=0:ref=1:bframes=1",
+            "-x264-params ref=16:bframes=3:b-pyramid=normal:direct=auto",
+            "-x264-params bframes=8:b-adapt=0:b-pyramid=strict:direct=temporal",
+            "-x264-params bframes=5:b-adapt=0:b-pyramid=none:direct=none",
+            "-x264-params keyint=7:min-keyint=1:open-gop=1:bframes=3:b-adapt=0:cabac-idc=2",
+            "-x264-params keyint=300:intra-refresh=1:cabac-idc=1:aud=1:sps-id=3",
+            "-x264-params nal-hrd=cbr:bitrate=100:vbv-maxrate=100:vbv-bufsize=50",
+            "-x264-params chroma-qp-offset=5:deblock=-3,2:qp=30",
+            "-tune animation",
+            "-tune grain",
+            "-tune fastdecode"
+        ] {
+            all.push(agrees(dir, "clip.mp4", clip(dir, FADE, params)?)?)
+        }
+        let temporal: u64 = 0
+        let refs0: u64 = 0
+        let refs1: u64 = 0
+        let mods1: u64 = 0
+        for a in all {
+            temporal += a.temporal
+            refs0 = std.num.max(refs0, a.refs0)
+            refs1 = std.num.max(refs1, a.refs1)
+            mods1 += a.mods1
+        }
+        assert temporal > 0 && refs0 > 8 && refs1 > 1
+        // Frame numbers wrap several times in 300 frames.
+        let long = clip(dir, "testsrc2=size=64x48:rate=25:duration=12", "-crf 40")?
+        assert agrees(dir, "clip.mp4", long)?.b > 0
+    }
+}
+
+test "ffmpeg reads the same headers from handmade B and P slices" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("avchead")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (config, nals) = handmade()
+        // The same units with start codes, for FFmpeg.
+        let raw: Vec<u8> = []
+        let samples: Vec<Vec<u8>> = []
+        for n in nals {
+            raw.push_bytes([0, 0, 0, 1])
+            raw.push_bytes(n)
+            if n[0] & 31 != 7 && n[0] & 31 != 8 { samples.push(sample([n.clone()], 4)) }
+        }
+        std.sys.Fs.write("${t.path()}/raw.h264", raw)?
+        let got = agrees(t.path(), "raw.h264", Clip { config, samples })?
+        assert got.p == 1 && got.b == 1 && got.mods0 == 4 && got.mods1 == 1 && got.removed == 2
     }
 }
 
@@ -181,13 +400,22 @@ test "unsupported libx264 clips are refused" {
         let dir = t.path().clone()
         let base = "-profile:v baseline -x264-params"
         for (params, want) in [
-            ("-profile:v main", "only the Baseline profile is supported"),
-            ("-profile:v high", "only the Baseline profile is supported"),
+            ("-pix_fmt yuv420p10le", "only the Baseline, Main and High profiles are supported"),
+            ("-pix_fmt yuv422p", "only the Baseline, Main and High profiles are supported"),
+            ("-pix_fmt yuv444p", "only the Baseline, Main and High profiles are supported"),
+            ("-qp 0", "only the Baseline, Main and High profiles are supported"),
+            ("-x264-params cqm=jvt", "scaling matrices are not supported"),
             ("$base ref=1:slices=2", "more than one slice in a picture"),
-            ("$base ref=3", "more than one active reference"),
             ("$base ref=1:constrained-intra=1", "constrained intra prediction is not supported")
         ] {
             assert why(clip(dir, SMALL, params)?) == want
+        }
+        // Two slices per picture need 128 lines, and interlaced video a height that 4 divides.
+        let tall = "testsrc2=size=64x128:rate=25:duration=0.2"
+        let sliced = "-tune zerolatency -x264-params sliced-threads=1:threads=2"
+        assert why(clip(dir, tall, sliced)?) == "more than one slice in a picture"
+        for params in ["interlaced=1", "fake-interlaced=1"] {
+            assert why(clip(dir, tall, "-x264-params $params")?) == "interlaced video is not supported"
         }
     }
 }
@@ -196,26 +424,33 @@ test "damaged clips never trap" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("avchead")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let k = clip(t.path().clone(), SMALL, "-profile:v baseline -x264-params ref=1")?
-        assert why(k) == "accepted"
-        for n in 0..k.config.len() {
-            assert (try { let _ = parse(k.config[0..n])?; false } catch { Error { .. } => true })
-        }
-        for bit in 0..k.config.len() * 8 {
-            let d = k.config.clone()
-            d[bit / 8] = d[bit / 8] ^ (1u8 << (bit % 8).to_u8())
-            let _ = why(Clip { config: d, samples: k.samples.clone() })
-        }
-        let c = parse(k.config)?
-        for i in 0..2 {
-            let sample = k.samples[i]
-            for n in 0..sample.len() {
-                assert (try { let _ = slice(c, sample[0..n])?; false } catch { Error { .. } => true })
+        // The avcC of a High stream ends with 4 bytes that repeat the SPS and are not read.
+        for (source, params, extra) in [
+            (SMALL, "-profile:v baseline -x264-params ref=1", 0u64),
+            (FADE, "-x264-params bframes=3:b-adapt=0", 4)
+        ] {
+            let k = clip(t.path().clone(), source, params)?
+            assert why(k) == "accepted"
+            for n in 0..k.config.len() - extra {
+                assert (try { let _ = parse(k.config[0..n])?; false } catch { Error { .. } => true })
             }
-            for bit in 0..sample.len() * 8 {
-                let d = sample.clone()
+            for bit in 0..k.config.len() * 8 {
+                let d = k.config.clone()
                 d[bit / 8] = d[bit / 8] ^ (1u8 << (bit % 8).to_u8())
-                let _ = try { slice(c, d)?.pos } catch { Error { .. } => 0 }
+                let _ = why(Clip { config: d, samples: k.samples.clone() })
+            }
+            let c = parse(k.config)?
+            for i in 0..std.num.min(k.samples.len(), 12) {
+                let sample = k.samples[i]
+                for n in 0..sample.len() {
+                    assert (try { let _ = slice(c, sample[0..n])?; false } catch { Error { .. } => true })
+                }
+                // Headers are short, so later bytes are only data.
+                for bit in 0..std.num.min(sample.len(), 1000) * 8 {
+                    let d = sample.clone()
+                    d[bit / 8] = d[bit / 8] ^ (1u8 << (bit % 8).to_u8())
+                    let _ = try { slice(c, d)?.pos } catch { Error { .. } => 0 }
+                }
             }
         }
     }

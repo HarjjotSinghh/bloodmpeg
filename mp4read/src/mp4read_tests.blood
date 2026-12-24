@@ -3,6 +3,8 @@ namespace mp4read_tests
 // FFmpeg makes the fixtures and says what they hold. The module itself never runs it.
 
 const SOURCE: str = "-f lavfi -i testsrc2=size=64x48:rate=25"
+const SILENCE: str = "-f lavfi -i anullsrc=r=48000:cl=stereo"
+const X264: str = "-c:v libx264 -pix_fmt yuv420p"
 const BASELINE: str = "-an -c:v libx264 -profile:v baseline -pix_fmt yuv420p"
 
 /// Runs a tool with space-separated arguments inside `dir` and returns what it printed.
@@ -34,6 +36,12 @@ fn reason(d: [u8]) -> str {
     try { let _ = mp4read.parse(d)?; "accepted" } catch { mp4read.Error { reason, .. } => reason }
 }
 
+/// Parses a file that has to be accepted.
+fn movie(d: [u8]) -> mp4read.Movie needs { std.test.Asserts } fails { mp4read.Error } {
+    assert reason(d) == "accepted"
+    mp4read.parse(d)?
+}
+
 fn hex(c: u8) -> u64 {
     if c >= 'a' { c.to_u64() - 87 } else { c.to_u64() - 48 }
 }
@@ -54,40 +62,123 @@ fn extradata(dump: str) -> Vec<u8> {
     out
 }
 
+/// Encodes `frames` frames and as much silence, then loads the file.
+fn both(dir: str, frames: u64, options: str) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
+{
+    let ms = frames * 40
+    ffmpeg(dir, "$SOURCE $SILENCE -t ${ms}ms $X264 -c:a aac $options made.mp4")?
+    std.sys.Fs.read("$dir/made.mp4")?
+}
+
+struct Damage {
+    byte: u64
+    value: u8
+    why: str
+}
+
+/// Rounds like FFmpeg when it goes from ticks to milliseconds or nanoseconds.
+fn scaled(ticks: u64, unit: u64, rate: u64) -> u64 { (ticks * unit + rate / 2) / rate }
+
+/// The number in the first Matroska element with this two-byte ID, or zero without one.
+fn element(d: [u8], id: [u8]) -> u64 {
+    let at = std.bytes.find(d, 0, d.len(), id)
+    if at >= d.len() { return 0 }
+    let v: u64 = 0
+    for i in 0..(d[at + 2] & 15).to_u64() { v = v * 256 + d[at + 3 + i].to_u64() }
+    v
+}
+
+/// Checks the audio track of file.mp4 against what FFmpeg says about it and its Matroska copy.
+fn sound_matches(dir: str, a: mp4read.Audio)
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let probe = "-select_streams a -of csv=p=0"
+    let about = std.text.from_utf8(tool(dir, "ffprobe", "$probe -show_entries stream=sample_rate,channels file.mp4")?)?
+    assert about == "${a.rate},${a.channels}\n"
+    let dump = std.text.from_utf8(tool(dir, "ffprobe", "-select_streams a -show_data -show_streams file.mp4")?)?
+    assert a.config == extradata(dump)
+    ffmpeg(dir, "-i file.mp4 -map 0:a -c copy -f data sounds")?
+    let all: Vec<u8> = []
+    for p in a.packets { all.push_bytes(p) }
+    assert std.bytes.eq(all, std.sys.Fs.read("$dir/sounds")?)
+
+    let index = std.text.from_utf8(tool(dir, "ffprobe", "$probe -show_entries packet=pts,size file.mp4")?)?
+    let rows = index.trim().lines()
+    assert rows.len() == a.packets.len()
+    assert a.times_ms.len() == a.packets.len()
+    let first = std.num.parse_i64(rows[0].split(",")[0])?
+    for i in 0..rows.len() {
+        let cells = rows[i].split(",")
+        assert a.times_ms[i] == scaled((std.num.parse_i64(cells[0])? - first).to_u64(), 1000, a.rate)
+        assert cells[1] == "${a.packets[i].len()}"
+    }
+    // Samples to drop, first at the start and then at the end.
+    let start: u64 = 0
+    let end: u64 = 0
+    let entries = "packet_side_data=skip_samples,discard_padding"
+    let drops = std.text.from_utf8(tool(dir, "ffprobe", "$probe -show_entries $entries file.mp4")?)?
+    for line in drops.lines() {
+        let cells = line.split(",")
+        if cells.len() < 2 { continue }
+        start += std.num.parse_u64(cells[0])?
+        end += std.num.parse_u64(cells[1])?
+    }
+    assert first == 0 - start.to_i64()
+    assert a.delay_ns == scaled(start, 1000000000, a.rate)
+    assert a.padding_ns == scaled(end, 1000000000, a.rate)
+    // FFmpeg's own Matroska copy asks for the same.
+    let mkv = std.sys.Fs.read("$dir/copy.mkv")?
+    assert element(mkv, b"\x56\xAA") == a.delay_ns
+    assert element(mkv, b"\x75\xA2") == a.padding_ns
+}
+
 /// Checks every returned field against what FFmpeg says about the same file.
 fn matches_ffmpeg(dir: str, file: Vec<u8>, width: u64, height: u64, frame_ns: u64, frames: u64)
     needs { std.sys.Process, std.sys.Fs, std.test.Asserts }
-    fails { std.sys.IoError, std.Malformed, mp4read.Error }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, mp4read.Error }
 {
     std.sys.Fs.write("$dir/file.mp4", file)?
-    let m = mp4read.parse(file)?
+    let m = movie(file)?
     assert m.width == width
     assert m.height == height
     assert m.frame_ns == frame_ns
     assert m.packets.len() == frames
     assert m.times_ms.len() == frames
-    let dump = std.text.from_utf8(tool(dir, "ffprobe", "-show_data -show_streams file.mp4")?)?
+    let dump = std.text.from_utf8(tool(dir, "ffprobe", "-select_streams v -show_data -show_streams file.mp4")?)?
     assert m.config == extradata(dump)
-    // FFmpeg's Matroska copy keeps the packets and has times in whole milliseconds.
     ffmpeg(dir, "-i file.mp4 -map 0:v -c copy -f data packets")?
-    ffmpeg(dir, "-i file.mp4 -c copy copy.mkv")?
-    let index = tool(dir, "ffprobe", "-show_entries packet=pts,size -of csv=p=0 copy.mkv")?
     let all: Vec<u8> = []
-    let ours = ""
-    for i in 0..frames {
-        all.push_bytes(m.packets[i])
-        ours.push_u64(m.times_ms[i])
-        ours.push(",")
-        ours.push_u64(m.packets[i].len())
-        ours.push("\n")
-    }
+    for p in m.packets { all.push_bytes(p) }
     assert std.bytes.eq(all, std.sys.Fs.read("$dir/packets")?)
-    assert ours == std.text.from_utf8(index)?
+    // ffprobe lists packets in decode order with their times after the edit list.
+    let probe = "-select_streams v -of csv=p=0 file.mp4 -show_entries"
+    let base = std.text.from_utf8(tool(dir, "ffprobe", "$probe stream=time_base")?)?
+    let scale = std.num.parse_u64(base.trim().split("/")[1])?
+    let index = std.text.from_utf8(tool(dir, "ffprobe", "$probe packet=pts,size,flags")?)?
+    let rows = index.trim().lines()
+    assert rows.len() == frames
+    for i in 0..frames {
+        let cells = rows[i].split(",")
+        assert m.times_ms[i] == scaled(std.num.parse_u64(cells[0])?, 1000, scale)
+        assert cells[1] == "${m.packets[i].len()}"
+        // A frame that the edit list hides has a D here.
+        assert !cells[2].contains("D")
+    }
+    ffmpeg(dir, "-i file.mp4 -c copy copy.mkv")?
+    if m.audio is .Some(a) { sound_matches(dir, a)? }
 }
 
 /// Where the payload of the first `name` box starts.
 fn payload(d: [u8], name: str) -> u64 {
     std.bytes.find(d, 0, d.len(), std.bytes.of_str(name)) + 4
+}
+
+/// Where the payload of the last `name` box starts. FFmpeg puts the second track there.
+fn last(d: [u8], name: str) -> u64 {
+    let .Some(at) = std.bytes.rfind(d, std.bytes.of_str(name)) else { return d.len() }
+    at + 4
 }
 
 fn be32(d: [u8], at: u64) -> u64 {
@@ -105,8 +196,20 @@ fn with(d: [u8], name: str, offset: u64, value: u64) -> Vec<u8> {
     out
 }
 
+/// Like `with`, for the last box of that name.
+fn with_last(d: [u8], name: str, offset: u64, value: u64) -> Vec<u8> {
+    let out = std.slice.to_vec(d)
+    put32(mut out, last(d, name) + offset, value)
+    out
+}
+
 /// Replaces a sample table by one named `name`. The moov box must come last in the file.
 fn swap(d: [u8], old: str, name: str, words: [u64]) -> Vec<u8> {
+    replace(d, old, name, ["moov", "trak", "mdia", "minf", "stbl"], words)
+}
+
+/// Replaces the first `old` box, which is inside the first of each of `parents`.
+fn replace(d: [u8], old: str, name: str, parents: [str], words: [u64]) -> Vec<u8> {
     let at = payload(d, old) - 8
     let size = be32(d, at)
     let out = std.slice.to_vec(d[0..at])
@@ -114,7 +217,7 @@ fn swap(d: [u8], old: str, name: str, words: [u64]) -> Vec<u8> {
     out.push_bytes(std.bytes.of_str(name))
     for w in words { out.push_u32_be(w.to_u32()) }
     out.push_bytes(d[at + size..d.len()])
-    for parent in ["moov", "trak", "mdia", "minf", "stbl"] {
+    for parent in parents {
         let p = payload(out, parent) - 8
         put32(mut out, p, be32(out, p) + 8 + words.len() * 4 - size)
     }
@@ -141,6 +244,181 @@ test "ordinary ffmpeg files" {
     }
 }
 
+test "main and high profile with B-frames" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let main = encode(dir, 25, "$X264 -profile:v main -bf 2")?
+        assert main[payload(main, "avcC") + 1] == 77
+        assert movie(main)?.times_ms[0..3] == [0u64, 120, 40]
+        matches_ffmpeg(dir, main, 64, 48, 40000000, 25)?
+        let high = encode(dir, 40, "$X264 -profile:v high -bf 5 -b_strategy 0 -r 30000/1001 -movflags +faststart")?
+        assert high[payload(high, "avcC") + 1] == 100
+        matches_ffmpeg(dir, high, 64, 48, 33366666, 40)?
+        // Version 1 offsets are signed and the edit starts at zero.
+        let signed = encode(dir, 25, "$X264 -bf 2 -movflags negative_cts_offsets")?
+        assert signed[payload(signed, "ctts")] == 1
+        assert be32(signed, payload(signed, "elst") + 12) == 0
+        assert movie(signed)?.times_ms == movie(main)?.times_ms
+        matches_ffmpeg(dir, signed, 64, 48, 40000000, 25)?
+        // Without an edit list the first frame shows late.
+        let bare = encode(dir, 25, "$X264 -bf 2 -use_editlist 0")?
+        assert movie(bare)?.times_ms[0] == 80
+        matches_ffmpeg(dir, bare, 64, 48, 40000000, 25)?
+        // An empty edit in front.
+        let late = encode(dir, 25, "$X264 -bf 2 -output_ts_offset 1.5")?
+        assert be32(late, payload(late, "elst") + 4) == 2
+        assert movie(late)?.times_ms[0] == 1500
+        matches_ffmpeg(dir, late, 64, 48, 40000000, 25)?
+        let uneven = encode(dir, 30, "$X264 -bf 3 -b_strategy 0 -vf select=not(eq(mod(n\\,5)\\,2)) -fps_mode vfr")?
+        matches_ffmpeg(dir, uneven, 64, 48, 40000000, 30)?
+    }
+}
+
+test "wide edit lists mean the same as narrow ones" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let d = encode(dir, 10, "$X264 -bf 2")?
+        let start = be32(d, payload(d, "elst") + 12)
+        // Version 1: 700 ms of nothing, then 400 ms of the track.
+        let ones: u64 = 0xFFFFFFFF
+        let v = replace(d, "elst", "elst", ["moov", "trak", "edts"], [0x01000000, 2, 0, 700, ones, ones, 0x10000, 0, 400, 0, start, 0x10000])
+        assert movie(v)?.times_ms[0] == 700
+        assert movie(v)?.packets == movie(d)?.packets
+        std.sys.Fs.write("$dir/wide.mp4", v)?
+        let index = tool(dir, "ffprobe", "-show_entries packet=pts_time -of csv=p=0 wide.mp4")?
+        let ours = ""
+        for ms in movie(v)?.times_ms { ours.push("${ms / 1000}.${ms % 1000 / 100}${ms % 100 / 10}${ms % 10}000\n") }
+        assert ours == std.text.from_utf8(index)?
+    }
+}
+
+test "silent aac beside the video" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let d = both(dir, 25, "-bf 2")?
+        let .Some(a) = movie(d)?.audio else { fail mp4read.Error { at: 0, reason: "no audio" } }
+        assert a.rate == 48000
+        assert a.channels == 2
+        assert a.packets.len() == 48
+        assert a.times_ms[0..3] == [0u64, 21, 43]
+        assert a.delay_ns == 21333333
+        assert a.padding_ns == 2666667
+        matches_ffmpeg(dir, d, 64, 48, 40000000, 25)?
+        assert movie(encode(dir, 5, BASELINE)?)?.audio.is_none()
+        for options in [
+            "-profile:v baseline -ar 44100 -ac 1",
+            "-bf 3 -ar 22050 -ac 6 -movflags +faststart",
+            "-ar 96000 -ac 8",
+            "-af aformat=channel_layouts=7.1(wide)",
+            "-af aformat=channel_layouts=6.1(back)",
+            "-af aformat=channel_layouts=5.0",
+            "-af aformat=channel_layouts=5.1(side)",
+            "-af aformat=channel_layouts=2.1",
+            "-ar 8000 -use_editlist 0",
+            "-map 1:a -map 0:v -movflags negative_cts_offsets",
+            "-movie_timescale 1000 -ar 32000",
+        ] {
+            matches_ffmpeg(dir, both(dir, 25, options)?, 64, 48, 40000000, 25)?
+        }
+        // Matroska's whole milliseconds leave uneven audio times and a delay of 1008 samples.
+        let _ = both(dir, 25, "-bf 2")?
+        ffmpeg(dir, "-i made.mp4 -c copy round.mkv")?
+        ffmpeg(dir, "-i round.mkv -c copy rough.mp4")?
+        let rough = std.sys.Fs.read("$dir/rough.mp4")?
+        assert be32(rough, last(rough, "stts") + 4) > 2
+        matches_ffmpeg(dir, rough, 64, 48, 40000000, 25)?
+        // Video that starts later than the audio.
+        ffmpeg(dir, "-itsoffset 0.5 $SOURCE $SILENCE -t 1 $X264 -bf 2 -c:a aac late.mp4")?
+        let late = std.sys.Fs.read("$dir/late.mp4")?
+        assert movie(late)?.times_ms[0] == 520
+        matches_ffmpeg(dir, late, 64, 48, 40000000, 12)?
+    }
+}
+
+test "audio edits agree with ffmpeg" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let d = both(dir, 25, "-bf 2")?
+        // The track is 49024 samples long and its last packet starts at 48128.
+        for length in [48000u64, 47900, 47105, 49000] {
+            matches_ffmpeg(dir, with_last(d, "elst", 8, length), 64, 48, 40000000, 25)?
+        }
+        for start in [512u64, 2112] {
+            matches_ffmpeg(dir, with_last(d, "elst", 12, start), 64, 48, 40000000, 25)?
+        }
+        assert reason(with_last(d, "elst", 8, 47104)) == "edit cuts off audio packets"
+        assert reason(with_last(d, "elst", 8, 1)) == "edit cuts off audio packets"
+        assert reason(with_last(d, "elst", 12, 0)) == "edit cuts off audio packets"
+        assert reason(with_last(d, "elst", 12, 49024)) == "edit cuts off audio packets"
+        assert reason(with_last(d, "elst", 12, 0x7FFFFFFF)) == "edit cuts off audio packets"
+        assert reason(with_last(d, "elst", 12, 0xFFFFFFFF)) == "edit list shows nothing"
+        assert reason(with_last(d, "elst", 16, 0x8000)) == "edit changes the speed"
+        assert reason(with_last(d, "elst", 4, 0)) == "accepted"
+    }
+}
+
+test "damaged audio is refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = both(t.path(), 25, "-bf 2")?
+        assert reason(with_last(d, "mdhd", 12, 44100)) == "audio clock is not its sample rate"
+        assert reason(with_last(d, "mdhd", 12, 0)) == "bad timescale"
+        assert reason(with_last(d, "stts", 8, 46)) == "fewer times than frames"
+        assert reason(with_last(d, "stts", 8, 48)) == "more times than frames"
+        assert reason(with_last(d, "stts", 12, 0)) == "two frames at the same time"
+        assert reason(with_last(d, "stts", 20, 0)) == "edit cuts off audio packets"
+        assert reason(with_last(d, "stsz", 8, 500001)) == "too many frames"
+        assert reason(with_last(d, "stco", 8, 0)) == "chunk outside the media data"
+        assert reason(with_last(d, "mp4a", 8, 0x10000)) == "unknown audio description"
+        assert reason(with_last(d, "mp4a", 0, 0)) == "accepted"
+
+        // The configuration is 11 90 56 e5 00, right after the decoder descriptor's 05 80 80 80 05.
+        let at = last(d, "esds") + 35
+        assert d[at..at + 5] == b"\x11\x90\x56\xe5\x00"
+        for change in [
+            Damage { byte: at, value: 0x29, why: "audio is not AAC-LC" },
+            Damage { byte: at + 4, value: 0x80, why: "audio is not AAC-LC" },
+            Damage { byte: at + 1, value: 0x80, why: "unsupported audio channels" },
+            Damage { byte: at + 1, value: 0x94, why: "unsupported AAC frames" },
+            Damage { byte: at, value: 0x16, why: "bad audio sample rate" },
+            Damage { byte: at - 18, value: 0x6B, why: "audio is not AAC-LC" },
+            Damage { byte: at - 5, value: 0x06, why: "bad esds descriptor" },
+            Damage { byte: at - 1, value: 0x7F, why: "short box" },
+        ] {
+            let e = d.clone()
+            e[change.byte] = change.value
+            assert reason(e) == change.why
+        }
+        // 5.1(side) spells out its layout: 11 80 04 c8 05 00 01 08 80, a comment, 56 e5 00.
+        let side = both(t.path(), 5, "-af aformat=channel_layouts=5.1(side)")?
+        let layout = std.bytes.find(side, last(side, "esds"), side.len(), b"\x11\x80\x04\xC8\x05")
+        let note = std.bytes.find(side, layout, side.len(), b"\x56\xE5\x00")
+        assert reason(side) == "accepted"
+        for change in [
+            Damage { byte: layout + 2, value: 0x08, why: "unsupported audio channels" },
+            Damage { byte: layout + 3, value: 0x08, why: "unsupported audio channels" },
+            Damage { byte: layout + 9, value: 0xFF, why: "short box" },
+            Damage { byte: note + 2, value: 0x80, why: "audio is not AAC-LC" },
+        ] {
+            let e = side.clone()
+            e[change.byte] = change.value
+            assert reason(e) == change.why
+        }
+        // Both tracks point at the video's bytes, so there is not enough data for both.
+        let e = with_last(d, "stsz", 4, be32(d, payload(d, "mdat") - 8) / 48)
+        assert reason(e) != "accepted"
+    }
+}
+
 test "large ffmpeg file with several chunks" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mp4read")?
@@ -158,7 +436,7 @@ test "co64 and uneven chunks agree with ffmpeg" {
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
         let d = encode(dir, 24, BASELINE)?
-        let m = mp4read.parse(d)?
+        let m = movie(d)?
         // The same frames as chunks of 10, 10 and 4.
         let first = be32(d, payload(d, "stco") + 8)
         let starts = [first, first, first]
@@ -169,7 +447,7 @@ test "co64 and uneven chunks agree with ffmpeg" {
         let e = swap(d, "stco", "co64", [0, 3, 0, starts[0], 0, starts[1], 0, starts[2]])
         e = swap(e, "stsc", "stsc", [0, 2, 1, 10, 1, 3, 4, 1])
         matches_ffmpeg(dir, e, 64, 48, 40000000, 24)?
-        assert mp4read.parse(e)?.packets == m.packets
+        assert movie(e)?.packets == m.packets
         assert reason(swap(e, "stsc", "stsc", [0, 2, 1, 10, 1, 4, 4, 1])) != "accepted"
         assert reason(swap(e, "stsc", "stsc", [0, 2, 1, 10, 1, 1, 4, 1])) != "accepted"
         assert reason(swap(e, "stsc", "stsc", [0, 1, 1, 10, 1])) == "chunks hold too many frames"
@@ -183,21 +461,27 @@ test "unsupported ffmpeg files are refused" {
         let t = std.r#test.TempDir.with_prefix("mp4read")?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path().clone()
-        let x264 = "-c:v libx264 -pix_fmt yuv420p"
-        let sound = "$SOURCE -f lavfi -i anullsrc -t 0.2 $x264 -profile:v baseline -c:a aac made.mp4"
-        ffmpeg(dir, sound)?
-        assert reason(std.sys.Fs.read("$dir/made.mp4")?) == "more than one trak box"
         assert reason(encode(dir, 5, "-c:v mpeg4")?) == "codec is not avc1"
-        assert reason(encode(dir, 5, "$x264 -profile:v main -bf 0")?) == "H.264 profile is not Baseline"
+        assert reason(encode(dir, 5, "-c:v libx264 -pix_fmt yuv420p10le")?) == "H.264 profile is not Baseline, Main or High"
+        assert reason(encode(dir, 5, "-c:v libx264 -pix_fmt yuv422p")?) == "H.264 profile is not Baseline, Main or High"
         assert reason(encode(dir, 5, "$BASELINE -movflags frag_keyframe+empty_moov")?) == "fragmented file"
         assert reason(encode(dir, 5, "$BASELINE -vf setsar=99/100")?) == "pixels are not square"
         assert reason(encode(dir, 5, "$BASELINE -vf setsar=2")?) == "pixels are not square"
-        assert reason(encode(dir, 5, "$BASELINE -output_ts_offset 1")?) == "more than one edit"
 
-        // B-frames, relabelled as Baseline to get past the profile check.
-        let b = encode(dir, 10, "$x264 -bf 2")?
-        b[payload(b, "avcC") + 1] = 66
-        assert reason(b) == "reordered frames"
+        assert reason(both(dir, 5, "-map 0:v -map 1:a -map 1:a")?) == "more than one audio track"
+        assert reason(both(dir, 5, "-map 0:v -map 0:v -map 1:a")?) == "more than one video track"
+        assert reason(both(dir, 5, "-map 1:a")?) == "no video track"
+        assert reason(both(dir, 5, "-c:a alac")?) == "audio codec is not mp4a"
+        assert reason(both(dir, 25, "-c:a libmp3lame")?) == "audio is not AAC-LC"
+        std.sys.write_text("$dir/words.srt", "1\n00:00:00,000 --> 00:00:00,100\nHi\n")?
+        ffmpeg(dir, "$SOURCE -i words.srt -t 0.2 $X264 -c:s mov_text words.mp4")?
+        assert reason(std.sys.Fs.read("$dir/words.mp4")?) == "track is not video or audio"
+        ffmpeg(dir, "$SOURCE -itsoffset 0.5 $SILENCE -t 1 $X264 -c:a aac late.mp4")?
+        assert reason(std.sys.Fs.read("$dir/late.mp4")?) == "audio starts late"
+        // A copy that starts between key frames hides the frames before the cut.
+        let _ = encode(dir, 25, "$X264 -bf 2")?
+        ffmpeg(dir, "-ss 0.5 -i made.mp4 -c copy cut.mp4")?
+        assert reason(std.sys.Fs.read("$dir/cut.mp4")?) == "edit cuts off frames"
 
         let _ = encode(dir, 5, BASELINE)?
         ffmpeg(dir, "-display_rotation 90 -i made.mp4 -c copy turned.mp4")?
@@ -219,12 +503,13 @@ test "damaged tables are refused" {
         assert reason(with(d, "elst", 8, 921)) == "accepted"
         // The last frame starts at 920 ms.
         assert reason(with(d, "elst", 8, 920)) == "edit cuts off frames"
-        assert reason(with(d, "elst", 12, 512)) == "edit does not start at zero"
-        assert reason(with(d, "elst", 12, 0xFFFFFFFF)) == "edit does not start at zero"
+        assert reason(with(d, "elst", 12, 512)) == "edit cuts off frames"
+        assert reason(with(d, "elst", 12, 0xFFFFFFFF)) == "edit list shows nothing"
+        assert reason(with(d, "elst", 4, 2)) != "accepted"
         assert reason(with(d, "elst", 16, 0x20000)) == "edit changes the speed"
 
         assert reason(swap(d, "stsz", "stsz", [0, 1, 100001])) == "too many frames"
-        assert reason(swap(d, "stsz", "stsz", [0, 0, 0])) == "no video packets"
+        assert reason(swap(d, "stsz", "stsz", [0, 0, 0])) == "track has no packets"
         assert reason(with(d, "stsz", 8, 25)) == "bad table size"
         assert reason(with(d, "stsz", 12, 0)) == "empty frame"
         assert reason(with(d, "stsz", 12, 0xFFFFFFFF)) == "frame outside the media data"
@@ -247,12 +532,68 @@ test "damaged tables are refused" {
     }
 }
 
+test "damaged frame offsets and edits are refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Four frames shown in the order 0 2 1 3, a tick of 512 apart, with 512 to spare.
+        let d = swap(encode(t.path(), 4, BASELINE)?, "stts", "ctts", [0, 4, 1, 512, 1, 1024, 1, 0, 1, 512])
+        let e = std.bytes.of_str("stts")
+        let table: Vec<u8> = []
+        for w in [24u64] { table.push_u32_be(w.to_u32()) }
+        table.push_bytes(e)
+        for w in [0u64, 1, 4, 512] { table.push_u32_be(w.to_u32()) }
+        let at = payload(d, "ctts") - 8
+        let f = std.slice.to_vec(d[0..at])
+        f.push_bytes(table)
+        f.push_bytes(d[at..d.len()])
+        for parent in ["moov", "trak", "mdia", "minf", "stbl"] {
+            let p = payload(f, parent) - 8
+            put32(mut f, p, be32(f, p) + 24)
+        }
+        put32(mut f, payload(f, "elst") + 12, 512)
+        assert movie(f)?.times_ms == [0u64, 80, 40, 120]
+        assert reason(with(f, "elst", 12, 513)) == "edit cuts off frames"
+        assert movie(with(with(f, "elst", 12, 0), "elst", 8, 161))?.times_ms == [40u64, 120, 80, 160]
+        assert reason(with(f, "elst", 8, 120)) == "edit cuts off frames"
+        assert reason(with(f, "elst", 8, 121)) == "accepted"
+        assert reason(with(f, "ctts", 12, 0)) != "accepted"
+        assert reason(with(f, "ctts", 20, 0)) == "two frames at the same time"
+        assert reason(with(f, "ctts", 8, 2)) == "more offsets than frames"
+        assert reason(with(f, "ctts", 8, 0)) == "fewer offsets than frames"
+        assert reason(with(f, "ctts", 8, 0xFFFFFFFF)) == "more offsets than frames"
+        assert reason(with(f, "ctts", 4, 3)) == "bad table size"
+        assert reason(with(f, "ctts", 0, 0x02000000)) == "unknown box version"
+        assert reason(with(f, "ctts", 28, 0xFFFFFE00)) == "bad frame offset"
+        let signed = with(f, "ctts", 0, 0x01000000)
+        assert reason(with(signed, "ctts", 28, 0xFFFFFE00)) == "two frames at the same time"
+        assert reason(with(signed, "ctts", 28, 0x80000000)) == "edit cuts off frames"
+        assert movie(with(signed, "ctts", 28, 0xFFFFFF00))?.times_ms == [0u64, 80, 20, 120]
+
+        let parents = ["moov", "trak", "edts"]
+        let wide = replace(f, "elst", "elst", parents, [0x01000000, 1, 0, 0, 0x7FFFFFFF, 0xFFFFFFFF, 0x10000])
+        assert reason(wide) == "bad edit start"
+        wide = replace(f, "elst", "elst", parents, [0x01000000, 1, 0xFFFFFFFF, 0xFFFFFFFF, 0, 512, 0x10000])
+        assert reason(wide) == "accepted"
+        let blank: u64 = 0xFFFFFFFF
+        let early = replace(f, "elst", "elst", parents, [0, 2, 0x80000000, blank, 0x10000, 0, 512, 0x10000])
+        assert reason(early) == "edit starts too late"
+        early = replace(f, "elst", "elst", parents, [0, 2, 0x7FFFFFFF, blank, 0x10000, 0, 512, 0x10000])
+        assert movie(early)?.times_ms[0] == 2147483647
+        // The same wait on a clock with one tick a second is longer than the reader can count.
+        assert reason(with(with(early, "mvhd", 12, 1), "mdhd", 12, blank)) == "edit starts too late"
+        assert reason(replace(f, "elst", "elst", parents, [0, 1, 40, blank, 0x10000])) == "edit list shows nothing"
+        assert reason(replace(f, "elst", "elst", parents, [0, 3, 40, blank, 0x10000, 0, 0, 0x10000, 0, 0, 0x10000])) == "more than one edit"
+        assert reason(replace(f, "elst", "elst", parents, [0, 2, 40, blank, 0x10000, 0, 512])) == "short box"
+    }
+}
+
 test "every truncation is refused" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mp4read")?
         defer std.r#test.TempDir.close_quiet(move t)
         for flags in ["", " -movflags +faststart"] {
-            let d = encode(t.path(), 5, "$BASELINE$flags")?
+            let d = both(t.path(), 5, "-bf 2$flags")?
             assert reason(d) == "accepted"
             for n in 0..d.len() {
                 assert reason(d[0..n]) != "accepted"
@@ -265,7 +606,7 @@ test "no single damaged byte can trap" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mp4read")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let d = encode(t.path(), 5, BASELINE)?
+        let d = both(t.path(), 5, "-bf 2")?
         let refused: u64 = 0
         for i in 0..d.len() {
             let good = d[i]

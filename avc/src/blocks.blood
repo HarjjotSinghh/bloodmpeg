@@ -7,11 +7,15 @@ struct Picture {
     counts: Vec<u8>
     cb: Vec<u8>
     cr: Vec<u8>
-    motion: Vec<interpred.MV>
+    motion: Vec<interpred.Pair>
+    diff: Vec<interpred.Pair>
+    second: Vec<u8>
+    history: Vec<History>
+    prev_delta: bool = false
     info: Vec<deblock.Info>
 }
 
-fn picture(w: u64, h: u64) -> Picture {
+fn picture(w: u64, h: u64, bipred: bool) -> Picture {
     let blocks = w * h / 16
     Picture {
         pixels: Vec.filled<u8>(w * h * 3 / 2, 0)
@@ -19,7 +23,10 @@ fn picture(w: u64, h: u64) -> Picture {
         counts: Vec.filled<u8>(blocks, 0)
         cb: Vec.filled<u8>(blocks / 4, 0)
         cr: Vec.filled<u8>(blocks / 4, 0)
-        motion: Vec.filled(blocks, interpred.MV { x: 0, y: 0, valid: false })
+        motion: Vec.filled(blocks, blank_pair())
+        diff: Vec.filled(blocks, blank_pair())
+        second: Vec.filled<u8>(if bipred { w*h*3/2 } else { 0u64 }, 0)
+        history: Vec.filled(blocks/16, History {})
         info: Vec.filled(blocks, deblock.Info { intra: false, nonzero: false, qp: 0, mvx: 0, mvy: 0 })
     }
 }
@@ -41,18 +48,91 @@ struct Macro {
     w: u64
     intra: bool
     large: bool
+    eight: bool
+    arith: bool
     pattern: u64
     chroma_mode: u64
     qp: i64
 }
 
-fn luma(mut p: Picture, mb: Macro, data: [u8], mut pos: u64) fails { Error } {
+fn blank_pair() -> interpred.Pair {
+    interpred.Pair { a: interpred.Vector {}, b: interpred.Vector {} }
+}
+
+@derive(Copy)
+struct History {
+    skipped: bool = false
+    direct: bool = false
+    large: bool = false
+    eight: bool = false
+    pattern: u64 = 0
+    chroma: u64 = 0
+    dc: [bool; 3] = [false; 3]
+}
+
+fn coded(mut r: cabac.Reader, data: [u8], mut pos: u64, cat: u64, mb: Macro, counts: [u8],
+         index: u64, cols: u64) -> cavlc.Block fails { Error, cabac.Error } {
+    if !mb.arith {
+        return read_block(data, mut pos, context(counts, index, cols), if cat == 2 { 16 } else { 15 })?
+    }
+    let a = if index % cols == 0 { mb.intra } else { counts[index-1] != 0 }
+    let b = if index < cols { mb.intra } else { counts[index-cols] != 0 }
+    let res = cabac.residual(mut r, data, cat, cabac.Neighbors { left: a, top: b })?
+    cavlc.Block { coeff: res.coeff, total: res.total }
+}
+
+fn dc_block(mut p: Picture, mb: Macro, data: [u8], mut pos: u64, mut r: cabac.Reader, channel: u64)
+    -> Vec<i64> fails { Error, cabac.Error } {
+    let cols = mb.w / 16
+    let i = mb.y/16 * cols + mb.x/16
+    if !mb.arith {
+        if channel != 0 { return read_block(data, mut pos, -1, 4)?.coeff }
+        let nc = context(p.counts, mb.y/4 * (mb.w/4) + mb.x/4, mb.w/4)
+        return read_block(data, mut pos, nc, 16)?.coeff
+    }
+    let a = if mb.x == 0 { mb.intra } else { p.history[i-1].dc[channel] }
+    let b = if mb.y == 0 { mb.intra } else { p.history[i-cols].dc[channel] }
+    let block = cabac.residual(mut r, data, if channel == 0 { 0 } else { 3 }, cabac.Neighbors { left: a, top: b })?
+    p.history[i].dc[channel] = block.total > 0
+    block.coeff
+}
+
+// CAVLC interleaves four scans. CABAC codes one significance map for all 64 samples.
+fn luma8(mut p: Picture, mb: Macro, data: [u8], mut pos: u64, mut r: cabac.Reader)
+    fails { Error, cabac.Error, high8.Error } {
+    let cols = mb.w/4
+    for group in 0..4 {
+        let x = mb.x + group%2 * 8
+        let y = mb.y + group/2 * 8
+        let index = y/4 * cols + x/4
+        if mb.intra {
+            high8.predict(mut p.pixels[0..p.pixels.len()*2/3], mb.w, x, y, p.modes[index].to_u64())?
+        }
+        if (mb.pattern & (1u64 << group)) == 0 { continue }
+        let scan: Vec<i64> = []
+        if mb.arith {
+            let b = cabac.residual(mut r, data, 5, cabac.Neighbors { left: false, top: false })?
+            scan = b.coeff
+            for k in 0..4 { p.counts[index + k%2 + k/2*cols] = b.total.to_u8() }
+        } else {
+            scan = Vec.filled<i64>(64, 0)
+            for k in 0..4 {
+                let at = index + k%2 + k/2*cols
+                let block = read_block(data, mut pos, context(p.counts, at, cols), 16)?
+                p.counts[at] = block.total.to_u8()
+                for j in 0..16 { scan[j*4 + k] = block.coeff[j] }
+            }
+        }
+        high8.add(mut p.pixels, mb.w, y*mb.w + x, scan, mb.qp)?
+    }
+}
+
+fn luma(mut p: Picture, mb: Macro, data: [u8], mut pos: u64, mut r: cabac.Reader) fails { Error, cabac.Error, high8.Error } {
+    if mb.eight { luma8(mut p, mb, data, mut pos, mut r)?; return }
     let cols = mb.w / 4
-    let base = mb.y / 4 * cols + mb.x / 4
     let dc: Vec<i64> = []
     if mb.large {
-        let block = read_block(data, mut pos, context(p.counts, base, cols), 16)?
-        dc = luma_dc(block.coeff, mb.qp)
+        dc = luma_dc(dc_block(mut p, mb, data, mut pos, mut r, 0)?, mb.qp)
     }
     for i in 0..16 {
         let x = mb.x + 4 * bx(i)
@@ -64,8 +144,7 @@ fn luma(mut p: Picture, mb: Macro, data: [u8], mut pos: u64) fails { Error } {
         let dc_value = if mb.large { dc[by(i) * 4 + bx(i)] } else { 0i64 }
         let scan: Vec<i64> = []
         if (mb.pattern & (1u64 << (i / 4))) != 0 {
-            let nc = context(p.counts, index, cols)
-            let b = read_block(data, mut pos, nc, if mb.large { 15 } else { 16 })?
+            let b = coded(mut r, data, mut pos, if mb.large { 1 } else { 2 }, mb, p.counts, index, cols)?
             p.counts[index] = b.total.to_u8()
             scan = b.coeff
         }
@@ -73,7 +152,7 @@ fn luma(mut p: Picture, mb: Macro, data: [u8], mut pos: u64) fails { Error } {
     }
 }
 
-fn chroma(mut pixels: [u8], mut counts: [u8], mb: Macro, data: [u8], mut pos: u64, qp: i64, dc: [i64]) fails { Error } {
+fn chroma(mut pixels: [u8], mut counts: [u8], mb: Macro, data: [u8], mut pos: u64, qp: i64, dc: [i64], mut r: cabac.Reader) fails { Error, cabac.Error } {
     let stride = mb.w / 2
     if mb.intra { predict(mut pixels, stride, mb.x / 2, mb.y / 2, 8, mb.chroma_mode)? }
     if mb.pattern < 16 { return }
@@ -83,8 +162,7 @@ fn chroma(mut pixels: [u8], mut counts: [u8], mb: Macro, data: [u8], mut pos: u6
         let index = y / 4 * (stride / 4) + x / 4
         let scan: Vec<i64> = []
         if mb.pattern >= 32 {
-            let nc = context(counts, index, stride / 4)
-            let b = read_block(data, mut pos, nc, 15)?
+            let b = coded(mut r, data, mut pos, 4, mb, counts, index, stride / 4)?
             counts[index] = b.total.to_u8()
             scan = b.coeff
         }

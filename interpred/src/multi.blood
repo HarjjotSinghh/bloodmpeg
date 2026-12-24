@@ -1,0 +1,255 @@
+namespace interpred
+
+// Motion vector prediction for progressive P and B pictures (8.4.1), with any number of references.
+// Positions and sizes count 4x4 luma blocks. A picture is one slice in raster order, so a
+// neighbour is available when it is inside the picture and comes earlier in decoding order.
+
+/// One list's motion for a 4x4 block. `x` and `y` are in quarter luma samples.
+@derive(Copy)
+pub struct Vector {
+    /// Index into the reference list, or -1 when the block does not use this list.
+    pub idx: i64 = -1
+    /// Picture order count of the reference picture.
+    pub poc: i64 = 0
+    pub x: i64 = 0
+    pub y: i64 = 0
+}
+
+/// The motion of a 4x4 block: list 0 in `a` and list 1 in `b`. Intra blocks use neither.
+@derive(Copy)
+pub struct Pair {
+    pub a: Vector
+    pub b: Vector
+}
+
+/// A neighbour as one list sees it. `there` with a negative `idx` means intra or the other list.
+@derive(Copy)
+priv struct Side {
+    there: bool
+    idx: i64
+    x: i64
+    y: i64
+}
+
+/// The neighbours A, B and C of a partition. D already stands in for a missing C.
+priv struct Trio {
+    a: Side
+    b: Side
+    c: Side
+}
+
+const UNUSED: Vector = Vector { idx: -1, poc: 0, x: 0, y: 0 }
+const APART: Side = Side { there: false, idx: -1, x: 0, y: 0 }
+/// Vectors stay within 16 bits: 8192 luma samples each way, the widest range of any level.
+const REACH: i64 = 32768
+
+/// Decoding order of the 4x4 block at (`x`, `y`) inside its macroblock.
+priv fn order(x: i64, y: i64) -> i64 {
+    (y >> 1) * 8 + (x >> 1) * 4 + (y & 1) * 2 + (x & 1)
+}
+
+/// The block at (`nx`, `ny`) as seen from the partition that starts at (`x`, `y`), 6.4.11.7.
+priv fn side(grid: [Pair], cols: u64, x: i64, y: i64, nx: i64, ny: i64, second: bool) -> Side {
+    if nx < 0 || ny < 0 || nx >= cols.to_i64() { return APART }
+    let row = ny >> 2
+    let col = nx >> 2
+    if row == y >> 2 {
+        if col > x >> 2 { return APART }
+        if col == x >> 2 && order(nx & 3, ny & 3) >= order(x & 3, y & 3) { return APART }
+    }
+    let pair = grid[ny.to_u64() * cols + nx.to_u64()]
+    let v = if second { pair.b } else { pair.a }
+    if v.idx < 0 { return Side { there: true, idx: -1, x: 0, y: 0 } }
+    Side { there: true, idx: v.idx, x: v.x, y: v.y }
+}
+
+priv fn around(grid: [Pair], cols: u64, x: i64, y: i64, w: i64, second: bool) -> Trio {
+    let a = side(grid, cols, x, y, x - 1, y, second)
+    let b = side(grid, cols, x, y, x, y - 1, second)
+    let c = side(grid, cols, x, y, x + w, y - 1, second)
+    if !c.there { c = side(grid, cols, x, y, x - 1, y - 1, second) }
+    Trio { a, b, c }
+}
+
+/// Median prediction for reference `idx`, 8.4.1.3.1.
+priv fn middle(t: Trio, idx: i64) -> Side {
+    if t.a.there && !t.b.there && !t.c.there { return t.a }
+    let a = t.a.idx == idx
+    let b = t.b.idx == idx
+    let c = t.c.idx == idx
+    if a && !b && !c { return t.a }
+    if b && !a && !c { return t.b }
+    if c && !a && !b { return t.c }
+    Side { there: true, idx, x: median(t.a.x, t.b.x, t.c.x), y: median(t.a.y, t.b.y, t.c.y) }
+}
+
+/// Median prediction, with the directional rules for 16x8 and 8x16 partitions, 8.4.1.3.
+priv fn expect(t: Trio, idx: i64, x: u64, y: u64, w: u64, h: u64) -> Side {
+    if w == 4 && h == 2 {
+        let near_side = if y % 4 == 0 { t.b } else { t.a }
+        if near_side.idx == idx { return near_side }
+    }
+    if w == 2 && h == 4 {
+        let near_side = if x % 4 == 0 { t.a } else { t.c }
+        if near_side.idx == idx { return near_side }
+    }
+    middle(t, idx)
+}
+
+priv fn still(s: Side) -> bool { !s.there || (s.idx == 0 && s.x == 0 && s.y == 0) }
+
+priv fn in_reach(x: i64, y: i64) -> bool {
+    x >= -REACH && x < REACH && y >= -REACH && y < REACH
+}
+
+/// Replaces the motion vector differences of a partition with its motion vectors.
+///
+/// Before the call, the partition's first block in `grid` holds both lists' reference index and
+/// POC, with the difference in `x` and `y`. The call fills the whole partition with the result and
+/// clears `direct`. Partitions of a macroblock must come in decoding order; later ones are ignored
+/// whatever `grid` holds for them. `skip` marks P_Skip, which ignores any difference and needs
+/// list 0 index 0. A failure leaves `grid` unchanged.
+pub fn derive(
+    mut grid: [Pair], cols: u64, x: u64, y: u64, w: u64, h: u64, skip: bool,
+) fails { Error } {
+    if cols == 0 || cols % 4 != 0 || cols > MAX_SIDE { fail Error { reason: "bad motion grid" } }
+    if x >= cols || y >= grid.len() / cols { fail Error { reason: "partition outside the picture" } }
+    let sized = (w == 1 || w == 2 || w == 4) && (h == 1 || h == 2 || h == 4)
+    if !sized || w > 2 * h || h > 2 * w || x % w != 0 || y % h != 0 || (skip && w + h != 8) {
+        fail Error { reason: "bad partition" }
+    }
+    if y + h > grid.len() / cols { fail Error { reason: "partition outside the picture" } }
+    let given = grid[y * cols + x]
+    if given.a.idx < 0 && given.b.idx < 0 { fail Error { reason: "partition without a reference" } }
+    if skip && (given.a.idx != 0 || given.b.idx >= 0) {
+        fail Error { reason: "P_Skip needs list 0 index 0" }
+    }
+    let out = Pair { a: UNUSED, b: UNUSED }
+    for second in [false, true] {
+        let v = if second { given.b } else { given.a }
+        if v.idx < 0 { continue }
+        let t = around(grid, cols, x.to_i64(), y.to_i64(), w.to_i64(), second)
+        if skip {
+            let zero = still(t.a) || still(t.b)
+            let p = middle(t, 0)
+            v.x = if zero { 0 } else { p.x }
+            v.y = if zero { 0 } else { p.y }
+        } else {
+            // A difference wider than the whole range cannot give a valid vector.
+            if !in_reach(v.x / 2, v.y / 2) { fail Error { reason: "motion vector out of range" } }
+            let p = expect(t, v.idx, x, y, w, h)
+            v.x += p.x
+            v.y += p.y
+        }
+        if !in_reach(v.x, v.y) { fail Error { reason: "motion vector out of range" } }
+        if second { out.b = v } else { out.a = v }
+    }
+    for j in y..y + h {
+        for i in x..x + w { grid[j * cols + i] = out }
+    }
+}
+
+/// The smallest reference index in use around the macroblock, or -1.
+priv fn nearest(t: Trio) -> i64 {
+    let best: i64 = -1
+    for s in [t.a, t.b, t.c] {
+        if s.idx >= 0 && (best < 0 || s.idx < best) { best = s.idx }
+    }
+    best
+}
+
+priv fn order_count(list: [i64], idx: i64) -> i64 fails { Error } {
+    if idx.to_u64() >= list.len() { fail Error { reason: "reference index outside its list" } }
+    list[idx.to_u64()]
+}
+
+/// One list's vector for a spatial direct macroblock, before the colZeroFlag rule.
+priv fn spatial_vector(t: Trio, idx: i64, list: [i64]) -> Vector fails { Error } {
+    if idx < 0 { return UNUSED }
+    let p = middle(t, idx)
+    Vector { idx, poc: order_count(list, idx)?, x: p.x, y: p.y }
+}
+
+/// Temporal direct motion from the co-located vector `v`, 8.4.1.2.3.
+priv fn temporal(v: Vector, poc: i64, l0: [i64], l1: [i64]) -> Pair fails { Error } {
+    let idx: i64 = 0
+    let mv = UNUSED
+    if v.idx >= 0 {
+        mv = v
+        // The lowest index that refers to the picture the co-located block used.
+        while idx.to_u64() < l0.len() && l0[idx.to_u64()] != v.poc { idx += 1 }
+        if idx.to_u64() == l0.len() { fail Error { reason: "co-located reference not in list 0" } }
+    }
+    let first = l0[idx.to_u64()]
+    let last = l1[0]
+    let a = Vector { idx, poc: first, x: mv.x, y: mv.y }
+    let b = Vector { idx: 0, poc: last, x: 0, y: 0 }
+    let td = std.num.clamp(last - first, -128, 127)
+    if td != 0 {
+        let tb = std.num.clamp(poc - first, -128, 127)
+        let tx = (16384 + (if td < 0 { -td } else { td }) / 2) / td
+        let scale = std.num.clamp((tb * tx + 32) >> 6, -1024, 1023)
+        a.x = (scale * mv.x + 128) >> 8
+        a.y = (scale * mv.y + 128) >> 8
+        b.x = a.x - mv.x
+        b.y = a.y - mv.y
+    }
+    Pair { a, b }
+}
+
+/// Fills the direct 8x8 blocks of the B macroblock whose first block is (`x`, `y`).
+///
+/// `mask` has bit n set for each direct 8x8 block n; B_Skip and B_Direct_16x16 use 15. `poc` is the
+/// current picture's, `l0` and `l1` list the POCs of the reference pictures and `col` is the final
+/// grid of `l1[0]`. Call it before `derive` for the macroblock. It assumes frame macroblocks,
+/// direct_8x8_inference_flag 1 and short-term references. A failure leaves `grid` unchanged.
+pub fn direct(
+    mut grid: [Pair], cols: u64, x: u64, y: u64, mask: u64, spatial: bool, poc: i64,
+    l0: [i64], l1: [i64], col: [Pair],
+) fails { Error } {
+    if cols == 0 || cols % 4 != 0 || cols > MAX_SIDE { fail Error { reason: "bad motion grid" } }
+    let rows = grid.len() / cols
+    if x >= cols || y >= rows || rows - y < 4 || x % 4 != 0 || y % 4 != 0 {
+        fail Error { reason: "bad macroblock position" }
+    }
+    if mask > 15 { fail Error { reason: "bad direct block mask" } }
+    if col.len() < (y + 4) * cols { fail Error { reason: "co-located grid too small" } }
+    if l0.is_empty() || l1.is_empty() { fail Error { reason: "empty reference list" } }
+
+    let base = Pair { a: UNUSED, b: UNUSED }
+    let moving = false
+    if spatial {
+        // Every direct block uses the prediction of the whole macroblock, 8.4.1.2.2.
+        let ta = around(grid, cols, x.to_i64(), y.to_i64(), 4, false)
+        let tb = around(grid, cols, x.to_i64(), y.to_i64(), 4, true)
+        base.a = spatial_vector(ta, nearest(ta), l0)?
+        base.b = spatial_vector(tb, nearest(tb), l1)?
+        moving = base.a.idx >= 0 || base.b.idx >= 0
+        if !moving {
+            base.a = Vector { idx: 0, poc: l0[0], x: 0, y: 0 }
+            base.b = Vector { idx: 0, poc: l1[0], x: 0, y: 0 }
+        }
+    }
+    let out: [Pair; 4] = [base; 4]
+    for n in 0..4 {
+        if (mask >> n) & 1 == 0 { continue }
+        // With 8x8 inference, the macroblock's corner blocks stand for their 8x8 blocks.
+        let there = col[(y + n / 2 * 3) * cols + x + n % 2 * 3]
+        let v = if there.a.idx >= 0 { there.a } else { there.b }
+        if !spatial {
+            out[n] = temporal(v, poc, l0, l1)?
+        } else if moving && v.idx == 0 && v.x >= -1 && v.x <= 1 && v.y >= -1 && v.y <= 1 {
+            // colZeroFlag
+            if base.a.idx == 0 { out[n].a = Vector { idx: 0, poc: base.a.poc, x: 0, y: 0 } }
+            if base.b.idx == 0 { out[n].b = Vector { idx: 0, poc: base.b.poc, x: 0, y: 0 } }
+        }
+        let p = out[n]
+        if !in_reach(p.a.x, p.a.y) || !in_reach(p.b.x, p.b.y) {
+            fail Error { reason: "motion vector out of range" }
+        }
+    }
+    for i in 0..16 {
+        let n = i / 8 * 2 + i % 4 / 2
+        if (mask >> n) & 1 == 1 { grid[(y + i / 4) * cols + x + i % 4] = out[n] }
+    }
+}
