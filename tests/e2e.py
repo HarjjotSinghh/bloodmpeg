@@ -87,20 +87,62 @@ def h264():
     print("PASS 108 H.264 frames including I/P, coded padding, filters and variable timestamps")
 
 
+def packets(path, selector):
+    data = command("ffprobe", "-v", "error", "-select_streams", selector,
+                   "-show_entries", "packet=pts_time,size,data_hash", "-show_data_hash",
+                   "sha256", "-of", "json", path)
+    return json.loads(data)["packets"]
+
+
+def advanced():
+    cases = [
+        ("baseline", "ref=5", False),
+        ("main", "ref=3:bframes=3:direct=spatial", True),
+        ("high", "ref=4:bframes=3:direct=temporal", True),
+        ("high", "ref=3:bframes=2:cabac=0:b-pyramid=none", False),
+        ("high", "ref=3:bframes=3:weightp=2", True),
+    ]
+    for i, (profile, params, audio_track) in enumerate(cases):
+        source, target = f"av{i}.mp4", f"av{i}.mkv"
+        rate = 44100 if i == 1 else 48000
+        layout, channels = ("mono", 1) if i == 1 else ("stereo", 2)
+        audio_in = ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl={layout}:d=2", "-c:a", "aac"]
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=318x174:rate=25:duration=2",
+               *(audio_in if audio_track else []), "-c:v", "libx264", "-profile:v", profile,
+               "-x264-params", "threads=1:keyint=24:" + params, "-movflags", "+faststart", source)
+        original = [float(p["pts_time"]) for p in packets(source, "v")]
+        if profile != "baseline":
+            assert original != sorted(original), "fixture needs reordered pictures"
+        spec = "hflip" if i == 4 else ""
+        convert("-i", source, *(["-vf", spec] if spec else []), target)
+        displayed = [float(p["pts_time"]) for p in packets(target, "v")]
+        assert len(original) == 50 and sorted(original) == displayed, profile
+        assert pixels(target) == pixels(source, spec or "null"), (profile, params)
+        if audio_track:
+            before, after = packets(source, "a"), packets(target, "a")
+            assert before and [p["data_hash"] for p in before] == [p["data_hash"] for p in after]
+            for a, b in zip(before, after):
+                assert abs(float(a["pts_time"]) - float(b["pts_time"])) <= .0011, (a, b)
+            pcm = ffmpeg("-i", target, "-map", "0:a", "-f", "s16le", "-")
+            assert len(pcm) == rate * channels * 2 * 2, (rate, len(pcm))
+    print("PASS 250 frames across Baseline/Main/High, reordered B pictures, multi-ref, AAC payloads and timing")
+
+
 def mp4_errors():
-    for name, profile, params in [("high", "high", "ref=1"), ("refs", "baseline", "ref=3"),
-                                  ("slices", "baseline", "ref=1:slices=2")]:
+    for name, params in [("slices", "ref=1:slices=2"), ("constrained", "constrained-intra=1")]:
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25", "-frames:v", "8",
-               "-c:v", "libx264", "-profile:v", profile, "-x264-params", params, name + ".mp4")
-    ffmpeg("-i", "motion.mp4", "-i", "1.wav", "-c:v", "copy", "-c:a", "aac", "tracks.mp4")
+               "-c:v", "libx264", "-profile:v", "high", "-x264-params", params, name + ".mp4")
+    ffmpeg("-i", "motion.mp4", "-i", "1.wav", "-map", "0:v", "-map", "1:a", "-map", "1:a",
+           "-c:v", "copy", "-c:a", "aac", "tracks.mp4")
+    ffmpeg("-i", "motion.mp4", "-i", "1.wav", "-c:v", "copy", "-c:a", "alac", "alac.mp4")
     # Keep every container byte intact except the end of the final slice in faststart mdat.
     data = bytearray(Path("motion.mp4").read_bytes())
     data[-12:] = bytes(12)
     Path("broken.mp4").write_bytes(data)
-    for name in ["high", "refs", "slices", "tracks", "broken"]:
+    for name in ["constrained", "slices", "tracks", "alac", "broken"]:
         convert("-i", name + ".mp4", "bad.mkv", reject=True)
         assert not Path("bad.mkv").exists()
-    print("PASS unsupported MP4 profiles, references, slices, extra tracks and damaged video")
+    print("PASS unsupported prediction, slices, audio codecs, extra tracks and damaged video")
 
 
 def audio():
@@ -147,6 +189,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
     h264()
+    advanced()
     audio()
     mp4_errors()
     errors()

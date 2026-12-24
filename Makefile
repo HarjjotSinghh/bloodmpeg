@@ -10,4 +10,5 @@ build:
 test: build
 	"$(BLOOD)" lint
 	BLOOD="$(BLOOD)" sh mkvread/tests/run.sh --release --frozen
+	BLOOD="$(BLOOD)" sh mkvwrite/tests/run.sh
 	python3 tests/e2e.py $(BIN)

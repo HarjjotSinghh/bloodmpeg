@@ -189,3 +189,203 @@ test "bad arguments are refused" {
     assert refusal(2, 2, 40, two, back, 1) == .Some(Error.TimestampOrder { index: 1 })
     assert refusal(2, 2, 40, two, times, 1).is_none()
 }
+
+/// `n` silent stereo AAC-LC packets at 48 kHz from ffmpeg's encoder, timed like an MP4 track.
+priv fn silence(n: u64, delay_ns: u64, padding_ns: u64) -> Audio fails { std.Malformed } {
+    let packets: Vec<Vec<u8>> = []
+    let times_ms: Vec<u64> = []
+    for i in 0..n {
+        packets.push(unhex("211004608c1c")?)
+        times_ms.push((i * 64 + 1) / 3)
+    }
+    Audio { config: unhex("119056e500")?, rate: 48000, channels: 2, packets, times_ms, delay_ns, padding_ns }
+}
+
+@derive(Copy)
+priv struct Seen { blocks: u64, clusters: u64, audio_cues: u64, trimmed: u64, discard_ns: u64 }
+
+/// Checks both tracks against the input, file order, cluster spans and that each cue finds its block.
+priv fn check_pair(d: [u8], packets: [Vec<u8>], times_ms: [u64], audio: Audio) -> Seen {
+    let seg = segment(d)
+    let cues = children(d, child(d, seg, 0x1C53BB6B))
+    let s = Seen { blocks: 0, clusters: 0, audio_cues: 0, trimmed: 0, discard_ns: 0 }
+    let next: Vec<u64> = [0, 0]
+    let last: u64 = 0
+    for c in children(d, seg) {
+        if c.id != 0x1F43B675 { continue }
+        let base = uint(d, c, 0xE7)
+        let place = child(d, cues[s.clusters], 0xB7)
+        assert elem_at(d, seg.start + uint(d, place, 0xF1)).start == c.start
+        let cued = false
+        for e in children(d, c) {
+            if e.id == 0xE7 { continue }
+            let b = if e.id == 0xA0 { child(d, e, 0xA1) } else { e }
+            let track = d[b.start].to_u64() & 0x7F
+            assert track == 1 || track == 2
+            assert d[b.start + 3] == (if e.id == 0xA0 { 0 } else { 0x80 })
+            let time = base + be(d, b.start + 1, b.start + 3)
+            assert time >= last
+            last = time
+            let i = next[track - 1]
+            next[track - 1] = i + 1
+            if track == 1 {
+                assert time == times_ms[i]
+                assert d[b.start + 4..b.end] == packets[i].view_of()
+            } else {
+                assert time == audio.times_ms[i]
+                assert d[b.start + 4..b.end] == audio.packets[i].view_of()
+            }
+            if e.id == 0xA0 {
+                assert track == 2
+                let discard = child(d, e, 0x75A2)
+                assert d[discard.start] < 0x80
+                s.trimmed += 1
+                s.discard_ns += be(d, discard.start, discard.end)
+            }
+            if track == uint(d, place, 0xF7) && time == uint(d, cues[s.clusters], 0xB3) { cued = true }
+            s.blocks += 1
+        }
+        assert cued
+        if uint(d, place, 0xF7) == 2 { s.audio_cues += 1 }
+        s.clusters += 1
+    }
+    assert next[0] == packets.len()
+    assert next[1] == audio.packets.len()
+    assert s.clusters == cues.len()
+    s
+}
+
+priv fn duration(d: [u8]) -> f64 {
+    std.f64.from_bits(uint(d, child(d, segment(d), 0x1549A966), 0x4489))
+}
+
+priv fn steady(n: u64, step: u64) -> Vec<u64> {
+    Vec.from_fn<u64>(n, { i => i * step })
+}
+
+test "audio is interleaved and described, with priming and final padding" {
+    let packets = frames(75, 9)
+    let times = steady(75, 40)
+    let audio = silence(142, 21333333, 8000000)?
+    let d = mux_audio(2, 2, frames(1, 40)[0], packets, times, 40000000, audio)?
+    let s = check_pair(d, packets, times, audio)
+    assert s.blocks == 217
+    assert s.clusters == 3
+    assert s.audio_cues == 0
+    assert s.trimmed == 1
+    assert s.discard_ns == 8000000
+    // The audio ends at 3008 + 21.333333 - 21.333333 - 8 ms, exactly with the video.
+    assert duration(d) == 3000.0
+
+    let tracks = children(d, child(d, segment(d), 0x1654AE6B))
+    assert tracks.len() == 2
+    let entry = tracks[1]
+    assert uint(d, entry, 0xD7) == 2
+    assert uint(d, entry, 0x83) == 2
+    assert uint(d, entry, 0x23E383) == 21333333
+    assert uint(d, entry, 0x56AA) == 21333333
+    let codec = child(d, entry, 0x86)
+    assert d[codec.start..codec.end] == std.bytes.of_str("A_AAC").view_of()
+    let private = child(d, entry, 0x63A2)
+    assert d[private.start..private.end] == audio.config.view_of()
+    let sound = child(d, entry, 0xE1)
+    assert std.f64.from_bits(uint(d, sound, 0xB5)) == 48000.0
+    assert uint(d, sound, 0x9F) == 2
+}
+
+test "the longer track sets the duration" {
+    let packets = frames(2, 9)
+    let times: Vec<u64> = [0, 40]
+    let long = mux_audio(2, 2, frames(1, 40)[0], packets, times, 40000000, silence(376, 0, 0)?)?
+    assert duration(long) == 8021.333333
+    let short = mux_audio(2, 2, frames(1, 40)[0], packets, times, 40000000, silence(2, 0, 0)?)?
+    assert duration(short) == 80.0
+}
+
+test "audio without nearby video still gets clusters and cues" {
+    let packets = frames(3, 9)
+    let times: Vec<u64> = [500, 9100, 9140]
+    let audio = silence(1000, 0, 0)?
+    let d = mux_audio(2, 2, frames(1, 40)[0], packets, times, 40000000, audio)?
+    let s = check_pair(d, packets, times, audio)
+    assert s.trimmed == 0
+    // Video cues at 500 and 9100 ms. Audio opens the rest, at most two seconds apart.
+    assert s.clusters - s.audio_cues == 2
+    assert s.clusters == 12
+}
+
+test "clusters holding audio split on size" {
+    let packets = frames(4, 3000000)
+    let times = steady(4, 40)
+    let audio = silence(6, 0, 0)?
+    let d = mux_audio(2, 2, frames(1, 40)[0], packets, times, 40000000, audio)?
+    assert check_pair(d, packets, times, audio).clusters == 4
+}
+
+test "padding longer than a packet continues into earlier packets" {
+    let packets = frames(1, 9)
+    let times: Vec<u64> = [0]
+    for c in [(21333333u64, 1u64), (21333334, 1), (30000000, 2), (42666666, 2), (42666667, 2), (50000000, 3)] {
+        let audio = silence(10, 0, c.0)?
+        let d = mux_audio(2, 2, frames(1, 40)[0], packets, times, 40000000, audio)?
+        let s = check_pair(d, packets, times, audio)
+        assert s.trimmed == c.1
+        assert s.discard_ns <= c.0 && s.discard_ns + 3 >= c.0
+    }
+}
+
+priv fn audio_refusal(audio: Audio) -> Option<Error> {
+    let times: Vec<u64> = [0]
+    let r = try mux_audio(2, 2, frames(1, 40)[0], frames(1, 1), times, 40000000, audio)
+    r.err()
+}
+
+test "audio settings must match an AAC-LC configuration" {
+    // LC 48k stereo, 960-sample LC, LC 44.1k mono, LC with an explicit 48000 Hz rate, 7.1.
+    for c in [("1190", 48000u64, 2u64), ("1194", 48000, 2), ("1208", 44100, 1), ("17805dc010", 48000, 2), ("11b8", 48000, 8)] {
+        let audio = silence(4, 0, 0)?
+        audio.config = unhex(c.0)?
+        audio.rate = c.1
+        audio.channels = c.2
+        assert audio_refusal(audio).is_none()
+        audio.rate = c.1 + 1
+        assert audio_refusal(audio) == .Some(Error.BadAudioConfig)
+        audio.rate = c.1
+        audio.channels = c.2 + 1
+        assert audio_refusal(audio) == .Some(Error.BadAudioConfig)
+    }
+    // Empty, short, AAC Main, HE-AAC, reserved rate, cut explicit rate, channels in the stream.
+    for c in ["", "11", "0990", "2b11880800", "1690", "17805dc0", "1180"] {
+        let audio = silence(4, 0, 0)?
+        audio.config = unhex(c)?
+        assert audio_refusal(audio) == .Some(Error.BadAudioConfig)
+        audio.rate = 0
+        audio.channels = 0
+        assert audio_refusal(audio) == .Some(Error.BadAudioConfig)
+    }
+}
+
+test "bad audio packets, times and trims are refused" {
+    let max = std.u64.MAX
+    assert audio_refusal(silence(0, 0, 0)?) == .Some(Error.NoAudioPackets)
+    let audio = silence(3, 0, 0)?
+    audio.times_ms = [0, 21]
+    assert audio_refusal(audio) == .Some(Error.AudioTimestampCount { packets: 3, times: 2 })
+    audio.times_ms = [21, 43, 64]
+    assert audio_refusal(audio) == .Some(Error.AudioTimestampOrder { index: 0 })
+    audio.times_ms = [0, 43, 42]
+    assert audio_refusal(audio) == .Some(Error.AudioTimestampOrder { index: 2 })
+    audio.times_ms = [0, 21, max]
+    assert audio_refusal(audio) == .Some(Error.BadDuration)
+    audio.times_ms = [0, 21, 43]
+    audio.packets = frames(3, 0)
+    assert audio_refusal(audio) == .Some(Error.EmptyAudioPacket { index: 0 })
+    for c in [(64000000u64, 0u64), (0, 64000000), (32000000, 32000000), (max, 0), (0, max), (max, max)] {
+        assert audio_refusal(silence(3, c.0, c.1)?) == .Some(Error.BadAudioTrim)
+    }
+    assert audio_refusal(silence(3, 31000000, 32000000)?).is_none()
+    // Timestamps packed together leave less room than the packets suggest.
+    let packed = silence(3, 30000000, 0)?
+    packed.times_ms = [0, 0, 0]
+    assert audio_refusal(packed) == .Some(Error.BadAudioTrim)
+}

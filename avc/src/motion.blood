@@ -1,0 +1,150 @@
+namespace avc
+
+// Partition dimensions are in 4x4 blocks. Subpartitions of one 8x8 group share
+// a reference index, but each carries its own motion vector differences.
+@derive(Copy)
+struct Part {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    group: u64
+    mask: u64
+}
+
+fn partitions(c: avchead.Config, s: avchead.Slice, kind: u64, mut r: cabac.Reader, mut pos: u64)
+    -> Vec<Part> fails { Error, cabac.Error } {
+    let out: Vec<Part> = []
+    if (s.is_b && kind == 22) || (!s.is_b && kind >= 3) {
+        for i in 0..4 {
+            let sub = if c.cabac { cabac.sub_type(mut r, s.data, s.is_b)? } else { ue(s.data, mut pos)? }
+            if (s.is_b && sub > 12) || (!s.is_b && sub > 3) {
+                fail Error { reason: "invalid sub-macroblock type" }
+            }
+            let mask = if !s.is_b { 1u64 } else if sub <= 3 { sub }
+                else if sub < 10 { 1 + (sub - 4) / 2 } else { sub - 9 }
+            let shape = if !s.is_b { sub } else if sub <= 3 { 0u64 }
+                else if sub < 10 { 1 + sub % 2 } else { 3u64 }
+            let w = 2 - shape / 2
+            let h = 2 - shape % 2
+            for row in 0..(2/h) {
+                for col in 0..(2/w) {
+                    out.push(Part { x: i%2*2 + col*w, y: i/2*2 + row*h, w, h, group: i, mask })
+                }
+            }
+        }
+    } else if kind == 0 || (s.is_b && kind < 4) {
+        out.push(Part { x: 0, y: 0, w: 4, h: 4, group: 0, mask: if s.is_b { kind } else { 1u64 } })
+    } else {
+        let horizontal = if s.is_b { kind % 2 == 0 } else { kind == 1 }
+        let first: [u64; 9] = [1,2,1,2,1,2,3,3,3]
+        let last: [u64; 9] = [1,2,2,1,3,3,1,2,3]
+        let k = if s.is_b { (kind-4)/2 } else { 0u64 }
+        let w = if horizontal { 4u64 } else { 2u64 }
+        let h = if horizontal { 2u64 } else { 4u64 }
+        out.push(Part { x: 0, y: 0, w, h, group: 0, mask: first[k] })
+        out.push(Part { x: 4-w, y: 4-h, w, h, group: 1, mask: last[k] })
+    }
+    out
+}
+
+fn vector(pair: interpred.Pair, list: u64) -> interpred.Vector {
+    if list == 0 { pair.a } else { pair.b }
+}
+
+fn put(mut grid: [interpred.Pair], at: u64, cols: u64, part: Part, list: u64, v: interpred.Vector) {
+    for row in 0..part.h {
+        for col in 0..part.w {
+            let j = at + row*cols + col
+            if list == 0 { grid[j].a = v } else { grid[j].b = v }
+        }
+    }
+}
+
+fn difference(data: [u8], mut pos: u64) -> i64 fails { Error } {
+    let v = ue(data, mut pos)?.to_i64()
+    if v > 65536 { fail Error { reason: "motion difference out of range" } }
+    if v % 2 == 0 { -(v / 2) } else { (v + 1) / 2 }
+}
+
+fn ref_index(c: avchead.Config, s: avchead.Slice, mut r: cabac.Reader, mut pos: u64,
+             grid: [interpred.Pair], at: u64, cols: u64, list: u64, n: u64) -> u64 fails { Error, cabac.Error } {
+    if n == 1 { return 0 }
+    if !c.cabac {
+        if n == 2 { return 1 - bits(s.data, mut pos, 1)? }
+        return ue(s.data, mut pos)?
+    }
+    let inc: u64 = 0
+    if at % cols != 0 && vector(grid[at-1], list).idx > 0 { inc += 1 }
+    if at >= cols && vector(grid[at-cols], list).idx > 0 { inc += 2 }
+    cabac.ref_idx(mut r, s.data, inc)?
+}
+
+fn motion(mut p: Picture, dec: Decoder, s: avchead.Slice, mut r: cabac.Reader, mut pos: u64,
+          lists: Lists, x: u64, y: u64, kind: u64, skip: bool) -> bool fails { Error, cabac.Error, interpred.Error } {
+    let cols = dec.config.coded_w / 4
+    let base = y * cols + x
+    let parts = partitions(dec.config, s, kind, mut r, mut pos)?
+    let direct_mask: u64 = 0
+    let allow8 = true
+    for part in parts {
+        if part.mask == 0 {
+            if part.w == 4 { direct_mask = 15 } else { direct_mask |= 1u64 << part.group }
+        }
+        if part.w < 2 || part.h < 2 { allow8 = false }
+    }
+    if direct_mask != 0 {
+        if lists.one.is_empty() || lists.zero.is_empty() { fail Error { reason: "missing direct reference" } }
+        interpred.direct(mut p.motion, cols, x, y, direct_mask, s.direct_spatial, lists.poc,
+                         lists.past, lists.future, dec.dpb[lists.one[0]].motion)?
+    }
+    // Store syntax values separately. CABAC uses differences, not resolved vectors.
+    for list in 0..2 {
+        let prev: u64 = 4
+        let idx: u64 = 0
+        let n = if list == 0 { lists.past.len() } else { lists.future.len() }
+        for part in parts {
+            if (part.mask & (1u64 << list)) == 0 { continue }
+            let at = base + part.y * cols + part.x
+            if part.group != prev {
+                if !skip && (s.is_b || kind != 4) {
+                    idx = ref_index(dec.config, s, mut r, mut pos, p.diff, at, cols, list, n)?
+                }
+                if idx >= n { fail Error { reason: "out-of-range reference $idx of $n" } }
+                prev = part.group
+            }
+            let poc = if list == 0 { lists.past[idx] } else { lists.future[idx] }
+            put(mut p.diff, at, cols, part, list, interpred.Vector { idx: idx.to_i64(), poc })
+        }
+    }
+    for list in 0..2 {
+        for part in parts {
+            if skip || (part.mask & (1u64 << list)) == 0 { continue }
+            let at = base + part.y * cols + part.x
+            let v = vector(p.diff[at], list)
+            if dec.config.cabac {
+                let a = if at % cols > 0 { vector(p.diff[at-1], list) } else { interpred.Vector {} }
+                let b = if at >= cols { vector(p.diff[at-cols], list) } else { interpred.Vector {} }
+                v.x = cabac.mvd(mut r, s.data, false, a.x.unsigned_abs() + b.x.unsigned_abs())?
+                v.y = cabac.mvd(mut r, s.data, true, a.y.unsigned_abs() + b.y.unsigned_abs())?
+            } else {
+                v.x = difference(s.data, mut pos)?
+                v.y = difference(s.data, mut pos)?
+            }
+            put(mut p.diff, at, cols, part, list, v)
+        }
+    }
+    for part in parts {
+        if part.mask == 0 { continue }
+        let at = base + part.y * cols + part.x
+        p.motion[at] = p.diff[at]
+        interpred.derive(mut p.motion, cols, x+part.x, y+part.y, part.w, part.h, skip)?
+    }
+    for j in 0..4 {
+        for i in 0..4 {
+            let pair = p.motion[base + j * cols + i]
+            blend(mut p, dec.config, s, lists, dec.dpb, (x+i)*4, (y+j)*4, pair)?
+        }
+    }
+    allow8
+}
