@@ -1,6 +1,6 @@
 namespace mpeg4
 
-// The macroblocks of a picture.
+// The macroblocks of a picture, as the stream describes them. `paint` turns them into samples.
 
 /// What stays the same for all macroblocks of a picture.
 struct Scene {
@@ -11,6 +11,7 @@ struct Scene {
     ticks: u64
     clock_bits: u64
     matrices: bool
+    /// The matrices, with places column by column.
     intra: [i32; 64]
     inter: [i32; 64]
     /// Xvid wrote the stream: its transform is used.
@@ -33,32 +34,34 @@ struct Walk {
     scale: u32
     /// The last vectors of a B picture: x and y for two fields forward, then backward.
     last: [i32; 8]
-    block: [i32; 64]
+    /// The macroblock in progress, all the ones before it, and their coefficients.
+    cell: Cell
+    cells: Vec<Cell>
+    list: Vec<i32>
 }
 
-/// Decodes the picture whose macroblocks begin at `w.b` into `cur`. P pictures refer to `next`,
-/// which is the reference decoded last, and B pictures to `last` and `next`.
-fn decode_plane(d: [u8], mut cur: [u8], last: [u8], next: [u8], s: Scene, t: Tables, mut w: Walk, mut side: Side) fails { mpeg2.Error } {
+/// Reads all macroblocks of the picture that begins at `w.b`.
+fn read_picture(d: [u8], s: Scene, t: Tables, mut w: Walk, mut side: Side) fails { mpeg2.Error } {
     let columns = side.columns
     for mb in 0..columns * s.rows {
         w.mb = mb
+        w.cell = cell_new(w.list.len())
         let kind = s.plane.kind
         // Where the next picture skips a macroblock, a B picture has nothing in the stream.
         let skipped = kind == BOTH_PLANE && side.kinds[mb] & SKIPPED != 0
         if s.resync && mb != 0 { w.packet_start(d, s, columns, skipped)? }
         if mb % columns == 0 { w.last = [0; 8] }
         if skipped {
-            s.mover.predict(mut cur, last, mb % columns, mb / columns, whole_motion(0, 0), false)
-            continue
-        }
-        if kind == INTRA_PLANE {
-            w.intra_mb(d, mut cur, s, t, mut side)?
+            w.cell.uses = FROM_FIRST
+        } else if kind == INTRA_PLANE {
+            w.intra_mb(d, s, t, mut side)?
         } else if kind == FORWARD_PLANE {
-            w.forward_mb(d, mut cur, next, s, t, mut side)?
+            w.forward_mb(d, s, t, mut side)?
         } else {
-            w.both_mb(d, mut cur, last, next, s, t, side)?
+            w.both_mb(d, s, t, side)?
         }
         mpeg2.refuse(w.b.overrun(), "a picture is cut short")?
+        w.cells.push(w.cell)
     }
 }
 
@@ -130,31 +133,13 @@ fn Walk.read_kind(mut w: Walk, d: [u8], t: mpeg2.Codes, stuffing: u64) -> u64 fa
     kind
 }
 
-fn Walk.intra_mb(mut w: Walk, d: [u8], mut cur: [u8], s: Scene, t: Tables, mut side: Side) fails { mpeg2.Error } {
+fn Walk.intra_mb(mut w: Walk, d: [u8], s: Scene, t: Tables, mut side: Side) fails { mpeg2.Error } {
     let kind = w.read_kind(d, t.kind_i, 8)?
-    w.intra_blocks(d, mut cur, s, t, mut side, kind & 3, kind & 4 != 0)?
-}
-
-/// The transform input of block `n`, and where its samples go: position and stride.
-fn spot(m: Mover, mb: u64, n: u64, fields: bool) -> (u64, u64) {
-    let x = mb % m.columns
-    let y = mb / m.columns
-    let p = m.plane(if n < 4 { 0 } else { n - 3 })
-    if n >= 4 { return (p.offset + y * 8 * p.stride + x * 8, p.stride) }
-    let at = y * 16 * p.stride + x * 16 + (n & 1) * 8
-    if fields { (at + (n >> 1) * p.stride, p.stride * 2) } else { (at + (n >> 1) * 8 * p.stride, p.stride) }
-}
-
-/// Transforms the block and leaves it all zero: `add`ed to the samples, or in their place.
-priv fn Walk.show(mut w: Walk, mut cur: [u8], s: Scene, n: u64, fields: bool, add: bool) {
-    let (at, stride) = spot(s.mover, w.mb, n, fields)
-    if s.xvid { xvid_transform(mut w.block) } else { jpeg.simple_transform(mut w.block) }
-    if add { jpeg.block_add(mut cur, at, stride, w.block) } else { jpeg.block_put(mut cur, at, stride, w.block) }
-    w.block = [0; 64]
+    w.intra_blocks(d, s, t, mut side, kind & 3, kind & 4 != 0)?
 }
 
 /// The rest of an intra macroblock after its kind. `chroma` tells which chroma blocks have codes.
-fn Walk.intra_blocks(mut w: Walk, d: [u8], mut cur: [u8], s: Scene, t: Tables, mut side: Side, chroma: u64, step: bool) fails { mpeg2.Error } {
+fn Walk.intra_blocks(mut w: Walk, d: [u8], s: Scene, t: Tables, mut side: Side, chroma: u64, step: bool) fails { mpeg2.Error } {
     let mb = w.mb
     let predicted = w.b.flag(d)
     w.b.more(d)
@@ -162,7 +147,8 @@ fn Walk.intra_blocks(mut w: Walk, d: [u8], mut cur: [u8], s: Scene, t: Tables, m
     mpeg2.refuse(luma > 15, "a macroblock is damaged")?
     let own_dc = w.scale < s.plane.threshold
     if step { w.read_step(d) }
-    let fields = s.interlaced && w.b.flag(d)
+    w.cell.fields = s.interlaced && w.b.flag(d)
+    w.cell.cover = 63
     side.packet[mb] = w.packet
     side.intra[mb] = w.packet
     side.scale[mb] = w.scale.to_u8()
@@ -172,30 +158,50 @@ fn Walk.intra_blocks(mut w: Walk, d: [u8], mut cur: [u8], s: Scene, t: Tables, m
     for n in 0u64..6 {
         let coded = (cover >> (5 - n)) & 1 == 1
         w.intra_block(d, s, t, mut side, n, coded, own_dc, predicted)?
-        w.show(mut cur, s, n, fields, false)
     }
 }
 
-/// Reads one intra block into `w.block`, ready for the transform.
+/// Reads one intra block into the list.
 priv fn Walk.intra_block(mut w: Walk, d: [u8], s: Scene, t: Tables, mut side: Side, n: u64, coded: bool, own_dc: bool, predicted: bool) fails { mpeg2.Error } {
     let steps = if n < 4 { LUMA_STEPS } else { CHROMA_STEPS }
     let step = steps[w.scale.to_u64()]
     let g = side.guess(w.mb, n, w.packet)
-    if own_dc { w.block[0] = read_dc(mut w.b, d, if n < 4 { t.dc_luma } else { t.dc_chroma })? }
+    let list: [i32; 64] = [0; 64]
+    let block: [i32; 64] = [0; 64]
+    let first = if own_dc { read_dc(mut w.b, d, if n < 4 { t.dc_luma } else { t.dc_chroma })? } else { 0 }
+    let count: u64 = 0
     if coded {
-        let scan = if s.plane.alternate || (predicted && !g.above) { mpeg2.ALTERNATE }
-            else if predicted { ACROSS } else { mpeg2.ZIGZAG }
-        read_levels(mut w.b, d, t.intra, scan, if own_dc { 1 } else { 0 }, Scaling { times: 1, plus: 0 }, mut w.block)?
+        let scan: u64 = if s.plane.alternate || (predicted && !g.above) { 2 } else if predicted { 1 } else { 0 }
+        count = read_levels(mut w.b, d, t.intra, t.scans[scan], if own_dc { 1 } else { 0 }, Scaling { times: 1, plus: 0 }, mut list)?
+        for i in 0..count { block[(list[i] & 63).to_u64()] = list[i] >> 16 }
     }
-    let dc = (w.block[0] + (g.dc + step / 2) / step) * step
+    if own_dc { block[0] = first }
+    let dc = (block[0] + (g.dc + step / 2) / step) * step
     side.dc[w.mb * 6 + n] = std.num.clamp(dc, 0, 2047).to_i16()
-    if predicted { side.predict_ac(w.mb, g, w.scale, mut w.block) }
-    side.keep_ac(w.mb, n, w.block)
-    if coded || predicted {
-        let matrix: Option<[i32; 64]> = if s.matrices { .Some(s.intra) } else { .None }
-        scale_intra(mut w.block, w.scale, matrix)
+    if predicted { side.predict_ac(w.mb, g, w.scale, mut block) }
+    side.keep_ac(w.mb, n, block)
+    w.list.push(coefficient(dc, 0))
+    if predicted {
+        for i in 1u64..64 { if block[i] != 0 { w.keep_intra(s, block[i], i) } }
+    } else {
+        for i in 0..count { if list[i] & 63 != 0 { w.keep_intra(s, list[i] >> 16, (list[i] & 63).to_u64()) } }
     }
-    w.block[0] = wrap16(dc)
+    w.end_block()
+}
+
+/// Scales one AC coefficient of an intra block and adds it to the list.
+@inline(always)
+priv fn Walk.keep_intra(mut w: Walk, s: Scene, value: i32, place: u64) {
+    let q = w.scale.to_i32()
+    let v = if s.matrices { weighted(value, q, s.intra[place]) } else { scaled(value, Scaling { times: 2 * q, plus: (q - 1) | 1 }) }
+    w.list.push(coefficient(v, place))
+}
+
+/// Marks the last coefficient in the list as the end of its block.
+@inline(always)
+priv fn Walk.end_block(mut w: Walk) {
+    let n = w.list.len()
+    w.list[n - 1] = w.list[n - 1] | BLOCK_END
 }
 
 /// Marks a macroblock as standing still.
@@ -254,9 +260,8 @@ fn middle(a: i32, b: i32, c: i32) -> i32 {
     std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
 }
 
-fn Walk.forward_mb(mut w: Walk, d: [u8], mut cur: [u8], next: [u8], s: Scene, t: Tables, mut side: Side) fails { mpeg2.Error } {
+fn Walk.forward_mb(mut w: Walk, d: [u8], s: Scene, t: Tables, mut side: Side) fails { mpeg2.Error } {
     let mb = w.mb
-    let (x, y) = (mb % side.columns, mb / side.columns)
     side.packet[mb] = w.packet
     let kind: u64 = 20
     while kind == 20 {
@@ -264,14 +269,14 @@ fn Walk.forward_mb(mut w: Walk, d: [u8], mut cur: [u8], next: [u8], s: Scene, t:
             side.intra[mb] = 0
             side.kinds[mb] = SKIPPED
             side.still(mb)
-            s.mover.predict(mut cur, next, x, y, whole_motion(0, 0), false)
+            w.cell.uses = FROM_FIRST
             return
         }
         w.b.more(d)
         kind = w.b.code(t.kind_p)
         mpeg2.refuse(kind == 0xFFFFFFFF || w.b.overrun(), "a macroblock is damaged")?
     }
-    if kind & 4 != 0 { return w.intra_blocks(d, mut cur, s, t, mut side, kind & 3, kind & 8 != 0)? }
+    if kind & 4 != 0 { return w.intra_blocks(d, s, t, mut side, kind & 3, kind & 8 != 0)? }
     side.intra[mb] = 0
     side.kinds[mb] = 0
     w.b.more(d)
@@ -279,10 +284,10 @@ fn Walk.forward_mb(mut w: Walk, d: [u8], mut cur: [u8], next: [u8], s: Scene, t:
     mpeg2.refuse(luma > 15, "a macroblock is damaged")?
     let cover = (luma ^ 15) * 4 + (kind & 3)
     if kind & 8 != 0 { w.read_step(d) }
-    let fields = s.interlaced && cover != 0 && w.b.flag(d)
-    let g = w.read_motion(d, s, t, mut side, kind & 16 != 0)?
-    s.mover.predict(mut cur, next, x, y, g, false)
-    w.add_blocks(d, mut cur, s, t, cover, fields)?
+    w.cell.fields = s.interlaced && cover != 0 && w.b.flag(d)
+    w.cell.uses = FROM_FIRST
+    w.cell.first = w.read_motion(d, s, t, mut side, kind & 16 != 0)?
+    w.add_blocks(d, s, t, cover)?
 }
 
 /// Reads the vectors of a macroblock of a P picture and keeps them for later ones.
@@ -337,21 +342,24 @@ fn Side.keep(mut s: Side, mb: u64, x: i32, y: i32) {
     }
 }
 
-/// Reads the coefficients of a predicted macroblock and adds them to the prediction.
-fn Walk.add_blocks(mut w: Walk, d: [u8], mut cur: [u8], s: Scene, t: Tables, cover: u64, fields: bool) fails { mpeg2.Error } {
+/// Reads the coefficients of a predicted macroblock.
+fn Walk.add_blocks(mut w: Walk, d: [u8], s: Scene, t: Tables, cover: u64) fails { mpeg2.Error } {
     let q = w.scale.to_i32()
     let by = if s.matrices { Scaling { times: 1, plus: 0 } } else { Scaling { times: 2 * q, plus: (q - 1) | 1 } }
-    let scan = if s.plane.alternate { mpeg2.ALTERNATE } else { mpeg2.ZIGZAG }
+    let list: [i32; 64] = [0; 64]
+    w.cell.cover = cover
     for n in 0u64..6 {
         if (cover >> (5 - n)) & 1 == 1 {
-            read_levels(mut w.b, d, t.inter, scan, 0, by, mut w.block)?
-            if s.matrices { scale_inter(mut w.block, w.scale, s.inter) }
-            w.show(mut cur, s, n, fields, true)
+            let count = read_levels(mut w.b, d, t.inter, t.scans[if s.plane.alternate { 2 } else { 0 }], 0, by, mut list)?
+            if s.matrices { count = scale_inter(mut list, count, w.scale, s.inter) }
+            for i in 0..count { w.list.push(list[i]) }
+            w.end_block()
         }
     }
 }
 
 const DIRECT: u64 = 0
+/// The bits of `Cell.uses`.
 const FORWARD: u64 = 1
 const BACKWARD: u64 = 2
 
@@ -362,8 +370,7 @@ fn Walk.read_way(mut w: Walk, d: [u8]) -> u64 fails { mpeg2.Error } {
     fail mpeg2.Error { reason: "a macroblock is damaged" }
 }
 
-fn Walk.both_mb(mut w: Walk, d: [u8], mut cur: [u8], last: [u8], next: [u8], s: Scene, t: Tables, side: Side) fails { mpeg2.Error } {
-    let (x, y) = (w.mb % side.columns, w.mb / side.columns)
+fn Walk.both_mb(mut w: Walk, d: [u8], s: Scene, t: Tables, side: Side) fails { mpeg2.Error } {
     // The first bit stands for a direct macroblock with nothing else to say, the second for one
     // without coefficients.
     let bare = w.b.flag(d)
@@ -371,14 +378,15 @@ fn Walk.both_mb(mut w: Walk, d: [u8], mut cur: [u8], last: [u8], next: [u8], s: 
     let way = if bare { DIRECT } else { w.read_way(d)? }
     let cover = if empty { 0 } else { w.b.read(d, 6) }
     if way != DIRECT && cover != 0 && w.b.flag(d) { w.rescale(if w.b.flag(d) { 2 } else { -2 }) }
-    let fields = s.interlaced && cover != 0 && w.b.flag(d)
+    w.cell.fields = s.interlaced && cover != 0 && w.b.flag(d)
     if way == DIRECT {
         let dx = if bare { 0 } else { w.read_vector(d, t, 0, 1)? }
         let dy = if bare { 0 } else { w.read_vector(d, t, 0, 1)? }
         let (ahead, back) = s.direct(side, w.mb, dx, dy)
-        s.mover.predict(mut cur, last, x, y, ahead, false)
-        s.mover.predict(mut cur, next, x, y, back, true)
-        return w.add_blocks(d, mut cur, s, t, cover, fields)?
+        w.cell.uses = FROM_FIRST | FROM_SECOND
+        w.cell.first = ahead
+        w.cell.second = back
+        return w.add_blocks(d, s, t, cover)?
     }
     let apart = s.interlaced && w.b.flag(d)
     let select: [u64; 2] = [0; 2]
@@ -386,15 +394,10 @@ fn Walk.both_mb(mut w: Walk, d: [u8], mut cur: [u8], last: [u8], next: [u8], s: 
         if way & FORWARD != 0 { select[0] = w.read_select(d) }
         if way & BACKWARD != 0 { select[1] = w.read_select(d) }
     }
-    if way & FORWARD != 0 {
-        let g = w.read_side(d, t, 0, s.plane.forward, apart, select[0])?
-        s.mover.predict(mut cur, last, x, y, g, false)
-    }
-    if way & BACKWARD != 0 {
-        let g = w.read_side(d, t, 4, s.plane.backward, apart, select[1])?
-        s.mover.predict(mut cur, next, x, y, g, way & FORWARD != 0)
-    }
-    w.add_blocks(d, mut cur, s, t, cover, fields)?
+    w.cell.uses = way
+    if way & FORWARD != 0 { w.cell.first = w.read_side(d, t, 0, s.plane.forward, apart, select[0])? }
+    if way & BACKWARD != 0 { w.cell.second = w.read_side(d, t, 4, s.plane.backward, apart, select[1])? }
+    w.add_blocks(d, s, t, cover)?
 }
 
 /// Reads the one or two vectors of a B picture whose predictions are kept at `w.last[at..]`.
