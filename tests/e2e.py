@@ -2,11 +2,13 @@
 import array
 import json
 import math
-import struct
 import os
+import select
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 
@@ -298,12 +300,197 @@ def aac():
     print("PASS AAC-LC extraction, trimmed WAV/FLAC, M4A and ADTS, sample error <= 2")
 
 
+def encode_audio():
+    # Input is the numeric impulse vector from aac(), with no listening step.
+    for channels, rate in [(1, 32000), (2, 44100), (2, 48000)]:
+        name = f"enc{channels}-{rate}"
+        data = Path(f"data{channels}-{rate}.bin").read_bytes()
+        with wave.open(name + ".wav", "wb") as f:
+            f.setparams((channels, 2, rate, 0, "NONE", ""))
+            f.writeframes(data)
+        convert("-i", name + ".wav", name + ".flac")
+        for ext in (".wav", ".flac"):
+            source = name + ext
+            track = source + ".m4a"
+            convert("-i", source, "-c:a", "aac", "-b:a", "96k", track)
+            convert("-i", track, track + ".wav")
+            decoded = ffmpeg("-i", track, "-f", "s16le", "-")[:len(data)]
+            own = ffmpeg("-i", track + ".wav", "-f", "s16le", "-")
+            assert len(own) == len(decoded) == len(data)
+            reference = array.array("h", decoded)
+            assert max(abs(x-y) for x,y in zip(reference, array.array("h", own))) <= 2
+            # Preserve channel assignment and sample-accurate placement through the priming edit.
+            for ch in range(channels):
+                channel = reference[ch::channels]
+                assert max(abs(x) for x in channel) > 1000
+                assert channel[8000] * (-1 if ch else 1) > 1000, (track, ch, channel[8000])
+        convert("-i", name + ".wav", "-b:a", "96k", name + ".aac")
+        assert len(ffmpeg("-i", name + ".aac", "-f", "s16le", "-")) >= len(data)
+    convert("-i", "av2.mp4", "-i", "enc2-44100.wav", "-c:v", "copy", "-b:a", "96k", "newaudio.mp4")
+    verify_copy("av2.mp4", "newaudio.mp4", "v")
+    verify_copy("enc2-44100.wav.m4a", "newaudio.mp4", "a")
+    convert("-i", "newaudio.mp4", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "reencoded.mp4")
+    verify_copy("newaudio.mp4", "reencoded.mp4", "v")
+    convert("-i", "reencoded.mp4", "-vn", "reencoded.wav")
+    with wave.open("reencoded.wav", "rb") as f:
+        assert f.getparams()[:4] == (2, 2, 44100, 44100)
+    for rate, count in [(7350, 1), (8000, 1024), (96000, 2049)]:
+        name = f"trim-{rate}"
+        with wave.open(name + ".wav", "wb") as f:
+            f.setparams((1, 2, rate, 0, "NONE", ""))
+            f.writeframes(bytes(count * 2))
+        convert("-i", name + ".wav", name + ".m4a")
+        convert("-i", name + ".m4a", name + "-decoded.wav")
+        with wave.open(name + "-decoded.wav", "rb") as f:
+            assert f.getparams()[:4] == (1, 2, rate, count)
+            assert f.readframes(count) == bytes(count * 2)
+    convert("-i", "trim-8000.wav", "-b:a", "64k", "too-high.m4a", reject=True)
+    assert not Path("too-high.m4a").exists()
+    print("PASS native AAC-LC from PCM, FLAC and AAC, channel order, delay and padding")
+
+
+def streaming():
+    # Require actual output before EOF. Fragmented input splits the header,
+    # frame marker and pixel payload, including the final byte of a full picture.
+    width, height = 64, 48
+    header = b"YUV4MPEG2 W64 H48 F25:1 Ip C420jpeg\n"
+    frame = b"FRAME\n" + bytes([128]) * (width * height * 3 // 2)
+    for fmt, marker in [("h264", b"\0\0\0\1"), ("mp4", b"ftyp"), ("mpegts", b"G")]:
+        cmd = [binary, "-f", "yuv4mpegpipe", "-i", "pipe:0", "-f", fmt, "pipe:1"]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={"PATH": "/nonexistent"}, bufsize=0) as child:
+            try:
+                for part in [header[:6], header[6:], frame[:3], frame[3:-1], frame[-1:]]:
+                    child.stdin.write(part)
+                ready, _, _ = select.select([child.stdout], [], [], 5)
+                assert ready, (fmt, "output waited for EOF")
+                start = os.read(child.stdout.fileno(), 8192)
+                assert marker in start, (fmt, start[:20])
+                rest, err = child.communicate(frame * 9, timeout=10)
+                assert child.returncode == 0, (fmt, err)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        output = "pipe." + fmt
+        Path(output).write_bytes(start + rest)
+        assert pixels(output) == frame[6:] * 10
+    bad = subprocess.run([binary, "-i", "-", "-f", "mp4", "-"], input=header + frame[:-1],
+                         capture_output=True, timeout=5, env={"PATH": "/nonexistent"})
+    assert bad.returncode == 1 and not bad.stdout and b"truncated" in bad.stderr
+    convert("-i", "av2.mp4", "-qp", "0", "-movflags", "+empty_moov", "frag.mp4")
+    assert b"moof" in Path("frag.mp4").read_bytes()
+    assert pixels("frag.mp4") == pixels("av2.mp4")
+    verify_copy("av2.mp4", "frag.mp4", "a")
+    convert("-i", "av2.mp4", "-c", "copy", "-movflags", "+empty_moov", "bfrag.mp4")
+    verify_copy("av2.mp4", "bfrag.mp4", "v")
+    verify_copy("av2.mp4", "bfrag.mp4", "a")
+    assert pixels("bfrag.mp4") == pixels("av2.mp4")
+    Path("short.y4m").write_bytes(header + frame)
+    convert("-i", "short.y4m", "-i", "av2.mp4", "-movflags", "+empty_moov", "longaudio.mp4")
+    verify_copy("av2.mp4", "longaudio.mp4", "a")
+    assert pixels("longaudio.mp4") == frame[6:]
+    convert("-i", "av2.mp4", "-c", "copy", "transport.ts")
+    assert pixels("transport.ts") == pixels("av2.mp4")
+    def offset(path):
+        v = min(float(p["pts_time"]) for p in packets(path, "v"))
+        return v - float(packets(path, "a")[0]["pts_time"])
+    assert abs(offset("transport.ts") - offset("av2.mp4")) < .0011
+    # At one fps the B-picture reorder delay exceeds the TS clock lead.
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=1:duration=8",
+           "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=8", "-c:a", "aac",
+           "-c:v", "libx264", "-bf", "3", "-b_strategy", "0", "-g", "4", "slow.mp4")
+    convert("-i", "slow.mp4", "-c", "copy", "slow.ts")
+    assert pixels("slow.ts") == pixels("slow.mp4")
+    assert abs(offset("slow.ts") - offset("slow.mp4")) < .0011
+    assert len(packets("slow.ts", "a")) == len(packets("slow.mp4", "a"))
+    convert("-i", "av2.mp4", "-g", "25", "-hls_time", "1", "show.m3u8")
+    manifest = Path("show.m3u8").read_text()
+    parts = [line for line in manifest.splitlines() if line.endswith(".ts")]
+    assert len(parts) == 2 and "#EXT-X-ENDLIST" in manifest, manifest
+    assert all(len(pixels(f)) == 25 * 318 * 174 * 3 // 2 for f in parts)
+    assert pixels("show.m3u8") == b"".join(pixels(f) for f in parts)
+    assert len(packets("show.m3u8", "a")) == len(packets("av2.mp4", "a"))
+    # A client can open the first complete segment while input remains open.
+    playlist = Path("live.m3u8")
+    with subprocess.Popen([binary, "-i", "-", "-hls_time", "1", playlist],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env={"PATH": "/nonexistent"}) as child:
+        try:
+            child.stdin.write(header + frame * 26)
+            child.stdin.flush()
+            deadline = time.monotonic() + 5
+            while not playlist.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert playlist.exists() and child.poll() is None
+            first = playlist.read_text()
+            assert "#EXT-X-ENDLIST" not in first and "live-00000.ts" in first
+            assert pixels("live-00000.ts") == frame[6:] * 25
+            out, err = child.communicate(frame * 24, timeout=10)
+            assert child.returncode == 0 and not out, err
+        finally:
+            if child.poll() is None:
+                child.kill()
+    final = playlist.read_text()
+    assert final.startswith(first) and final.endswith("#EXT-X-ENDLIST\n")
+    assert pixels("live.m3u8") == frame[6:] * 50
+    Path("taken-00000.ts").write_bytes(b"keep")
+    convert("-i", "av2.mp4", "taken.m3u8", reject=True)
+    assert Path("taken-00000.ts").read_bytes() == b"keep" and not Path("taken.m3u8").exists()
+    print("PASS live pipes before EOF, fragmented MP4, MPEG-TS and standalone HLS segments")
+
+
+def rate_control():
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=5", "rates.y4m")
+    sizes = []
+    for target in (250, 700):
+        path = f"rate{target}.mp4"
+        convert("-i", "rates.y4m", "-b:v", f"{target}k", "-g", "25", path)
+        video = packets(path, "v")
+        rate = sum(int(p["size"]) for p in video) * 8 / 5000
+        sizes.append(round(rate))
+        assert len(video) == 125 and .65 * target < rate < 1.35 * target, (target, rate)
+        keys = command("ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                       "packet=flags", "-of", "json", path)
+        assert [i for i, x in enumerate(json.loads(keys)["packets"]) if "K" in x["flags"]] == list(range(0, 125, 25))
+        convert("-i", path, path + ".mkv")
+        assert pixels(path) == pixels(path + ".mkv")
+    assert sizes[1] > sizes[0]
+    print("PASS native H.264 average bitrate and GOP", sizes, "kb/s")
+
+
+def hardware():
+    # Hardware availability is a host capability. Run this explicitly on a supported Mac.
+    convert("-hwaccel", "videotoolbox", "-i", "av2.mp4", "-qp", "0", "vtdecode.mp4")
+    assert pixels("vtdecode.mp4") == pixels("av2.mp4")
+    convert("-hwaccel", "videotoolbox", "-i", "av2.mp4", "-vf", "hflip,scale=320:180",
+            "-c:v", "h264_videotoolbox", "-b:v", "1.5M", "-g", "25", "vthw.mp4")
+    verify_copy("av2.mp4", "vthw.mp4", "a")
+    decoded = pixels("vthw.mp4")
+    expected = pixels("av2.mp4", "hflip,scale=320:180:flags=neighbor")
+    assert len(decoded) == len(expected) == 50 * 320 * 180 * 3 // 2
+    assert sum(abs(a - b) for a,b in zip(decoded, expected)) / len(decoded) < 15
+    # Use different source and target audio, so accidentally copying the
+    # original 48 kHz AAC track cannot satisfy the combined pipeline test.
+    convert("-hwaccel", "videotoolbox", "-i", "av2.mp4", "-i", "enc2-44100.wav",
+            "-c:v", "h264_videotoolbox", "-b:v", "1M", "-g", "25",
+            "-c:a", "aac", "-b:a", "96k", "-hls_time", "1", "hardware.m3u8")
+    assert len(pixels("hardware.m3u8")) == 50 * 318 * 174 * 3 // 2
+    pcm = ffmpeg("-i", "hardware.m3u8", "-map", "0:a", "-f", "s16le", "-")
+    assert pcm and pcm == ffmpeg("-i", "enc2-44100.aac", "-f", "s16le", "-")
+    print("PASS hardware transcode, filtering, AAC copy and native AAC in HLS")
+
+
 def incompatible():
     for args in [
+        ("-b:v", "0", "bad.mp4"), ("-b:v", "2M", "-qp", "18", "bad.mp4"),
+        ("-b:v", "1M", "-c:v", "copy", "bad.mp4"), ("-g", "256", "bad.mp4"),
+        ("-c:a", "copy", "-b:a", "128k", "bad.m4a"), ("-b:a", "96k", "-an", "bad.mp4"),
+        ("-b:v", "18446744073709551615M", "bad.mp4"), ("-b:v", "oops", "bad.mp4"),
+        ("-hwaccel", "videotoolbox", "-c:v", "copy", "bad.mp4"),
         ("-c:v", "copy", "bad.wav"), ("-map", "1:a", "bad.m4a"), ("-map", "0:v", "-vn", "bad.mp4"),
         ("-vf", "vflip", "-c:v", "copy", "bad.mp4"), ("-qp", "52", "bad.mp4"),
         ("-qp", "23", "bad.mkv"), ("-vn", "-an", "bad.wav"), ("-c", "copy", "bad.wav"),
-        ("-c:v", "hevc", "bad.mp4"), ("-c:a", "aac", "bad.mp4"), ("-vf", "hflip", "bad.m4a"),
+        ("-c:v", "hevc", "bad.mp4"), ("-c:a", "opus", "bad.mp4"), ("-vf", "hflip", "bad.m4a"),
         ("-c", "copy", "bad.mkv"), ("-i", "av1.mp4", "-an", "bad.mp4"),
     ]:
         convert("-i", "av2.mp4", *args, reject=True)
@@ -348,5 +535,10 @@ with tempfile.TemporaryDirectory() as tmp:
     mp4()
     quantized()
     aac()
+    encode_audio()
+    streaming()
+    rate_control()
+    if os.environ.get("BMPEG_TEST_VT") == "1":
+        hardware()
     incompatible()
     errors()

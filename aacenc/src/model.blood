@@ -1,0 +1,176 @@
+namespace aacenc
+
+/// The hearing model for one window length. All energies are sums of squared spectral lines, where
+/// a signal of power P gives 2 * M^2 * P over the M lines of a window.
+struct Model {
+    /// Scalefactor band offsets.
+    bands: Vec<u64>
+    /// spread[b * count + a] is the share of the masking of band a that reaches band b.
+    spread: Vec<f64>
+    /// The hearing threshold in quiet, as the energy of one band.
+    quiet: Vec<f64>
+    /// How far below a tone in each band noise has to be, in decibels.
+    tone: Vec<f64>
+    /// Work space: the power of each line, running sums of it and of its logarithm.
+    power: Vec<f64>
+    sums: Vec<f64>
+    logs: Vec<f64>
+    masks: Vec<f64>
+}
+
+/// Masking falls by this many decibels per Bark above and below its source.
+const RISE: f64 = 15.0
+const FALL: f64 = 27.0
+/// How far below noise other noise has to be, in decibels.
+const NOISE: f64 = 6.0
+/// The level a full-scale sine is assumed to play at, in decibels.
+const LOUD: f64 = 96.0
+
+priv fn new_model(rate: u64, short: bool) -> Model fails { Error } {
+    let bands = try { aacvlc.bands(rate, short)? } catch { aacvlc.Error { reason } => fail Error { reason } }
+    let count = bands.len() - 1
+    let lines = bands[count]
+    let hertz = rate.to_f64() / (2 * lines).to_f64()
+    let spread: Vec<f64> = [0.0 for _ in 0..count * count]
+    // Each band is split into points, which spread one by one.
+    let points: u64 = 8
+    let steps = points.to_f64()
+    // The integral of the two slopes, so that flat noise keeps its level.
+    let area = 10.0 / std.f64.ln(10.0) * (1.0 / RISE + 1.0 / FALL)
+    for b in 0..count {
+        let low = bark(bands[b].to_f64() * hertz)
+        let width = bark(bands[b + 1].to_f64() * hertz) - low
+        for a in 0..count {
+            let from = bark(bands[a].to_f64() * hertz)
+            let size = bark(bands[a + 1].to_f64() * hertz) - from
+            let sum = 0.0
+            for i in 0..points {
+                for j in 0..points {
+                    let up = low + width * (i.to_f64() + 0.5) / steps - from - size * (j.to_f64() + 0.5) / steps
+                    sum += decibels(if up > 0.0 { -RISE * up } else { FALL * up })
+                }
+            }
+            spread[b * count + a] = sum / (steps * steps) * width / area
+        }
+    }
+    let quiet: Vec<f64> = []
+    let tone: Vec<f64> = []
+    for b in 0..count {
+        let level = 200.0
+        for k in bands[b]..bands[b + 1] { level = std.f64.min(level, in_quiet((k.to_f64() + 0.5) * hertz)) }
+        // A full-scale sine has the power 32768^2 / 2.
+        let power = 536870912.0 * decibels(level - LOUD)
+        quiet.push(2.0 * (lines * lines).to_f64() * power)
+        let z = bark((bands[b] + bands[b + 1]).to_f64() / 2.0 * hertz)
+        tone.push(std.f64.min(12.0 + z, 24.0))
+    }
+    Model {
+        bands
+        spread
+        quiet
+        tone
+        power: [0.0 for _ in 0..lines]
+        sums: [0.0 for _ in 0..lines + 1]
+        logs: [0.0 for _ in 0..lines + 1]
+        masks: [0.0 for _ in 0..count]
+    }
+}
+
+/// The power ratio of a level in decibels.
+priv fn decibels(level: f64) -> f64 { std.f64.pow(10.0, level / 10.0) }
+
+/// Frequency in Hz to the Bark scale, by the formula of Traunmueller.
+priv fn bark(hertz: f64) -> f64 { 26.81 * hertz / (1960.0 + hertz) - 0.53 }
+
+/// The hearing threshold in quiet in decibels, by the formula of Terhardt. It is held down at the
+/// top of the range, where people differ most.
+priv fn in_quiet(hertz: f64) -> f64 {
+    let f = std.f64.max(hertz, 20.0) / 1000.0
+    let dip = f - 3.3
+    let level = 3.64 * std.f64.pow(f, -0.8) - 6.5 * std.f64.exp(-0.6 * dip * dip) + 0.001 * f * f * f * f
+    std.f64.min(level, 45.0)
+}
+
+/// Finds how much noise energy each band of one window can hide. `out` gets one value per band.
+priv fn thresholds(mut m: Model, lines: [f64], mut out: [f64]) -> () {
+    let count = out.len()
+    let n = lines.len()
+    let long = n == 1024
+    for k in 0..n {
+        // The missing sine half of the transform, estimated from the neighbours.
+        let after = if k + 1 < n { lines[k + 1] } else { 0.0 }
+        let before = if k > 0 { lines[k - 1] } else { 0.0 }
+        let side = after - before
+        let power = 0.5 * (lines[k] * lines[k] + side * side)
+        m.sums[k + 1] = m.sums[k] + power
+        if long { m.logs[k + 1] = m.logs[k] + std.f64.ln(power + 1.0) }
+    }
+    for b in 0..count {
+        let from = m.bands[b]
+        let to = m.bands[b + 1]
+        let energy = m.sums[to] - m.sums[from]
+        // Short windows cannot tell tones from noise, so they take a middle value.
+        let tonal = 0.25
+        if long {
+            let pad = if to - from < 16 { (16 - (to - from)) / 2 } else { 0 }
+            let low = if from > pad { from - pad } else { 0 }
+            let high = least(to + pad, n)
+            let size = (high - low).to_f64()
+            let mean = (m.sums[high] - m.sums[low]) / size + 1.0
+            let flat = 4.342944819 * ((m.logs[high] - m.logs[low]) / size - std.f64.ln(mean))
+            // Noise measures about -2.5 dB, a lone sine -20 dB or less.
+            tonal = std.f64.clamp((-flat - 3.0) / 14.0, 0.0, 1.0)
+        }
+        m.masks[b] = energy * decibels(-(tonal * m.tone[b] + (1.0 - tonal) * NOISE))
+    }
+    for b in 0..count {
+        let sum = m.quiet[b]
+        for a in 0..count { sum += m.masks[a] * m.spread[b * count + a] }
+        out[b] = sum
+    }
+}
+
+/// Picks the window sequence of every frame: 0 long, 1 start, 2 eight short, 3 stop.
+///
+/// `frames` counts the packets, the first of which starts 1024 samples before the sound. All
+/// channels share one sequence.
+priv fn sequences(pcm: [u8], channels: u64, frames: u64, rate: u64) -> Vec<u64> {
+    let sharp: Vec<bool> = [false for _ in 0..frames + 1]
+    // A one-pole high-pass filter at 4 kHz, or an eighth of low sample rates.
+    let corner = std.f64.min(4000.0, rate.to_f64() / 8.0)
+    let pole = std.f64.exp(-std.f64.TAU * corner / rate.to_f64())
+    let count = pcm.len() / (2 * channels)
+    for ch in 0..channels {
+        let last = 0.0
+        let high = 0.0
+        let recent = 0.0
+        let i: u64 = 0
+        while i < count {
+            let energy = 0.0
+            let end = least(i + STEP, count)
+            for k in i..end {
+                let x = sample(pcm, k * channels + ch)
+                high = pole * (high + x - last)
+                last = x
+                energy += high * high
+            }
+            // Quieter than 4 units per sample there is nothing worth protecting.
+            if energy > 10.0 * recent && energy > 16.0 * STEP.to_f64() {
+                // Short windows cover the block from sample 448 to 1600, best past the first two.
+                sharp[(i + 1024 - 512) / 1024] = true
+            }
+            recent = 0.6 * recent + 0.4 * energy
+            i += STEP
+        }
+    }
+    let out: Vec<u64> = []
+    for k in 0..frames {
+        let before = k > 0 && sharp[k - 1]
+        let after = sharp[k + 1]
+        out.push(if sharp[k] || (before && after) { 2 } else if before { 3 } else if after { 1 } else { 0 })
+    }
+    out
+}
+
+/// Samples per energy measurement of the attack detector.
+const STEP: u64 = 128

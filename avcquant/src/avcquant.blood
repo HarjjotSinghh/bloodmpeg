@@ -1,14 +1,17 @@
 namespace avcquant
 
-// H.264 Constrained Baseline encoder with a constant quantizer (ITU-T H.264). Each picture is one
-// slice: an IDR picture every KEY_INTERVAL pictures, P pictures between. Intra macroblocks use
-// Intra_4x4 or Intra_16x16 prediction, inter macroblocks one 16x16 quarter-sample vector into the
-// picture before.
+// H.264 Constrained Baseline encoder with a constant quantizer or a target bitrate (ITU-T H.264).
+// Each picture is one slice: IDR pictures at a set interval, P pictures between. Intra macroblocks
+// use Intra_4x4 or Intra_16x16 prediction, inter macroblocks one 16x16 quarter-sample vector into
+// the picture before.
 
 pub struct Error { pub reason: str }
 
 const FRAME_BITS: u64 = 8
+/// Pictures from one IDR picture to the next unless `set_gop` changes it.
 const KEY_INTERVAL: u64 = 120
+/// The PPS's QP when every picture has its own.
+const MIDDLE_QP: i64 = 26
 
 pub struct Encoder {
     width: u64
@@ -21,22 +24,60 @@ pub struct Encoder {
     /// Pictures since the last IDR picture, and the number of IDR pictures.
     since: u64
     keys: u64
+    /// Pictures from one IDR picture to the next.
+    gop: u64
+    /// Picks the QP of each picture. Otherwise all have the QP `qp`, which is also the PPS's.
+    adaptive: bool
+    rate: Rate
     pic: Picture
 }
 
-pub fn Encoder.new(width: u64, height: u64, qp: u64) -> Encoder fails { Error } {
+priv fn check_size(width: u64, height: u64) fails { Error } {
     if width < 16 || width > 4096 || width % 2 != 0 || height < 16 || height > 4096 || height % 2 != 0 {
         fail Error { reason: "H.264 encoding needs even dimensions from 16 to 4096" }
     }
+}
+
+pub fn Encoder.new(width: u64, height: u64, qp: u64) -> Encoder fails { Error } {
+    check_size(width, height)?
     if qp > 51 { fail Error { reason: "H.264 QP must be from 0 to 51" } }
     let cols = (width + 15) / 16
     let rows = (height + 15) / 16
     let q = qp.to_i64()
     Encoder {
         width, height, w: cols * 16, h: rows * 16, qp: q
-        config: avcc(width, height, cols, rows, q)
-        since: 0, keys: 0, pic: Picture.new(cols, rows, q)
+        config: avcc(width, height, cols, rows, level_for(cols, rows), q)
+        since: 0, keys: 0, gop: KEY_INTERVAL, adaptive: false, rate: Rate.new(1, 1), pic: Picture.new(cols, rows, q)
     }
+}
+
+/// An encoder that varies the QP between pictures to average `bitrate` bits per second, when every
+/// picture lasts `frame_ns` nanoseconds. It needs one pass and adds no delay. Peaks are not limited
+/// to what a hypothetical reference decoder could buffer.
+pub fn Encoder.with_bitrate(width: u64, height: u64, bitrate: u64, frame_ns: u64) -> Encoder fails { Error } {
+    check_size(width, height)?
+    if bitrate == 0 || bitrate > 1000000000 {
+        fail Error { reason: "H.264 bitrate must be from 1 to 1000000000 bits per second" }
+    }
+    if frame_ns == 0 || frame_ns > 1000000000000 {
+        fail Error { reason: "H.264 frame duration must be from 1 ns to 1000 s" }
+    }
+    let cols = (width + 15) / 16
+    let rows = (height + 15) / 16
+    let level = level_at(cols, rows, cols * rows * 1000000000 / frame_ns, bitrate)
+    Encoder {
+        width, height, w: cols * 16, h: rows * 16, qp: MIDDLE_QP
+        config: avcc(width, height, cols, rows, level, MIDDLE_QP)
+        since: 0, keys: 0, gop: KEY_INTERVAL, adaptive: true, rate: Rate.new(bitrate, frame_ns)
+        pic: Picture.new(cols, rows, MIDDLE_QP)
+    }
+}
+
+/// Sets the number of pictures from one IDR picture to the next, 1 for IDR pictures only. Between
+/// pictures it takes effect at once: the next picture is an IDR picture if the interval is over.
+pub fn Encoder.set_gop(mut e: Encoder, frames: u64) fails { Error } {
+    if frames == 0 || frames > 255 { fail Error { reason: "H.264 key interval must be from 1 to 255 pictures" } }
+    e.gop = frames
 }
 
 /// The payload of the avcC box, which is also Matroska's CodecPrivate.
@@ -58,16 +99,8 @@ priv fn pad(pixels: [u8], width: u64, height: u64, w: u64, h: u64) -> Vec<u8> {
     out
 }
 
-/// Encodes the next picture, packed planar YUV 4:2:0. Returns one access unit of one NAL unit with
-/// a 4-byte length: type 5 for a picture that decoding can start at, otherwise type 1.
-pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> fails { Error } {
-    if pixels.len() != e.width * e.height * 3 / 2 {
-        fail Error { reason: "picture size does not match the H.264 encoder" }
-    }
-    let key = e.since % KEY_INTERVAL == 0
-    if key { e.since = 0 }
-    let source = pad(pixels, e.width, e.height, e.w, e.h)
-    let b = Bits { data: Vec.with_capacity(e.w * e.h / 8), pos: 0 }
+/// Writes the header of a slice that is a whole picture.
+priv fn Encoder.slice(e: Encoder, mut b: Bits, key: bool, qp: i64) {
     b.ue(0) // first macroblock
     b.ue(if key { 7 } else { 5 }) // every slice of the picture is I, or P
     b.ue(0) // PPS number
@@ -78,8 +111,38 @@ pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> fails { Error } {
     } else {
         b.put(0, 3) // one reference, in its default place, with sliding window marking
     }
-    b.se(0) // The PPS has the QP.
-    e.pic.code(mut b, source, key)?
+    b.se(qp - e.qp)
+}
+
+/// Encodes the next picture, packed planar YUV 4:2:0. Returns one access unit of one NAL unit with
+/// a 4-byte length: type 5 for a picture that decoding can start at, otherwise type 1.
+pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> fails { Error } {
+    if pixels.len() != e.width * e.height * 3 / 2 {
+        fail Error { reason: "picture size does not match the H.264 encoder" }
+    }
+    // A failure does not count the picture, so a key picture that failed is tried again as one.
+    let key = e.since == 0 || e.since >= e.gop
+    if key { e.since = 0 }
+    let source = pad(pixels, e.width, e.height, e.w, e.h)
+    let plan = if e.adaptive { e.rate.plan(source, e.pic.cols, e.pic.rows, e.since, e.gop) }
+        else { Plan.fixed(e.qp) }
+    e.pic.prepare(key)
+    let b = Bits { data: Vec.with_capacity(e.w * e.h / 8), pos: 0 }
+    e.slice(mut b, key, plan.qp)
+    if !e.adaptive { let _ = e.pic.code(mut b, source, key, plan.qp, 1 << 62)? }
+    else {
+        // A picture far over its budget is coded again.
+        for attempt in 0..3 {
+            let limit: u64 = if attempt < 2 && plan.qp < MAX_QP { (plan.most * 1.3).to_u64() } else { 1 << 62 }
+            let rows = e.pic.code(mut b, source, key, plan.qp, limit)?
+            if rows == e.pic.rows { break }
+            plan = e.rate.again(plan, b.pos.to_f64() * e.pic.rows.to_f64() / rows.to_f64())
+            b.rewind(0)
+            e.slice(mut b, key, plan.qp)
+        }
+        e.rate.learn(plan, b.pos, key)
+    }
+    e.pic.complete()?
     b.finish()
     e.since += 1
     if key { e.keys += 1 }

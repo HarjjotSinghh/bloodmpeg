@@ -1,0 +1,218 @@
+namespace avcquant
+
+/// Textured ground that pans, with a square moving the other way. `cut` selects the scene.
+priv fn pan(width: u64, height: u64, n: u64, cut: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(width * height * 3 / 2)
+    for y in 0..height {
+        for x in 0..width {
+            let u = x + n * 2 + cut * 77
+            let v = y + n / 2 + cut * 31
+            let left = (n * 3) % width
+            let inside = x >= left && x < left + 24 && y > height / 4 && y < height / 4 + 24
+            let grain = (u * u * 13 + v * v * 7 + u * v * 5) / 16 % 32
+            let wave = (u * (3 + cut) % 128 + v * 2 % 64) / 2
+            out.push((if inside { 200 - grain } else { 40 + wave + grain }).to_u8())
+        }
+    }
+    for c in 0..2 {
+        for y in 0..height / 2 {
+            for x in 0..width / 2 { out.push((90 + (x + n + y * (c + 1)) % 64).to_u8()) }
+        }
+    }
+    out
+}
+
+priv fn noise(width: u64, height: u64, start: u64) -> Vec<u8> {
+    let seed = start
+    let out = Vec.with_capacity<u8>(width * height * 3 / 2)
+    for _ in 0..width * height * 3 / 2 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        out.push((seed / 65536 % 256).to_u8())
+    }
+    out
+}
+
+test "the average bitrate of moving pictures meets the target" {
+    // Bits per second, nanoseconds per picture, key interval.
+    for (bitrate, frame_ns, gop) in [
+        (150000u64, 33333333u64, 120u64), (200000, 40000000, 30), (400000, 16683333, 255), (1000000, 41666666, 1), (120000, 100000000, 12)
+    ] {
+        let e = Encoder.with_bitrate(96, 80, bitrate, frame_ns)?
+        e.set_gop(gop)?
+        let bits: u64 = 0
+        for n in 0u64..150 { bits += e.encode(pan(96, 80, n, 0))?.len() * 8 }
+        let want = bitrate * frame_ns / 1000000 * 150 / 1000
+        assert bits * 100 > want * 95 && bits * 100 < want * 105
+    }
+}
+
+test "decoded pictures match the encoder's own while the QP changes" {
+    for (width, height, bitrate, gop) in [(64u64, 48u64, 200000u64, 9u64), (50, 34, 40000, 255), (96, 80, 60000, 4), (16, 16, 12000, 120)] {
+        let e = Encoder.with_bitrate(width, height, bitrate, 40000000)?
+        e.set_gop(gop)?
+        let d = avc.Decoder.new(e.configuration(), width, height)?
+        let low: i64 = 51
+        let high: i64 = 0
+        for n in 0u64..36 {
+            // Still, moving, noise, black, and another scene.
+            let source = if n < 6 { pan(width, height, 0, 0) } else if n < 16 { pan(width, height, n, 0) }
+                else if n < 18 { noise(width, height, n) } else if n < 24 { Vec.filled<u8>(width * height * 3 / 2, 16) }
+                else { pan(width, height, n, 5) }
+            let unit = e.encode(source)?
+            assert unit[4] == (if n % gop == 0 { 0x65 } else { 0x61 })
+            let got = d.decode(unit)?
+            if width == e.w && height == e.h { assert got == e.pic.reference }
+            low = std.num.min(low, e.pic.qp)
+            high = std.num.max(high, e.pic.qp)
+        }
+        assert low >= MIN_QP && high <= MAX_QP && high >= low + 4
+    }
+}
+
+test "a burst of noise is coded coarsely and paid back" {
+    let e = Encoder.with_bitrate(96, 80, 300000, 40000000)?
+    let share: u64 = 12000
+    let bits: u64 = 0
+    let largest: u64 = 0
+    for n in 0u64..200 {
+        let source = if n >= 40 && n < 43 { noise(96, 80, n) } else { pan(96, 80, n, n / 100) }
+        let size = e.encode(source)?.len() * 8
+        if n > 0 { largest = std.num.max(largest, size) }
+        bits += size
+    }
+    // Half the 1.5 s over which errors are paid back, with the tolerance of the last attempt.
+    assert largest < share * 27
+    assert bits * 100 > share * 200 * 92 && bits * 100 < share * 200 * 108
+}
+
+test "quiet pictures never push the QP under its floor or the credit over its limit" {
+    let e = Encoder.with_bitrate(64, 64, 2000000, 40000000)?
+    let black = Vec.filled<u8>(64 * 64 * 3 / 2, 16)
+    for n in 0u64..200 {
+        let size = e.encode(black)?.len()
+        if n > 0 { assert size < 40 }
+        assert e.pic.qp >= MIN_QP
+    }
+    // The scene after it may spend some of the credit, but not all at once.
+    let limit = e.rate.share * e.rate.window * 4.0
+    assert e.rate.debt >= -limit
+    let size = e.encode(pan(64, 64, 0, 0))?.len() * 8
+    assert size.to_f64() <= e.rate.share * e.rate.window
+}
+
+test "extreme bitrates and durations stay decodable" {
+    for (bitrate, frame_ns) in [(1u64, 1u64), (1, 1000000000000), (1000000000, 1), (1000000000, 1000000000000)] {
+        let e = Encoder.with_bitrate(32, 32, bitrate, frame_ns)?
+        let d = avc.Decoder.new(e.configuration(), 32, 32)?
+        for n in 0u64..6 { assert d.decode(e.encode(pan(32, 32, n, n / 3))?)? == e.pic.reference }
+        let q = e.pic.qp
+        assert if bitrate == 1 && frame_ns == 1 { q == MAX_QP } else if frame_ns > 1 && bitrate > 1 { q <= 10 } else { q > 0 }
+    }
+}
+
+/// Which of the next `count` pictures are IDR pictures.
+priv fn keys(mut e: Encoder, mut d: avc.Decoder, from: u64, count: u64) -> Vec<u64> fails { Error, avc.Error } {
+    let out: Vec<u64> = []
+    for n in from..from + count {
+        let unit = e.encode(pan(32, 32, n, 0))?
+        if unit[4] == 0x65 { out.push(n) }
+        assert d.decode(unit)? == e.pic.reference
+    }
+    out
+}
+
+test "the key interval can change in the middle of a stream" {
+    for adaptive in [false, true] {
+        let e = if adaptive { Encoder.with_bitrate(32, 32, 100000, 40000000)? } else { Encoder.new(32, 32, 30)? }
+        let d = avc.Decoder.new(e.configuration(), 32, 32)?
+        assert keys(mut e, mut d, 0, 125)? == [0, 120]
+        // Five pictures into the interval: a shorter one ends at once, a longer one goes on.
+        e.set_gop(3)?
+        assert keys(mut e, mut d, 125, 7)? == [125, 128, 131]
+        e.set_gop(5)?
+        assert keys(mut e, mut d, 132, 10)? == [136, 141]
+        e.set_gop(1)?
+        assert keys(mut e, mut d, 142, 3)? == [142, 143, 144]
+        e.set_gop(255)?
+        assert keys(mut e, mut d, 145, 256)? == [399]
+    }
+}
+
+test "bad bitrates, durations, sizes and key intervals are refused" {
+    for (width, height, bitrate, frame_ns) in [
+        (32u64, 32u64, 0u64, 40000000u64), (32, 32, 1000000001, 40000000), (32, 32, 1000, 0), (32, 32, 1000, 1000000000001)
+        (31, 32, 1000, 40000000), (32, 4098, 1000, 40000000), (0, 0, 1000, 40000000)
+    ] {
+        assert (try Encoder.with_bitrate(width, height, bitrate, frame_ns)).is_err()
+    }
+    let e = Encoder.with_bitrate(32, 32, 100000, 40000000)?
+    assert (try e.set_gop(0)).is_err() && (try e.set_gop(256)).is_err()
+    assert e.gop == KEY_INTERVAL
+    assert (try e.encode([0, 1, 2])).is_err()
+    assert e.encode(pan(32, 32, 0, 0))?[4] == 0x65
+}
+
+test "a constant QP codes the same bytes as before rate control" {
+    let e = Encoder.new(64, 48, 27)?
+    let sum: u64 = 7
+    for n in 0u64..130 { for b in e.encode(scene(64, 48, n))? { sum = (sum * 31 + b.to_u64()) % 1000000007 } }
+    for b in e.configuration() { sum = (sum * 31 + b.to_u64()) % 1000000007 }
+    assert sum == 610335788
+}
+
+test "levels follow the speed and the bitrate" {
+    assert level_at(120, 68, 120 * 68 * 30, 8000000) == 40
+    assert level_at(120, 68, 120 * 68 * 30, 25000000) == 42
+    assert level_at(120, 68, 120 * 68 * 60, 100000000) == 50
+    assert level_at(20, 12, 20 * 12 * 25, 11000000) == 31
+    assert level_at(20, 12, 20 * 12 * 25, 300000000) == 61
+    assert level_at(20, 12, 20 * 12 * 25, 500000000) == 62
+    assert Encoder.with_bitrate(1920, 1080, 8000000, 33333333)?.configuration()[3] == 40
+}
+
+test "strips of transformed differences add up to their blocks" {
+    let a = noise(16, 16, 3)
+    let b = noise(16, 16, 4)
+    // The largest differences there are, in a pattern that one coefficient collects.
+    for i in 0..64 {
+        a[i] = if i % 2 == 0 { 255 } else { 0 }
+        b[i] = if i % 2 == 0 { 0 } else { 255 }
+    }
+    for row in 0..4 {
+        let sums: Vec<i64> = [0]
+        for i in 0..4 {
+            let v = difference(a, b, row * 64 + i * 4, 16)
+            hadamard(mut v)
+            let sum: i64 = 0
+            for x in v { sum += if x < 0 { -x } else { x } }
+            assert satd(a, row * 64 + i * 4, 16, b, row * 64 + i * 4, 16, 4) == sum / 2
+            sums.push(sums[i] + sum / 2)
+        }
+        assert satd(a, row * 64, 16, b, row * 64, 16, 8) == sums[2]
+        assert satd(a, row * 64, 16, b, row * 64, 16, 16) == sums[4]
+    }
+}
+
+test "blocks are quantized like their coefficients" {
+    let a = noise(16, 16, 5)
+    let b = noise(16, 16, 6)
+    for qp in 0i64..52 {
+        let q = Quant { qp, round: 11 + qp % 2 * 10 }
+        let v = difference(a, b, (qp % 4 * 4).to_u64(), 16)
+        if qp % 5 == 0 { for i in 0..16 { v[i] = if i % 3 == 0 { -255 } else { 255 } } }
+        if qp % 7 == 0 { v = [255; 16] }
+        forward(mut v)
+        let all: [i64; 16] = [0; 16]
+        let clipped = q.block(v, mut all)
+        let limit = false
+        for k in 0..16 {
+            let level = q.level(v[SCAN[k]], SCAN[k], 0)
+            assert all[k] == level
+            if level == MAX_LEVEL || level == -MAX_LEVEL { limit = true }
+        }
+        assert clipped == limit
+        let rest: [i64; 15] = [0; 15]
+        let _ = q.block(v, mut rest)
+        for k in 0..15 { assert rest[k] == all[k + 1] }
+    }
+}

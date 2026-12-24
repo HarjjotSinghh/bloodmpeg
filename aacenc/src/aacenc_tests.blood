@@ -1,0 +1,225 @@
+namespace aacenc
+
+/// Signed 16-bit little-endian bytes of samples that are already in range.
+priv fn bytes(samples: Vec<f64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in samples {
+        let word = (std.f64.round(v).to_i64() + 65536).to_u64() % 65536
+        out.push((word % 256).to_u8())
+        out.push((word / 256).to_u8())
+    }
+    out
+}
+
+/// Uniform noise up to `level`, from a linear congruential generator.
+priv fn hiss(count: u64, level: f64, seed: u64) -> Vec<f64> {
+    let state = seed
+    let out: Vec<f64> = []
+    for _ in 0..count {
+        state = (state * 1103515245 + 12345) % 2147483648
+        out.push(((state / 32768).to_f64() / 32768.0 - 1.0) * level)
+    }
+    out
+}
+
+/// A sine at `hertz` on every channel, interleaved.
+priv fn tone(count: u64, channels: u64, rate: u64, hertz: f64, level: f64) -> Vec<f64> {
+    let step = std.f64.TAU * hertz / rate.to_f64()
+    [level * std.f64.sin(step * (i / channels).to_f64()) for i in 0..count * channels]
+}
+
+/// Decodes all packets with the decoder of this project, start-up sound included.
+priv fn decoded(audio: mp4read.Audio) -> Vec<i16> fails { aac.Error } {
+    let d = aac.Decoder.new(audio.rate, audio.channels)?
+    let out: Vec<i16> = []
+    for p in audio.packets {
+        for v in d.decode(p)? { out.push(v) }
+    }
+    out
+}
+
+/// Signal over noise in decibels, once the 1024 start-up samples are dropped.
+priv fn fidelity(samples: Vec<f64>, out: Vec<i16>, channels: u64) -> f64 {
+    let signal = 0.0
+    let noise = 1.0e-9f64
+    for i in 0..samples.len() {
+        let miss = samples[i] - out[1024 * channels + i].to_f64()
+        signal += samples[i] * samples[i]
+        noise += miss * miss
+    }
+    10.0 * std.f64.log10(signal / noise)
+}
+
+priv fn total_bits(audio: mp4read.Audio) -> u64 {
+    let sum: u64 = 0
+    for p in audio.packets { sum += 8 * p.len() }
+    sum
+}
+
+test "config, times, delay and padding" {
+    let audio = encode(bytes(hiss(2 * 2500, 3000.0, 1)), 44100, 2, 128000)?
+    assert audio.config == [0x12u8, 0x10]
+    assert audio.rate == 44100 && audio.channels == 2
+    // 2500 samples end in the third packet after the start-up one, which leaves 572.
+    assert audio.packets.len() == 4
+    assert audio.times_ms == [0u64, 23, 46, 70]
+    assert audio.delay_ns == 23219955
+    assert audio.padding_ns == 12970522
+
+    let exact = encode(bytes(hiss(2048, 3000.0, 1)), 48000, 1, 64000)?
+    assert exact.config == [0x11u8, 0x88]
+    assert exact.packets.len() == 3
+    assert exact.padding_ns == 0
+    let tiny = encode([1, 0], 8000, 1, 16000)?
+    assert tiny.config == [0x15u8, 0x88]
+    assert tiny.packets.len() == 2
+    assert tiny.padding_ns == 127875000
+}
+
+test "silence takes next to nothing and decodes to zeros" {
+    for channels in 1u64..=2 {
+        let quiet: Vec<u8> = [0 for _ in 0..2 * channels * 5000]
+        let audio = encode(quiet, 48000, channels, 128000)?
+        for p in audio.packets { assert p.len() < 10 }
+        for v in decoded(audio)? { assert v == 0 }
+    }
+}
+
+test "a sine comes back in place on both channels" {
+    let x = tone(8000, 2, 44100, 1000.0, 12000.0)
+    let audio = encode(bytes(x), 44100, 2, 128000)?
+    assert fidelity(x, decoded(audio)?, 2) > 35.0
+    let y = tone(8000, 1, 48000, 440.0, 12000.0)
+    let mono = encode(bytes(y), 48000, 1, 96000)?
+    assert fidelity(y, decoded(mono)?, 1) > 35.0
+}
+
+test "the average bitrate is the one asked for" {
+    let x = bytes(hiss(2 * 20 * 1024, 8000.0, 5))
+    for bitrate in [96000u64, 128000, 192000] {
+        let audio = encode(x, 48000, 2, bitrate)?
+        let got = total_bits(audio).to_f64() / audio.packets.len().to_f64() * 48000.0 / 1024.0
+        let error = (got / bitrate.to_f64() - 1.0).abs()
+        assert error < 0.02
+    }
+}
+
+test "bursts in step with the frames still average the bitrate asked for" {
+    let x = hiss(300000, 20000.0, 5)
+    for i in 0..x.len() {
+        if i % 5000 >= 200 { x[i] = 0.0 }
+    }
+    let audio = encode(bytes(x), 44100, 1, 24000)?
+    let got = total_bits(audio).to_f64() / audio.packets.len().to_f64() * 44100.0 / 1024.0
+    let error = (got / 24000.0 - 1.0).abs()
+    assert error < 0.05
+}
+
+test "more bits give less noise" {
+    let x = hiss(2 * 8 * 1024, 6000.0, 9)
+    let before = 0.0
+    for bitrate in [64000u64, 128000, 256000] {
+        let after = fidelity(x, decoded(encode(bytes(x), 44100, 2, bitrate)?)?, 2)
+        assert after > before + 1.0
+        before = after
+    }
+}
+
+test "loud noise at every rate and both ends of the bitrate range" {
+    for rate in RATES {
+        for channels in 1u64..=2 {
+            let x = bytes(hiss(channels * 2100, 32767.0, rate))
+            for bitrate in [min_bitrate(rate, channels), max_bitrate(rate, channels)] {
+                let audio = encode(x, rate, channels, bitrate)?
+                for p in audio.packets { assert p.len() <= 768 * channels }
+                assert decoded(audio)?.len() == audio.packets.len() * 1024 * channels
+            }
+        }
+    }
+}
+
+test "a click after silence stays out of the samples before it" {
+    let x: Vec<f64> = [0.0 for _ in 0u64..9000]
+    let burst = hiss(300, 20000.0, 3)
+    for i in 0..burst.len() { x[5200 + i] = burst[i] }
+    let audio = encode(bytes(x), 44100, 1, 64000)?
+    let out = decoded(audio)?
+    // Short windows reach back 256 samples at most, a long one would reach back past 4900.
+    for i in 0u64..4900 { assert out[1024 + i] == 0 }
+    let shapes = sequences(bytes(x), 1, audio.packets.len(), 44100)
+    assert shapes == [0u64, 0, 0, 0, 1, 2, 3, 0, 0, 0]
+}
+
+test "neighbouring attacks join their short frames" {
+    let x: Vec<f64> = [0.0 for _ in 0u64..12000]
+    let burst = hiss(100, 20000.0, 3)
+    for i in 0..burst.len() {
+        x[4000 + i] = burst[i]
+        x[6050 + i] = burst[i]
+    }
+    assert sequences(bytes(x), 1, 13, 44100) == [0u64, 0, 0, 1, 2, 2, 2, 3, 0, 0, 0, 0, 0]
+}
+
+priv fn refused(pcm: [u8], rate: u64, channels: u64, bitrate: u64) -> str {
+    try {
+        let _ = encode(pcm, rate, channels, bitrate)?
+        ""
+    } catch { Error { reason } => reason }
+}
+
+test "bad input is refused" {
+    let x = [0u8 for _ in 0u64..4096]
+    assert refused(x, 44100, 0, 128000) == "AAC encoder supports 1 or 2 channels, not 0"
+    assert refused(x, 44100, 6, 128000) == "AAC encoder supports 1 or 2 channels, not 6"
+    assert refused(x, 44000, 2, 128000) == "unsupported AAC sample rate 44000"
+    assert refused(x, 0, 2, 128000) == "unsupported AAC sample rate 0"
+    assert refused(x[0..4094], 44100, 2, 128000) == "PCM data ends inside a sample"
+    assert refused(x[0..4095], 44100, 1, 128000) == "PCM data ends inside a sample"
+    assert refused(x[0..0], 44100, 2, 128000) == "no sound to encode"
+    assert refused(x, 8000, 1, 48001) == "AAC bitrate must be from 1000 to 48000 bits per second here, not 48001"
+    assert refused(x, 8000, 1, 999) == "AAC bitrate must be from 1000 to 48000 bits per second here, not 999"
+    assert refused(x, 8000, 1, 48000) == ""
+}
+
+test "every codebook writes what the decoder reads, in the bits it was charged" {
+    let books = new_books()?
+    let random = hiss(64 * 40, 1.0, 77)
+    let at: u64 = 0
+    for top in [1u64, 2, 4, 7, 12, 15, 16, 31, 32, 500, 8191] {
+        for _ in 0u64..3 {
+            let q: Vec<u64> = []
+            let negative: Vec<u64> = []
+            for _ in 0u64..64 {
+                q.push(least((random[at].abs() * (top + 1).to_f64()).to_u64(), top))
+                negative.push(if random[at] < 0.0 { 1 } else { 0 })
+                at += 1
+            }
+            q[5] = top
+            let bits = [0u64 for _ in 0u64..12]
+            all_books(books, q, negative, mut bits)
+            let fewest = NEVER
+            for book in 1u64..12 {
+                if REACH[book] < top {
+                    assert bits[book] == NEVER
+                    continue
+                }
+                let b = new_bits()
+                write_values(mut b, books, book, q, negative)
+                assert bit_count(b) == bits[book]
+                fewest = least(fewest, bits[book])
+                align(mut b)
+                let pos: u64 = 0
+                let size: u64 = if book < 5 { 4 } else { 2 }
+                for i in 0..64 / size {
+                    let got = aacvlc.spectral(b.data, mut pos, book)?
+                    for k in 0..size {
+                        let v = q[i * size + k].to_i64()
+                        assert got[k] == if negative[i * size + k] == 1 { -v } else { v }
+                    }
+                }
+                assert pos == bits[book]
+            }
+            assert cheapest(books, q, negative, top) >= fewest
+        }
+    }
+}

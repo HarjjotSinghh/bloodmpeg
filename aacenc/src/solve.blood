@@ -1,0 +1,234 @@
+namespace aacenc
+
+/// How the lines of one frame are divided. Lines are kept in the order the bitstream sends them:
+/// by window group, then band, then window, so every band is one run of lines.
+struct Plan {
+    /// 0 long, 1 start, 2 eight short, 3 stop.
+    sequence: u64
+    /// The number of windows in each group.
+    groups: Vec<u64>
+    /// Bands per group.
+    count: u64
+    /// Where each band starts, group after group, and where the last one ends.
+    starts: Vec<u64>
+}
+
+/// Fixed tables of the quantiser.
+struct Steps {
+    /// 2^((sf - 100) / 4), the step of each scalefactor.
+    size: Vec<f64>
+    /// size^(-3/4).
+    shrink: Vec<f64>
+    /// q^(4/3) for q up to 8191.
+    grow: Vec<f64>
+}
+
+priv fn new_steps() -> Steps {
+    Steps {
+        size: [std.f64.exp2((sf.to_f64() - 100.0) / 4.0) for sf in 0u64..256]
+        shrink: [std.f64.exp2((100.0 - sf.to_f64()) * 0.1875) for sf in 0u64..256]
+        grow: [std.f64.pow(q.to_f64(), 4.0 / 3.0) for q in 0u64..8192]
+    }
+}
+
+/// One coded channel of a frame: its spectrum, the weights of its noise, and the chosen coding.
+struct Side {
+    /// Magnitudes of the lines, and 1 for those below zero.
+    size: Vec<f64>
+    negative: Vec<u64>
+    /// size^(3/4).
+    root: Vec<f64>
+    /// For each band: the cost of one unit of noise energy, the energy, the sum of the square
+    /// roots of the magnitudes, and the highest `root`.
+    weight: Vec<f64>
+    energy: Vec<f64>
+    spread: Vec<f64>
+    peak: Vec<f64>
+    /// Noise and bits of band b at scalefactor sf, at b * 256 + sf, valid if `stamp` is `round`.
+    noise: Vec<f64>
+    bits: Vec<u64>
+    stamp: Vec<u64>
+    round: u64
+    /// Work space of the search: the scalefactor before each choice, plus CODED if the band is sent.
+    from: Vec<u64>
+    /// The result: quantised magnitudes, and each band's scalefactor or SKIP.
+    q: Vec<u64>
+    scale: Vec<u64>
+    /// The codebook of each band.
+    book: Vec<u64>
+}
+
+/// Eight groups of at most 15 bands, or one of at most 51.
+const MOST_BANDS: u64 = 120
+const SKIP: u64 = 256
+const CODED: u64 = 512
+const NOWHERE: f64 = 1.0e300
+
+priv fn new_side() -> Side {
+    Side {
+        size: floats(1024), negative: whole(1024), root: floats(1024)
+        weight: floats(MOST_BANDS), energy: floats(MOST_BANDS), spread: floats(MOST_BANDS), peak: floats(MOST_BANDS)
+        noise: floats(MOST_BANDS * 256), bits: whole(MOST_BANDS * 256), stamp: whole(MOST_BANDS * 256), round: 0
+        from: whole(MOST_BANDS * 256)
+        q: whole(1024), scale: whole(MOST_BANDS), book: whole(MOST_BANDS)
+    }
+}
+
+priv fn floats(n: u64) -> Vec<f64> { [0.0 for _ in 0..n] }
+
+priv fn whole(n: u64) -> Vec<u64> { [0 for _ in 0..n] }
+
+/// Takes in a new spectrum, already in bitstream order. `weight` must be set by the caller.
+priv fn load(mut s: Side, plan: Plan, lines: [f64]) -> () {
+    s.round += 1
+    for b in 0..plan.starts.len() - 1 {
+        let energy = 0.0
+        let spread = 0.0
+        let peak = 0.0
+        for k in plan.starts[b]..plan.starts[b + 1] {
+            let v = lines[k]
+            let a = v.abs()
+            let half = std.f64.sqrt(a)
+            let root = half * std.f64.sqrt(half)
+            s.size[k] = a
+            s.negative[k] = if v < 0.0 { 1 } else { 0 }
+            s.root[k] = root
+            energy += a * a
+            spread += half
+            peak = std.f64.max(peak, root)
+        }
+        s.energy[b] = energy
+        s.spread[b] = spread
+        s.peak[b] = peak
+    }
+}
+
+/// Added before rounding down. Below 0.5 because the steps grow with the magnitude, and lower
+/// still because smaller values take fewer bits.
+const ROUND: f64 = 0.4054
+
+/// Quantises one band. Returns the noise energy and the highest result.
+priv fn quantise(t: Steps, size: [f64], root: [f64], mut q: [u64], sf: u64) -> (f64, u64) {
+    let shrink = t.shrink[sf]
+    let step = t.size[sf]
+    let noise = 0.0
+    let top: u64 = 0
+    for i in 0..q.len() {
+        let v = (root[i] * shrink + ROUND).to_u64()
+        let miss = size[i] - t.grow[v] * step
+        noise += miss * miss
+        q[i] = v
+        top = most(top, v)
+    }
+    (noise, top)
+}
+
+/// Chooses the scalefactors that make weighted noise plus `price` per bit the least, and
+/// quantises with them.
+priv fn solve(mut s: Side, plan: Plan, t: Steps, books: Books, price: f64) -> () {
+    let count = plan.starts.len() - 1
+    // The least cost of the bands so far by the scalefactor they end on. The state `first` stands
+    // for no band sent yet.
+    let cost: [f64; 256] = [NOWHERE; 256]
+    let next: [f64; 256] = [NOWHERE; 256]
+    let first = 0.0
+    let low: u64 = 256
+    let high: u64 = 0
+    for b in 0..count {
+        let from = plan.starts[b]
+        let to = plan.starts[b + 1]
+        let drop = s.weight[b] * s.energy[b]
+        let (least_sf, most_sf) = candidates(s, b, to - from, price)
+        for sf in low..high {
+            next[sf] = cost[sf] + drop
+            s.from[b * 256 + sf] = sf
+        }
+        for sf in least_sf..most_sf {
+            let at = b * 256 + sf
+            if s.stamp[at] != s.round {
+                let q = s.q.items.slice_mut(from, to)
+                let (noise, top) = quantise(t, s.size[from..to], s.root[from..to], mut q, sf)
+                s.noise[at] = noise
+                s.bits[at] = if top == 0 { 0 } else { cheapest(books, s.q[from..to], s.negative[from..to], top) }
+                s.stamp[at] = s.round
+            }
+            // Sending a band of zeros is never better than skipping it.
+            if s.bits[at] == 0 { continue }
+            let own = s.weight[b] * s.noise[at] + price * s.bits[at].to_f64()
+            let best = first + price
+            let source = SKIP
+            for p in (if sf > low + 60 { sf - 60 } else { low })..least(high, sf + 61) {
+                let c = cost[p] + price * books.scale[60 + sf - p].length.to_f64()
+                if c < best {
+                    best = c
+                    source = p
+                }
+            }
+            if best + own < next[sf] {
+                next[sf] = best + own
+                s.from[at] = source + CODED
+            }
+        }
+        if least_sf < most_sf {
+            // Fill the gap between the old states and the new ones.
+            low = least(low, least_sf)
+            high = most(high, most_sf)
+        }
+        first += drop
+        for sf in low..high {
+            cost[sf] = next[sf]
+            next[sf] = NOWHERE
+        }
+    }
+    let at = SKIP
+    let best = first
+    for sf in low..high {
+        if cost[sf] < best {
+            best = cost[sf]
+            at = sf
+        }
+    }
+    let b = count
+    while b > 0 {
+        b -= 1
+        let from = plan.starts[b]
+        let to = plan.starts[b + 1]
+        s.scale[b] = SKIP
+        if at != SKIP {
+            let choice = s.from[b * 256 + at]
+            if choice >= CODED {
+                let q = s.q.items.slice_mut(from, to)
+                let _ = quantise(t, s.size[from..to], s.root[from..to], mut q, at)
+                s.scale[b] = at
+                at = choice - CODED
+                continue
+            }
+        }
+        for k in from..to { s.q[k] = 0 }
+    }
+}
+
+/// The scalefactors worth trying for a band, as a range without its end. Empty if the band should
+/// not be sent.
+priv fn candidates(s: Side, b: u64, lines: u64, price: f64) -> (u64, u64) {
+    let peak = s.peak[b]
+    // Even one line of the smallest value has to round up.
+    if peak < 1.0e-6 { return (0, 0) }
+    // The step whose noise has the slope of `price`: about steps^2 * 16/9 * q^(2/3) / 12 per line.
+    let noise = price * lines.to_f64() / (1.386294361 * s.weight[b])
+    let step = std.f64.cbrt(6.75 * noise / s.spread[b])
+    let middle = 100.0 + 8.0 * std.f64.log2(step)
+    // From here up all values round to zero, and further down than `floor` some exceed 8191.
+    let end = std.f64.clamp(std.f64.ceil(reaching(peak, 1.0 - ROUND)), 0.0, 256.0).to_u64()
+    let floor = std.f64.clamp(std.f64.ceil(reaching(peak, 8191.0)), 0.0, 255.0).to_u64()
+    let from = std.f64.clamp(middle - 5.0, 0.0, 255.0).to_u64()
+    let to = std.f64.clamp(middle + 9.0, 1.0, 256.0).to_u64()
+    if end <= floor { return (0, 0) }
+    // A coarse step beyond `end` becomes the coarsest that keeps something.
+    let high = most(least(to, end), floor + 1)
+    let low = most(least(from, if high > 3 { high - 3 } else { 0 }), floor)
+    (low, high)
+}
+
+/// The scalefactor at which a line with this `root` measures `limit` steps before rounding.
+priv fn reaching(root: f64, limit: f64) -> f64 { 100.0 + std.f64.log2(root / limit) / 0.1875 }

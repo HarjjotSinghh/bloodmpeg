@@ -8,37 +8,78 @@ priv enum Encoder {
     Ffv1(ffv1.Encoder)
 }
 
-priv struct Sink {
+linear struct Sink {
     pipeline: Plan
     src: Geometry
-    elementary: bool
-    encoder: Option<Encoder>
-    packets: Vec<Vec<u8>>
-    times: Vec<u64>
+    encoder: Option<Encoder> = .None
+    hardware: Option<vtenc.Encoder>
+    config: Vec<u8> = []
+    audio: Option<mp4read.Audio>
+    stream: Stream
+    live: bool
+    frame_ns: u64
+    packets: Vec<Vec<u8>> = []
+    times: Vec<u64> = []
     used: u64 = 0
 }
 
-priv fn sink(o: Options, src: Geometry) -> Sink fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error } {
+fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Audio>) -> Sink
+    needs { vtenc.Native } fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error } {
     let pipeline = plan(o.spec, src)?
     let g = pipeline.dst
-    let qp = o.qp ?? 23
-    let encoder: Encoder = if o.video == "ffv1" {
-        let size = ffv1.Size { width: g.w, height: g.h }
-        .Ffv1(ffv1.Encoder.new(size, ffv1.EncoderOptions {})?)
-    } else if qp != 0 {
-        .Quantized(avcquant.Encoder.new(g.w, g.h, qp)?)
-    } else {
-        .Lossless(avcenc.Encoder.new(g.w, g.h)?)
+    if frame_ns == 0 { fail Problem { message: "zero frame duration" } }
+    let gop = o.gop
+    if gop == 0 && o.segment > 0 {
+        gop = std.num.max(1, std.num.min(255, (o.segment * 1000000000 + frame_ns / 2) / frame_ns))
     }
-    Sink { pipeline, src, elementary: o.output.ends_with(".h264"), encoder: .Some(move encoder), packets: [], times: [] }
+    let encoder: Option<Encoder> = .None
+    if o.video == "ffv1" {
+        let size = ffv1.Size { width: g.w, height: g.h }
+        encoder = .Some(.Ffv1(ffv1.Encoder.new(size, ffv1.EncoderOptions {})?))
+    } else if o.video == "h264" {
+        let qp = o.qp ?? 23
+        if qp == 0 {
+            encoder = .Some(.Lossless(avcenc.Encoder.new(g.w, g.h)?))
+        } else {
+            let e = if o.vb == 0 { avcquant.Encoder.new(g.w, g.h, qp)? }
+                else { avcquant.Encoder.with_bitrate(g.w, g.h, o.vb, frame_ns)? }
+            if gop > 0 { e.set_gop(gop)? }
+            encoder = .Some(.Quantized(move e))
+        }
+    }
+    let hardware: Option<vtenc.Encoder> = if o.video == "h264_videotoolbox" {
+        let rate = if o.vb == 0 { 4000000u64 } else { o.vb }
+        .Some(vtenc.Encoder.new(g.w, g.h, rate, frame_ns, if gop == 0 { 120 } else { gop })?)
+    } else { .None }
+    Sink { pipeline, src, frame_ns, hardware: move hardware, encoder: move encoder, audio: move audio,
+           stream: Stream.new(o), live: o.live() }
 }
 
-priv fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64)
-    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error } {
-    if s.times.len() >= 100000 { fail Problem { message: "too many frames" } }
-    let filtered = apply(move pixels, s.src, s.pipeline)?
+fn Sink.close(move s: Sink) needs { std.sys.Fs, vtenc.Native } {
+    let Sink { hardware, stream, .. } = move s
+    if move hardware is .Some(e) { e.close() }
+    stream.close()
+}
+
+fn Sink.encode(mut s: Sink, filtered: [u8]) -> Vec<u8>
+    needs { vtenc.Native } fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error } {
+    if s.hardware.take() is .Some(e) {
+        errdefer vtenc.Encoder.close(move e)
+        let packet = e.encode(filtered)?
+        if s.config.is_empty() { s.config = e.configuration() }
+        let old = std.mem.replace(mut s.hardware, .Some(move e))
+        if move old is .Some(other) { other.close() }
+        return move packet
+    }
     let .Some(enc) = s.encoder.take() else { fail Problem { message: "missing encoder" } }
-    let packet = match move enc {
+    if s.config.is_empty() {
+        s.config = match enc {
+            .Lossless(e) => e.configuration(),
+            .Quantized(e) => e.configuration(),
+            .Ffv1(e) => e.configuration()
+        }
+    }
+    match move enc {
         .Lossless(e) => {
             let data = e.encode(filtered)?
             s.encoder = .Some(.Lossless(move e))
@@ -55,10 +96,22 @@ priv fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64)
             move data
         }
     }
+}
+
+fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64, duration: u64)
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, std.sys.IoError } {
+    if !s.live && s.times.len() >= 100000 { fail Problem { message: "too many frames" } }
+    let filtered = apply(move pixels, s.src, s.pipeline)?
+    let packet = s.encode(filtered)?
+    if s.live {
+        s.stream.push(s.pipeline.dst, s.config, move packet, s.audio, time, time, duration)?
+        return
+    }
     s.used += packet.len()
     if s.used > LIMIT { fail Problem { message: "encoded packets exceed 256 MiB" } }
     s.packets.push(move packet)
-    s.times.push(time)
+    s.times.push((time + 500000) / 1000000)
 }
 
 priv fn packet_budget(bytes: u64, audio: Option<mp4read.Audio>) fails { Problem } {
@@ -69,30 +122,24 @@ priv fn packet_budget(bytes: u64, audio: Option<mp4read.Audio>) fails { Problem 
     if used > LIMIT { fail Problem { message: "combined packets exceed 256 MiB" } }
 }
 
-priv fn Sink.finish(s: Sink, frame_ns: u64, move audio: Option<mp4read.Audio>) -> Vec<u8>
-    fails { Problem, mp4write.Error } {
+fn Sink.finish(mut s: Sink) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, mp4write.Error, std.sys.IoError } {
+    if s.live { s.stream.finish(s.audio)?; return [] }
     if s.times.is_empty() { fail Problem { message: "no video frames" } }
-    packet_budget(s.used, audio)?
+    packet_budget(s.used, s.audio)?
     let g = s.pipeline.dst
-    let .Some(enc) = s.encoder else { fail Problem { message: "missing encoder" } }
-    let config = match enc {
-        .Lossless(e) => e.configuration(),
-        .Quantized(e) => e.configuration(),
-        .Ffv1(e) => e.configuration()
-    }
-    if s.elementary { return mp4write.annex_b(config, s.packets)? }
-    if !(enc is .Ffv1(_)) {
-        return mp4write.mux(g.w, g.h, config, s.packets, s.times, frame_ns, audio)?
+    if !(s.encoder is .Some(.Ffv1(_))) {
+        return mp4write.mux(g.w, g.h, s.config, s.packets, s.times, s.frame_ns, s.audio)?
     }
     try {
-        if move audio is .Some(a) {
+        if s.audio.take() is .Some(a) {
             let track = mkvwrite.Audio {
                 config: a.config, rate: a.rate, channels: a.channels, packets: a.packets
                 times_ms: a.times_ms, delay_ns: a.delay_ns, padding_ns: a.padding_ns
             }
-            return mkvwrite.mux_audio(g.w, g.h, config, s.packets, s.times, frame_ns, track)?
+            return mkvwrite.mux_audio(g.w, g.h, s.config, s.packets, s.times, s.frame_ns, track)?
         }
-        mkvwrite.mux(g.w, g.h, config, s.packets, s.times, frame_ns)?
+        mkvwrite.mux(g.w, g.h, s.config, s.packets, s.times, s.frame_ns)?
     } catch {
         mkvwrite.Error.BadAudioConfig => fail Problem { message: "expected AAC-LC with a standard channel configuration (1 to 7)" },
         _ => fail Problem { message: "could not mux Matroska" }
@@ -100,88 +147,151 @@ priv fn Sink.finish(s: Sink, frame_ns: u64, move audio: Option<mp4read.Audio>) -
 }
 
 priv fn select_audio(o: Options, move source: Option<mp4read.Audio>, move extra: Option<mp4read.Audio>) -> Option<mp4read.Audio> fails { Problem } {
-    if o.require_audio && source.is_none() && extra.is_none() { fail Problem { message: "missing mapped audio stream" } }
-    if o.no_audio { .None } else if extra.is_some() { move extra } else { move source }
+    if o.no_audio { return .None }
+    if extra.is_some() { return move extra }
+    if move source is .Some(a) { return .Some(transcode_audio(move a, o)?) }
+    if o.require_audio { fail Problem { message: "missing mapped audio stream" } }
+    .None
 }
 
-priv fn from_raw(data: Vec<u8>, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
-    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error } {
+priv fn raw_time(raw: RawVideo, index: u64) -> u64 {
+    let ticks = index * raw.fps_den
+    (ticks / raw.fps_num) * 1000000000 + ((ticks % raw.fps_num) * 1000000000 + raw.fps_num / 2) / raw.fps_num
+}
+
+fn from_raw(o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
     let audio = select_audio(o, .None, move extra)?
-    let raw = y4m_header(data)?
-    let output = sink(o, raw.size)?
-    let pos = raw.first
-    while pos < data.len() {
-        let timestamp = (output.times.len() * 1000 * raw.fps_den + raw.fps_num / 2) / raw.fps_num
-        let frame = raw_frame(data, mut pos, raw.size)?
-        output.push(move frame, timestamp)?
+    let reader = Reader.open(o.input)?
+    defer Reader.close(move reader)
+    let raw = reader.header()
+    let output = sink(o, raw.size, raw_time(raw, 1), move audio)?
+    defer Sink.close(move output)
+    let i: u64 = 0
+    while reader.next()? is .Some(frame) {
+        if i >= 0x7fffffff { fail Problem { message: "stream too long" } }
+        let time = raw_time(raw, i)
+        i += 1
+        output.push(move frame, time, raw_time(raw, i) - time)?
     }
-    output.finish((1000000000 * raw.fps_den + raw.fps_num / 2) / raw.fps_num, move audio)?
+    output.finish()?
 }
 
-priv fn read_mkv(data: [u8]) -> mkvread.Movie fails { Problem } {
+fn read_mkv(data: [u8]) -> mkvread.Movie fails { Problem } {
     try { mkvread.parse(data)? }
     catch { mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" } }
 }
 
-priv fn from_mkv(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
-    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error } {
+priv fn interval(times: [u64], i: u64, nominal: u64) -> u64 {
+    if i + 1 < times.len() && times[i + 1] > times[i] { (times[i + 1] - times[i]) * 1000000 }
+    else { nominal }
+}
+
+fn from_mkv(data: Vec<u8>, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
     let movie = read_mkv(data)?
     let src = geometry(movie.width, movie.height)?
     let size = ffv1.Size { width: src.w, height: src.h }
     let decoder = ffv1.Decoder.new(size, movie.config)?
-    if !(decoder.format() is .Yuv420p) {
-        fail Problem { message: "expected FFV1 with 8-bit YUV420 pixels" }
-    }
-    let output = sink(o, src)?
+    if !(decoder.format() is .Yuv420p) { fail Problem { message: "expected FFV1 with 8-bit YUV420 pixels" } }
+    let audio = select_audio(o, movie.audio.take(), move extra)?
+    let output = sink(o, src, movie.frame_ns, move audio)?
+    defer Sink.close(move output)
     for i in 0..movie.packets.len() {
         let frame = decoder.decode(movie.packets[i])?
-        output.push(move frame, movie.times_ms[i])?
+        output.push(move frame, movie.times_ms[i] * 1000000, interval(movie.times_ms, i, movie.frame_ns))?
     }
-    output.finish(movie.frame_ns, select_audio(o, movie.audio.take(), move extra)?)?
+    output.finish()?
 }
 
-struct Pending { time: u64, pixels: Vec<u8> }
-
-// H.264 supplies pictures in dependency order. Flush each picture as soon as
-// the next presentation timestamp is available, before applying the filters.
-priv fn from_mp4(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
-    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error } {
-    let movie = try {
-        if o.no_audio || extra.is_some() { mp4read.video_only(data)? } else { mp4read.parse(data)? }
-    }
-        catch { mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" } }
-    let src = geometry(movie.width, movie.height)?
-    let audio = select_audio(o, movie.audio.take(), move extra)?
-    if o.video == "copy" {
-        if o.output.ends_with(".h264") { return mp4write.annex_b(movie.config, movie.packets)? }
+// The demuxer gives presentation times in decode order. For transport streams
+// leave room before the first presentation for all reordered access units.
+fn remux(movie: mp4read.Movie, o: Options, src: Geometry, audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, mp4write.Error, std.sys.IoError } {
+    if !o.live() {
         let bytes: u64 = 0
         for packet in movie.packets { bytes += packet.len() }
         packet_budget(bytes, audio)?
         return mp4write.mux(src.w, src.h, movie.config, movie.packets, movie.times_ms, movie.frame_ns, audio)?
     }
-    let decoder = try { avc.Decoder.new(movie.config, src.w, src.h)? }
-        catch { avc.Error { reason } => fail Problem { message: "H.264: $reason" } }
-    let output = sink(o, src)?
+    let sorted = movie.times_ms.clone()
+    sorted.sort_u64()
+    let delay: u64 = 0
+    for i in 0..sorted.len() {
+        if sorted[i] > movie.times_ms[i] { delay = std.num.max(delay, sorted[i] - movie.times_ms[i]) }
+    }
+    let writer = Stream.new(o)
+    defer Stream.close(move writer)
+    if o.format == "fmp4" {
+        let fragments = mp4write.Fragmenter.for_copy(movie, audio)?
+        writer.write(fragments.header())?
+        writer.fragments = .Some(move fragments)
+    }
+    writer.reorder_ns = delay * 1000000
+    writer.copy_frames = sorted.len()
+    for i in 0..sorted.len() {
+        let pts = (movie.times_ms[i] + delay) * 1000000
+        let dts = sorted[i] * 1000000
+        writer.push(src, movie.config, movie.packets[i].clone(), audio, pts, dts, interval(sorted, i, movie.frame_ns))?
+    }
+    writer.finish(audio)?
+    []
+}
+
+fn close_decoder(move hard: Vec<vtdec.Decoder>) needs { vtdec.Toolbox } {
+    Vec.drain_with(move hard) { move d => vtdec.Decoder.close(move d) }
+}
+
+struct Pending { time: u64, pixels: Vec<u8> }
+
+fn from_mp4(data: Vec<u8>, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, vtdec.Error, std.sys.IoError } {
+    let movie = try {
+        if o.no_audio || extra.is_some() { mp4read.video_only(data)? } else { mp4read.parse(data)? }
+    } catch { mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" } }
+    let src = geometry(movie.width, movie.height)?
+    let audio = select_audio(o, movie.audio.take(), move extra)?
+    if o.video == "copy" { return remux(movie, o, src, audio)? }
+    let hard = Vec.new_linear<vtdec.Decoder>()
+    defer close_decoder(move hard)
+    let soft: Vec<avc.Decoder> = []
+    if o.hardware {
+        hard.push_linear(vtdec.Decoder.new(movie.config, src.w, src.h)?)
+    } else {
+        let decoder = try { avc.Decoder.new(movie.config, src.w, src.h)? }
+            catch { avc.Error { reason } => fail Problem { message: "H.264: $reason" } }
+        soft.push(move decoder)
+    }
+    let output = sink(o, src, movie.frame_ns, move audio)?
+    defer Sink.close(move output)
     let times = movie.times_ms.clone()
     times.sort_u64()
+    if o.format == "fmp4" && times[0] != 0 { fail Problem { message: "fragmented MP4 requires video starting at zero" } }
     let pending: Vec<Pending> = []
+    let shown: u64 = 0
     for i in 0..movie.packets.len() {
-        let frame = try { decoder.decode(movie.packets[i])? }
+        let frame = if o.hardware { hard[0].decode(movie.packets[i])? } else {
+            try { soft[0].decode(movie.packets[i])? }
             catch { avc.Error { reason } => fail Problem { message: "H.264 frame $i: $reason" } }
+        }
         pending.push(Pending { time: movie.times_ms[i], pixels: frame })
         while !pending.is_empty() {
-            let next = times[output.times.len()]
+            let next = times[shown]
             let j: u64 = 0
             while j < pending.len() && pending[j].time != next { j += 1 }
             if j == pending.len() { break }
             let .Some(ready) = pending.try_remove(j) else { fail Problem { message: "invalid display queue" } }
             let Pending { pixels, .. } = move ready
-            output.push(move pixels, next)?
+            output.push(move pixels, next * 1000000, interval(times, shown, movie.frame_ns))?
+            shown += 1
         }
         if pending.len() > 16 || pending.len() * src.bytes() > LIMIT {
             fail Problem { message: "video reordering buffer exceeded" }
         }
     }
     if !pending.is_empty() { fail Problem { message: "incomplete display queue" } }
-    output.finish(movie.frame_ns, move audio)?
+    output.finish()?
 }

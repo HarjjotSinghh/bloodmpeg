@@ -1,8 +1,8 @@
 namespace app
 
-const USAGE: str = "bmpeg -i INPUT [-i AUDIO] [OPTIONS] OUTPUT\n  Video inputs: H.264 MP4, FFV1 MKV or 8-bit 4:2:0 Y4M\n  Video outputs: H.264 MP4, raw .h264 or FFV1 MKV\n  Audio: decode AAC-LC from MP4, MKV, M4A or ADTS AAC to WAV or FLAC\n         copy AAC-LC to M4A or ADTS AAC, convert PCM16 WAV and FLAC\n  -vf FILTERS    hflip,vflip,gray,negate,crop=W:H:X:Y,scale=W:H\n  -c:v CODEC     h264, ffv1 or copy (MP4 to MP4 or .h264)\n  -qp QP         H.264 quantizer 1-51 (default 23), 0 for lossless\n  -c:a CODEC     copy, pcm_s16le or flac\n  -map STREAM    0:v, 0:a or 1:a for a second input\n  -c copy        remux compatible streams without encoding\n  -an / -vn      omit audio / extract audio only\n  A second input replaces the audio track. Use a new output name.\n"
+const USAGE: str = "bmpeg -i INPUT [-i AUDIO] [OPTIONS] OUTPUT\n  Inputs: H.264 MP4, FFV1 MKV, Y4M, AAC-LC (M4A/ADTS), PCM16 WAV or FLAC\n  Outputs: MP4, MKV, .h264, .ts, .m3u8, M4A, ADTS AAC, WAV or FLAC\n  -vf FILTERS    hflip,vflip,gray,negate,crop=W:H:X:Y,scale=W:H\n  -c:v CODEC     h264, h264_videotoolbox, ffv1 or copy\n  -hwaccel videotoolbox    require hardware H.264 decoding on macOS\n  -qp QP         native H.264 quantizer 1-51 (default 23), 0 for lossless\n  -b:v RATE      average video bitrate, e.g. 800k or 2M, instead of -qp\n  -g FRAMES      H.264 keyframe interval (1-255)\n  -c:a CODEC     aac, copy, pcm_s16le or flac\n  -b:a RATE      encode AAC-LC at a target bitrate, e.g. 128k\n  -map STREAM    0:v, 0:a or 1:a for a second input\n  -c copy        remux compatible streams without encoding\n  -an / -vn      omit audio / extract audio only\n  -f FORMAT      mpegts, hls, h264, mp4 (fragmented on stdout) or adts\n  -hls_time N    target segment duration in seconds (default 2)\n  Use - for Y4M stdin or stdout with -f. A second input replaces audio.\n"
 
-priv struct Options {
+struct Options {
     input: str = ""
     extra: str = ""
     output: str = ""
@@ -13,15 +13,60 @@ priv struct Options {
     no_audio: bool = false
     audio_only: bool = false
     require_audio: bool = false
+    hardware: bool = false
+    format: str = ""
+    vb: u64 = 0
+    ab: u64 = 0
+    gop: u64 = 0
+    segment: u64 = 0
+}
+
+fn Options.to_pipe(o: Options) -> bool { o.output == "-" || o.output == "pipe:1" }
+fn Options.live(o: Options) -> bool {
+    o.format == "mpegts" || o.format == "hls" || o.format == "h264" || o.format == "fmp4"
+}
+fn Options.raw_input(o: Options) -> bool {
+    o.input.ends_with(".y4m") || o.input == "-" || o.input == "pipe:0"
+}
+
+priv fn bitrate(value: str) -> u64 fails { Problem } {
+    let scale: u64 = if value.ends_with("k") || value.ends_with("K") { 1000 }
+        else if value.ends_with("M") { 1000000 } else { 1 }
+    let digits = if scale == 1 { value.clone() } else { value[0..value.len()-1].clone() }
+    let parts = digits.split(".")
+    if parts.len() > 2 || parts[0].is_empty() { fail Problem { message: "invalid bitrate $value" } }
+    let whole = number(parts[0])?
+    if whole > 1000000000 / scale { fail Problem { message: "bitrate too high" } }
+    let bps = whole * scale
+    if parts.len() == 2 {
+        if parts[1].is_empty() || parts[1].len() > 6 { fail Problem { message: "invalid bitrate $value" } }
+        let divisor: u64 = 1
+        for _ in 0..parts[1].len() { divisor *= 10 }
+        bps += number(parts[1])? * scale / divisor
+    }
+    if bps == 0 || bps > 1000000000 { fail Problem { message: "invalid bitrate $value" } }
+    bps
+}
+
+priv fn inferred(path: str) -> str fails { Problem } {
+    if path.ends_with(".ts") { return "mpegts" }
+    if path.ends_with(".m3u8") { return "hls" }
+    if path.ends_with(".aac") { return "adts" }
+    for ext in ["mp4", "mkv", "h264", "m4a", "wav", "flac"] {
+        if path.ends_with(".$ext") { return ext.clone() }
+    }
+    fail Problem { message: "unknown output format, specify -f" }
 }
 
 priv fn options(args: [str]) -> Options fails { Problem } {
     if args.len() < 3 { fail Problem { message: USAGE } }
     let end = args.len() - 1
     let o = Options { output: args[end].clone() }
-    if o.output.is_empty() || o.output.starts_with("-") { fail Problem { message: USAGE } }
+    if o.output.is_empty() || (o.output.starts_with("-") && !o.to_pipe()) { fail Problem { message: USAGE } }
     let stream_copy = false
     let faststart = false
+    let fragmented = false
+    let y4m = false
     let map_video = false
     let map_main = false
     let map_extra = false
@@ -48,10 +93,26 @@ priv fn options(args: [str]) -> Options fails { Problem } {
             o.audio = "copy"
         }
         else if key == "-qp" && o.qp.is_none() { o.qp = .Some(number(value)?) }
+        else if key == "-b:v" && o.vb == 0 { o.vb = bitrate(value)? }
+        else if key == "-b:a" && o.ab == 0 { o.ab = bitrate(value)? }
+        else if key == "-g" && o.gop == 0 {
+            o.gop = number(value)?
+            if o.gop < 1 || o.gop > 255 { fail Problem { message: "expected -g from 1 to 255" } }
+        }
+        else if key == "-hls_time" && o.segment == 0 {
+            o.segment = number(value)?
+            if o.segment == 0 || o.segment > 60 { fail Problem { message: "expected -hls_time from 1 to 60" } }
+        }
+        else if key == "-hwaccel" && value == "videotoolbox" && !o.hardware { o.hardware = true }
+        else if key == "-f" && value == "yuv4mpegpipe" && o.input.is_empty() { y4m = true }
+        else if key == "-f" && o.format.is_empty() && !o.input.is_empty() { o.format = value.clone() }
         else if key == "-movflags" && (value == "+faststart" || value == "faststart") { faststart = true }
+        else if key == "-movflags" && (value == "+empty_moov" || value == "+empty_moov+frag_every_frame" || value == "frag_every_frame+empty_moov") { fragmented = true }
         else { fail Problem { message: "unsupported or repeated option $key $value" } }
     }
     if o.input.is_empty() { fail Problem { message: "expected -i INPUT" } }
+    if y4m && !o.raw_input() { fail Problem { message: "expected .y4m or stdin" } }
+    if o.format.is_empty() { o.format = inferred(o.output)? }
     if o.qp is .Some(qp) && qp > 51 { fail Problem { message: "expected -qp from 0 to 51" } }
     if map_video || map_main || map_extra {
         if (map_video && o.audio_only) || ((map_main || map_extra) && o.no_audio) ||
@@ -66,42 +127,59 @@ priv fn options(args: [str]) -> Options fails { Problem } {
             o.extra = ""
         }
     }
-    let mp4 = o.output.ends_with(".mp4")
-    let raw = o.output.ends_with(".h264")
-    if raw {
-        if !o.extra.is_empty() || o.require_audio || (!o.audio.is_empty() && o.audio != "copy") {
-            fail Problem { message: "raw H.264 output cannot include audio" }
-        }
-        o.no_audio = true
+    if fragmented && o.format != "mp4" { fail Problem { message: "fragmentation requires MP4" } }
+    if o.format == "mp4" && (o.to_pipe() || fragmented) { o.format = "fmp4" }
+    if faststart && o.format != "mp4" && o.format != "m4a" { fail Problem { message: "faststart requires a regular MP4 or M4A" } }
+    if o.format == "hls" && !o.output.ends_with(".m3u8") { fail Problem { message: "expected .m3u8 output" } }
+    if o.segment > 0 && o.format != "hls" { fail Problem { message: "-hls_time requires HLS" } }
+    if o.format == "hls" && o.segment == 0 { o.segment = 2 }
+    if o.to_pipe() && !o.live() && o.format != "adts" { fail Problem { message: "unsupported pipe format" } }
+    if o.format == "h264" { o.no_audio = true }
+    if o.ab > 0 {
+        if !o.audio.is_empty() && o.audio != "aac" { fail Problem { message: "-b:a requires AAC encoding" } }
+        o.audio = "aac"
     }
-    let m4a = o.output.ends_with(".m4a")
-    let adts = o.output.ends_with(".aac")
-    let wav = o.output.ends_with(".wav")
-    let flac = o.output.ends_with(".flac")
-    if faststart && !(mp4 || m4a) { fail Problem { message: "faststart requires MP4 or M4A" } }
-    if wav || flac || m4a || adts || o.audio_only {
-        if !(wav || flac || m4a || adts || mp4) { fail Problem { message: "unsupported audio output" } }
-        if o.no_audio || !o.extra.is_empty() || !o.spec.is_empty() || o.qp.is_some() ||
+    if o.no_audio && (!o.extra.is_empty() || o.require_audio || o.audio == "aac") {
+        fail Problem { message: "audio requested with video-only output" }
+    }
+    let tuning = o.qp.is_some() || o.vb != 0 || o.gop != 0
+    let pcm = o.format == "wav" || o.format == "flac"
+    if pcm || o.format == "m4a" || o.format == "adts" || o.audio_only {
+        if !pcm && o.format != "m4a" && o.format != "adts" && o.format != "mp4" {
+            fail Problem { message: "unsupported audio output" }
+        }
+        if o.no_audio || !o.extra.is_empty() || !o.spec.is_empty() || tuning || o.hardware ||
             (!o.video.is_empty() && !stream_copy) {
             fail Problem { message: "incompatible options for audio output" }
         }
-        let codec = if wav { "pcm_s16le" } else if flac { "flac" } else { "copy" }
-        if !o.audio.is_empty() && o.audio != codec { fail Problem { message: "expected -c:a $codec for this output" } }
+        if pcm && !o.audio.is_empty() {
+            let codec = if o.format == "wav" { "pcm_s16le" } else { "flac" }
+            if o.audio != codec { fail Problem { message: "expected -c:a $codec for this output" } }
+        }
         o.audio_only = true
     } else {
-        if !mp4 && !raw && !o.output.ends_with(".mkv") { fail Problem { message: "unsupported video output" } }
-        if !o.audio.is_empty() && o.audio != "copy" { fail Problem { message: "video output supports only AAC-LC stream copy" } }
-        if o.no_audio && !o.extra.is_empty() { fail Problem { message: "cannot supply audio with -an" } }
-        if o.video == "copy" {
-            if (!mp4 && !raw) || !o.input.ends_with(".mp4") || !o.spec.is_empty() || o.qp.is_some() {
-                fail Problem { message: "video copy requires MP4 input and MP4 or raw H.264 output without filters or -qp" }
-            }
-        } else {
-            let codec = if mp4 || raw { "h264" } else { "ffv1" }
-            if !o.video.is_empty() && o.video != codec { fail Problem { message: "expected -c:v $codec for this output" } }
-            if !mp4 && !raw && o.qp.is_some() { fail Problem { message: "-qp requires H.264 output" } }
-            o.video = codec
+        if !o.live() && o.format != "mp4" && o.format != "mkv" { fail Problem { message: "unsupported video output" } }
+        if o.hardware && (!o.input.ends_with(".mp4") || o.video == "copy") {
+            fail Problem { message: "-hwaccel videotoolbox requires decoding H.264 MP4" }
         }
+        if o.video == "copy" {
+            if o.format == "mkv" || !o.input.ends_with(".mp4") || !o.spec.is_empty() || tuning {
+                fail Problem { message: "video copy requires MP4 input without filters or encoder options" }
+            }
+        } else if o.format == "mkv" {
+            if tuning || (!o.video.is_empty() && o.video != "ffv1") { fail Problem { message: "MKV requires FFV1" } }
+            o.video = "ffv1"
+        } else {
+            if o.video.is_empty() { o.video = "h264" }
+            if o.video != "h264" && o.video != "h264_videotoolbox" { fail Problem { message: "expected an H.264 encoder" } }
+            if o.qp.is_some() && (o.vb > 0 || o.video == "h264_videotoolbox") {
+                fail Problem { message: "-qp requires native encoding without -b:v" }
+            }
+            if o.qp == .Some(0) && o.gop != 0 { fail Problem { message: "lossless encoding has a fixed GOP" } }
+        }
+    }
+    if !pcm && !o.audio.is_empty() && o.audio != "copy" && o.audio != "aac" {
+        fail Problem { message: "expected -c:a aac or copy" }
     }
     o
 }
