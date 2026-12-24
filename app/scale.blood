@@ -1,140 +1,352 @@
 namespace app
 
-// Planar YUV 4:2:0 scaling modelled on FFmpeg's swscale. Each plane is filtered in two passes,
-// rows first, then columns, with fixed-point taps that follow swscale's tap count, tap
-// positions, kernels and error-diffused normalisation. The 14-bit horizontal and 12-bit vertical
-// taps give the same 8-bit steps as swscale's C path. Neighbor is exact. The other kernels differ
-// from FFmpeg's SIMD output by a few steps at most (see tests/filters.py for the measured limits).
-// Only sizes up to 4096 reach this code, so every product fits in 64 bits.
+// Planar YUV 4:2:0 scaling with the steps of FFmpeg's swscale on x86, bit for bit. Each plane is
+// filtered in two passes, rows first, then columns. The taps, in 14 bits for rows and 12 bits for
+// columns, come from swscale's own whole-number formulas. The column pass has two forms: a quick
+// one that drops the low 16 bits of every product, and an exact one, which FFmpeg uses for the
+// last two rows of a picture and everywhere with `accurate_rnd`.
+// Only sizes up to 4096 reach this code, so every sum of row taps fits in 32 bits.
 const SCALE_NEIGHBOR: u64 = 0
 const SCALE_BILINEAR: u64 = 1
 const SCALE_BICUBIC: u64 = 2
 const SCALE_LANCZOS: u64 = 3
+const SCALE_AREA: u64 = 4
+const SCALE_SPLINE: u64 = 5
+const SCALE_GAUSS: u64 = 6
+const SCALE_SINC: u64 = 7
+/// Bicubic luma with bilinear chroma.
+const SCALE_BICUBLIN: u64 = 8
+/// Added to a kernel: every row takes the exact column pass.
+const SCALE_ACCURATE: u64 = 16
+/// Added to a kernel: taps that swscale adds only to fill up a register count for nothing.
+const SCALE_BITEXACT: u64 = 32
 
-/// Kernel for an FFmpeg `flags=` value such as `bicubic` or `+lanczos`. Other flags are refused.
+priv const SCALE_WORDS: [(str, u64); 9] = [
+    ("neighbor", SCALE_NEIGHBOR), ("bilinear", SCALE_BILINEAR), ("bicubic", SCALE_BICUBIC), ("lanczos", SCALE_LANCZOS),
+    ("area", SCALE_AREA), ("spline", SCALE_SPLINE), ("gauss", SCALE_GAUSS), ("sinc", SCALE_SINC), ("bicublin", SCALE_BICUBLIN),
+]
+
+/// Kernel for an FFmpeg `flags=` value such as `bicubic` or `lanczos+accurate_rnd`. Bicubic when
+/// the flags name none. `fast_bilinear` and flags of other pixel formats' paths are refused.
 fn scale_kernel(flags: str) -> u64 fails { Problem } {
-    let kernel = SCALE_BICUBIC
+    let kernel: Option<u64> = .None
+    let extra: u64 = 0
     for word in flags.split("+") {
         if word.is_empty() { continue }
-        if word == "neighbor" { kernel = SCALE_NEIGHBOR }
-        else if word == "bilinear" { kernel = SCALE_BILINEAR }
-        else if word == "bicubic" { kernel = SCALE_BICUBIC }
-        else if word == "lanczos" { kernel = SCALE_LANCZOS }
-        else { fail Problem { message: "scale flag '$word' is not supported (use neighbor, bilinear, bicubic or lanczos)" } }
+        if word == "accurate_rnd" { extra = extra | SCALE_ACCURATE; continue }
+        if word == "bitexact" { extra = extra | SCALE_ACCURATE | SCALE_BITEXACT; continue }
+        // These only matter for RGB, which never reaches the scaler.
+        if word == "full_chroma_int" || word == "full_chroma_inp" || word == "print_info" { continue }
+        let found: Option<u64> = .None
+        for w in SCALE_WORDS { if w.0 == word { found = .Some(w.1) } }
+        if found.is_none() {
+            fail Problem { message: "scale flag '$word' is not supported (use neighbor, bilinear, bicubic, bicublin, lanczos, area, spline, gauss, sinc, accurate_rnd or bitexact)" }
+        }
+        if kernel.is_some() { fail Problem { message: "scale flags must name one kernel" } }
+        kernel = found
     }
-    kernel
+    (kernel ?? SCALE_BICUBIC) | extra
 }
 
-priv struct Taps { size: u64, first: Vec<u64>, count: Vec<u64>, coef: Vec<i64> }
-
-priv fn weight(kernel: u64, f: f64) -> f64 {
-    if kernel == SCALE_BILINEAR { return std.f64.max(1.0 - f, 0.0) }
-    if kernel == SCALE_BICUBIC {
-        let c = 0.6
-        if f >= 2.0 { return 0.0 }
-        if f < 1.0 { return ((12.0 - 6.0 * c) * f * f * f + (6.0 * c - 18.0) * f * f + 6.0) / 6.0 }
-        return (-6.0 * c * f * f * f + 30.0 * c * f * f - 48.0 * c * f + 24.0 * c) / 6.0
-    }
-    if f >= 3.0 { return 0.0 }
-    if f == 0.0 { return 1.0 }
-    let pf = std.f64.PI * f
-    std.f64.sin(pf) * std.f64.sin(pf / 3.0) / (pf * pf / 3.0)
-}
+/// The kernel for the chroma planes of a picture scaled with `kernel`.
+fn scale_tint(kernel: u64) -> u64 { if kernel % 16 == SCALE_BICUBLIN { kernel - SCALE_BICUBLIN + SCALE_BILINEAR } else { kernel } }
 
 /// Where the samples of a plane sit: the centre of what they cover, or for chroma that is half as
 /// wide as the luma, level with the left one of its two luma pixels. H.264 uses the latter.
 const SITE_CENTRE: i64 = 128
 const SITE_LEFT: i64 = 64
 
-priv fn Taps.new(kernel: u64, src: u64, dst: u64, one: i64, from: i64, to: i64) -> Taps {
-    let inc: i64 = (((src << 16) + (dst >> 1)) / dst).to_i64()
-    let s = src.to_i64()
-    let d = dst.to_i64()
-    if kernel == SCALE_NEIGHBOR {
-        let t = Taps { size: 1, first: Vec.new<u64>(), count: Vec.new<u64>(), coef: Vec.new<i64>() }
-        let at: i64 = ((to * inc) >> 8) - from * 256
+// `size` taps for each output sample, from input sample `first` on, all inside the input.
+// `wide` is swscale's own count, which goes past inputs smaller than that.
+priv struct Taps { size: u64, wide: i64, first: Vec<u64>, coef: Vec<i32> }
+
+// Taps before they are cut and normalised: `size` for each output sample from `pos` on, which may
+// lie outside the input. A weight of 1 is `one`.
+priv struct RawTaps { size: i64, one: i64, pos: Vec<i64>, coef: Vec<i64> }
+
+priv fn whole_log2(v: u64) -> i64 {
+    let n: i64 = 0
+    let left = v
+    while left > 1 { left = left >> 1; n += 1 }
+    n
+}
+
+priv fn scale_step(src: u64, dst: u64) -> i64 { (((src << 16) + (dst >> 1)) / dst).to_i64() }
+
+/// swscale's bicubic weight (B = 0, C = 0.6) at distance `d`, in units of 2^-30.
+priv fn weight_bicubic(d: i64) -> i64 {
+    let unit: i64 = 1 << 24
+    let c: i64 = 10066329
+    if d >= 1 << 31 { return 0 }
+    let dd = (d * d) >> 30
+    let ddd = (dd * d) >> 30
+    if d < 1 << 30 { return (12 * unit - 6 * c) * ddd + (6 * c - 18 * unit) * dd + 6 * unit * (1 << 30) }
+    30 * c * dd - 6 * c * ddd - 48 * c * d + 24 * c * (1 << 30)
+}
+
+/// The natural spline of swscale: pieces that continue each other, one for every whole distance.
+priv fn weight_spline(f: f64) -> f64 {
+    let a: f64 = 1.0
+    let b: f64 = 0.0
+    let c: f64 = -2.196152422706632
+    let d: f64 = 1.196152422706632
+    let x = f
+    while x > 1.0 {
+        let slope = b + 2.0 * c + 3.0 * d
+        let bend = c + 3.0 * d
+        d = 0.0 - b - 3.0 * c - 6.0 * d
+        a = 0.0
+        b = slope
+        c = bend
+        x -= 1.0
+    }
+    ((d * x + c) * x + b) * x + a
+}
+
+/// The weight at distance `d` (units of 2^-30) of the kernels with more than two taps.
+priv fn weight(kernel: u64, d: i64, inc: i64, one: i64) -> i64 {
+    if kernel == SCALE_BICUBIC { return weight_bicubic(d) / ((1 << 54) / one) }
+    if kernel == SCALE_BILINEAR { return std.num.max((1 << 30) - d, 0) * (one >> 30) }
+    if kernel == SCALE_AREA {
+        let edge = (d - (1 << 29)) * inc
+        let half: i64 = 1 << 45
+        let part = if edge < -half { 1 << 46 } else if edge < half { half - edge } else { 0 }
+        return part * (one >> 46)
+    }
+    let f = d.to_f64() / 1073741824.0
+    let full = one.to_f64()
+    if kernel == SCALE_SPLINE { return std.f64.trunc(weight_spline(f) * full).to_i64() }
+    if kernel == SCALE_GAUSS { return std.f64.trunc(std.f64.pow(2.0, -3.0 * f * f) * full).to_i64() }
+    if d == 0 { return one }
+    let turn = f * std.f64.PI
+    if kernel == SCALE_SINC { return std.f64.trunc(std.f64.sin(turn) / turn * full).to_i64() }
+    if f > 3.0 { return 0 }
+    std.f64.trunc(std.f64.sin(turn) * std.f64.sin(turn / 3.0) / (turn * turn / 3.0) * full).to_i64()
+}
+
+priv fn RawTaps.new(kernel: u64, src: u64, dst: u64, from: i64, to: i64) -> RawTaps {
+    let inc = scale_step(src, dst)
+    let one: i64 = 1 << (54 - std.num.min(whole_log2(std.num.max(src / dst, 1)), 8))
+    let t = RawTaps { size: 1, one, pos: Vec.with_capacity<i64>(dst), coef: Vec.new<i64>() }
+    if (inc - 65536).abs() < 10 && from == to {
+        for i in 0..dst { t.pos.push(i.to_i64()); t.coef.push(one) }
+        return t
+    }
+    if kernel == SCALE_NEIGHBOR || (kernel == SCALE_AREA && inc <= 65536) {
+        let at = ((to * inc) >> 8) - from * 256
+        if kernel == SCALE_AREA { t.size = 2 }
         for i in 0..dst {
-            let p = std.num.clamp((at + 32768 + i.to_i64() * inc) >> 16, 0, s - 1)
-            t.first.push(p.to_u64())
-            t.count.push(1)
-            t.coef.push(1)
+            let x = at + i.to_i64() * inc
+            let pos = (x + (if kernel == SCALE_AREA { 0 } else { 32768 })) >> 16
+            t.pos.push(pos)
+            if kernel == SCALE_NEIGHBOR { t.coef.push(one); continue }
+            for j in 0i64..2 { t.coef.push(std.num.max(one - ((pos + j) * 65536 - x).abs() * (one >> 16), 0)) }
         }
         return t
     }
-    let factor: i64 = if kernel == SCALE_BILINEAR { 2 } else if kernel == SCALE_BICUBIC { 4 } else { 6 }
-    let size: i64 = if inc <= 65536 { 1 + factor } else { 1 + (factor * s + d - 1) / d }
-    size = std.num.max(std.num.min(size, s - 2), 1)
-    let t = Taps { size: size.to_u64(), first: Vec.new<u64>(), count: Vec.new<u64>(), coef: Vec.new<i64>() }
-    let at: i64 = ((to * inc) >> 7) - from * 512
-    let raw = Vec.filled<f64>(size.to_u64(), 0.0)
+    let s = src.to_i64()
+    let d = dst.to_i64()
+    let factor = [0i64, 2, 4, 6, 1, 20, 8, 20][kernel]
+    let size = if inc <= 65536 { 1 + factor } else { 1 + (factor * s + d - 1) / d }
+    t.size = std.num.max(std.num.min(size, s - 2), 1)
+    let at = ((to * inc) >> 7) - from * 512
     for i in 0..dst {
-        let pos: i64 = (at - (size - 2) * 65536) >> 17
-        for j in 0..size.to_u64() { raw[j] = 0.0 }
-        let low = std.num.clamp(pos, 0, s - 1)
-        for j in 0..size.to_u64() {
-            let xx = pos + j.to_i64()
-            let dist: i64 = (xx * 131072 - at).abs() * 8192
-            if inc > 65536 { dist = dist * d / s }
-            let w = weight(kernel, dist.to_f64() / 1073741824.0)
-            let slot = (std.num.clamp(xx, 0, s - 1) - low).to_u64()
-            raw[slot] += w
+        let x = at + i.to_i64() * 2 * inc
+        let pos = (x - (t.size - 2) * 65536) / 131072
+        t.pos.push(pos)
+        for j in 0..t.size {
+            let far = ((pos + j) * 131072 - x).abs() << 13
+            if inc > 65536 { far = far * d / s }
+            t.coef.push(weight(kernel, far, inc, one))
         }
-        let last = std.num.clamp(pos + size - 1, 0, s - 1)
-        let n = (last - low + 1).to_u64()
-        let total = 0.0
-        for j in 0..n { total += raw[j] }
-        let err = 0.0
-        for j in 0..n {
-            let v = raw[j] * one.to_f64() / total + err
-            let iv = std.f64.floor(v + 0.5)
-            err = v - iv
-            t.coef.push(iv.to_i64())
-        }
-        for _ in n..size.to_u64() { t.coef.push(0) }
-        t.first.push(low.to_u64())
-        t.count.push(n)
-        at += 2 * inc
     }
     t
 }
 
-priv fn scale_plane(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, mut out: Vec<u8>) {
-    scale_sited(src, base, sw, sh, dw, dh, kernel, SITE_CENTRE, SITE_CENTRE, mut out)
+/// Moves the taps of every sample left over the ones that weigh nearly nothing, and returns the
+/// number of taps that matter to at least one sample.
+priv fn RawTaps.trim(mut t: RawTaps) -> i64 {
+    let n = t.size.to_u64()
+    let least = 0.002 * t.one.to_f64()
+    let most: i64 = 0
+    let i = t.pos.len()
+    while i > 0 {
+        i -= 1
+        let base = i * n
+        let dropped: i64 = 0
+        for _ in 0..n {
+            dropped += t.coef[base].abs()
+            if dropped.to_f64() > least { break }
+            if i + 1 < t.pos.len() && t.pos[i] >= t.pos[i + 1] { break }
+            for j in 1..n { t.coef[base + j - 1] = t.coef[base + j] }
+            t.coef[base + n - 1] = 0
+            t.pos[i] += 1
+        }
+        dropped = 0
+        let left = n
+        while left > 1 {
+            dropped += t.coef[base + left - 1].abs()
+            if dropped.to_f64() > least { break }
+            left -= 1
+        }
+        most = std.num.max(most, left.to_i64())
+    }
+    most
 }
 
-/// Scales a plane whose samples sit at `from` in a row to one where they sit at `to`.
-priv fn scale_sited(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, from: i64, to: i64, mut out: Vec<u8>) {
-    let h = Taps.new(kernel, sw, dw, 16384, from, to)
-    let v = Taps.new(kernel, sh, dh, 4096, SITE_CENTRE, SITE_CENTRE)
-    if kernel == SCALE_NEIGHBOR {
-        for y in 0..dh {
-            let row = base + v.first[y] * sw
-            for x in 0..dw { out.push(src[row + h.first[x]]) }
+/// Folds the taps that lie outside the `src` samples of the input onto its first and last sample.
+priv fn taps_inside(mut row: Vec<i64>, start: i64, src: i64) -> i64 {
+    let pos = start
+    let n = row.len().to_i64()
+    if pos < 0 {
+        for j in 1..n {
+            let to = std.num.max(j + pos, 0)
+            if to == j { continue }
+            row[to.to_u64()] += row[j.to_u64()]
+            row[j.to_u64()] = 0
+        }
+        pos = 0
+    }
+    if pos + n <= src { return pos }
+    let shift = pos + std.num.min(n - src, 0)
+    let past: i64 = 0
+    let j = n - 1
+    while j >= 0 {
+        if pos + j >= src { past += row[j.to_u64()]; row[j.to_u64()] = 0 }
+        j -= 1
+    }
+    j = n - 1
+    while j >= 0 {
+        row[j.to_u64()] = if j < shift { 0 } else { row[(j - shift).to_u64()] }
+        j -= 1
+    }
+    pos -= shift
+    row[(src - 1 - pos).to_u64()] += past
+    pos
+}
+
+priv fn rounded(a: i64, b: i64) -> i64 { if a >= 0 { (a + (b >> 1)) / b } else { (a - (b >> 1)) / b } }
+
+/// Taps from `src` samples at `from` to `dst` samples at `to`. They come in groups of `group`, and
+/// each group of taps adds up to `one`, the rounding of each tap going into the next.
+priv fn Taps.new(kernel: u64, src: u64, dst: u64, one: i64, group: i64, from: i64, to: i64) -> Taps {
+    let raw = RawTaps.new(kernel % 16, src, dst, from, to)
+    let need = raw.trim()
+    let wide = if group == 2 && need == 1 { 1 } else { (need + group - 1) / group * group }
+    let size = std.num.min(wide.to_u64(), src)
+    let keep = if kernel & SCALE_BITEXACT != 0 { need } else { std.num.min(wide, raw.size) }
+    let t = Taps { size, wide, first: Vec.with_capacity<u64>(dst), coef: Vec.with_capacity<i32>(dst * size) }
+    for i in 0..dst {
+        let row = Vec.filled<i64>(wide.to_u64(), 0)
+        for j in 0..keep.to_u64() { row[j] = raw.coef[i * raw.size.to_u64() + j] }
+        t.first.push(taps_inside(mut row, raw.pos[i], src.to_i64()).to_u64())
+        let sum: i64 = 0
+        for v in row { sum += v }
+        sum = (sum + one / 2) / one
+        if sum == 0 { sum = 1 }
+        let over: i64 = 0
+        for j in 0..size {
+            let v = row[j] + over
+            let tap = rounded(v, sum)
+            over = v - tap * sum
+            t.coef.push(tap.to_i32())
+        }
+    }
+    t
+}
+
+/// The nearest of `src` samples for each of `dst`.
+priv fn scale_nearest(src: u64, dst: u64, from: i64, to: i64) -> Vec<u64> {
+    [std.num.clamp(p, 0, src.to_i64() - 1).to_u64() for p in RawTaps.new(SCALE_NEIGHBOR, src, dst, from, to).pos]
+}
+
+/// Scales a luma plane, or any plane with its samples in the centre of what they cover, before and after.
+fn scale_plane(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, mut out: Vec<u8>) {
+    let luma = if kernel % 16 == SCALE_BICUBLIN { kernel - SCALE_BICUBLIN + SCALE_BICUBIC } else { kernel }
+    scale_sited(src, base, sw, sh, dw, dh, luma, SITE_CENTRE, SITE_CENTRE, 2, mut out)
+}
+
+/// Scales a plane whose samples sit at `from` in a row to one where they sit at `to`. The last
+/// `tail` rows take the exact column pass: two rows of luma, or the chroma row that goes with them.
+fn scale_sited(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, from: i64, to: i64, tail: u64, mut out: Vec<u8>) {
+    if kernel % 16 == SCALE_NEIGHBOR {
+        let cols = scale_nearest(sw, dw, from, to)
+        for line in scale_nearest(sh, dh, SITE_CENTRE, SITE_CENTRE) {
+            let row = base + line * sw
+            if sw == dw && from == to { out.push_bytes(src[row..row + sw]); continue }
+            for x in cols { out.push(src[row + x]) }
         }
         return
     }
-    let tmp = Vec.filled<i32>(sh * dw, 0)
-    for y in 0..sh {
-        let row = base + y * sw
-        for x in 0..dw {
-            let at = row + h.first[x]
-            let c = x * h.size
-            let sum: i64 = 0
-            for t in 0..h.count[x] { sum += src[at + t].to_i64() * h.coef[c + t] }
-            tmp[y * dw + x] = std.num.min(sum >> 7, 32767).to_i32()
-        }
+    let h = Taps.new(kernel, sw, dw, 16384, 4, from, to)
+    let v = Taps.new(kernel, sh, dh, 4096, 2, SITE_CENTRE, SITE_CENTRE)
+    let mid = Vec.filled<i32>(sh * dw, 0)
+    for y in 0..sh { scale_row(src[base + y * sw..base + y * sw + sw], h, mut mid[y * dw..y * dw + dw]) }
+    let exact = if kernel & SCALE_ACCURATE != 0 { dh } else { tail }
+    scale_columns(mid, v, dw, exact, (64 + (v.wide.to_i32() - 1) * 8) >> 4, mut out)
+}
+
+@overflow(wrap)
+priv fn scale_row(src: [u8], t: Taps, mut to: [i32]) {
+    let first = t.first[0..to.len()]
+    if t.size == 1 {
+        for x in 0..to.len() { to[x] = src[first[x]].to_i32() << 7 }
+        return
     }
-    let acc = Vec.filled<i64>(dw, 0)
-    for y in 0..dh {
-        for x in 0..dw { acc[x] = 64 << 12 }
-        let c = y * v.size
-        for t in 0..v.count[y] {
-            let w = v.coef[c + t]
-            let row = (v.first[y] + t) * dw
-            for x in 0..dw { acc[x] += tmp[row + x].to_i64() * w }
+    if t.size == 4 {
+        for x in 0..to.len() {
+            let from = src[first[x]..first[x] + 4]
+            let c = t.coef[x * 4..x * 4 + 4]
+            let sum = from[0].to_i32() * c[0] + from[1].to_i32() * c[1] + from[2].to_i32() * c[2] + from[3].to_i32() * c[3]
+            to[x] = std.num.min(sum >> 7, 32767)
         }
-        for x in 0..dw { out.push(std.num.clamp(acc[x] >> 19, 0, 255).to_u8()) }
+        return
     }
+    for x in 0..to.len() {
+        let from = src[first[x]..first[x] + t.size]
+        let c = t.coef[x * t.size..x * t.size + t.size]
+        let sum: i32 = 0
+        for i in 0..c.len() { sum += from[i].to_i32() * c[i] }
+        to[x] = std.num.min(sum >> 7, 32767)
+    }
+}
+
+/// The column pass over rows of `w` samples. `start` rounds the quick form, and the last `exact`
+/// rows take the exact one.
+@overflow(wrap)
+fn scale_columns(mid: [i32], v: Taps, w: u64, exact: u64, start: i32, mut out: Vec<u8>) {
+    let line = Vec.filled<u8>(w, 0)
+    let sums = Vec.filled<i32>(w, 0)
+    let rows = v.first.len()
+    for y in 0..rows {
+        let top = v.first[y] * w
+        if v.wide == 1 {
+            let row = mid[top..top + w]
+            for x in 0..w { line[x] = std.num.clamp((row[x] + 64) >> 7, 0, 255).to_u8() }
+            out.push_bytes(line)
+            continue
+        }
+        let quick = y + exact < rows
+        let first = if quick { start } else { 64 << 12 }
+        for x in 0..w { sums[x] = first }
+        for i in 0..v.size {
+            let c = v.coef[y * v.size + i]
+            if c == 0 { continue }
+            let row = mid[top + i * w..top + i * w + w]
+            if quick { for x in 0..w { sums[x] += (row[x] * c) >> 16 } } else { for x in 0..w { sums[x] += row[x] * c } }
+        }
+        let shift: i32 = if quick { 3 } else { 19 }
+        for x in 0..w { line[x] = std.num.clamp(sums[x] >> shift, 0, 255).to_u8() }
+        out.push_bytes(line)
+    }
+}
+
+/// Stretches a chroma plane to twice its rows, `rows` in all, as swscale does on the way from 4:2:0
+/// to packed 4:2:2. That path rounds a little less than the planar one.
+fn scale_tall(src: [u8], w: u64, h: u64, rows: u64, mut out: Vec<u8>) {
+    let mid = Vec.with_capacity<i32>(w * h)
+    for v in src { mid.push(v.to_i32() * 128) }
+    scale_columns(mid, Taps.new(SCALE_BICUBIC, h, rows, 4096, 2, SITE_CENTRE, SITE_CENTRE), w, 2, 4, mut out)
 }
 
 /// Scales one frame from `input` to `output` with `kernel`. Both are even sizes. `site` is where
@@ -146,7 +358,7 @@ fn scale_frame(src: [u8], input: Geometry, output: Geometry, kernel: u64, site: 
     let cw = input.w / 2
     let ch = input.h / 2
     for plane in 0..2 {
-        scale_sited(src, base + plane * cw * ch, cw, ch, output.w / 2, output.h / 2, kernel, site, site, mut out)
+        scale_sited(src, base + plane * cw * ch, cw, ch, output.w / 2, output.h / 2, scale_tint(kernel), site, site, 1, mut out)
     }
     out
 }
