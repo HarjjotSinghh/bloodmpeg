@@ -11,7 +11,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MP4 cuts between keyframes | done | `edit_cuts.py`, `large_cuts.py` | Written with an edit list like FFmpeg. bmpeg cannot read back a file whose edit list hides leading frames |
 | HEVC in MP4, from MP4 or Annex B | done | `hevc_mp4.py` | Annex B with B-frames gets real display times, FFmpeg writes pts equal to dts |
 | Fragmented MP4 output | done | `e2e.py` streaming | |
-| Fragmented MP4 input | done | `fragmented_input.py` | Read into memory, up to 256 MiB |
+| Fragmented MP4 input | done | `fragmented_input.py`, `workflows.py` | Local or from a URL. Read into memory, up to 256 MiB |
 | MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |
 | MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | HEVC copies whole files only. Opus, MP3 and FLAC do not go to MP4 |
 | MOV input and output | partial | `mov.py`, `mov_output.py` | Up to 256 MiB, no tags, no float PCM |
@@ -82,7 +82,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
 | `-ss`, `-t`, `-map`, `-c copy`, `-metadata`, `-af`, `-vf` | done | `e2e.py`, `timeline.py`, `workflows.py` | |
-| `-crf`, `-preset`, `-profile:v`, `-r`, `-frames:v`, `-q:v` | partial | `h264_encode.py`, `timing_filters.py`, `images.py` | `-frames:v` and `-q:v` for pictures only |
+| `-crf`, `-preset`, `-profile:v`, `-r`, `-frames:v`, `-q:v` | partial | `h264_encode.py`, `timing_filters.py`, `images.py` | `-frames:v` for pictures and for video made from pictures. `-q:v` for pictures only |
 | `-to`, `-y`, `-n`, `-s`, `-loglevel` | missing | | |
 | Several outputs from one command | missing | | |
 | ffprobe style output | partial | `timeline.py` | `--probe` prints its own JSON |
