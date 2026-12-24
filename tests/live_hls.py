@@ -200,7 +200,8 @@ def sliding_window():
         reader.server.playlist = window(6, 6)
         reader.holds(7)
         assert b"#EXT-X-ENDLIST" not in reader.server.playlist
-        reader.server.playlist = window(5, 7, ended=True)
+        # The media sequence never goes down (RFC 8216, section 6.2.2), so segment 6 comes first.
+        reader.server.playlist = window(6, 7, ended=True)
         reader.finish()
         assert fetched(reader) == [f"/part{n}.ts" for n in range(SEGMENTS)], reader.server.requested
     joined("sliding.ts", range(SEGMENTS))
