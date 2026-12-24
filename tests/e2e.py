@@ -23,7 +23,7 @@ def convert(*args, reject=False):
                             capture_output=True, timeout=45)
     assert result.returncode == int(reject), (args, result.returncode, result.stderr)
     if reject:
-        assert b"bloodmpeg:" in result.stderr, result.stderr
+        assert b"bmpeg:" in result.stderr, result.stderr
 
 
 def probe(path):

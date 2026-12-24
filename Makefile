@@ -1,5 +1,5 @@
 BLOOD ?= $(if $(wildcard .tools/blood),$(CURDIR)/.tools/blood,blood)
-BIN := out/bloodmpeg
+BIN := out/bmpeg
 
 .PHONY: build test
 build:
