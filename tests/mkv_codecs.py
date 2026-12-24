@@ -334,6 +334,40 @@ def decode():
     print("PASS H.264 from Matroska: filters, FFV1, MP4 and Matroska output, audio extraction and --probe")
 
 
+def hevc():
+    """HEVC with and without B-frames, in MP4 and Matroska, both ways."""
+    for name, bframes in (("bframes", 3), ("flat", 0)):
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25", "-f", "lavfi",
+               "-i", "sine=frequency=440:sample_rate=44100", "-t", "2", "-c:v", "libx265",
+               "-x265-params", f"pools=none:log-level=error:frame-threads=1:bframes={bframes}:keyint=12", "-c:a", "aac",
+               "-b:a", "64k", f"hevc-{name}.mp4")
+        # MP4 to Matroska.
+        ffmpeg("-i", f"hevc-{name}.mp4", "-c", "copy", f"hevc-{name}.ref.mkv")
+        convert("-i", f"hevc-{name}.mp4", "-c", "copy", f"hevc-{name}.mkv")
+        same_packets(f"hevc-{name}.ref.mkv", f"hevc-{name}.mkv", "v:0", f"{name} mp4 to mkv video")
+        same_packets(f"hevc-{name}.ref.mkv", f"hevc-{name}.mkv", "a:0", f"{name} mp4 to mkv audio", tolerance=1)
+        same_config(f"hevc-{name}.ref.mkv", f"hevc-{name}.mkv", f"{name} mp4 to mkv config")
+        assert pixels(f"hevc-{name}.mkv") == pixels(f"hevc-{name}.ref.mkv"), name
+        assert samples(f"hevc-{name}.mkv") == samples(f"hevc-{name}.ref.mkv"), name
+        # Matroska to MP4.
+        ffmpeg("-i", f"hevc-{name}.ref.mkv", "-c", "copy", f"hevc-{name}.ref.mp4")
+        convert("-i", f"hevc-{name}.ref.mkv", "-c", "copy", f"hevc-{name}.out.mp4")
+        same_packets(f"hevc-{name}.ref.mp4", f"hevc-{name}.out.mp4", "v:0", f"{name} mkv to mp4 video")
+        same_packets(f"hevc-{name}.ref.mp4", f"hevc-{name}.out.mp4", "a:0", f"{name} mkv to mp4 audio", tolerance=1)
+        same_config(f"hevc-{name}.ref.mp4", f"hevc-{name}.out.mp4", f"{name} mkv to mp4 config")
+        assert pixels(f"hevc-{name}.out.mp4") == pixels(f"hevc-{name}.ref.mkv"), name
+        # Matroska to Matroska.
+        convert("-i", f"hevc-{name}.ref.mkv", "-c", "copy", f"hevc-{name}.again.mkv")
+        for sel in ("v:0", "a:0"):
+            same_packets(f"hevc-{name}.ref.mkv", f"hevc-{name}.again.mkv", sel, f"{name} mkv to mkv {sel}")
+        # Without audio, and with a refusal for what is not a copy.
+        convert("-i", f"hevc-{name}.ref.mkv", "-c", "copy", "-an", f"hevc-{name}.silent.mp4")
+        assert [s["codec_name"] for s in streams(f"hevc-{name}.silent.mp4")] == ["hevc"]
+    convert("-i", "hevc-bframes.ref.mkv", "refused-hevc.mp4", reject=True)
+    assert not Path("refused-hevc.mp4").exists()
+    print("PASS HEVC: MP4 to Matroska, Matroska to MP4 and Matroska to Matroska copy, with and without B-frames")
+
+
 def refusals():
     """Files that must be refused with a message, and no output file left behind."""
     data = Path("fixture.mkv").read_bytes()
@@ -358,6 +392,7 @@ def main():
         h264_aac()
         layouts()
         decode()
+        hevc()
         refusals()
 
 
