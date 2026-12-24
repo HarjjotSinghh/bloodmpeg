@@ -8,18 +8,19 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 |---|---|---|---|
 | MP4 stream copy (H.264, AAC) | done | `e2e.py` mp4, `timeline.py` | |
 | MP4 stream copy over 256 MiB | done | `timeline.py` | |
-| MP4 cuts over 256 MiB, with tags | partial | `large_cuts.py` | No edit list, so some cuts between keyframes are refused |
+| MP4 cuts between keyframes | done | `edit_cuts.py`, `large_cuts.py` | Written with an edit list like FFmpeg. bmpeg cannot read back a file whose edit list hides leading frames |
 | HEVC in MP4, from MP4 or Annex B | done | `hevc_mp4.py` | Annex B with B-frames gets real display times, FFmpeg writes pts equal to dts |
 | Fragmented MP4 output | done | `e2e.py` streaming | |
-| Fragmented MP4 input | missing | | |
-| MKV with FFV1 and AAC, copy and cuts | partial | `large_mkv.py`, `large_cuts.py` | FFV1 video only |
-| MKV with H.264, HEVC, Opus and others | missing | | |
-| MOV input and output | missing | | |
+| Fragmented MP4 input | done | `fragmented_input.py` | Read into memory, up to 256 MiB |
+| MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |
+| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | HEVC copies whole files only. Opus, MP3 and FLAC do not go to MP4 |
+| MOV input and output | partial | `mov.py`, `mov_output.py` | Up to 256 MiB, no tags, no float PCM |
 | MPEG-TS output | done | `e2e.py` streaming | |
-| MPEG-TS input | missing | | |
+| MPEG-TS input | partial | `ts_input.py` | Read into memory, up to 256 MiB. HEVC copies to MP4 only |
 | WebM with VP9, AV1 and Opus | partial | `new_video.py`, `webm_audio.py` | Opt-in, needs codec libraries |
 | AVI, FLV, Ogg video | missing | | |
-| Image files (PNG, JPEG, BMP, GIF) | missing | | |
+| PNG, JPEG, BMP and PPM, single and numbered | partial | `images.py` | Even sizes from 16 to 4096, BT.601. JPEG is within 0.75 dB of FFmpeg |
+| GIF | partial | `images.py` | Output only |
 
 ## Streaming
 
@@ -36,10 +37,10 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| H.264 decoding, 8-bit progressive | partial | `e2e.py` h264, advanced | One slice per picture, no interlacing |
-| H.264 encoding | partial | `e2e.py` quantized, rate_control | Constrained Baseline, no B-frames, no CRF or presets |
-| HEVC intra decoding | done | `hevc_decode.py` | 8-bit 4:2:0 |
-| HEVC P and B decoding | missing | | macOS uses VideoToolbox |
+| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping and scaling matrices work. No interlacing, long-term references, 10-bit or 4:2:2. 2 to 9 times slower than FFmpeg above 720p |
+| H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | Needs about 32% more bits than x264 medium at equal PSNR |
+| HEVC decoding, 8-bit 4:2:0 | done | `hevc_decode.py`, `hevc_inter.py` | Intra, P and B pictures |
+| HEVC Main 10 decoding | missing | | macOS uses VideoToolbox |
 | HEVC encoding | partial | `encode_next.py` | macOS only, not verified on Linux |
 | VP9 and AV1 | partial | `new_video.py`, `encode_next.py` | Opt-in, through C libraries |
 | FFV1 | done | `e2e.py` video | |
@@ -49,11 +50,11 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| AAC-LC decoding | done | `e2e.py` aac, `long_audio.py` | Mono and stereo |
-| AAC-LC encoding | partial | `e2e.py` encode_audio, `long_audio.py` | About 7 dB below FFmpeg's SNR at the same bitrate |
-| WAV, RF64 and FLAC of any length | partial | `long_audio.py` | 16-bit, mono and stereo |
+| AAC-LC decoding | done | `e2e.py` aac, `long_audio.py`, `audio_formats.py` | Up to 7.1 with downmix |
+| AAC-LC encoding | partial | `e2e.py` encode_audio, `audio_formats.py` | Mono and stereo |
+| WAV, RF64 and FLAC of any length | done | `long_audio.py` | 16-bit, mono and stereo |
 | MP3 and Opus | done | `audio_expansion.py` | Through C libraries |
-| 24-bit and float samples, 5.1 | missing | | |
+| 24-bit, 32-bit and float WAV, 24-bit FLAC, 5.1 | done | `audio_formats.py` | Up to 256 MiB |
 | HE-AAC, AC-3, Vorbis, ALAC | missing | | |
 
 ## Filters
@@ -68,17 +69,20 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | concat with audio | done | `multi_input.py` | MP4 inputs |
 | amix | partial | `mixing.py` | Not in the same graph as several video inputs |
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |
-| fps, setpts, fade, trim, xfade | missing | | |
-| hue, gblur, unsharp | missing | | |
+| fps, setpts, fade, trim | partial | `timing_filters.py` | In `-vf` only, fades to black only |
+| xfade | missing | | |
+| hue, gblur, unsharp, lutyuv | done | `timing_filters.py` | Exact on yuv420p |
 | drawtext, subtitles | missing | | |
-| loudnorm, atempo, adelay, silencedetect | missing | | |
+| adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |
+| loudnorm, atempo, acompressor, dynaudnorm | missing | | |
 
 ## Command line
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
 | `-ss`, `-t`, `-map`, `-c copy`, `-metadata`, `-af`, `-vf` | done | `e2e.py`, `timeline.py`, `workflows.py` | |
-| `-to`, `-y`, `-n`, `-r`, `-s`, `-frames:v`, `-crf`, `-preset` | missing | | |
+| `-crf`, `-preset`, `-profile:v`, `-r`, `-frames:v`, `-q:v` | partial | `h264_encode.py`, `timing_filters.py`, `images.py` | `-frames:v` and `-q:v` for pictures only |
+| `-to`, `-y`, `-n`, `-s`, `-loglevel` | missing | | |
 | Several outputs from one command | missing | | |
 | ffprobe style output | partial | `timeline.py` | `--probe` prints its own JSON |
 | SRT and WebVTT | done | `workflows.py` | |
