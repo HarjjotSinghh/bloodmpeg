@@ -260,6 +260,7 @@ def check_graph_quoting():
 def main():
     worst_by_kind = {}
     count = skipped = 0
+    compared = set()
     for kind in ("testsrc2", "noise"):
         for size in SIZES:
             source = fixture(kind, size)
@@ -281,6 +282,9 @@ def main():
                 worst_by_kind[key] = (max(old[0], worst), min(old[1], psnr))
                 assert worst <= limit and psnr >= floor, (kind, size, spec, worst, psnr)
                 count += 1
+                compared.add(spec)
+    missing = [case[0] for case in CASES if case[0] not in compared]
+    assert not missing, f"never compared with FFmpeg: {missing}"
     for spec in REFUSALS:
         source = fixture("testsrc2", (50, 30))
         (work / "refused.y4m").unlink(missing_ok=True)
