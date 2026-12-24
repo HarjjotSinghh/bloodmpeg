@@ -82,10 +82,15 @@ CASES = [
     ("scale=64:64:force_original_aspect_ratio=decrease", None, 6, 45),
     ("scale=48:32:flags=lanczos", None, 6, 45),
     ("scale=iw*2:ih*2:flags=lanczos", None, 6, 45),
+    ("scale=w=32:h=ow/2", None, 6, 45),
+    ("scale=w=oh*2:h=32", None, 6, 45),
     ("pad=iw+16:ih+8:8:4:color=red", None, 0, 0),
     ("pad=iw+20:ih+10:(ow-iw)/2:(oh-ih)/2", None, 0, 0),
     ("pad=iw+20:ih+10:-1:-1:color=0x3366cc", None, 0, 0),
     ("pad=w=iw*2:h=ih", None, 0, 0),
+    ("pad=w=128:h=ow/2+20", None, 0, 0),
+    ("pad=112:80:x=y:y=8", None, 0, 0),
+    ("pad=112:80:100:8", None, 0, 0),
     ("transpose=0", None, 0, 0),
     ("transpose=1", None, 0, 0),
     ("transpose=2", None, 0, 0),
@@ -97,6 +102,12 @@ CASES = [
     ("crop=w=16:h=16:x=2:y=2", None, 0, 0),
     ("crop=iw/2:ih/2:(iw-ow)/2:(ih-oh)/2", None, 0, 0),
     ("crop=iw-3:ih-3", None, 0, 0),
+    ("crop=2^2^3/4:16", None, 0, 0),
+    ("crop='if(0,1/0,32)':'if(1,16)'", None, 0, 0),
+    ("crop='32+4*mod(-7,4)':'16*between(3,1,3)'", None, 0, 0),
+    ("crop=w=16:h=ow", None, 0, 0),
+    ("crop=w=16:h=16:x=y:y=2", None, 0, 0),
+    ("crop='iw/2:ih:0:0'", None, 0, 0),
     ("drawbox=4:2:16:8:red:2", None, 0, 0),
     ("drawbox=x=4:y=2:w=iw-8:h=ih-4:color=0x00ff00:t=fill", None, 0, 0),
     ("drawbox=-4:-2:20:10:blue:3", None, 0, 0),
@@ -106,6 +117,10 @@ CASES = [
     ("drawbox=color=0x80ff40:t=5", None, 0, 0),
     ("drawbox=5:3:11:7:cyan:2", None, 0, 0),
     ("drawbox=6:4:-2:0:green:t=2", None, 0, 0),
+    ("drawbox=x=-100:y=0:w=50:h=20", None, 0, 0),
+    ("drawbox=x=0:y=-100:w=50:h=20", None, 0, 0),
+    ("drawbox=x=(iw-w)/2:y=(ih-h)/2:w=20:h=12", None, 0, 0),
+    ("drawbox=x=(w-iw)/2:w=20:h=12:y=t", None, 0, 0),
     ("format=yuv420p", None, 0, 0),
     ("format=gray", "format=gray,format=yuv420p", 0, 0),
     ("setsar=1", None, 0, 0),
@@ -124,6 +139,9 @@ CASES = [
     ("boxblur=3:2:1:1", None, 0, 0),
     ("boxblur=lr=4:cr=0", None, 0, 0),
     ("boxblur=luma_radius=min(w\\,h)/8:luma_power=2", None, 0, 0),
+    ("boxblur=h/2-1:1:3:1", None, 0, 0),
+    ("boxblur=2:1:7:1", None, 0, 0),
+    ("boxblur=min(w\\,h)/2-1:2:min(cw\\,ch)/2-1:2", None, 0, 0),
     ("hflip,vflip", None, 0, 0),
     ("gray", "lutyuv=u=128:v=128", 0, 0),
     ("negate", None, 0, 0),
@@ -158,6 +176,8 @@ CASES = [
     ("hue=s=-10:b=10", None, 0, 0),
     ("hue=s=-11:b=11", None, 0, 0),
     ("hue=h=1e1:s=10", None, 0, 0),
+    ("hue=h=1000080", None, 0, 0),
+    ("hue=h=123456.7", None, 0, 0),
     ("unsharp", None, 0, 0),
     ("unsharp=5:5:1.5:5:5:0", None, 0, 0),
     ("unsharp=3:3:-1", None, 0, 0),
@@ -184,13 +204,16 @@ CASES = [
 ]
 
 REFUSALS = [
-    "dance", "scale=64:32:bogus=1", "scale=64:32:flags=sinc", "scale=0:0:0:0:0:0:0:0:0",
+    "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=64:32:flags=sinc", "scale=0:0:0:0:0:0:0:0:0",
     "scale=iw*0.75:ih*0.75", "scale=64:32:force_original_aspect_ratio=maybe", "scale=1/0:32",
     "pad=iw-2:ih", "pad=iw+4:ih:0:0:color=nosuchcolour",
     "transpose=4", "transpose=sideways", "crop=iw+2:ih", "crop=16:16:1:0", "crop=16:16:500:0",
     "crop=16:16:x=0:nope=1", "format=rgb24", "format=yuv444p", "format=gray|yuv420p", "drawbox=1:2:8:8:red@0.5",
     "drawbox=replace=1", "drawbox=4:2:8:8:red:-1", "drawbox=color=nonsense", "drawbox=1:2:3:4:red:1:0:9",
     "boxblur=-1", "boxblur=500", "boxblur=2:1:2:1:2", "boxblur=bogus=1",
+    "boxblur=15:1:2:1", "boxblur=2:1:8:1",
+    "crop=w=clip(32\\,40\\,20):h=16",
+    "crop=w=clip(100\\,50\\,20):h=16",
     "eq=contrast=-1", "eq=gamma_r=2", "eq=saturation=4", "eq=brightness=2", "eq=eval=frame", "eq=bogus=1",
     "setsar=2", "setdar=16/9", "setsar=1:2:3", "setsar=bogus=1", "hflip=1", "scale=64:32,", "scale='iw/2",
     "hue=h=30:H=1", "hue=bogus=1", "hue=h=n",
@@ -235,9 +258,32 @@ def check_graph_quoting():
     print(f"PASS {len(GRAPH_QUOTING)} quoted filter graphs match FFmpeg, {len(GRAPH_QUOTING_REFUSALS)} refused")
 
 
+# H.264 pictures have their chroma samples at the left of each pair, where y4m has them in the
+# centre, so the scaler takes other chroma weights. Luma does not depend on it.
+FILM_SCALES = [("scale=160:120", 4), ("scale=48:32", 4), ("scale=160:120:flags=bilinear", 4),
+               ("scale=64:64:flags=neighbor", 0), ("hflip,scale=128:96", 4), ("fps=5,scale=160:120", 4),
+               ("scale=128:64,trim=end_frame=2", 4)]
+
+
+def check_film_scales():
+    """The chroma of H.264 pictures sits at the left. Within 4 of FFmpeg, and at least 55 dB."""
+    film = work / "film.mp4"
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10", "-frames:v", "5", "-pix_fmt", "yuv420p",
+           "-c:v", "libx264", "-bf", "0", str(film))
+    failures = []
+    for spec, limit in FILM_SCALES:
+        want, got = raw(film, spec), bmpeg_raw(film, spec)
+        worst, psnr = compare(got, want)
+        if worst > limit or psnr < 55:
+            failures.append((spec, worst, round(psnr, 1)))
+    assert not failures, failures
+    print(f"PASS {len(FILM_SCALES)} scales of an H.264 film")
+
+
 def main():
     worst_by_kind = {}
     count = skipped = 0
+    compared = set()
     for kind in ("testsrc2", "noise"):
         for size in SIZES:
             source = fixture(kind, size)
@@ -259,6 +305,9 @@ def main():
                 worst_by_kind[key] = (max(old[0], worst), min(old[1], psnr))
                 assert worst <= limit and psnr >= floor, (kind, size, spec, worst, psnr)
                 count += 1
+                compared.add(spec)
+    missing = [case[0] for case in CASES if case[0] not in compared]
+    assert not missing, f"never compared with FFmpeg: {missing}"
     for spec in REFUSALS:
         source = fixture("testsrc2", (50, 30))
         (work / "refused.y4m").unlink(missing_ok=True)
@@ -271,4 +320,5 @@ def main():
 
 
 main()
+check_film_scales()
 check_graph_quoting()
