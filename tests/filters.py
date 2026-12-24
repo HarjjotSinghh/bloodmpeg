@@ -107,6 +107,7 @@ CASES = [
     ("crop='32+4*mod(-7,4)':'16*between(3,1,3)'", None, 0, 0),
     ("crop=w=16:h=ow", None, 0, 0),
     ("crop=w=16:h=16:x=y:y=2", None, 0, 0),
+    ("crop='iw/2:ih:0:0'", None, 0, 0),
     ("drawbox=4:2:16:8:red:2", None, 0, 0),
     ("drawbox=x=4:y=2:w=iw-8:h=ih-4:color=0x00ff00:t=fill", None, 0, 0),
     ("drawbox=-4:-2:20:10:blue:3", None, 0, 0),
