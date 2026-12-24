@@ -14,17 +14,20 @@ namespace app
 //    `eof_action` are refused.
 //  - trim takes `start`, `end`, `duration`, `start_frame` and `end_frame`, as plain decimal
 //    seconds. `start_pts` and `end_pts` count input ticks and are refused.
-//  - fade fades to or from black. Other colours are refused: FFmpeg converts the picture to RGB
-//    for them and the round trip cannot be reproduced bit for bit. `alpha` is refused.
+//  - fade with a colour other than black mixes in YUV, while FFmpeg goes through RGB, so pixels
+//    differ by rounding. `alpha` is refused.
 //  - setpts knows PTS, N, T, STARTPTS, STARTT, TB, FRAME_RATE and FR. The first frame's time is
 //    not subtracted from the others the way FFmpeg's demuxer does it, so inputs should start at 0.
 //  - At the end of the input fps follows FFmpeg 9: the last frame lasts as long as its container
 //    duration, or until the first frame a trim before it dropped, and one frame is always written.
 //  - Times after the chain must not decrease, and for MP4 must differ.
-//  - The chain works on one input. In `-filter_complex` these filters are refused.
+//  - The repeats of one frame are held together and may take 4 GiB at most.
+//  - The chain works on one input. `graph_time.blood` has these filters for `-filter_complex`.
 const TIMING_MS: i64 = 1000000
 const TIMING_LIMIT_NS: i64 = 10000000000000
 const TIMING_MAX_COPIES: i64 = 100000
+/// The most memory that the repeats of one frame may take together.
+const TIMING_MAX_BYTES: u64 = 4294967296
 
 @derive(Copy)
 enum TimingKind { Pixels, Fps, SetPts, Trim, Fade, Text }
@@ -66,17 +69,33 @@ struct TimingStage {
     fade_start_frame: i64
     fade_frames: i64
     fade_step: i64
+    fade_color: Yuv
     state: u64
     text: Option<TextLayer>
 }
 
 struct Retimer { stages: Vec<TimingStage>, dst: Geometry, frame_ns: u64 }
 
+/// Like `timing_plan`, for the pictures of the file `path`.
+fn film_timing(path: str, spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails { Problem } {
+    let found = timing_plan(spec, src, frame_ns)?
+    if !film_named(path) { return found }
+    let .Some(r) = move found else { return .None }
+    r.sited_left()
+    .Some(move r)
+}
+
+/// Like `filters_sited_left`, for the filters between the timing filters.
+fn Retimer.sited_left(mut r: Retimer) {
+    for i in 0..r.stages.len() { filters_sited_left(mut r.stages[i].plan.filters) }
+}
+
 priv fn timing_blank(kind: TimingKind, move plan: Plan, geometry: Geometry, rate: TimingRate) -> TimingStage {
     TimingStage {
         kind, plan, geometry, rate, round: .Near, next: 0, held: .None, expr: "", seen: false, first: 0, count: 0,
         cut_start: -1, cut_end: -1, cut_duration: 0, cut_start_frame: -1, cut_end_frame: -1, eof: false, stop: -1,
-        fade_out: false, fade_start_us: 0, fade_duration_us: 0, fade_start_frame: 0, fade_frames: 25, fade_step: 0, state: 0, text: .None
+        fade_out: false, fade_start_us: 0, fade_duration_us: 0, fade_start_frame: 0, fade_frames: 25, fade_step: 0,
+        fade_color: Yuv { y: 16, u: 128, v: 128 }, state: 0, text: .None
     }
 }
 
@@ -213,25 +232,14 @@ priv fn timing_parse_trim(text: str, geometry: Geometry, rate: TimingRate) -> Ti
 // Microseconds to milliseconds, halves away from zero as FFmpeg's rescale does.
 priv fn timing_rescale(us: i64) -> i64 { (us + 500) / 1000 }
 
-priv fn timing_black(text: str) -> bool {
-    let name = text.clone()
-    if name.ends_with("@1") || name.ends_with("@1.0") || name.ends_with("@1.00") {
-        let at = name.find("@") ?? name.len()
-        name = name[0..at].clone()
-    }
-    name == "black" || name == "#000000" || name == "0x000000"
-}
-
 priv fn timing_parse_fade(text: str, geometry: Geometry, rate: TimingRate) -> TimingStage fails { Problem } {
     let a = parse_args("fade", text, ["type|t", "start_frame|s", "nb_frames|n", "alpha", "start_time|st", "duration|d", "color|c"])?
     let stage = timing_blank(.Fade, move timing_nothing(), geometry, rate)
     let kind = a.text("type", "in")
     if kind != "in" && kind != "out" { fail Problem { message: "fade type must be in or out, not '$kind'" } }
     stage.fade_out = kind == "out"
-    if a.get("alpha") is .Some(v) && v != "0" { fail Problem { message: "fade does not support alpha" } }
-    if !timing_black(a.text("color", "black")) {
-        fail Problem { message: "fade supports only the colour black, not '${a.text("color", "")}'" }
-    }
+    if a.text("alpha", "0") != "0" { fail Problem { message: "fade does not support alpha" } }
+    stage.fade_color = parse_color(a.text("color", "black"))?
     if a.get("start_frame") is .Some(v) { stage.fade_start_frame = timing_count(v, "fade start_frame")? }
     if a.get("nb_frames") is .Some(v) { stage.fade_frames = timing_count(v, "fade nb_frames")? }
     if stage.fade_frames == 0 { fail Problem { message: "fade nb_frames must be at least 1" } }
@@ -280,7 +288,7 @@ fn timing_plan(spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails
             pending = ""
         }
         let eq = item.find("=") ?? item.len()
-        let text: str = if eq < item.len() { item[eq + 1..item.len()].clone() } else { "" }
+        let text: str = if eq < item.len() { unescape(item[eq + 1..item.len()].clone()) } else { "" }
         if name == "fps" {
             let stage = timing_parse_fps(text, geometry)?
             rate = stage.rate
@@ -295,7 +303,7 @@ fn timing_plan(spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails
         }
         else {
             let stage = timing_blank(.SetPts, move timing_nothing(), geometry, rate)
-            stage.expr = if text.is_empty() { "PTS" } else { unescape(text) }
+            stage.expr = parse_args("setpts", text, ["expr"])?.text("expr", "PTS")
             stages.push(stage)
         }
     }
@@ -342,6 +350,9 @@ priv fn timing_slot_ns(rate: TimingRate, n: i64) -> i64 {
 
 priv fn timing_repeat(move frame: TimingFrame, st: TimingStage, count: i64, mut out: Vec<TimingFrame>) fails { Problem } {
     if count > TIMING_MAX_COPIES { fail Problem { message: "fps would repeat one frame more than 100000 times" } }
+    if count.to_u64() * frame.pixels.len() > TIMING_MAX_BYTES {
+        fail Problem { message: "fps would repeat one frame $count times, which needs more than 4 GiB of memory" }
+    }
     let length = (1000000000 * st.rate.den + st.rate.num / 2) / st.rate.num
     let TimingFrame { pixels, .. } = move frame
     for k in 0..count {
@@ -416,7 +427,7 @@ priv fn timing_setpts(mut st: TimingStage, move frame: TimingFrame, mut out: Vec
     st.count += 1
     if value < -9000000000000000.0 || value > 9000000000000000.0 { fail Problem { message: "setpts result is out of range" } }
     let result = value.to_i64()
-    if result < 0 || result * TIMING_MS > TIMING_LIMIT_NS * 1000 {
+    if result < 0 || result > TIMING_LIMIT_NS * 1000 / TIMING_MS {
         fail Problem { message: "setpts gave the time ${result} ms, outside 0 to 10000000 seconds" }
     }
     let TimingFrame { pixels, span, .. } = move frame
@@ -452,15 +463,18 @@ priv fn timing_trim(mut st: TimingStage, move frame: TimingFrame, mut out: Vec<T
 
 // ---- fade ----
 
-// FFmpeg's fixed point blend towards black: luma 16, chroma 128, factor 0 to 65535.
-priv fn timing_blend(mut pixels: Vec<u8>, g: Geometry, factor: u64) {
-    let luma = g.w * g.h
+/// Blends a picture with `luma` and twice `chroma` samples towards colour `c`. `factor` out of
+/// 65536 is what stays of the picture. FFmpeg blends colours other than black in RGB, which rounds
+/// differently by a step or two.
+fn timing_blend_colour(mut pixels: Vec<u8>, luma: u64, chroma: u64, factor: i64, c: Yuv) {
     let rest = 65536 - factor
-    for i in 0..luma {
-        pixels[i] = ((pixels[i].to_u64() * factor + 16 * rest + 32768) / 65536).to_u8()
-    }
-    for i in luma..pixels.len() {
-        pixels[i] = ((pixels[i].to_u64() * factor + 128 * rest + 32759) / 65536).to_u8()
+    let base = c.y.to_i64() * rest + 32768
+    for i in 0..luma { pixels[i] = ((pixels[i].to_i64() * factor + base) >> 16).to_u8() }
+    for plane in 0u64..2 {
+        let to = (if plane == 0 { c.u } else { c.v }).to_i64() * rest + 32759
+        for i in luma + plane * chroma..luma + (plane + 1) * chroma {
+            pixels[i] = ((pixels[i].to_i64() * factor + to) >> 16).to_u8()
+        }
     }
 }
 
@@ -491,7 +505,8 @@ priv fn timing_fade(mut st: TimingStage, move frame: TimingFrame, mut out: Vec<T
     if st.fade_out { factor = 65535 - factor }
     let TimingFrame { pixels, time, span } = move frame
     if pixels.len() != st.geometry.bytes() { fail Problem { message: "invalid frame length" } }
-    if factor < 65535 { timing_blend(mut pixels, st.geometry, factor.to_u64()) }
+    let luma = st.geometry.w * st.geometry.h
+    if factor < 65535 { timing_blend_colour(mut pixels, luma, luma / 4, factor, st.fade_color) }
     out.push(TimingFrame { pixels: move pixels, time, span })
 }
 

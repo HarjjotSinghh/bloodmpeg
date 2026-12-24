@@ -1,0 +1,472 @@
+namespace app
+
+// Picture times inside a filter graph. A Reel is what one link of the graph carries: a list of
+// shots with their times in the time base of the link. The filters here only move, drop, repeat
+// or pair shots, so the whole schedule of a graph is known before any picture is decoded. Which
+// picture a shot shows is a number into the Board of `graph_board.blood`.
+
+/// Most shots one link may carry, the same limit as the encoder.
+const REEL_FRAMES: u64 = 100000
+
+/// Times must stay within this many seconds, which keeps every product in this file in range.
+const REEL_SECONDS: f64 = 1000000.0
+
+/// A shot that shows no picture, such as an overlay input before its first picture.
+const REEL_NONE: u64 = 18446744073709551615
+
+/// One picture on a link. `t` and `dur` count units of the time base of the link.
+@derive(Copy)
+struct Shot { t: i64, dur: i64, pic: u64 }
+
+/// The pictures of one link. `tb` is the length of a time unit in seconds. `rate` is the frame
+/// rate, 0/1 when it varies. `end` is where the stream stops. An endless reel would go on for
+/// ever, such as a looped still picture, and holds only its first REEL_FRAMES shots.
+/// `alpha` tells whether its pictures carry an alpha plane.
+struct Reel {
+    shots: Vec<Shot>
+    tb: TimingRate
+    rate: TimingRate
+    end: i64
+    endless: bool
+    w: u64
+    h: u64
+    alpha: bool
+}
+
+fn reel_like(r: Reel, move shots: Vec<Shot>, end: i64) -> Reel {
+    Reel { shots, tb: r.tb, rate: r.rate, end, endless: r.endless, w: r.w, h: r.h, alpha: r.alpha }
+}
+
+fn reel_clone(r: Reel) -> Reel { reel_like(r, r.shots.clone(), r.end) }
+
+// a * b / c with the remainder, without overflow for c below 2^62. The caller keeps the quotient
+// in range.
+priv fn reel_muldiv(a: u64, b: u64, c: u64) -> (u64, u64) {
+    if b == 0 || a <= 9223372036854775807 / b { return (a * b / c, a * b % c) }
+    let q: u64 = 0
+    let r: u64 = 0
+    let bit: u64 = 64
+    while bit > 0 {
+        bit -= 1
+        q = q * 2 + r * 2 / c
+        r = r * 2 % c
+        if (a >> bit) & 1 == 1 {
+            r += b % c
+            q += b / c + r / c
+            r = r % c
+        }
+    }
+    (q, r)
+}
+
+// Multiplies `t` by p/q with the given rounding, like av_rescale_rnd.
+priv fn reel_scale(t: i64, p: u64, q: u64, round: TimingRound) -> i64 {
+    let below = t < 0
+    let size = if below { (0 - t).to_u64() } else { t.to_u64() }
+    let (whole, rest) = reel_muldiv(size, p, q)
+    let up = match round {
+        .Zero => false,
+        .Inf => rest > 0,
+        .Down => below && rest > 0,
+        .Up => !below && rest > 0,
+        .Near => rest * 2 >= q,
+    }
+    if up { whole += 1 }
+    if below { 0 - whole.to_i64() } else { whole.to_i64() }
+}
+
+// Changes `t` from units of `from` to units of `to`.
+fn reel_convert(t: i64, from: TimingRate, to: TimingRate, round: TimingRound) -> i64 {
+    if from.num == to.num && from.den == to.den { return t }
+    let p = from.num * to.den
+    let q = from.den * to.num
+    let g = timing_gcd(p, q)
+    reel_scale(t, p / g, q / g, round)
+}
+
+fn reel_near(t: i64, from: TimingRate, to: TimingRate) -> i64 { reel_convert(t, from, to, .Near) }
+
+/// The time unit of microseconds.
+fn reel_micro() -> TimingRate { TimingRate { num: 1, den: 1000000 } }
+
+fn reel_seconds(t: i64, tb: TimingRate) -> f64 { t.to_f64() * tb.num.to_f64() / tb.den.to_f64() }
+
+/// The length of one frame of `rate` in units of `tb`, or 0 when the rate varies.
+fn reel_frame(rate: TimingRate, tb: TimingRate) -> i64 {
+    if rate.num == 0 { 0 } else { reel_near(1, TimingRate { num: rate.den, den: rate.num }, tb) }
+}
+
+/// The length of one frame of `r`, from the shot itself when the rate varies.
+fn reel_step(r: Reel, i: u64) -> i64 {
+    let step = reel_frame(r.rate, r.tb)
+    if step > 0 { step } else if r.shots[i].dur > 0 { r.shots[i].dur } else { 1 }
+}
+
+fn reel_push(mut out: Vec<Shot>, shot: Shot) fails { Problem } {
+    if out.len() >= REEL_FRAMES { fail Problem { message: "too many frames" } }
+    out.push(shot)
+}
+
+/// Turns seconds from an expression into units of `tb`.
+fn reel_ticks(value: f64, tb: TimingRate, what: str) -> i64 fails { Problem } {
+    let seconds = value * tb.num.to_f64() / tb.den.to_f64()
+    if !(seconds.abs() <= REEL_SECONDS) { fail Problem { message: "$what: time out of range" } }
+    std.f64.trunc(value).to_i64()
+}
+
+/// `fps`: one shot in every slot of the new rate, repeating or dropping shots.
+fn reel_fps(r: Reel, rate: TimingRate, round: TimingRound) -> Reel fails { Problem } {
+    let tb = TimingRate { num: rate.den, den: rate.num }
+    let out: Vec<Shot> = []
+    let made = Reel { shots: [], tb, rate, end: reel_convert(r.end, r.tb, tb, round), endless: r.endless, w: r.w, h: r.h, alpha: r.alpha }
+    let next: i64 = 0
+    for i in 0..r.shots.len() {
+        if i == 0 { next = reel_convert(r.shots[0].t, r.tb, tb, round) }
+        let stop = if i + 1 < r.shots.len() { reel_convert(r.shots[i + 1].t, r.tb, tb, round) } else { made.end }
+        while next < stop {
+            if out.len() == REEL_FRAMES && r.endless { break }
+            reel_push(mut out, Shot { t: next, dur: 1, pic: r.shots[i].pic })?
+            next += 1
+        }
+    }
+    if out.len() > 0 { made.end = out[out.len() - 1].t + 1 }
+    made.shots = move out
+    made
+}
+
+/// `setpts`: gives every shot the time that `text` works out.
+fn reel_setpts(r: Reel, text: str) -> Reel fails { Problem } {
+    let vars = Vars.new()
+    let unit = r.tb.num.to_f64() / r.tb.den.to_f64()
+    let nan = std.f64.sqrt(-1.0)
+    vars.set("TB", unit)
+    let rate = if r.rate.num == 0 { nan } else { r.rate.num.to_f64() / r.rate.den.to_f64() }
+    vars.set("FRAME_RATE", rate)
+    vars.set("FR", rate)
+    for name in ["PREV_INPTS", "PREV_INT", "PREV_OUTPTS", "PREV_OUTT"] { vars.set(name, nan) }
+    let first = if r.shots.is_empty() { 0.0 } else { r.shots[0].t.to_f64() }
+    vars.set("STARTPTS", first)
+    vars.set("STARTT", first * unit)
+    let out: Vec<Shot> = []
+    for i in 0..r.shots.len() {
+        let shot = r.shots[i]
+        vars.set("N", i.to_f64())
+        vars.set("PTS", shot.t.to_f64())
+        vars.set("T", shot.t.to_f64() * unit)
+        let t = reel_ticks(evaluate(text, vars)?, r.tb, "setpts")?
+        reel_push(mut out, Shot { t, dur: shot.dur, pic: shot.pic })?
+        vars.set("PREV_INPTS", shot.t.to_f64())
+        vars.set("PREV_INT", shot.t.to_f64() * unit)
+        vars.set("PREV_OUTPTS", t.to_f64())
+        vars.set("PREV_OUTT", t.to_f64() * unit)
+    }
+    vars.set("N", r.shots.len().to_f64())
+    vars.set("PTS", r.end.to_f64())
+    vars.set("T", r.end.to_f64() * unit)
+    let end = reel_ticks(evaluate(text, vars)?, r.tb, "setpts")?
+    reel_like(r, move out, end)
+}
+
+/// Limits of `trim`. Times are microseconds and -1 stands for a limit that is not given.
+struct ReelCut { start: i64, end: i64, span: i64, start_frame: i64, end_frame: i64 }
+
+/// `trim`: keeps the shots between the limits. Times stay as they are.
+fn reel_trim(r: Reel, cut: ReelCut) -> Reel {
+    let out: Vec<Shot> = []
+    let start = reel_near(cut.start, reel_micro(), r.tb)
+    let stop = reel_near(cut.end, reel_micro(), r.tb)
+    let span = reel_near(cut.span, reel_micro(), r.tb)
+    let first: Option<i64> = .None
+    let made = reel_like(r, [], r.end)
+    let open = cut.start < 0 && cut.start_frame < 0
+    for i in 0..r.shots.len() {
+        let shot = r.shots[i]
+        let n = i.to_i64()
+        if first is .None {
+            if !open && !(cut.start_frame >= 0 && n >= cut.start_frame) && !(cut.start >= 0 && shot.t >= start) { continue }
+            first = .Some(shot.t)
+        }
+        let from = first ?? shot.t
+        let bound = cut.end >= 0 || cut.end_frame >= 0 || cut.span >= 0
+        if bound && !(cut.end_frame >= 0 && n < cut.end_frame) && !(cut.end >= 0 && shot.t < stop) &&
+            !(cut.span >= 0 && shot.t - from < span) {
+            made.end = shot.t
+            made.endless = false
+            break
+        }
+        out.push(shot)
+    }
+    made.shots = move out
+    made
+}
+
+/// `reverse`: the pictures run backwards, the times stay.
+fn reel_reverse(r: Reel) -> Reel fails { Problem } {
+    if r.endless { fail Problem { message: "reverse needs an input that ends" } }
+    let n = r.shots.len()
+    reel_like(r, [Shot { t: r.shots[i].t, dur: r.shots[i].dur, pic: r.shots[n - 1 - i].pic } for i in 0..n], r.end)
+}
+
+/// `loop`: plays `size` shots from shot `start` another `times` times, for ever when `times` is
+/// negative. Later shots move back by the length of the repeats. FFmpeg counts the first shot as
+/// number 1 here, so a `start` of 0 and one of 1 mean the same.
+fn reel_loop(r: Reel, times: i64, size: u64, number: u64) -> Reel fails { Problem } {
+    let n = r.shots.len()
+    let start = if number == 0 { 0 } else { number - 1 }
+    if times == 0 || size == 0 || start >= n { return reel_clone(r) }
+    let stop = std.num.min(n, start + size)
+    let from = r.shots[start].t
+    let length = r.shots[stop - 1].t + reel_step(r, stop - 1) - from
+    if length <= 0 { fail Problem { message: "loop needs increasing times" } }
+    let out: Vec<Shot> = [r.shots[i] for i in 0..stop]
+    let shift: i64 = 0
+    let round: i64 = 0
+    while times < 0 || round < times {
+        round += 1
+        shift += length
+        if out.len() >= REEL_FRAMES && times < 0 { break }
+        for i in start..stop {
+            if out.len() >= REEL_FRAMES && times < 0 { break }
+            reel_push(mut out, Shot { t: r.shots[i].t + shift, dur: r.shots[i].dur, pic: r.shots[i].pic })?
+        }
+    }
+    let made = reel_like(r, [], r.end + shift)
+    if times < 0 { made.endless = true }
+    else { for i in stop..n { reel_push(mut out, Shot { t: r.shots[i].t + shift, dur: r.shots[i].dur, pic: r.shots[i].pic })? } }
+    made.shots = move out
+    made
+}
+
+/// `tpad`: `before` shots of picture `head` in front and `after` shots of `tail` at the end.
+/// A negative `after` never stops.
+fn reel_tpad(r: Reel, before: i64, after: i64, head: u64, tail: u64) -> Reel fails { Problem } {
+    if r.shots.is_empty() { return reel_clone(r) }
+    let step = reel_step(r, 0)
+    let first = r.shots[0].t
+    let out: Vec<Shot> = []
+    for i in 0..before.to_u64() { reel_push(mut out, Shot { t: first + i.to_i64() * step, dur: step, pic: head })? }
+    let shift = before * step
+    for s in r.shots { reel_push(mut out, Shot { t: s.t + shift, dur: s.dur, pic: s.pic })? }
+    let made = reel_like(r, [], r.end + shift)
+    let k: i64 = 0
+    while !r.endless && (after < 0 || k < after) {
+        if after < 0 && out.len() >= REEL_FRAMES { break }
+        reel_push(mut out, Shot { t: made.end, dur: step, pic: tail })?
+        made.end += step
+        k += 1
+    }
+    if after < 0 { made.endless = true }
+    made.shots = move out
+    made
+}
+
+/// `select`: keeps the shots for which `text` is not zero.
+fn reel_select(r: Reel, text: str) -> Reel fails { Problem } {
+    let vars = Vars.new()
+    let unit = r.tb.num.to_f64() / r.tb.den.to_f64()
+    let nan = std.f64.sqrt(-1.0)
+    vars.set("TB", unit)
+    for name in ["prev_pts", "prev_t", "prev_selected_pts", "prev_selected_t", "prev_selected_n"] { vars.set(name, nan) }
+    if !r.shots.is_empty() {
+        vars.set("start_pts", r.shots[0].t.to_f64())
+        vars.set("start_t", r.shots[0].t.to_f64() * unit)
+    }
+    let out: Vec<Shot> = []
+    for i in 0..r.shots.len() {
+        let pts = r.shots[i].t.to_f64()
+        vars.set("n", i.to_f64())
+        vars.set("selected_n", out.len().to_f64())
+        vars.set("pts", pts)
+        vars.set("t", pts * unit)
+        let value = evaluate(text, vars)?
+        // FFmpeg keeps the picture for a value that is not a number, too.
+        if value != 0.0 {
+            out.push(r.shots[i])
+            vars.set("prev_selected_n", i.to_f64())
+            vars.set("prev_selected_pts", pts)
+            vars.set("prev_selected_t", pts * unit)
+        }
+        vars.set("prev_pts", pts)
+        vars.set("prev_t", pts * unit)
+    }
+    reel_like(r, move out, r.end)
+}
+
+/// What a joined input does before its first shot and after its last one: `Stop` holds back or
+/// ends the output, `Null` shows nothing and `Hold` keeps the last picture.
+enum ReelEdge { Stop, Null, Hold }
+
+/// How one input takes part in a join. An output shot is made whenever an input of the highest
+/// `sync` level that still runs has a new shot.
+struct ReelSync { before: ReelEdge, after: ReelEdge, sync: u64 }
+
+/// One moment of a join: `at[k]` is the shot number of input `k`, or REEL_NONE.
+struct ReelMeet { t: i64, at: Vec<u64> }
+
+/// All moments of a join, in units of `tb`, and where the output stops.
+struct ReelJoin { meets: Vec<ReelMeet>, tb: TimingRate, end: i64, endless: bool }
+
+/// The time base FFmpeg picks for a join: the largest unit that measures all inputs, or a
+/// microsecond when that one is too fine.
+fn reel_common(inputs: [Reel]) -> TimingRate {
+    let tb = inputs[0].tb
+    for k in 1..inputs.len() {
+        let b = inputs[k].tb
+        let num = timing_gcd(tb.num, b.num)
+        let den = tb.den / timing_gcd(tb.den, b.den) * b.den
+        if den > 500000 { return reel_micro() }
+        tb = TimingRate { num, den }
+    }
+    tb
+}
+
+/// Pairs the shots of several inputs by time, like FFmpeg's framesync.
+fn reel_join(inputs: [Reel], how: [ReelSync]) -> ReelJoin fails { Problem } {
+    let count = inputs.len()
+    let tb = reel_common(inputs)
+    let next: Vec<u64> = [0u64 for _ in 0..count]
+    let state: Vec<u64> = [0u64 for _ in 0..count]   // 0 not started, 1 running, 2 ended
+    let show: Vec<u64> = [REEL_NONE for _ in 0..count]
+    let meets: Vec<ReelMeet> = []
+    let last: i64 = 0
+    let endless = false
+    let finite = false
+    for r in inputs { if r.endless { endless = true } else { finite = true } }
+    let cut = false
+    let never: i64 = 9223372036854775807
+    while true {
+        let level: u64 = 0
+        let now = never
+        let times: Vec<i64> = [never for _ in 0..count]
+        for k in 0..count {
+            if state[k] == 2 { continue }
+            if next[k] < inputs[k].shots.len() {
+                times[k] = reel_near(inputs[k].shots[next[k]].t, inputs[k].tb, tb)
+                level = std.num.max(level, how[k].sync)
+            } else if state[k] == 1 && !(how[k].after is .Hold) {
+                // The end counts from the start of the last picture, one tick later.
+                let shots = inputs[k].shots
+                times[k] = reel_near(shots[shots.len() - 1].t + 1, inputs[k].tb, tb)
+            }
+            now = std.num.min(now, times[k])
+        }
+        if now == never || level == 0 { break }
+        let ready = false
+        let stop = false
+        for k in 0..count {
+            if times[k] != now { continue }
+            if next[k] < inputs[k].shots.len() {
+                show[k] = next[k]
+                next[k] += 1
+                state[k] = 1
+                if how[k].sync == level { ready = true }
+            } else {
+                show[k] = REEL_NONE
+                state[k] = 2
+                if how[k].after is .Stop {
+                    stop = true
+                    if inputs[k].endless { cut = true }
+                }
+            }
+        }
+        if stop { last = now; break }
+        for k in 0..count { if state[k] == 0 && how[k].before is .Stop { ready = false } }
+        if ready {
+            if meets.len() >= REEL_FRAMES {
+                if endless { break }
+                fail Problem { message: "too many frames" }
+            }
+            meets.push(ReelMeet { t: now, at: show.clone() })
+        }
+        last = now
+    }
+    // Only REEL_FRAMES shots of a looped input exist, so a longer partner cannot be joined to it.
+    if cut && finite { fail Problem { message: "too many frames in a looped input" } }
+    // Without a stopping input the output runs until the longest input ends.
+    for k in 0..count {
+        if how[k].after is .Hold && !inputs[k].shots.is_empty() && !(meets.is_empty()) {
+            last = std.num.max(last, reel_near(inputs[k].end, inputs[k].tb, tb))
+        }
+    }
+    for k in 0..count { if how[k].after is .Stop && !inputs[k].endless { endless = false } }
+    ReelJoin { meets, tb, end: last, endless }
+}
+
+/// `concat`: one reel after another. `sounds` gives the length of the sound of every segment in
+/// microseconds, 0 without sound. A segment lasts as long as its longer half. The start of every
+/// segment is appended to `starts`.
+fn reel_concat(parts: [Reel], sounds: [i64], mut starts: Vec<i64>) -> Reel fails { Problem } {
+    let tb = reel_micro()
+    let out: Vec<Shot> = []
+    let base: i64 = 0
+    let rate = parts[0].rate
+    let alpha = false
+    for s in 0..parts.len() {
+        let r = parts[s]
+        if r.endless && s + 1 < parts.len() { fail Problem { message: "concat needs inputs that end" } }
+        if r.rate.num != rate.num || r.rate.den != rate.den { rate = TimingRate { num: 0, den: 1 } }
+        if r.alpha { alpha = true }
+        starts.push(base)
+        let length: i64 = sounds[s]
+        for i in 0..r.shots.len() {
+            let t = reel_near(r.shots[i].t, r.tb, tb)
+            reel_push(mut out, Shot { t: base + t, dur: reel_near(r.shots[i].dur, r.tb, tb), pic: r.shots[i].pic })?
+            // FFmpeg takes the average step between the pictures as the length of the last one.
+            let step = if i == 0 { reel_near(reel_step(r, i), r.tb, tb) } else { reel_near(t, TimingRate { num: 1, den: i }, TimingRate { num: 1, den: 1 }) }
+            length = std.num.max(length, t + step)
+        }
+        base += length
+    }
+    let last = parts[parts.len() - 1]
+    Reel { shots: out, tb, rate, end: base, endless: last.endless, w: last.w, h: last.h, alpha }
+}
+
+/// One output frame of the encoder, in nanoseconds.
+struct ReelSlot { t: u64, dur: u64, pic: u64 }
+
+/// Places shots on the frame grid of the output like `-fps_mode vfr`: a shot rounds to a slot, one
+/// that lands on a taken slot moves to the next, and one too far behind is dropped. Without a
+/// constant rate every unit of the time base is a slot. Times come out rounded to milliseconds,
+/// which is what the MP4 writer keeps.
+fn reel_slots(r: Reel) -> Vec<ReelSlot> fails { Problem } {
+    if r.endless { fail Problem { message: "the filter graph never ends: use -t, trim or shortest=1" } }
+    let grid = if r.rate.num == 0 { r.tb } else { TimingRate { num: r.rate.den, den: r.rate.num } }
+    let factor = r.tb.num.to_f64() * grid.den.to_f64() / (r.tb.den.to_f64() * grid.num.to_f64())
+    let whole = grid.num == r.tb.num && grid.den == r.tb.den
+    let out: Vec<ReelSlot> = []
+    let next: i64 = 0
+    for i in 0..r.shots.len() {
+        let shot = r.shots[i]
+        let at = if whole { shot.t.to_f64() } else { shot.t.to_f64() * factor }
+        let step = if whole { shot.dur.to_f64() } else { shot.dur.to_f64() * factor }
+        let lead = at - next.to_f64()
+        let delta = lead + step
+        if lead < 0.0 && delta > 0.0 { at = next.to_f64() }
+        if delta <= -0.6 { continue }
+        // FFmpeg nudges a time between two slots upwards, so halves round up.
+        if delta > 0.6 { next = reel_even(if at == std.f64.floor(at) { at } else { at + 1.0 / 131072.0 }) }
+        let t = reel_slot_ns(next, grid)
+        next += 1
+        if out.len() > 0 {
+            let before = out.len() - 1
+            // Two slots can share a millisecond only when the time base is finer than that.
+            if t <= out[before].t { continue }
+            out[before].dur = t - out[before].t
+        }
+        out.push(ReelSlot { t, dur: std.num.max(1000000, reel_slot_ns(reel_step(r, i), r.tb)), pic: shot.pic })
+    }
+    if out.is_empty() { fail Problem { message: "no video frames" } }
+    out
+}
+
+// Rounds halves to the even neighbour, like llrint.
+priv fn reel_even(x: f64) -> i64 {
+    let low = std.f64.floor(x)
+    let n = low.to_i64()
+    let part = x - low
+    if part > 0.5 || (part == 0.5 && n % 2 != 0) { n + 1 } else { n }
+}
+
+priv fn reel_slot_ns(n: i64, tb: TimingRate) -> u64 {
+    reel_near(n, tb, TimingRate { num: 1, den: 1000 }).to_u64() * 1000000
+}
