@@ -134,6 +134,37 @@ def check_aac_stays(work, ext):
         assert payloads(out, "0:a:0") == payloads(film, "0:a:0"), "packets of the copy differ"
 
 
+def check_only_sound(work, codec, ext, target):
+    """A film without a picture gives a file of sound, with and without `-vn`."""
+    src = work / f"only.{codec}.to.{target}.{ext}"
+    ffmpeg(*TONE, "-t", "1", "-c:a", codec, str(src))
+    for i, flags in enumerate((["-c", "copy"], ["-c:a", "copy"], [])):
+        out, ref = work / f"only.{codec}.{ext}.{i}.{target}", work / f"only.{codec}.{ext}.{i}.ref.{target}"
+        bmpeg("-i", str(src), *flags, str(out))
+        # Without `-c` bmpeg copies sound that fits and FFmpeg encodes it again.
+        ffmpeg("-i", str(src), "-c", "copy", str(ref))
+        same_sound(out, ref)
+        assert len(info(out)["streams"]) == 1, "more than the sound"
+    out = work / f"only.{codec}.{ext}.new.{target}"
+    bmpeg("-i", str(src), "-b:a", "96k", str(out))
+    assert sound_info(out)["codec_name"] == "aac"
+    assert abs(len(samples(out)) - len(samples(src))) <= 2 * 1024, "the length changed"
+    refused(work / f"only.{codec}.{ext}.none.{target}", "-i", str(src), "-an")
+
+
+def check_song(work, name, target):
+    """A song goes into a film file as it is with `-c copy`, and as AAC without."""
+    src = work / f"song.{target}.{name}"
+    ffmpeg(*TONE, "-t", "1", str(src))
+    out, ref = work / f"song.{name}.{target}", work / f"song.{name}.ref.{target}"
+    bmpeg("-i", str(src), "-c", "copy", str(out))
+    ffmpeg("-i", str(src), "-c", "copy", str(ref))
+    assert payloads(out, "0:a:0") == payloads(ref, "0:a:0"), "sound packets differ"
+    out = work / f"song.{name}.new.{target}"
+    bmpeg("-i", str(src), str(out))
+    assert sound_info(out)["codec_name"] == "aac"
+
+
 def check_raw_cut(work, kind, ext):
     """A cut plays exactly the samples of that part of the source, to the sample."""
     src, out = raw(work, kind), work / f"{kind}.cut.{ext}"
@@ -537,6 +568,11 @@ def tests(work):
         yield f"{kind} into MOV is refused", lambda k=kind: check_not_into_mov(work, k)
     for ext in ("mp4", "mov"):
         yield f"AAC of a {ext} goes into no other kind of sound", lambda e=ext: check_aac_stays(work, e)
+    for codec, ext, target in (("aac", "mp4", "mp4"), ("aac", "mov", "mp4"), ("aac", "mp4", "mov"), ("ac3", "mp4", "mp4")):
+        yield f"{codec} alone, {ext} to {target}", lambda a=(codec, ext, target): check_only_sound(work, *a)
+    for name in ("m4a", "aac", "wav"):
+        for target in ("mp4", "mov"):
+            yield f"a {name} song into {target}", lambda a=(name, target): check_song(work, *a)
     for kind in ("mp3", "opus", "flac", "wav"):
         yield f"{kind} in MP4 decoded", lambda k=kind: check_decode(work, k)
     for kind in ("mp3", "opus", "flac", "ac3"):
