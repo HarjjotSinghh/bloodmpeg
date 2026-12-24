@@ -1,0 +1,207 @@
+namespace hevcdec
+
+// Motion compensated prediction (clause 8.5.3.3): fractional sample interpolation and weighted
+// sample prediction for 8-bit samples. Predictions are kept at 14-bit precision until stored.
+
+/// Interpolation filter taps. Luma rows for quarter positions 0 to 3 of eight taps come first (32
+/// values), then chroma rows for eighth positions 0 to 7 of four taps (32 values).
+const TAPS: [i64; 64] = [
+    0, 0, 0, 64, 0, 0, 0, 0,
+    -1, 4, -10, 58, 17, -5, 1, 0,
+    -1, 4, -11, 40, 40, -11, 4, -1,
+    0, 1, -5, 17, 58, -10, 4, -1,
+    0, 64, 0, 0,
+    -2, 58, 10, -2,
+    -4, 54, 16, -2,
+    -6, 46, 28, -4,
+    -4, 36, 36, -4,
+    -4, 28, 46, -6,
+    -2, 16, 54, -4,
+    -2, 10, 58, -2,
+]
+
+/// Copies the `ww` x `wh` window with top-left sample (x0, y0) out of a plane of `pw` x `ph` samples
+/// starting at `base` in `rp`. Coordinates outside the plane repeat the nearest edge sample.
+fn fetch_window(mut win: [i64], rp: [u8], base: u64, pw: i64, ph: i64, x0: i64, y0: i64, ww: u64, wh: u64) {
+    let wwi = ww.to_i64()
+    let whi = wh.to_i64()
+    let inside = x0 >= 0 && y0 >= 0 && x0 + wwi <= pw && y0 + whi <= ph
+    for j in 0..wh {
+        let yy = y0 + j.to_i64()
+        if inside {
+            let row = base + (yy * pw + x0).to_u64()
+            for i in 0..ww { win[j * ww + i] = rp[row + i].to_i64() }
+        } else {
+            let cy = std.num.clamp(yy, 0, ph - 1)
+            let row = base + (cy * pw).to_u64()
+            for i in 0..ww {
+                let cx = std.num.clamp(x0 + i.to_i64(), 0, pw - 1)
+                win[j * ww + i] = rp[row + cx.to_u64()].to_i64()
+            }
+        }
+    }
+}
+
+/// Interpolates a `w` x `h` block whose integer position in the plane is (xi, yi) with fractions
+/// (fx, fy) (quarter samples for luma, eighth samples for chroma). The result is `out`, row by row
+/// with stride `w`, at 14-bit precision. `win` and `mid` are scratch.
+fn mc_block(mut out: [i64], mut win: [i64], mut mid: [i64], rp: [u8], base: u64, pw: i64, ph: i64, xi: i64, yi: i64, fx: u64, fy: u64, w: u64, h: u64, chroma: bool) {
+    let nt: u64 = if chroma { 4 } else { 8 }
+    let bef: i64 = if chroma { 1 } else { 3 }
+    let tb: u64 = if chroma { 32 } else { 0 }
+    if fx == 0 && fy == 0 {
+        fetch_window(mut win, rp, base, pw, ph, xi, yi, w, h)
+        for k in 0..w * h { out[k] = win[k] << 6 }
+        return
+    }
+    let ex: u64 = if fx != 0 { nt - 1 } else { 0 }
+    let ey: u64 = if fy != 0 { nt - 1 } else { 0 }
+    let x0 = if fx != 0 { xi - bef } else { xi }
+    let y0 = if fy != 0 { yi - bef } else { yi }
+    let ww = w + ex
+    let wh = h + ey
+    fetch_window(mut win, rp, base, pw, ph, x0, y0, ww, wh)
+    if fy == 0 {
+        let t = tb + fx * nt
+        for j in 0..h {
+            for i in 0..w {
+                let s: i64 = 0
+                for k in 0..nt { s += TAPS[t + k] * win[j * ww + i + k] }
+                out[j * w + i] = s
+            }
+        }
+    } else if fx == 0 {
+        let t = tb + fy * nt
+        for j in 0..h {
+            for i in 0..w {
+                let s: i64 = 0
+                for k in 0..nt { s += TAPS[t + k] * win[(j + k) * ww + i] }
+                out[j * w + i] = s
+            }
+        }
+    } else {
+        let tx = tb + fx * nt
+        let ty = tb + fy * nt
+        for j in 0..wh {
+            for i in 0..w {
+                let s: i64 = 0
+                for k in 0..nt { s += TAPS[tx + k] * win[j * ww + i + k] }
+                mid[j * w + i] = s
+            }
+        }
+        for j in 0..h {
+            for i in 0..w {
+                let s: i64 = 0
+                for k in 0..nt { s += TAPS[ty + k] * mid[(j + k) * w + i] }
+                out[j * w + i] = s >> 6
+            }
+        }
+    }
+}
+
+/// Writes a single-list prediction `p` (stride `w`) to the plane at (x, y): the weighted sample
+/// `((p * wt + 2^(sh-1)) >> sh) + off`, clipped to 8 bits. Default prediction is wt 1, off 0, sh 6.
+fn store_uni(mut pl: [u8], p: [i64], base: u64, stride: u64, x: u64, y: u64, w: u64, h: u64, wt: i64, off: i64, sh: i64) {
+    let rnd: i64 = 1 << (sh - 1)
+    for j in 0..h {
+        let row = base + (y + j) * stride + x
+        for i in 0..w {
+            let v = ((p[j * w + i] * wt + rnd) >> sh) + off
+            pl[row + i] = std.num.clamp(v, 0, 255).to_u8()
+        }
+    }
+}
+
+/// Writes the weighted average of two predictions to the plane at (x, y):
+/// `(p0 * w0 + p1 * w1 + ((o0 + o1 + 1) << sh)) >> (sh + 1)`, clipped to 8 bits. Default
+/// prediction is weights 1, offsets 0, sh 6.
+fn store_bi(mut pl: [u8], p0: [i64], p1: [i64], base: u64, stride: u64, x: u64, y: u64, w: u64, h: u64, w0: i64, w1: i64, o0: i64, o1: i64, sh: i64) {
+    let add: i64 = (o0 + o1 + 1) << sh
+    let s1 = sh + 1
+    for j in 0..h {
+        let row = base + (y + j) * stride + x
+        for i in 0..w {
+            let k = j * w + i
+            let v = (p0[k] * w0 + p1[k] * w1 + add) >> s1
+            pl[row + i] = std.num.clamp(v, 0, 255).to_u8()
+        }
+    }
+}
+
+/// Takes the sample buffer of reference slot `slot` out of the buffer, leaving it empty until
+/// `put_ref` gives it back.
+fn Dec.take_ref(mut d: Dec, slot: u64) -> Vec<u8> {
+    std.mem.replace(mut d.dpb[slot].planes, [])
+}
+
+/// Returns a buffer taken with `take_ref`.
+fn Dec.put_ref(mut d: Dec, slot: u64, move planes: Vec<u8>) {
+    d.dpb[slot].planes = planes
+}
+
+/// Predicts the samples of the prediction block at luma (x, y) of w x h samples from the motion in
+/// `Dec.pu`, into the current picture. Refuses a missing reference.
+fn Dec.mc_pu(mut d: Dec, x: u64, y: u64, w: u64, h: u64) fails { Error } {
+    refuse(d.pu[0] < 0 && d.pu[1] < 0, "inter block without a reference")?
+    for c in 0..3 {
+        let cw: u64 = if c == 0 { w } else { w / 2 }
+        let chh: u64 = if c == 0 { h } else { h / 2 }
+        let bx: i64 = if c == 0 { x.to_i64() } else { (x / 2).to_i64() }
+        let by: i64 = if c == 0 { y.to_i64() } else { (y / 2).to_i64() }
+        let pw = d.stride(c).to_i64()
+        let ph: i64 = if c == 0 { d.h.to_i64() } else { d.ch.to_i64() }
+        let base = d.base(c)
+        let n: u64 = 0
+        let wts: Vec<i64> = [1, 0, 1, 0]
+        let denom: i64 = if c == 0 { d.sl.wp_denom_y } else { d.sl.wp_denom_c }
+        for l in 0..2 {
+            let r = d.pu[l]
+            if r < 0 { continue }
+            let at = l * 16 + r.to_u64()
+            let slot = d.rl_slot[at]
+            refuse(slot < 0, "missing reference picture")?
+            let mvx = d.pu[2 + l * 2]
+            let mvy = d.pu[3 + l * 2]
+            let xi: i64 = 0
+            let yi: i64 = 0
+            let fx: u64 = 0
+            let fy: u64 = 0
+            if c == 0 {
+                xi = bx + (mvx >> 2)
+                yi = by + (mvy >> 2)
+                fx = (mvx & 3).to_u64()
+                fy = (mvy & 3).to_u64()
+            } else {
+                xi = bx + (mvx >> 3)
+                yi = by + (mvy >> 3)
+                fx = (mvx & 7).to_u64()
+                fy = (mvy & 7).to_u64()
+            }
+            if d.sl.weighted {
+                let wi = ((at * 3) + c) * 2
+                wts[n * 2] = d.sl.wp[wi]
+                wts[n * 2 + 1] = d.sl.wp[wi + 1]
+            }
+            let planes = d.take_ref(slot.to_u64())
+            let ok = planes.len() == d.planes.len()
+            if ok {
+                if n == 0 {
+                    mc_block(mut d.pred0, mut d.src, mut d.mtmp, planes, base, pw, ph, xi, yi, fx, fy, cw, chh, c > 0)
+                } else {
+                    mc_block(mut d.pred1, mut d.src, mut d.mtmp, planes, base, pw, ph, xi, yi, fx, fy, cw, chh, c > 0)
+                }
+            }
+            d.put_ref(slot.to_u64(), move planes)
+            refuse(!ok, "reference picture of another size")?
+            n += 1
+        }
+        let sh: i64 = if d.sl.weighted { denom + 6 } else { 6 }
+        let ox: u64 = if c == 0 { x } else { x / 2 }
+        let oy: u64 = if c == 0 { y } else { y / 2 }
+        if n == 1 {
+            store_uni(mut d.planes, d.pred0, base, pw.to_u64(), ox, oy, cw, chh, wts[0], wts[1], sh)
+        } else {
+            store_bi(mut d.planes, d.pred0, d.pred1, base, pw.to_u64(), ox, oy, cw, chh, wts[0], wts[2], wts[1], wts[3], sh)
+        }
+    }
+}
