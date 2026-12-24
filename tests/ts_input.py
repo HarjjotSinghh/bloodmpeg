@@ -145,6 +145,51 @@ def test_refuses_audio_only(tmp):
     bmpeg("-i", str(tmp / "a.ts"), "-c", "copy", str(tmp / "a.mp4"), reject=True)
 
 
+def pixels(path, *args):
+    """md5 of every decoded video frame's pixels, without stamps."""
+    out = ffmpeg("-i", str(path), *args, "-map", "0:v", "-f", "framemd5", "-").decode()
+    return [l.split(",")[-1].strip() for l in out.splitlines() if l and not l.startswith("#")]
+
+
+def bframe_fixture(tmp):
+    return fixture(tmp, "src.ts", *X264.split(), "-bf", "2", "-g", "25", *AAC.split(), "-f", "mpegts")
+
+
+def test_filter_matches_ffmpeg(tmp):
+    ts = bframe_fixture(tmp)
+    bmpeg("-i", str(ts), "-vf", "hflip", "-qp", "0", str(tmp / "f.mp4"))
+    assert pixels(tmp / "f.mp4") == pixels(ts, "-vf", "hflip")
+
+
+def test_ffv1_mkv_matches_ffmpeg(tmp):
+    ts = bframe_fixture(tmp)
+    bmpeg("-i", str(ts), "-c:v", "ffv1", str(tmp / "o.mkv"))
+    assert pixels(tmp / "o.mkv") == pixels(ts)
+
+
+def test_extract_audio(tmp):
+    ts = bframe_fixture(tmp)
+    bmpeg("-i", str(ts), "-vn", str(tmp / "a.wav"))
+    ffmpeg("-i", str(ts), "-vn", str(tmp / "ref.wav"))
+    ours, theirs = (tmp / "a.wav").stat().st_size, (tmp / "ref.wav").stat().st_size
+    # FFmpeg keeps up to a frame more of the stream's tail; we write whole AAC frames only.
+    assert abs(ours - theirs) <= 2 * 1024 * 2, (ours, theirs)
+    bmpeg("-i", str(ts), "-vn", str(tmp / "a.m4a"))
+    assert b"aac" in command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(tmp / "a.m4a"))
+
+
+def test_probe(tmp):
+    import json
+    ts = bframe_fixture(tmp)
+    ours = json.loads(command(binary, "--probe", str(ts)))
+    theirs = json.loads(command("ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(ts)))
+    assert ours["format"]["format_name"] == theirs["format"]["format_name"]
+    assert len(ours["streams"]) == len(theirs["streams"])
+    for a, b in zip(ours["streams"], theirs["streams"]):
+        for key in ("codec_name", "codec_type", "width", "height", "sample_rate", "channels", "profile"):
+            assert a.get(key) == b.get(key), (key, a.get(key), b.get(key))
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
