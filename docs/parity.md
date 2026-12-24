@@ -39,7 +39,9 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
 | H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping and scaling matrices work. No interlacing, long-term references, 10-bit or 4:2:2. 2 to 9 times slower than FFmpeg above 720p |
-| H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | Needs about 32% more bits than x264 medium at equal PSNR |
+| H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | Smaller files than x264 at equal PSNR for the same preset name: 4% at medium, 11% at veryfast, on seven clips. 4 to 5 times slower than x264 at 720p. 8-bit 4:2:0 progressive only |
+| `-maxrate` and `-bufsize` | done | `h264_encode.py` | Native H.264 with CABAC |
+| Two passes with `-pass` and `-passlogfile` | done | `h264_encode.py` | Native H.264 with CABAC. The log is not x264's |
 | HEVC decoding, 8-bit 4:2:0 | done | `hevc_decode.py`, `hevc_inter.py` | Intra, P and B pictures |
 | HEVC Main 10 decoding | done | `hevc_main10.py` | 4:2:0. Stays 10-bit in Y4M, becomes 8-bit for filters and encoders |
 | HEVC encoding | partial | `encode_next.py` | macOS only, not verified on Linux |
