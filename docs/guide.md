@@ -1,12 +1,12 @@
 # bloodmpeg user guide
 
-bloodmpeg reimplements FFmpeg workflows in [Blood](https://github.com/anomalyco/blood). The command is `bmpeg`. It can transcode H.264 and AAC-LC, remux compressed tracks, apply video filters and write streams to a pipe or HLS playlist.
+bloodmpeg reimplements FFmpeg workflows in [Blood](https://github.com/anomalyco/blood). The command is `bmpeg`. It converts between MP4, MOV, MKV, MPEG-TS and AVI, encodes H.264 and AAC-LC, runs audio and video filters, and writes streams to a pipe or HLS playlist.
 
 The software video codecs, AAC, AC-3, Vorbis and ALAC, container handling and streaming logic are written in Blood. Blood's packages supply FFV1 and FLAC. C adapters connect Apple VideoToolbox, optional codec libraries and libcurl. The executable runs without FFmpeg.
 
 ## Build and test
 
-Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) with a working native toolchain. Tested on macOS arm64 with Xcode Command Line Tools. Make uses the local compiler if present, otherwise it looks for `blood` on PATH. Make runs `blood pkg fetch` before checking the code. The first build needs network access to download the two packages pinned in the workspace lockfile.
+Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) with a working native toolchain. Tested on macOS arm64 with Xcode Command Line Tools, and on x86-64 Debian sid with the packages in [the CI workflow](../.github/workflows/ci.yml). Make uses the local compiler if present, otherwise it looks for `blood` on PATH. Make runs `blood pkg fetch` before checking the code. The first build needs network access to download the two packages pinned in the workspace lockfile.
 
 ```sh
 make build
@@ -104,7 +104,7 @@ PNG, JPEG, BMP and PPM work in both directions, GIF is output only. Pictures nee
 
 ### Work with other codecs
 
-On Apple silicon, install the optional libraries **before building** to enable all of these examples. VP9 and AV1 require headers at build time. Rebuild if you installed them later.
+Install the optional libraries **before building**. The commands below use Homebrew on Apple silicon. On Debian, `apt install libvpx-dev libopus-dev libdav1d-dev libmp3lame-dev libmpg123-dev` covers all but AV1 encoding and HEVC encoding. VP9 and AV1 require headers at build time. Rebuild if you installed them later.
 
 ```sh
 brew install mpg123 lame opus libvpx dav1d svt-av1
