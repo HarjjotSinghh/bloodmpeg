@@ -280,7 +280,7 @@ def refusals():
         ("silenceremove=detection=median", "silenceremove"), ("silenceremove=detection=ptp", "silenceremove"),
         ("silenceremove=window=99999999", "silenceremove"), ("aecho=0.6:0.3:1000|500:0.5", "aecho"),
         ("aecho=0.6:0.3:0:0.5", "aecho"), ("aecho=0.6:0.3:90001:0.5", "aecho"), ("aecho=2", "aecho"),
-        ("channelmap=5", "channelmap"), ("channelmap=map=FC-FL", "channelmap"), ("ebur128=video=1", "ebur128"),
+        ("channelmap", "channelmap"), ("channelmap=5", "channelmap"), ("channelmap=map=FC-FL", "channelmap"), ("ebur128=video=1", "ebur128"),
         ("ebur128=nosuch=1", "ebur128"), ("volumedetect=x=1", "volumedetect"), ("anull=1", "anull"),
         ("silenceremove=1:0:0.99", "no audio samples"),
     ]
