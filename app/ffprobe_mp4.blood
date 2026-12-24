@@ -1,0 +1,854 @@
+namespace app
+
+// MP4, MOV and M4A for ffprobe's output. Only the headers are read, so the file may be any size.
+//
+// Limits: 256 MiB of headers, FFP_PACKET_LIMIT packets, 64 levels of nothing deeper than the boxes
+// named here. External data references and encrypted tracks are described but not followed.
+
+/// One sample as the tables give it.
+@derive(Copy)
+priv struct FfpSample { dts: i64, shift: i64, span: u64, size: u64, at: u64, key: bool, hidden: bool = false }
+
+/// One edit: a length in media ticks and where it starts, below zero for an empty one.
+@derive(Copy)
+priv struct FfpEdit { span: u64, from: i64 }
+
+/// What a fragment says about samples that do not say it themselves.
+@derive(Copy)
+priv struct FfpPreset { span: u64 = 0, size: u64 = 0, mark: u64 = 0 }
+
+priv struct FfpTrack {
+    out: FfpStream
+    number: u64 = 0
+    scale: u64 = 0
+    span: u64 = 0
+    entry: Vec<u8> = []
+    /// Samples and bytes in each sample description unit, for sound stored without packets.
+    unit: u64 = 0
+    unit_bytes: u64 = 0
+    pcm: bool = false
+    config: Vec<u8> = []
+    edits: Vec<FfpEdit> = []
+    empty: u64 = 0
+    samples: Vec<FfpSample> = []
+    dts_shift: i64 = 0
+    count: u64 = 0
+    /// Defaults for fragments: duration, size, flags.
+    preset: FfpPreset = FfpPreset {}
+    next: i64 = 0
+    pieces: bool = false
+    /// Shown times differ from decoding times.
+    shifted: bool = false
+}
+
+/// A box inside `d[from..to]`: where its contents start and end.
+fn ffp_box(d: [u8], from: u64, to: u64, name: str) -> Option<(u64, u64)> {
+    let at = from
+    while at + 8 <= to {
+        let Some((start, end)) = ffp_box_at(d, at, to) else { return .None }
+        if ffp_named(d, at + 4, name) { return .Some((start, end)) }
+        at = end
+    }
+    .None
+}
+
+/// Contents of the box at `at`, or none when it does not fit before `to`.
+priv fn ffp_box_at(d: [u8], at: u64, to: u64) -> Option<(u64, u64)> {
+    if at + 8 > to || to > d.len() { return .None }
+    let size = ffp_be(d, at, 4)
+    let start = at + 8
+    if size == 0 { return .Some((start, to)) }
+    if size == 1 {
+        if at + 16 > to { return .None }
+        size = ffp_be(d, at + 8, 8)
+        start = at + 16
+    }
+    if size < start - at || size > to - at { return .None }
+    .Some((start, at + size))
+}
+
+priv fn ffp_named(d: [u8], at: u64, name: str) -> bool {
+    if at + 4 > d.len() { return false }
+    // The copyright sign Apple starts some names with is one byte in the file.
+    let mark = name.len() == 5
+    let count: u64 = if name.len() == 3 { 3 } else { 4 }
+    for i in 0..count {
+        let want = if mark { if i == 0 { 169 } else { name.byte(i + 1).to_u64() } } else { name.byte(i).to_u64() }
+        if d[at + i].to_u64() != want { return false }
+    }
+    true
+}
+
+/// A 32-bit number with a sign.
+priv fn ffp_signed(d: [u8], at: u64, n: u64) -> i64 {
+    let v = ffp_be(d, at, n)
+    let top: u64 = 1 << (n * 8 - 1)
+    if v & top == 0 { v.to_i64() } else { 0 - (top - 1 + top - v).to_i64() - 1 }
+}
+
+priv fn ffp_mp4_bad(what: str) -> Problem { Problem { message: "MP4: damaged $what" } }
+
+/// A time or length, 32 bits wide or 64. All ones means unknown and gives zero.
+priv fn ffp_mp4_time(d: [u8], at: u64, wide: bool) -> u64 fails { Problem } {
+    let v = ffp_be(d, at, if wide { 8 } else { 4 })
+    if v == 0xFFFF_FFFF || v == 0xFFFF_FFFF_FFFF_FFFF { return 0 }
+    if v > 0xFFFF_FFFF_FFFF { fail ffp_mp4_bad("time") }
+    v
+}
+
+priv fn ffp_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `2024-01-31T10:20:30.000000Z` from seconds since 1904.
+priv fn ffp_created(seconds: u64) -> str {
+    if seconds < 2082844800 { return "" }
+    let s = seconds - 2082844800
+    // Days since 1 March of year 0, in eras of 400 years.
+    let z = s / 86400 + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let day = doy - (153 * mp + 2) / 5 + 1
+    "$year-${ffp_two(month)}-${ffp_two(day)}T${ffp_two(s / 3600 % 24)}:${ffp_two(s / 60 % 60)}:${ffp_two(s % 60)}.000000Z"
+}
+
+priv const FFP_MAC: [str; 26] = [
+    "eng", "fra", "ger", "ita", "dut", "sve", "spa", "dan", "por", "nor", "heb", "jpn", "ara", "fin", "gre", "ice",
+    "mlt", "tur", "hr ", "chi", "urd", "hin", "tha", "kor", "lit", "pol",
+]
+
+priv fn ffp_language(code: u64) -> str {
+    if code == 0x7FFF { return "" }
+    if code < 0x400 { return if code < 26 { FFP_MAC[code].clone() } else { "" } }
+    let out = ""
+    for i in 0..3 { out.push(std.text.from_utf8_slice([(((code >> (10 - 5 * i)) & 31) + 96).to_u8()]) ?? "") }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tags
+
+priv const FFP_MP4_TAGS: [(str, str); 16] = [
+    ("©too", "encoder"), ("©swr", "encoder"), ("©nam", "title"), ("©ART", "artist"), ("aART", "album_artist"),
+    ("©alb", "album"), ("©cmt", "comment"), ("©gen", "genre"), ("©day", "date"), ("©wrt", "composer"),
+    ("©lyr", "lyrics"), ("cprt", "copyright"), ("desc", "description"), ("ldes", "synopsis"), ("tvsh", "show"), ("©grp", "grouping"),
+]
+
+/// Adds the text tags of a `udta` box, in QuickTime's form and in iTunes' form.
+priv fn ffp_mp4_tags(mut tags: Vec<FfpField>, d: [u8], from: u64, to: u64) {
+    if ffp_box(d, from, to, "meta") is .Some((a, b)) {
+        // MP4 has four bytes of version here, QuickTime has none.
+        let start = if ffp_named(d, a + 4, "hdlr") { a } else { a + 4 }
+        if ffp_box(d, start, b, "ilst") is .Some((x, y)) { ffp_tag_list(mut tags, d, x, y, true) }
+    }
+    ffp_tag_list(mut tags, d, from, to, false)
+}
+
+priv fn ffp_tag_list(mut tags: Vec<FfpField>, d: [u8], from: u64, to: u64, apple: bool) {
+    let at = from
+    while ffp_box_at(d, at, to) is .Some((start, end)) {
+        for one in FFP_MP4_TAGS {
+            if !ffp_named(d, at + 4, one.0) { continue }
+            let text = ""
+            if apple {
+                if ffp_box(d, start, end, "data") is .Some((a, b)) { if a + 8 <= b && ffp_be(d, a, 4) == 1 { text = ffp_text(d[a + 8..b]) } }
+            } else if one.0.len() == 5 && start + 4 <= end {
+                let size = ffp_be(d, start, 2)
+                if start + 4 + size <= end { text = ffp_text(d[start + 4..start + 4 + size]) }
+            }
+            if !text.is_empty() { ffp_put_tag(mut tags, one.1, text) }
+        }
+        at = end
+    }
+}
+
+/// Sets a tag, over an earlier one with the same name.
+fn ffp_put_tag(mut tags: Vec<FfpField>, key: str, value: str) {
+    for i in 0..tags.len() { if tags[i].key == key { tags[i].value = value.clone(); return } }
+    tags.push(FfpField { key: key.clone(), value: value.clone(), kind: FFP_TEXT })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sample descriptions
+
+/// The decoder settings and object type inside an `esds` box.
+priv fn ffp_esds(d: [u8], from: u64, to: u64) -> (u64, Vec<u8>) {
+    let at = from + 4
+    let kind: u64 = 0
+    while at + 2 <= to {
+        let tag = d[at]
+        let size: u64 = 0
+        at += 1
+        for _ in 0..4 {
+            let c = ffp_be(d, at, 1)
+            at += 1
+            size = (size << 7) | (c & 127)
+            if c < 128 { break }
+        }
+        if tag == 3 {
+            let flags = ffp_be(d, at + 2, 1)
+            at += 3 + (if flags & 128 != 0 { 2 } else { 0 })
+            if flags & 64 != 0 { at += 1 + ffp_be(d, at, 1) }
+            if flags & 32 != 0 { at += 2 }
+        } else if tag == 4 { kind = ffp_be(d, at, 1); at += 13 }
+        else if tag == 5 { return if at + size <= to { (kind, std.slice.to_vec(d[at..at + size])) } else { (kind, []) } }
+        else { at += size }
+    }
+    (kind, [])
+}
+
+/// Copies one box out of a sample description.
+priv fn ffp_entry_box(e: [u8], from: u64, name: str) -> Option<Vec<u8>> {
+    let found = ffp_box(e, from, e.len(), name)
+    if found is .Some((a, b)) { return .Some(std.slice.to_vec(e[a..b])) }
+    // QuickTime wraps the settings of its sound in one more box.
+    if ffp_box(e, from, e.len(), "wave") is .Some((a, b)) {
+        if ffp_box(e, a, b, name) is .Some((x, y)) { return .Some(std.slice.to_vec(e[x..y])) }
+    }
+    .None
+}
+
+priv fn ffp_mp4_video(mut t: FfpTrack) -> bool fails { Problem } {
+    let e = t.entry.clone()
+    if e.len() < 86 { fail ffp_mp4_bad("sample description") }
+    let tag = t.out.tag
+    let known = true
+    let wide = ffp_be(e, 32, 2)
+    let high = ffp_be(e, 34, 2)
+    let codec = if tag == ffp_tag("avc1") || tag == ffp_tag("avc3") { "h264" }
+        else if tag == ffp_tag("hvc1") || tag == ffp_tag("hev1") { "hevc" }
+        else if tag == ffp_tag("vp09") { "vp9" } else if tag == ffp_tag("av01") { "av1" }
+        else if tag == ffp_tag("jpeg") || tag == ffp_tag("mjpa") { "mjpeg" } else if tag == ffp_tag("png ") { "png" }
+        else { fail Problem { message: "MP4 video codec ${ffp_tag_text(tag)} is not supported" } }
+    let s = ffp_stream("video", codec)
+    s.tag = tag
+    s.width = wide
+    s.height = high
+    s.coded_w = wide
+    s.coded_h = high
+    let boxed: Option<Vec<u8>> = if codec == "h264" { ffp_entry_box(e, 86, "avcC") } else if codec == "hevc" { ffp_entry_box(e, 86, "hvcC") } else { .None }
+    if boxed is .Some(config) {
+        if codec == "h264" { known = ffp_avc_config(mut s, config)? } else { ffp_hevc_config(mut s, config)? }
+        t.config = config.clone()
+    } else if codec == "h264" || codec == "hevc" { fail Problem { message: "MP4: $codec track without a decoder configuration" } }
+    if ffp_box(e, 86, e.len(), "pasp") is .Some((a, b)) {
+        let across = ffp_be(e, a, 4)
+        let down = ffp_be(e, a + 4, 4)
+        if b - a >= 8 && across > 0 && down > 0 { s.sar = ffp_reduce(across, down, 0x7FFF_FFFF) }
+    }
+    if ffp_box(e, 86, e.len(), "colr") is .Some((a, b)) {
+        let nclx = ffp_named(e, a, "nclx")
+        if b - a >= 10 && (nclx || ffp_named(e, a, "nclc")) {
+            s.colours(ffp_be(e, a + 4, 2), ffp_be(e, a + 6, 2), ffp_be(e, a + 8, 2))
+            if nclx && b - a >= 11 { s.range = if e[a + 10] & 128 != 0 { "pc" } else { "tv" } }
+        }
+    }
+    let size = std.num.min(ffp_be(e, 50, 1), 31)
+    let name = ffp_text(e[51..51 + size])
+    if !name.is_empty() { s.tag_text("encoder", name) }
+    t.out = move s
+    known
+}
+
+/// The sample format of uncompressed sound, or an empty text.
+priv fn ffp_mp4_pcm(tag: u64, e: [u8], version: u64, from: u64, bits: u64) -> str {
+    let little = if ffp_entry_box(e, from, "enda") is .Some(b) { ffp_be(b, 0, 2) == 1 } else { false }
+    let end = if little { "le" } else { "be" }
+    if tag == ffp_tag("sowt") { return if bits == 8 { "s8" } else { "s16le" } }
+    if tag == ffp_tag("twos") { return if bits == 8 { "s8" } else { "s16be" } }
+    if tag == ffp_tag("raw ") { return "u8" }
+    if tag == ffp_tag("in24") { return "s24$end" }
+    if tag == ffp_tag("in32") { return "s32$end" }
+    if tag == ffp_tag("fl32") { return "f32$end" }
+    if tag == ffp_tag("fl64") { return "f64$end" }
+    if tag == ffp_tag("lpcm") && version == 2 {
+        let flags = ffp_be(e, 60, 4)
+        return "${if flags & 1 != 0 { "f" } else { "s" }}${ffp_be(e, 56, 4)}${if flags & 2 != 0 { "be" } else { "le" }}"
+    }
+    if tag == ffp_tag("ipcm") || tag == ffp_tag("fpcm") {
+        if ffp_entry_box(e, from, "pcmC") is .Some(b) {
+            return "${if tag == ffp_tag("fpcm") { "f" } else { "s" }}${ffp_be(b, 5, 1)}${if ffp_be(b, 4, 1) & 1 != 0 { "le" } else { "be" }}"
+        }
+    }
+    ""
+}
+
+priv fn ffp_mp4_sound(mut t: FfpTrack) fails { Problem } {
+    let e = t.entry.clone()
+    if e.len() < 36 { fail ffp_mp4_bad("sample description") }
+    let tag = t.out.tag
+    let version = if t.out.mime == "qt" { ffp_be(e, 16, 2) } else { 0 }
+    let channels = ffp_be(e, 24, 2)
+    let bits = ffp_be(e, 26, 2)
+    let rate = ffp_be(e, 32, 2)
+    let from: u64 = 36
+    if version == 1 {
+        t.unit = ffp_be(e, 36, 4)
+        t.unit_bytes = ffp_be(e, 44, 4)
+        from = 52
+    } else if version == 2 {
+        // The rate is a double, a whole number in every file that matters.
+        let raw = ffp_be(e, 40, 8)
+        let power = (raw >> 52) & 0x7FF
+        if power < 1023 || power > 1054 { fail ffp_mp4_bad("sampling rate") }
+        rate = ((raw & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000) >> (1075 - power)
+        channels = ffp_be(e, 48, 4)
+        from = 72
+    }
+    if channels > 64 { fail ffp_mp4_bad("channel count") }
+    let raw = ffp_mp4_pcm(tag, e, version, from, bits)
+    if !raw.is_empty() {
+        let codec = "pcm_$raw"
+        let s = ffp_stream("audio", codec)
+        s.tag = tag
+        if ffp_long_name(codec) == codec { fail Problem { message: "MP4 sound format ${ffp_tag_text(tag)} is not supported" } }
+        s.pcm(raw, rate, channels)
+        s.layout = ffp_layout("pcm", channels)
+        t.pcm = true
+        t.unit_bytes = s.bits / 8 * channels
+        t.unit = 1
+        t.out = move s
+        return
+    }
+    t.unit = 0
+    if tag == ffp_tag("mp4a") || tag == ffp_tag(".mp3") {
+        let kind: u64 = if tag == ffp_tag("mp4a") { 0x40 } else { 0x6B }
+        let config: Vec<u8> = []
+        if ffp_entry_box(e, from, "esds") is .Some(b) { let (k, c) = ffp_esds(b, 0, b.len()); kind = k; config = c.clone() }
+        if kind == 0x6B || kind == 0x69 {
+            let s = ffp_stream("audio", "mp3")
+            s.tag = tag
+            s.mime = "mp4a.40.34"
+            s.sample = "fltp"
+            s.rate = rate
+            s.channels = channels
+            s.layout = ffp_layout("mp3", channels)
+            t.out = move s
+            return
+        }
+        if kind != 0x40 && kind != 0x67 { fail Problem { message: "MP4 sound object type 0x${ffp_hex(kind, 2)} is not supported" } }
+        let s = ffp_stream("audio", "aac")
+        s.tag = tag
+        s.channels = channels
+        ffp_aac(mut s, config)?
+        t.out = move s
+        return
+    }
+    if tag == ffp_tag("Opus") {
+        let s = ffp_stream("audio", "opus")
+        s.tag = tag
+        let Some(b) = ffp_entry_box(e, from, "dOps") else { fail ffp_mp4_bad("Opus settings") }
+        if b.len() < 11 { fail ffp_mp4_bad("Opus settings") }
+        // The same settings as an `OpusHead`, in the other byte order.
+        let head: Vec<u8> = [79, 112, 117, 115, 72, 101, 97, 100, 1, b[1], b[3], b[2], b[7], b[6], b[5], b[4], b[9], b[8], b[10]]
+        for i in 11..b.len() { head.push(b[i]) }
+        let _ = ffp_opus(mut s, head)
+        t.out = move s
+        return
+    }
+    if tag == ffp_tag("fLaC") {
+        let s = ffp_stream("audio", "flac")
+        s.tag = tag
+        let Some(b) = ffp_entry_box(e, from, "dfLa") else { fail ffp_mp4_bad("FLAC settings") }
+        if b.len() < 42 { fail ffp_mp4_bad("FLAC settings") }
+        let _ = ffp_flac(mut s, b[8..42])?
+        t.out = move s
+        return
+    }
+    fail Problem { message: "MP4 audio codec ${ffp_tag_text(tag)} is not supported" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sample tables
+
+/// The entries of a table whose rows take `row` bytes, after checking that they are all there.
+priv fn ffp_rows(d: [u8], at: Option<(u64, u64)>, skip: u64, row: u64) -> (u64, u64) fails { Problem } {
+    let .Some((a, b)) = at else { return (0, 0) }
+    if b - a < skip + 4 { fail ffp_mp4_bad("sample table") }
+    let count = ffp_be(d, a + skip, 4)
+    if count * row > b - a - skip - 4 { fail ffp_mp4_bad("sample table") }
+    (a + skip + 4, count)
+}
+
+priv fn ffp_mp4_samples(mut t: FfpTrack, d: [u8], from: u64, to: u64, file: u64) fails { Problem } {
+    let (stts, stts_n) = ffp_rows(d, ffp_box(d, from, to, "stts"), 4, 8)?
+    let (ctts, ctts_n) = ffp_rows(d, ffp_box(d, from, to, "ctts"), 4, 8)?
+    let (stsc, stsc_n) = ffp_rows(d, ffp_box(d, from, to, "stsc"), 4, 12)?
+    let (stss, stss_n) = ffp_rows(d, ffp_box(d, from, to, "stss"), 4, 4)?
+    let every = ffp_box(d, from, to, "stss") is .None
+    let wide = ffp_box(d, from, to, "co64") is .Some(_)
+    let row: u64 = if wide { 8 } else { 4 }
+    let (chunks, chunk_n) = ffp_rows(d, ffp_box(d, from, to, if wide { "co64" } else { "stco" }), 4, row)?
+    let same: u64 = 0
+    let sizes: u64 = 0
+    let bits: u64 = 32
+    if ffp_box(d, from, to, "stsz") is .Some((a, b)) {
+        same = ffp_be(d, a + 4, 4)
+        t.count = ffp_be(d, a + 8, 4)
+        sizes = a + 12
+        if same == 0 && t.count * 4 > b - std.num.min(a + 12, b) { fail ffp_mp4_bad("sample sizes") }
+    } else if ffp_box(d, from, to, "stz2") is .Some((a, b)) {
+        bits = ffp_be(d, a + 7, 1)
+        t.count = ffp_be(d, a + 8, 4)
+        sizes = a + 12
+        if (bits != 4 && bits != 8 && bits != 16) || t.count * bits > (b - std.num.min(a + 12, b)) * 8 { fail ffp_mp4_bad("sample sizes") }
+    }
+    let ticks: u64 = 0
+    for i in 0..stts_n { ticks += ffp_be(d, stts + i * 8, 4) * ffp_be(d, stts + i * 8 + 4, 4); if ticks > 0xFFFF_FFFF_FFFF_FF { fail ffp_mp4_bad("sample times") } }
+    if t.out.kind == "video" {
+        if stts_n == 1 || (stts_n == 2 && ffp_be(d, stts + 8, 4) == 1) { t.out.r_rate = ffp_reduce(t.scale, ffp_be(d, stts + 4, 4), 0x7FFF_FFFF) }
+        let frames: u64 = 0
+        for i in 0..stts_n { frames += ffp_be(d, stts + i * 8, 4) }
+        t.out.avg_rate = ffp_reduce(t.scale * std.num.min(frames, 0xFFFF_FFFF), ticks, 0x7FFF_FFFF)
+        if t.out.r_rate.den == 0 { t.out.r_rate = t.out.avg_rate }
+    }
+    t.shifted = ctts_n > 0
+    for i in 0..ctts_n { t.dts_shift = std.num.max(t.dts_shift, 0 - ffp_signed(d, ctts + i * 8 + 4, 4)) }
+    if t.pcm { same = t.unit_bytes }
+    if t.count > 0 && (stsc_n == 0 || chunk_n == 0 || stts_n == 0) { fail ffp_mp4_bad("sample table") }
+    let n: u64 = 0
+    let dts: i64 = 0
+    let time_i: u64 = 0
+    let time_left = ffp_be(d, stts, 4)
+    let shift_i: u64 = 0
+    let shift_left = if ctts_n > 0 { ffp_be(d, ctts, 4) } else { 0 }
+    let key_i: u64 = 0
+    let map_i: u64 = 0
+    for c in 0..chunk_n {
+        if n >= t.count { break }
+        while map_i + 1 < stsc_n && ffp_be(d, stsc + (map_i + 1) * 12, 4) <= c + 1 { map_i += 1 }
+        let in_chunk = std.num.min(ffp_be(d, stsc + map_i * 12 + 4, 4), t.count - n)
+        let at = ffp_be(d, chunks + c * row, row)
+        if at > file { fail Problem { message: "MP4: a sample lies outside the file" } }
+        let left = in_chunk
+        while left > 0 {
+            let group = if t.pcm { std.num.min(left, 1024) } else { 1 }
+            let size = if same > 0 { same * group } else if bits == 32 { ffp_be(d, sizes + n * 4, 4) } else if bits == 16 { ffp_be(d, sizes + n * 2, 2) }
+                else if bits == 8 { ffp_be(d, sizes + n, 1) } else { (ffp_be(d, sizes + n / 2, 1) >> (if n % 2 == 0 { 4 } else { 0 })) & 15 }
+            if size > file - at { fail Problem { message: "MP4: a sample lies outside the file" } }
+            while time_left == 0 && time_i + 1 < stts_n { time_i += 1; time_left = ffp_be(d, stts + time_i * 8, 4) }
+            let span = ffp_be(d, stts + time_i * 8 + 4, 4) * group
+            time_left -= std.num.min(time_left, group)
+            while shift_left == 0 && shift_i + 1 < ctts_n { shift_i += 1; shift_left = ffp_be(d, ctts + shift_i * 8, 4) }
+            let shift = if shift_left > 0 { ffp_signed(d, ctts + shift_i * 8 + 4, 4) } else { 0 }
+            if shift_left > 0 { shift_left -= 1 }
+            while key_i < stss_n && ffp_be(d, stss + key_i * 4, 4) < n + 1 { key_i += 1 }
+            let key = every || (key_i < stss_n && ffp_be(d, stss + key_i * 4, 4) == n + 1)
+            if t.samples.len() >= FFP_PACKET_LIMIT { fail Problem { message: "the file has too many packets to list" } }
+            t.samples.push(FfpSample { dts, shift, span, size, at, key })
+            at += size
+            dts += span.to_i64()
+            if dts > 0xFFFF_FFFF_FFFF_FF { fail ffp_mp4_bad("sample times") }
+            n += group
+            left -= group
+        }
+    }
+    t.next = dts
+}
+
+/// Applies the edit list the way FFmpeg rewrites its index. Returns the samples to drop at the start.
+priv fn ffp_mp4_edit(mut t: FfpTrack) -> u64 {
+    let sound = t.out.kind == "audio"
+    let old = std.mem.replace(mut t.samples, [])
+    let out: Vec<FfpSample> = []
+    let counter: i64 = 0
+    let finish: i64 = 0
+    let least: Option<i64> = .None
+    let skip: u64 = 0
+    let first = true
+    for edit in t.edits {
+        counter = finish
+        finish += edit.span.to_i64()
+        if edit.from < 0 { continue }
+        let stop = edit.from + edit.span.to_i64()
+        let begin = out.len()
+        // The last key frame shown before the edit starts.
+        let i: u64 = 0
+        let aim = if sound { std.num.max(edit.from - t.scale.to_i64(), 0) } else { edit.from }
+        for k in 0..old.len() {
+            if old[k].dts > aim { break }
+            if old[k].key && old[k].dts + old[k].shift + t.dts_shift <= aim { i = k }
+        }
+        let started = false
+        let waited = false
+        while i < old.len() {
+            let s = old[i]
+            i += 1
+            let shown = s.dts + t.dts_shift + s.shift
+            let span = s.span.to_i64()
+            let hidden = false
+            if shown < edit.from || shown >= stop {
+                if sound && first && shown < edit.from && shown + span > edit.from {
+                    let part = edit.from - shown
+                    skip += part.to_u64()
+                    counter -= part
+                    if !started { started = true; ffp_mp4_back(mut out, begin, counter) }
+                } else {
+                    hidden = true
+                    if sound && first && !started { skip += s.span }
+                }
+            } else {
+                let at = counter + s.shift + t.dts_shift
+                least = .Some(std.num.min(least ?? at, at))
+                if !started { started = true; if sound { ffp_mp4_back(mut out, begin, counter) } }
+            }
+            if out.len() >= FFP_PACKET_LIMIT { break }
+            out.push(FfpSample { dts: counter, hidden, ..s })
+            if started { counter += span }
+            if shown + span >= stop && (s.key || sound) {
+                if !sound && t.shifted && !waited { waited = true; continue }
+                break
+            }
+        }
+        first = false
+    }
+    let late = (least ?? 0) - t.empty.to_i64()
+    if late > 0 { for i in 0..out.len() { out[i].dts -= late } }
+    t.samples = move out
+    t.span = std.num.min(t.span, finish.to_u64())
+    if sound { skip } else { 0 }
+}
+
+/// Times hidden samples backwards from the first one that is heard.
+priv fn ffp_mp4_back(mut out: Vec<FfpSample>, begin: u64, counter: i64) {
+    let at = counter
+    let i = out.len()
+    while i > begin { i -= 1; at -= out[i].span.to_i64(); out[i].dts = at }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fragments
+
+priv fn ffp_mp4_run(mut t: FfpTrack, d: [u8], from: u64, to: u64, start: u64, file: u64, mut at: u64, preset: FfpPreset) fails { Problem } {
+    let flags = ffp_be(d, from + 1, 3)
+    let count = ffp_be(d, from + 4, 4)
+    let p = from + 8
+    if flags & 1 != 0 {
+        let to_data = start.to_i64() + ffp_signed(d, p, 4)
+        if to_data < 0 { fail ffp_mp4_bad("fragment") }
+        at = to_data.to_u64()
+        p += 4
+    }
+    let head: Option<u64> = .None
+    if flags & 4 != 0 { head = .Some(ffp_be(d, p, 4)); p += 4 }
+    let row: u64 = 0
+    for bit in 8..12 { if flags & (1 << bit) != 0 { row += 4 } }
+    if p > to || count * row > to - p { fail ffp_mp4_bad("fragment") }
+    for i in 0..count {
+        let span = preset.span
+        let size = preset.size
+        let mark = preset.mark
+        let shift: i64 = 0
+        if flags & 0x100 != 0 { span = ffp_be(d, p, 4); p += 4 }
+        if flags & 0x200 != 0 { size = ffp_be(d, p, 4); p += 4 }
+        if flags & 0x400 != 0 { mark = ffp_be(d, p, 4); p += 4 }
+        if i == 0 && head is .Some(h) { mark = h }
+        if flags & 0x800 != 0 { shift = ffp_signed(d, p, 4); p += 4 }
+        if at > file || size > file - at { fail Problem { message: "MP4: a sample lies outside the file" } }
+        if t.samples.len() >= FFP_PACKET_LIMIT || size == 0 && count > 10000000 { fail Problem { message: "the file has too many packets to list" } }
+        let key = t.out.kind == "audio" || mark & 0x10000 == 0 && (mark & 0x3000000 != 0x1000000)
+        t.samples.push(FfpSample { dts: t.next, shift, span, size, at, key })
+        at += size
+        t.next += span.to_i64()
+        if t.next > 0xFFFF_FFFF_FFFF_FF { fail ffp_mp4_bad("fragment") }
+    }
+}
+
+priv fn ffp_mp4_fragment(mut tracks: Vec<FfpTrack>, d: [u8], start: u64, file: u64) fails { Problem } {
+    let at: u64 = 0
+    while ffp_box_at(d, at, d.len()) is .Some((a, b)) {
+        if ffp_named(d, at + 4, "traf") {
+            let .Some((h, _)) = ffp_box(d, a, b, "tfhd") else { fail ffp_mp4_bad("fragment") }
+            let number = ffp_be(d, h + 4, 4)
+            for i in 0..tracks.len() {
+                if tracks[i].number != number { continue }
+                let flags = ffp_be(d, h + 1, 3)
+                let p = h + 8
+                let base = start
+                if flags & 1 != 0 { base = ffp_mp4_time(d, p, true)?; p += 8 }
+                if flags & 2 != 0 { p += 4 }
+                let preset = tracks[i].preset
+                if flags & 8 != 0 { preset.span = ffp_be(d, p, 4); p += 4 }
+                if flags & 16 != 0 { preset.size = ffp_be(d, p, 4); p += 4 }
+                if flags & 32 != 0 { preset.mark = ffp_be(d, p, 4) }
+                if ffp_box(d, a, b, "tfdt") is .Some((x, _)) { tracks[i].next = ffp_mp4_time(d, x + 4, ffp_be(d, x, 1) == 1)?.to_i64() }
+                tracks[i].pieces = true
+                let data = base
+                let inner = a
+                while ffp_box_at(d, inner, b) is .Some((x, y)) {
+                    if ffp_named(d, inner + 4, "trun") { ffp_mp4_run(mut tracks[i], d, x, y, base, file, mut data, preset)? }
+                    inner = y
+                }
+            }
+        }
+        at = b
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tracks
+
+/// Turns by a quarter when the matrix is one FFmpeg writes. Others have no simple angle.
+priv fn ffp_mp4_turn(d: [u8], at: u64) -> Option<i64> {
+    let one: i64 = 65536
+    let a = ffp_signed(d, at, 4)
+    let b = ffp_signed(d, at + 4, 4)
+    let c = ffp_signed(d, at + 12, 4)
+    let e = ffp_signed(d, at + 16, 4)
+    if a == 0 && e == 0 && b == one && c == 0 - one { return .Some(-90) }
+    if a == 0 && e == 0 && b == 0 - one && c == one { return .Some(90) }
+    if b == 0 && c == 0 && a == 0 - one && e == 0 - one { return .Some(-180) }
+    .None
+}
+
+priv fn ffp_mp4_track(d: [u8], from: u64, to: u64, movie: u64, qt: bool, file: u64) -> FfpTrack fails { Problem } {
+    let .Some((ma, mb)) = ffp_box(d, from, to, "mdia") else { fail ffp_mp4_bad("track") }
+    let .Some((ha, hb)) = ffp_box(d, ma, mb, "hdlr") else { fail ffp_mp4_bad("track") }
+    let .Some((da, db)) = ffp_box(d, ma, mb, "mdhd") else { fail ffp_mp4_bad("track") }
+    let .Some((ia, ib)) = ffp_box(d, ma, mb, "minf") else { fail ffp_mp4_bad("track") }
+    let .Some((sa, sb)) = ffp_box(d, ia, ib, "stbl") else { fail ffp_mp4_bad("track") }
+    let .Some((ea, eb)) = ffp_box(d, sa, sb, "stsd") else { fail ffp_mp4_bad("track") }
+    let .Some((ta, tb)) = ffp_box(d, from, to, "tkhd") else { fail ffp_mp4_bad("track") }
+    let kind = if ffp_named(d, ha + 8, "vide") { "video" } else if ffp_named(d, ha + 8, "soun") { "audio" }
+        else if ffp_named(d, ha + 8, "sbtl") || ffp_named(d, ha + 8, "subt") || ffp_named(d, ha + 8, "text") { "subtitle" } else { "data" }
+    let t = FfpTrack { out: ffp_stream(kind, "") }
+    let wide = ffp_be(d, ta, 1) == 1
+    if tb - ta < (if wide { 96u64 } else { 84 }) || db - da < 24 { fail ffp_mp4_bad("track header") }
+    t.number = ffp_be(d, ta + (if wide { 20 } else { 12 }), 4)
+    let long = ffp_be(d, da, 1) == 1
+    let created = ffp_mp4_time(d, da + 4, long)?
+    t.scale = ffp_be(d, da + (if long { 20 } else { 12 }), 4)
+    t.span = ffp_mp4_time(d, da + (if long { 24 } else { 16 }), long)?
+    let code = ffp_be(d, da + (if long { 32 } else { 20 }), 2)
+    if t.scale == 0 || t.scale > 0x7FFF_FFFF { fail ffp_mp4_bad("track header") }
+    if ea + 16 > eb { fail ffp_mp4_bad("sample description") }
+    let size = ffp_be(d, ea + 8, 4)
+    if size < 16 || size > eb - ea - 8 { fail ffp_mp4_bad("sample description") }
+    t.entry = std.slice.to_vec(d[ea + 8..ea + 8 + size])
+    t.out.tag = ffp_be(t.entry, 7, 1) << 24 | ffp_be(t.entry, 6, 1) << 16 | ffp_be(t.entry, 5, 1) << 8 | ffp_be(t.entry, 4, 1)
+    if qt { t.out.mime = "qt" }
+    let known = true
+    if kind == "video" { known = ffp_mp4_video(mut t)? }
+    else if kind == "audio" { ffp_mp4_sound(mut t)? }
+    else {
+        let tag = t.out.tag
+        let codec = if tag == ffp_tag("tx3g") || tag == ffp_tag("text") { "mov_text" } else if tag == ffp_tag("wvtt") { "webvtt" } else { "" }
+        t.out = ffp_stream(kind, codec)
+        if codec == "mov_text" { t.out.extradata = t.entry.len() - 16 }
+        t.out.tag = tag
+    }
+    let named = std.mem.replace(mut t.out.tags, [])
+    if !ffp_created(created).is_empty() { t.out.tag_text("creation_time", ffp_created(created)) }
+    if !ffp_language(code).is_empty() { t.out.tag_text("language", ffp_language(code)) }
+    if hb > ha + 24 {
+        let counted = qt && ffp_be(d, ha + 24, 1) == hb - ha - 25
+        let name = ffp_text(d[ha + (if counted { 25 } else { 24 })..hb])
+        if !name.is_empty() { t.out.tag_text("handler_name", name) }
+    }
+    if qt && (kind == "video" || kind == "audio") {
+        t.out.tag_text("vendor_id", ffp_tag_text(ffp_be(t.entry, 23, 1) << 24 | ffp_be(t.entry, 22, 1) << 16 | ffp_be(t.entry, 21, 1) << 8 | ffp_be(t.entry, 20, 1)))
+    }
+    for one in named { t.out.tags.push(one.clone()) }
+    t.out.default = ffp_be(d, ta + 3, 1) & 1 != 0
+    t.out.id = .Some(t.number)
+    t.out.tick = ProbeRatio { num: 1, den: t.scale }
+    if kind == "video" {
+        let at = ta + (if wide { 52 } else { 40 })
+        t.out.rotation = ffp_mp4_turn(d, at)
+        if t.out.rotation is .Some(_) { for i in 0..9 { t.out.matrix.push(ffp_signed(d, at + i * 4, 4)) } }
+    }
+    if ffp_box(d, from, to, "edts") is .Some((a, b)) {
+        let found = ffp_box(d, a, b, "elst")
+        let big = if found is .Some((x, _)) { ffp_be(d, x, 1) == 1 } else { false }
+        let row: u64 = if big { 20 } else { 12 }
+        let (at, count) = ffp_rows(d, found, 4, row)?
+        if count > 100000 { fail ffp_mp4_bad("edit list") }
+        let total: u64 = 0
+        for i in 0..count {
+            let p = at + i * row
+            let span = ffp_scaled(ffp_mp4_time(d, p, big)?, t.scale, movie)
+            let from = if big { ffp_signed(d, p + 8, 8) } else { ffp_signed(d, p + 4, 4) }
+            total += span
+            if total > 0xFFFF_FFFF_FFFF || from > 0xFFFF_FFFF_FFFF { fail ffp_mp4_bad("edit list") }
+            if from < 0 && t.empty == total - span { t.empty = total }
+            t.edits.push(FfpEdit { span, from })
+        }
+    }
+    ffp_mp4_samples(mut t, d, sa, sb, file)?
+    if !known {
+        let times = [s.dts + s.shift for s in t.samples]
+        t.out.reorder = ffp_depth(times)
+    }
+    t
+}
+
+/// The length and the frame rates of a track whose samples are all in fragments.
+priv fn ffp_mp4_pieces(mut t: FfpTrack) {
+    if t.span == 0 { t.span = t.next.to_u64() }
+    if t.out.kind != "video" || t.samples.is_empty() || t.out.avg_rate.num != 0 { return }
+    let ticks: u64 = 0
+    let least = t.samples[0].span
+    for s in t.samples { ticks += s.span; if s.span > 0 && (least == 0 || s.span < least) { least = s.span } }
+    if ticks == 0 || ticks > 0xFFFF_FFFF_FFFF { return }
+    t.out.avg_rate = ffp_reduce(t.scale * t.samples.len(), ticks, 0x7FFF_FFFF)
+    t.out.r_rate = ffp_reduce(t.scale, least, 0x7FFF_FFFF)
+}
+
+/// Turns the samples of a track into packets with their final times.
+priv fn ffp_mp4_finish(mut t: FfpTrack) fails { Problem } {
+    let bytes: u64 = 0
+    for s in t.samples { bytes += s.size }
+    if t.pieces { ffp_mp4_pieces(mut t) }
+    if t.span > 0 { t.out.bit_rate = if t.pieces { ffp_near(bytes, t.scale, t.span) } else { ffp_rate(bytes, t.scale, t.span) } }
+    let edited = !t.edits.is_empty() && !t.pieces
+    let whole = t.span
+    let skip: u64 = 0
+    if edited {
+        skip = ffp_mp4_edit(mut t)
+        if t.out.codec == "aac" || t.out.codec == "opus" || skip > 0 { t.out.padding = skip }
+    } else if t.pieces && !t.edits.is_empty() {
+        let from: i64 = 0
+        for e in t.edits { if e.from >= 0 { from = e.from; break } }
+        for i in 0..t.samples.len() { t.samples[i].dts += t.empty.to_i64() - from }
+        if t.out.kind == "audio" && from > 0 { t.out.padding = from.to_u64(); skip = from.to_u64() }
+    }
+    t.out.length = if t.span > 0 { .Some(t.span) } else { .None }
+    if !t.pieces { t.out.frames = t.count }
+    let least: Option<i64> = .None
+    let end = t.span.to_i64()
+    for i in 0..t.samples.len() {
+        let s = t.samples[i]
+        let shown = s.dts + t.dts_shift + s.shift
+        let p = FfpPacket { pts: .Some(shown), dts: .Some(s.dts), duration: s.span, size: s.size, at: .Some(s.at), key: s.key, hidden: s.hidden }
+        if i == 0 { p.skip = skip }
+        // Sound past the end of the last edit is dropped.
+        if i + 1 == t.samples.len() && edited && t.out.kind == "audio" && t.span < whole && shown + s.span.to_i64() > end {
+            p.drop = std.num.min((shown + s.span.to_i64() - end).to_u64(), s.span)
+        }
+        if !s.hidden { least = .Some(std.num.min(least ?? shown, shown)) }
+        t.out.packet(p)?
+    }
+    t.samples = []
+    t.out.start = if edited { .Some(t.empty.to_i64()) } else { least }
+}
+
+/// `bytes * 8 * scale / span` without overflow, to the nearest whole number.
+fn ffp_near(bytes: u64, scale: u64, span: u64) -> u64 {
+    if span == 0 { return 0 }
+    let v = bytes.to_f64() * 8.0 * scale.to_f64() / span.to_f64() + 0.5
+    if v > 1000000000000000.0 { 0 } else { v.to_u64() }
+}
+
+/// `bytes * 8 * scale / span` without overflow, rounded down.
+fn ffp_rate(bytes: u64, scale: u64, span: u64) -> u64 {
+    if span == 0 { return 0 }
+    let v = bytes.to_f64() * 8.0 * scale.to_f64() / span.to_f64()
+    if v > 1000000000000000.0 { 0 } else { v.to_u64() }
+}
+
+/// The reading order FFmpeg uses: the earlier position when two packets are within a second of
+/// each other, otherwise the earlier time.
+priv fn ffp_mp4_order(streams: [FfpStream]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let next = Vec.from_fn<u64>(streams.len(), { _ => 0 })
+    while true {
+        let best: Option<u64> = .None
+        let time: i64 = 0
+        let place: u64 = 0
+        for i in 0..streams.len() {
+            if next[i] >= streams[i].packets.len() { continue }
+            let p = streams[i].packets[next[i]]
+            let dts = ffp_scaled_time(p.dts ?? 0, 1000000, streams[i].tick.den)
+            let at = p.at ?? 0
+            let gap = if dts > time { dts - time } else { time - dts }
+            if best is .None || (gap <= 1000000 && at < place) || (gap > 1000000 && dts < time) { best = .Some(i); time = dts; place = at }
+        }
+        let .Some(i) = best else { break }
+        order.push(i)
+        next[i] += 1
+    }
+    order
+}
+
+/// Reads the headers of an MP4 or MOV file.
+fn ffp_mp4(path: str, file: u64) -> FfpFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let c = FfpFile { name: "mov,mp4,m4a,3gp,3g2,mj2", long: "QuickTime / MOV", streams: [] }
+    let tracks: Vec<FfpTrack> = []
+    let qt = true
+    let ready = false
+    let at: u64 = 0
+    let boxes: u64 = 0
+    let held: u64 = 0
+    while at + 8 <= file {
+        boxes += 1
+        if boxes > 1000000 { fail Problem { message: "MP4: too many boxes" } }
+        let head = std.bytes.Bytes.with_capacity(16)
+        let got = std.sys.Fs.read_at(fd, at, std.num.min(16, file - at), mut head)?
+        if got < 8 { break }
+        let h = head.view_of()
+        let size = ffp_be(h, 0, 4)
+        let skip: u64 = 8
+        if size == 1 { size = ffp_be(h, 8, 8); skip = 16 }
+        if size == 0 { size = file - at }
+        if size < skip { fail ffp_mp4_bad("box") }
+        let wanted = ffp_named(h, 4, "ftyp") || ffp_named(h, 4, "moov") || ffp_named(h, 4, "moof")
+        if size > file - at {
+            if wanted || !ready && !ffp_named(h, 4, "mdat") { fail Problem { message: "MP4: the file is cut short" } }
+            break
+        }
+        if wanted {
+            held += size
+            if held > LIMIT { fail Problem { message: "MP4: the headers are larger than 256 MiB" } }
+            let body = std.bytes.Bytes.with_capacity(size - skip)
+            if std.sys.Fs.read_at(fd, at + skip, size - skip, mut body)? != size - skip { fail Problem { message: "MP4: the file is cut short" } }
+            let d = body.view_of()
+            if ffp_named(h, 4, "ftyp") && d.len() >= 8 {
+                qt = ffp_named(d, 0, "qt  ")
+                ffp_put_tag(mut c.tags, "major_brand", ffp_text(d[0..4]))
+                ffp_put_tag(mut c.tags, "minor_version", "${ffp_be(d, 4, 4)}")
+                ffp_put_tag(mut c.tags, "compatible_brands", ffp_text(d[8..d.len()]))
+            } else if ffp_named(h, 4, "moov") && !ready {
+                ready = true
+                let .Some((ma, mb)) = ffp_box(d, 0, d.len(), "mvhd") else { fail ffp_mp4_bad("movie header") }
+                let long = ffp_be(d, ma, 1) == 1
+                if mb - ma < 24 { fail ffp_mp4_bad("movie header") }
+                let made = ffp_created(ffp_mp4_time(d, ma + 4, long)?)
+                if !made.is_empty() { ffp_put_tag(mut c.tags, "creation_time", made) }
+                let movie = ffp_be(d, ma + (if long { 20 } else { 12 }), 4)
+                let p: u64 = 0
+                while ffp_box_at(d, p, d.len()) is .Some((a, b)) {
+                    if ffp_named(d, p + 4, "trak") {
+                        if tracks.len() >= 1000 { fail Problem { message: "MP4: too many tracks" } }
+                        tracks.push(ffp_mp4_track(d, a, b, movie, qt, file)?)
+                    }
+                    if ffp_named(d, p + 4, "udta") { ffp_mp4_tags(mut c.tags, d, a, b) }
+                    p = b
+                }
+                if ffp_box(d, 0, d.len(), "mvex") is .Some((a, b)) {
+                    let q = a
+                    while ffp_box_at(d, q, b) is .Some((x, y)) {
+                        if ffp_named(d, q + 4, "trex") {
+                            for i in 0..tracks.len() {
+                                if tracks[i].number == ffp_be(d, x + 4, 4) { tracks[i].preset = FfpPreset { span: ffp_be(d, x + 12, 4), size: ffp_be(d, x + 16, 4), mark: ffp_be(d, x + 20, 4) } }
+                            }
+                        }
+                        q = y
+                    }
+                }
+            } else if ffp_named(h, 4, "moof") { ffp_mp4_fragment(mut tracks, d, at, file)? }
+        }
+        at += size
+    }
+    if !ready || tracks.is_empty() { fail Problem { message: "MP4: no tracks" } }
+    for i in 0..tracks.len() {
+        ffp_mp4_finish(mut tracks[i])?
+        c.streams.push(std.mem.replace(mut tracks[i].out, ffp_stream("", "")))
+    }
+    c.order = ffp_mp4_order(c.streams)
+    c
+}
