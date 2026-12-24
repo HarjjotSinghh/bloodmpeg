@@ -56,11 +56,15 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
 | AAC-LC decoding | done | `e2e.py` aac, `long_audio.py`, `audio_formats.py` | Up to 7.1 with downmix |
-| AAC-LC encoding | partial | `e2e.py` encode_audio, `audio_formats.py` | Mono and stereo |
-| WAV, RF64 and FLAC of any length | done | `long_audio.py` | 16-bit, mono and stereo |
+| AAC-LC encoding | partial | `e2e.py` encode_audio, `audio_formats.py` | Up to 8 channels. Raw ADTS cannot carry 2.1, quad or 6.1 |
+| WAV, RF64 and FLAC of any length | done | `long_audio.py` | Any sample coding, up to 8 channels |
 | MP3 and Opus | done | `audio_expansion.py` | Through C libraries |
-| 24-bit, 32-bit and float WAV, 24-bit FLAC, 5.1 | done | `audio_formats.py` | Up to 256 MiB |
-| HE-AAC, AC-3, Vorbis, ALAC | missing | | |
+| 24-bit, 32-bit and float WAV, 24-bit FLAC, 5.1 | done | `audio_formats.py` | 32-bit samples become 24-bit in FLAC |
+| HE-AAC v1 and v2 decoding | partial | `he_aac.py` | Tested with generated streams only. Not in MKV. No copy to MP4 or M4A |
+| AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 without 7.1 extension streams, spectral extension or adaptive hybrid transform |
+| Vorbis decoding | partial | `vorbis.py` | Ogg up to 256 MiB, one stream per file. No floor type 0 |
+| ALAC decoding and encoding | done | `alac.py` | Bit exact, in M4A up to 256 MiB |
+| AC-3 and Vorbis encoding | missing | | |
 
 ## Filters
 
