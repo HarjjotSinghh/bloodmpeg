@@ -1,0 +1,421 @@
+/// VP9 video in IVF files, to and from 8-bit 4:2:0 Y4M. The compression itself is done by libvpx if
+/// it is installed. File formats, limits, timing and stream checks are here.
+namespace vp9
+
+/// Why the input or libvpx was refused.
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+const MIN_SIDE: u64 = 16
+const MAX_SIDE: u64 = 4096
+const MAX_FRAMES: u64 = 100000
+/// Largest file taken or made, 4 GiB. A few bytes of VP9 can repeat a whole picture.
+const MAX_BYTES: u64 = 0x100000000
+/// Highest bitrate, 1 Gbit/s.
+const MAX_BITRATE: u64 = 1000000000
+const MAX_LINE: u64 = 4096
+const IVF_HEADER: u64 = 32
+const FRAME_HEADER: u64 = 12
+
+/// The C side, native/vpx.c. Blood lets only a program's root supply C code, so `main` or a test
+/// wraps its work in `provide { vp9.Native } { .. }` and functions in between declare the need.
+/// Go through `decode` and `encode`: the operations here trust their handle.
+pub extern service Native {
+    fn open_decoder() -> u64 = "bmpeg_vpx_open_decoder";
+    fn open_encoder(width: u64, height: u64, num: u64, den: u64, kbps: u64, gop: u64, full: u32) -> u64 = "bmpeg_vpx_open_encoder";
+    fn decode(handle: u64, packet: [u8], mut info: [u64]) -> i32 = "bmpeg_vpx_decode";
+    fn encode(handle: u64, samples: [u8], index: u64) -> i32 = "bmpeg_vpx_encode";
+    fn next(handle: u64, mut info: [u64]) -> i32 = "bmpeg_vpx_next";
+    fn copy(handle: u64, mut out: [u8]) -> i32 = "bmpeg_vpx_copy";
+    fn error(handle: u64, mut out: [u8]) -> u64 = "bmpeg_vpx_error";
+    fn close(handle: u64) -> () = "bmpeg_vpx_close";
+}
+
+/// An open libvpx decoder or encoder. It is linear, so every path closes it.
+linear struct Codec { handle: u64 }
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+fn Codec.open(handle: u64) -> Codec needs { Native } fails { Error } {
+    refuse(handle == 0, "out of memory")?
+    let problem = message(handle)
+    if !problem.is_empty() {
+        Native.close(handle)
+        fail Error { reason: move problem }
+    }
+    Codec { handle }
+}
+
+fn Codec.close(move c: Codec) needs { Native } {
+    let Codec { handle } = move c
+    Native.close(handle)
+}
+
+fn message(handle: u64) -> str needs { Native } {
+    let none: Vec<u8> = []
+    let text: Vec<u8> = Vec.zeroed_u8(Native.error(handle, mut none))
+    let _ = Native.error(handle, mut text)
+    std.text.from_utf8_slice(text) ?? "libvpx failed"
+}
+
+fn Codec.check(c: Codec, result: i32) needs { Native } fails { Error } {
+    if result < 0 { fail Error { reason: message(c.handle) } }
+}
+
+fn little(d: [u8], at: u64, bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bytes { v = v | d[at + i].to_u64() << (i * 8) }
+    v
+}
+
+fn put(mut out: Vec<u8>, value: u64, bytes: u64) {
+    for i in 0..bytes { out.push((value >> (i * 8) & 255).to_u8()) }
+}
+
+fn check_size(w: u64, h: u64) fails { Error } {
+    refuse(w < MIN_SIDE || h < MIN_SIDE || w > MAX_SIDE || h > MAX_SIDE || w % 2 != 0 || h % 2 != 0,
+        "VP9 dimensions must be even and between 16 and 4096")?
+}
+
+fn rate_ok(num: u64, den: u64) -> bool {
+    num > 0 && den > 0 && num <= 1000000 && den <= 1000000 && num <= 1000 * den && num >= den
+}
+
+@derive(Copy, Show, Eq)
+struct Rate { num: u64, den: u64 }
+
+fn Rate.reduced(r: Rate) -> Rate {
+    let a = r.num
+    let b = r.den
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    Rate { num: r.num / a, den: r.den / a }
+}
+
+// ---- IVF ----
+
+@derive(Copy)
+struct Frame { start: u64, end: u64, time: u64 }
+
+/// `tick` is the number of time units in a second.
+struct Ivf { tick: Rate, frames: Vec<Frame> }
+
+fn read_ivf(d: [u8]) -> Ivf fails { Error } {
+    refuse(d.len() < IVF_HEADER || !std.bytes.eq(d[0..4], [0x44u8, 0x4B, 0x49, 0x46]), "not an IVF file")?
+    refuse(d.len() > MAX_BYTES, "the IVF file is too large")?
+    refuse(little(d, 4, 2) != 0 || little(d, 6, 2) != IVF_HEADER, "unknown IVF version")?
+    refuse(!std.bytes.eq(d[8..12], [0x56u8, 0x50, 0x39, 0x30]), "the IVF file does not hold VP9")?
+    let tick = Rate { num: little(d, 16, 4), den: little(d, 20, 4) }
+    refuse(tick.num == 0 || tick.den == 0, "invalid IVF time base")?
+    let frames: Vec<Frame> = []
+    let at = IVF_HEADER
+    while at < d.len() {
+        refuse(d.len() - at < FRAME_HEADER, "truncated IVF frame")?
+        let size = little(d, at, 4)
+        let time = little(d, at + 4, 8)
+        at += FRAME_HEADER
+        refuse(size == 0, "empty IVF frame")?
+        refuse(size > d.len() - at, "truncated IVF frame")?
+        refuse(frames.len() == MAX_FRAMES, "too many VP9 frames")?
+        frames.push(Frame { start: at, end: at + size, time })
+        at += size
+    }
+    refuse(frames.is_empty(), "the IVF file has no frames")?
+    Ivf { tick: tick.reduced(), frames }
+}
+
+fn ivf_header(w: u64, h: u64, rate: Rate, frames: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0x44u8, 0x4B, 0x49, 0x46, 0, 0, 32, 0, 0x56, 0x50, 0x39, 0x30]
+    put(mut out, w, 2)
+    put(mut out, h, 2)
+    put(mut out, rate.num, 4)
+    put(mut out, rate.den, 4)
+    put(mut out, frames, 4)
+    put(mut out, 0, 4)
+    move out
+}
+
+// ---- VP9 frame headers ----
+
+@derive(Copy)
+struct Bits { at: u64, end: u64 }
+
+fn Bits.take(mut r: Bits, d: [u8], n: u64) -> u64 fails { Error } {
+    refuse(n > r.end * 8 - r.at, "truncated VP9 frame header")?
+    let v: u64 = 0
+    for _ in 0..n {
+        v = v << 1 | (d[r.at / 8].to_u64() >> (7 - r.at % 8)) & 1
+        r.at += 1
+    }
+    v
+}
+
+fn Bits.size(mut r: Bits, d: [u8]) fails { Error } {
+    let w = r.take(d, 16)? + 1
+    let h = r.take(d, 16)? + 1
+    check_size(w, h)?
+}
+
+/// Checks the frame header in `d[start..end]`, before libvpx makes room for the size it states.
+/// Tells whether the frame is shown.
+fn check_frame(d: [u8], start: u64, end: u64) -> bool fails { Error } {
+    let r = Bits { at: start * 8, end }
+    refuse(r.take(d, 2)? != 2, "invalid VP9 frame")?
+    refuse(r.take(d, 2)? != 0, "only 8-bit 4:2:0 VP9 is supported")?
+    if r.take(d, 1)? == 1 { return true }
+    let inter = r.take(d, 1)? == 1
+    let shown = r.take(d, 1)? == 1
+    let resilient = r.take(d, 1)? == 1
+    if !inter {
+        refuse(r.take(d, 24)? != 0x498342, "invalid VP9 keyframe")?
+        refuse(r.take(d, 3)? == 7, "only 8-bit 4:2:0 VP9 is supported")?
+        let _ = r.take(d, 1)?
+        r.size(d)?
+        return shown
+    }
+    let intra = !shown && r.take(d, 1)? == 1
+    if !resilient { let _ = r.take(d, 2)? }
+    if intra {
+        refuse(r.take(d, 24)? != 0x498342, "invalid VP9 intra frame")?
+        let _ = r.take(d, 8)?
+        r.size(d)?
+        return shown
+    }
+    let _ = r.take(d, 20)?
+    // The size is that of a reference frame, or it is written out.
+    for _ in 0..3 { if r.take(d, 1)? == 1 { return shown } }
+    r.size(d)?
+    shown
+}
+
+/// Checks every frame of a packet, which can be a superframe. Tells whether it shows a picture.
+fn check_packet(d: [u8], start: u64, end: u64) -> bool fails { Error } {
+    let mark = d[end - 1].to_u64()
+    if mark & 0xE0 != 0xC0 { return check_frame(d, start, end)? }
+    let count = (mark & 7) + 1
+    let bytes = (mark >> 3 & 3) + 1
+    let index = 2 + count * bytes
+    refuse(index >= end - start || d[end - index].to_u64() != mark, "invalid VP9 superframe")?
+    let limit = end - index
+    let at = start
+    let shown = false
+    for i in 0..count {
+        let size = little(d, limit + 1 + i * bytes, bytes)
+        refuse(size == 0 || size > limit - at, "invalid VP9 superframe")?
+        if check_frame(d, at, at + size)? { shown = true }
+        at += size
+    }
+    shown
+}
+
+// ---- timing ----
+
+/// How far the times stray from `rate`, in thousandths of a time unit summed over all pictures.
+/// None if one is more than a whole unit off, which rounding cannot explain.
+fn drift(times: [u64], tick: Rate, rate: Rate) -> Option<u64> {
+    let unit = tick.den * rate.num
+    let sum: u64 = 0
+    for i in 0..times.len() {
+        let is = (times[i] - times[0]) * unit
+        let want = i * tick.num * rate.den
+        let off = if is > want { is - want } else { want - is }
+        if off > unit { return .None }
+        sum += off * 1000 / unit
+    }
+    .Some(sum)
+}
+
+/// Finds the constant rate behind the times. Containers such as WebM round them to milliseconds.
+fn frame_rate(times: [u64], tick: Rate) -> Rate fails { Error } {
+    let n = times.len()
+    if n == 1 { return if rate_ok(tick.num, tick.den) { tick } else { Rate { num: 25, den: 1 } } }
+    let step = times[1] - std.num.min(times[0], times[1])
+    let even = true
+    for i in 1..n {
+        refuse(times[i] <= times[i - 1], "VP9 frame times do not increase")?
+        if times[i] - times[i - 1] != step { even = false }
+    }
+    if even && step == 1 && rate_ok(tick.num, tick.den) { return tick }
+    let span = times[n - 1] - times[0]
+    // Keeps the products in `drift` below 64 bits.
+    refuse(span > 0x7FFFFFFF || tick.den > 10000, "unsupported VP9 frame times")?
+    let best: Option<Rate> = .None
+    let least: u64 = 0
+    for num in [24u64, 25, 30, 50, 60, 10, 12, 15, 20, 48, 100, 120] {
+        for exact in [true, false] {
+            let rate = if exact { Rate { num, den: 1 } } else { Rate { num: num * 1000, den: 1001 } }
+            if !exact && num % 12 != 0 && num % 30 != 0 { continue }
+            if drift(times, tick, rate) is .Some(sum) {
+                if best == .None || sum < least {
+                    best = .Some(rate)
+                    least = sum
+                }
+            }
+        }
+    }
+    if best is .Some(rate) { return rate }
+    let mean = Rate { num: tick.num * (n - 1), den: tick.den * span }.reduced()
+    refuse(!rate_ok(mean.num, mean.den), "unsupported VP9 frame rate")?
+    refuse(drift(times, tick, mean) == .None, "VP9 with a variable frame rate is not supported")?
+    mean
+}
+
+// ---- decoding ----
+
+/// Decodes an IVF file with VP9 profile 0 to Y4M. The size must stay the same and the frame rate must
+/// be constant, apart from rounded times.
+pub fn decode(data: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let ivf = read_ivf(data)?
+    let shows: Vec<bool> = []
+    let times: Vec<u64> = []
+    for f in ivf.frames {
+        let shown = check_packet(data, f.start, f.end)?
+        shows.push(shown)
+        if shown { times.push(f.time) }
+    }
+    refuse(times.is_empty(), "the VP9 stream shows no pictures")?
+    let rate = frame_rate(times, ivf.tick)?
+    let codec = Codec.open(Native.open_decoder())?
+    defer Codec.close(move codec)
+    let out: Vec<u8> = []
+    let first: Vec<u64> = []
+    for i in 0..ivf.frames.len() {
+        let f = ivf.frames[i]
+        let info = [0u64, 0, 0, 0]
+        codec.check(Native.decode(codec.handle, data[f.start..f.end], mut info))?
+        refuse((info[0] == 1) != shows[i], "libvpx did not return the expected VP9 picture")?
+        if info[0] == 0 { continue }
+        if first.is_empty() {
+            check_size(info[1], info[2])?
+            first = [info[1], info[2], info[3]]
+            let range = if info[3] == 1 { " XCOLORRANGE=FULL" } else { "" }
+            out.append_copy(std.bytes.of_str("YUV4MPEG2 W${info[1]} H${info[2]} F${rate.num}:${rate.den} Ip A1:1 C420jpeg$range\n"))
+            refuse(times.len() * (info[1] * info[2] * 3 / 2 + 6) > MAX_BYTES, "the decoded VP9 video is too large")?
+        }
+        refuse(info[1] != first[0] || info[2] != first[1] || info[3] != first[2],
+            "VP9 that changes its size or range is not supported")?
+        let picture: Vec<u8> = Vec.zeroed_u8(info[1] * info[2] * 3 / 2)
+        codec.check(Native.copy(codec.handle, mut picture))?
+        out.append_copy(std.bytes.of_str("FRAME\n"))
+        out.append_copy(picture)
+    }
+    move out
+}
+
+// ---- encoding ----
+
+@derive(Copy)
+struct Y4m { w: u64, h: u64, rate: Rate, full: bool, first: u64 }
+
+fn number(text: str) -> u64 fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    refuse(bytes.is_empty() || bytes.len() > 9, "invalid number in the Y4M header")?
+    let v: u64 = 0
+    for b in bytes {
+        refuse(b < 0x30 || b > 0x39, "invalid number in the Y4M header")?
+        v = v * 10 + (b - 0x30).to_u64()
+    }
+    v
+}
+
+fn read_y4m(d: [u8]) -> Y4m fails { Error } {
+    refuse(d.len() > MAX_BYTES, "the Y4M file is too large")?
+    let end = d.find_byte(0, std.num.min(d.len(), MAX_LINE + 1), '\n')
+    refuse(end > MAX_LINE || end == d.len(), "missing Y4M header")?
+    let line = std.text.from_utf8_slice(d[..end]) ?? ""
+    refuse(!line.starts_with("YUV4MPEG2 "), "expected YUV4MPEG2")?
+    let y = Y4m { w: 0, h: 0, rate: Rate { num: 0, den: 0 }, full: false, first: end + 1 }
+    for field in line.split(" ") {
+        if field.starts_with("W") { y.w = number(field[1..])? }
+        if field.starts_with("H") { y.h = number(field[1..])? }
+        if field.starts_with("F") {
+            let rate = field.split(":")
+            refuse(rate.len() != 2, "invalid Y4M rate")?
+            y.rate = Rate { num: number(rate[0][1..])?, den: number(rate[1])? }
+        }
+        refuse(field.starts_with("C") && field != "C420" && field != "C420jpeg" && field != "C420mpeg2" && field != "C420paldv",
+            "expected 8-bit YUV420")?
+        refuse(field.starts_with("I") && field != "Ip" && field != "I?", "only progressive frames are supported")?
+        if field == "XCOLORRANGE=FULL" { y.full = true }
+    }
+    check_size(y.w, y.h)?
+    refuse(!rate_ok(y.rate.num, y.rate.den), "expected a frame rate between 1 and 1000 fps")?
+    y.rate = y.rate.reduced()
+    y
+}
+
+/// Finds where the samples of each picture start.
+fn read_pictures(d: [u8], first: u64, size: u64) -> Vec<u64> fails { Error } {
+    let starts: Vec<u64> = []
+    let at = first
+    while at < d.len() {
+        let stop = std.num.min(d.len(), at + MAX_LINE)
+        let end = d.find_byte(at, stop, '\n')
+        refuse(end >= stop || end - at < 5 || !std.bytes.eq(d[at..at + 5], std.bytes.of_str("FRAME")), "invalid Y4M frame")?
+        refuse(end - at > 5 && d[at + 5] != ' ', "invalid Y4M frame")?
+        refuse(size > d.len() - end - 1, "truncated Y4M frame")?
+        refuse(starts.len() == MAX_FRAMES, "too many Y4M frames")?
+        starts.push(end + 1)
+        at = end + 1 + size
+    }
+    refuse(starts.is_empty(), "the Y4M file has no frames")?
+    move starts
+}
+
+/// The rate used for bitrate 0: a tenth of a bit for each sample, from 100 kbit/s to 100 Mbit/s.
+fn default_bitrate(w: u64, h: u64, rate: Rate) -> u64 {
+    std.num.min(std.num.max(w * h * rate.num / rate.den / 10, 100000), 100000000)
+}
+
+/// Adds the packets of the last encode call to an IVF file, and gives how many there were.
+fn Codec.collect(c: Codec, pictures: u64, mut out: Vec<u8>) -> u64 needs { Native } fails { Error } {
+    let count: u64 = 0
+    loop {
+        let info = [0u64, 0]
+        let more = Native.next(c.handle, mut info)
+        c.check(more)?
+        if more == 0 { return count }
+        refuse(info[1] >= pictures || info[0] > MAX_BYTES - out.len(), "libvpx gave an unusable packet")?
+        let packet: Vec<u8> = Vec.zeroed_u8(info[0])
+        c.check(Native.copy(c.handle, mut packet))?
+        put(mut out, info[0], 4)
+        put(mut out, info[1], 8)
+        out.append_copy(packet)
+        count += 1
+    }
+}
+
+/// Encodes progressive 8-bit 4:2:0 Y4M as VP9 profile 0 in an IVF file. `bitrate` is an average in
+/// bits per second. 0 picks one from the size and frame rate. IVF times count pictures.
+pub fn encode(y4m: [u8], bitrate: u64) -> Vec<u8> needs { Native } fails { Error } {
+    refuse(bitrate > MAX_BITRATE, "VP9 bitrate must be at most 1000000000")?
+    let y = read_y4m(y4m)?
+    let size = y.w * y.h * 3 / 2
+    let starts = read_pictures(y4m, y.first, size)?
+    let target = if bitrate == 0 { default_bitrate(y.w, y.h, y.rate) } else { bitrate }
+    // A keyframe at least every 5 seconds, for seeking.
+    let gop = std.num.max(y.rate.num * 5 / y.rate.den, 1)
+    let codec = Codec.open(Native.open_encoder(y.w, y.h, y.rate.num, y.rate.den, (target + 999) / 1000, gop,
+        if y.full { 1u32 } else { 0u32 }))?
+    defer Codec.close(move codec)
+    let out = ivf_header(y.w, y.h, y.rate, starts.len())
+    let packets: u64 = 0
+    for i in 0..starts.len() {
+        codec.check(Native.encode(codec.handle, y4m[starts[i]..starts[i] + size], i))?
+        packets += codec.collect(starts.len(), mut out)?
+    }
+    let none: Vec<u8> = []
+    loop {
+        codec.check(Native.encode(codec.handle, none, starts.len()))?
+        let more = codec.collect(starts.len(), mut out)?
+        if more == 0 { break }
+        packets += more
+    }
+    refuse(packets != starts.len(), "libvpx did not give one packet for each picture")?
+    move out
+}

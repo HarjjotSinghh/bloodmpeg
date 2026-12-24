@@ -13,6 +13,7 @@ import wave
 from pathlib import Path
 
 binary = Path(sys.argv[1]).resolve()
+suites = Path(__file__).resolve().parent
 
 
 def command(*args):
@@ -525,6 +526,22 @@ def errors():
     print("PASS no overwrite, malformed inputs, invalid arguments and missing files")
 
 
+def timeline():
+    subprocess.run([sys.executable, suites / "timeline.py", binary], check=True)
+
+
+def workflows():
+    subprocess.run([sys.executable, suites / "workflows.py", binary], check=True)
+
+
+def audio_expansion():
+    subprocess.run([sys.executable, suites / "audio_expansion.py", binary], check=True)
+
+
+def new_video():
+    subprocess.run([sys.executable, suites / "new_video.py", binary], check=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -542,3 +559,8 @@ with tempfile.TemporaryDirectory() as tmp:
         hardware()
     incompatible()
     errors()
+    timeline()
+    workflows()
+    audio_expansion()
+    if os.environ.get("BMPEG_TEST_CODECS") == "1":
+        new_video()

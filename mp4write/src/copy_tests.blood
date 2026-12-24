@@ -1,0 +1,188 @@
+namespace mp4write
+
+// Most of these replace the reader of an indexed file, so frames can go wrong between the two rounds.
+
+/// Copies a parsed movie frame by frame. The read with number `bad` gives `packet` instead.
+fn copy_movie(path: str, m: mp4read.Movie, audio: Option<mp4read.Audio>, limit: u64, bad: u64, move packet: Result<Vec<u8>, ReadFailure>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let video = timed_video(m.width, m.height, m.config, m.packets.len(), m.times_ms, m.frame_ns)?
+    let reads: u64 = 0
+    let spoiled: Vec<Result<Vec<u8>, ReadFailure>> = [move packet]
+    copy_frames(path, move video, (m.config[4] & 3).to_u64() + 1, m.packets.len(), audio, limit, { i =>
+        reads += 1
+        if reads == bad { spoiled.pop() ?? .Ok([]) } else { .Ok(m.packets[i].clone()) }
+    })?
+}
+
+/// Copies without trouble.
+fn copy_whole(path: str, m: mp4read.Movie, audio: Option<mp4read.Audio>, limit: u64)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    copy_movie(path, m, audio, limit, 0, .Ok([]))?
+}
+
+fn copy_reason(path: str, m: mp4read.Movie, bad: u64, move packet: Result<Vec<u8>, ReadFailure>) -> str needs { std.sys.Fs } {
+    try { copy_movie(path, m, m.audio, MAX_32, bad, move packet)?; "accepted" } catch {
+        Error { reason } => reason,
+        std.sys.IoError { kind, .. } => if kind == .Exists { "exists" } else { "io" },
+    }
+}
+
+test "a streamed copy is the file that mux makes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let _ = mp4write_tests.make(dir, "${mp4write_tests.SOURCE} ${mp4write_tests.SILENCE} -t 3 ${mp4write_tests.X264} -bf 2 -g 30 -c:a aac", "in.mp4")?
+        let m = mp4read.parse(std.sys.Fs.read("$dir/in.mp4")?)?
+        assert m.audio.is_some()
+
+        copy_whole("$dir/both.mp4", m, m.audio, MAX_32)?
+        assert std.sys.Fs.read("$dir/both.mp4")? == mux(m.width, m.height, m.config, m.packets, m.times_ms, m.frame_ns, m.audio)?
+        copy_whole("$dir/video.mp4", m, .None, MAX_32)?
+        assert std.sys.Fs.read("$dir/video.mp4")? == mux(m.width, m.height, m.config, m.packets, m.times_ms, m.frame_ns, .None)?
+
+        // The same with 64-bit offsets.
+        copy_whole("$dir/long.mp4", m, m.audio, 1000)?
+        let d = std.sys.Fs.read("$dir/long.mp4")?
+        assert mp4write_tests.find(d, "co64") < d.len()
+        assert mp4write_tests.find(d, "stco") == d.len()
+        assert mp4write_tests.find(d, "moov") < mp4write_tests.find(d, "mdat")
+        let at = mp4write_tests.find(d, "mdat")
+        assert mp4write_tests.be32(d, at - 4) == 1
+        assert mp4write_tests.be32(d, at + 4) == 0
+        assert mp4write_tests.be32(d, at + 8) == d.len() - at + 4
+        let back = mp4read.parse(d)?
+        assert back.packets == m.packets
+        assert back.times_ms == m.times_ms
+        let .Some(a) = m.audio else { return }
+        let .Some(b) = back.audio else { assert false; return }
+        mp4write_tests.same_sound(a, b)
+        let v = "-select_streams v -of csv=p=0 FILE -show_entries"
+        mp4write_tests.same(dir, "ffprobe", "in.mp4", "long.mp4", "$v packet=pts_time,size,flags")?
+        // Decode times are worked out anew, so only `mux` has the same ones.
+        mp4write_tests.same(dir, "ffprobe", "both.mp4", "long.mp4", "$v packet=pts_time,dts_time,duration_time,size,flags")?
+        mp4write_tests.same(dir, "ffmpeg", "in.mp4", "long.mp4", "-i FILE -map 0:v -fps_mode passthrough -f hash -")?
+        mp4write_tests.sound_matches(dir, "in.mp4", "long.mp4")?
+    }
+}
+
+/// Four frames of 40 ms, without sound.
+fn small() -> mp4read.Movie {
+    mp4read.Movie {
+        width: 64,
+        height: 48,
+        config: mp4write_tests.tiny_config(),
+        packets: [[0, 0, 0, 2, 0x65, 1], [0, 0, 0, 2, 0x41, 1], [0, 0, 0, 2, 0x41, 2], [0, 0, 0, 3, 0x41, 3, 3]],
+        times_ms: [0, 40, 80, 120],
+        frame_ns: 40000000,
+        audio: .None,
+    }
+}
+
+test "a failed copy leaves nothing behind" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let out = "$dir/out.mp4"
+        let m = small()
+        // Reads 1 to 4 are the first round, and 5 to 8 the second.
+        for bad in [1u64, 4, 5, 8] {
+            assert copy_reason(out, m, bad, .Err(.Input(Error { reason: "broken" }))) == "broken"
+            assert !std.sys.Fs.exists(out)?
+            assert copy_reason(out, m, bad, .Err(.Disk(std.sys.io(.NotFound, "input")))) == "io"
+            assert !std.sys.Fs.exists(out)?
+        }
+        for bad in [5u64, 8] {
+            assert copy_reason(out, m, bad, .Ok([0, 0, 0, 1, 0x41])) == "input changed while it was copied"
+            assert !std.sys.Fs.exists(out)?
+        }
+        // An empty frame, one with a wrong length, and no frames at all.
+        assert copy_reason(out, m, 2, .Ok([])) != "accepted"
+        assert copy_reason(out, m, 2, .Ok([0, 0, 0, 9, 0x41])) != "accepted"
+        let none = small()
+        none.packets = []
+        none.times_ms = []
+        assert copy_reason(out, none, 0, .Ok([])) == "no frames"
+        assert std.sys.Fs.list(dir)?.is_empty()
+
+        assert copy_reason(out, m, 0, .Ok([])) == "accepted"
+        assert mp4read.parse(std.sys.Fs.read(out)?)?.packets == m.packets
+    }
+}
+
+test "a copy never replaces anything" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        std.sys.Fs.write("$dir/old.mp4", b"keep")?
+        let _ = mp4write_tests.shell(dir, "ln -s old.mp4 link.mp4; ln -s nowhere.mp4 dangling.mp4; mkdir folder.mp4")?
+        for name in ["old.mp4", "link.mp4", "dangling.mp4", "folder.mp4"] {
+            assert copy_reason("$dir/$name", small(), 0, .Ok([])) == "exists"
+            assert std.sys.Fs.exists("$dir/$name")?
+        }
+        assert std.sys.Fs.read("$dir/old.mp4")? == b"keep"
+        assert !std.sys.Fs.exists("$dir/nowhere.mp4")?
+        assert copy_reason("$dir/missing/out.mp4", small(), 0, .Ok([])) == "io"
+    }
+}
+
+test "offsets go past 4 GiB" {
+    // Only the head of such a file is made. Each frame has a chunk to itself.
+    let n: u64 = 6
+    let times: Vec<u64> = [i * 1000 for i in 0..n]
+    let video = timed_video(64, 48, mp4write_tests.tiny_config(), n, times, 1000000000)?
+    for _ in 0..n { video.sizes.push(1000000000) }
+    video.keys = [1]
+    video.all_keys = false
+    let tracks: Vec<Track> = [move video]
+    let plan = lay_out(mut tracks)
+    assert plan.size == 6000000000
+    let d = file_head(tracks, plan.size, MAX_32)
+    let at = mp4write_tests.find(d, "co64")
+    assert mp4write_tests.be32(d, at + 8) == n
+    for i in 0..n {
+        let offset = mp4write_tests.be32(d, at + 12 + i * 8) * 4294967296 + mp4write_tests.be32(d, at + 16 + i * 8)
+        assert offset == d.len() + i * 1000000000
+    }
+    let mdat = mp4write_tests.find(d, "mdat")
+    assert mdat + 12 == d.len()
+    assert mp4write_tests.be32(d, mdat - 4) == 1
+    assert mp4write_tests.be32(d, mdat + 4) * 4294967296 + mp4write_tests.be32(d, mdat + 8) == 6000000016
+}
+
+fn index_reason(path: str, idx: mp4read.Index) -> str needs { std.sys.Fs } {
+    try { copy_index(path, idx, idx.audio)?; "accepted" } catch {
+        Error { reason } => reason,
+        std.sys.IoError { kind, .. } => if kind == .Exists { "exists" } else { "io" },
+    }
+}
+
+test "an indexed file is copied from disk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4copy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let m = mp4write_tests.sample(dir)?
+        let idx = mp4read.open_index("$dir/sample.mp4")?
+        copy_index("$dir/out.mp4", idx, idx.audio)?
+        assert std.sys.Fs.read("$dir/out.mp4")? == mux(m.width, m.height, m.config, m.packets, m.times_ms, m.frame_ns, m.audio)?
+        copy_index("$dir/mute.mp4", idx, .None)?
+        assert mp4read.parse(std.sys.Fs.read("$dir/mute.mp4")?)?.audio.is_none()
+
+        // The input itself is not an output.
+        let before = std.sys.Fs.read("$dir/sample.mp4")?
+        assert index_reason("$dir/sample.mp4", idx) == "exists"
+        assert std.sys.Fs.read("$dir/sample.mp4")? == before
+
+        before.push(0)
+        std.sys.Fs.write("$dir/sample.mp4", before)?
+        assert index_reason("$dir/late.mp4", idx) == "cannot read frame 1: file changed after it was opened at byte 0"
+        std.sys.Fs.remove("$dir/sample.mp4")?
+        assert index_reason("$dir/late.mp4", idx) == "io"
+        assert !std.sys.Fs.exists("$dir/late.mp4")?
+    }
+}

@@ -1,0 +1,116 @@
+namespace app
+
+/// Samples in an AAC-LC packet.
+const AAC_SAMPLES: u64 = 1024
+const SECOND_NS: u64 = 1000000000
+
+/// Whether the options change samples, which packet copy cannot do.
+fn Options.edits_pcm(o: Options) -> bool { !o.af.is_empty() || o.ac != 0 || o.ar != 0 }
+
+priv fn ns_to_samples(ns: u64, rate: u64) -> u64 {
+    ns / SECOND_NS * rate + (ns % SECOND_NS * rate + SECOND_NS / 2) / SECOND_NS
+}
+
+priv fn samples_to_ns(samples: u64, rate: u64) -> u64 {
+    samples / rate * SECOND_NS + (samples % rate * SECOND_NS + rate / 2) / rate
+}
+
+/// The first sample to keep and the one after the last, out of `total`.
+/// A duration of zero runs to the end, as does one that is longer than the sound.
+priv fn sample_window(total: u64, rate: u64, start_ns: u64, duration_ns: u64) -> (u64, u64) fails { Problem } {
+    let start = ns_to_samples(start_ns, rate)
+    if start >= total { fail Problem { message: "-ss is past the end of the audio" } }
+    if duration_ns == 0 { return (start, total) }
+    let count = std.num.min(ns_to_samples(duration_ns, rate), total - start)
+    if count == 0 { fail Problem { message: "-t is shorter than one audio sample" } }
+    (start, start + count)
+}
+
+/// Cuts a track without decoding it. The remaining delay and padding mark the exact samples.
+/// One earlier packet stays in front when there is one, because AAC packets overlap: a decoder
+/// needs it to rebuild the first sample that is heard.
+priv fn trim_track(track: mp4read.Audio, start_ns: u64, duration_ns: u64) -> mp4read.Audio fails { Problem } {
+    let rate = track.rate
+    let count = track.packets.len()
+    if rate == 0 || track.times_ms.len() != count { fail Problem { message: "invalid AAC track" } }
+    for i in 0..count {
+        // Sample positions follow from packet numbers only when there are no gaps.
+        let expected = (i * AAC_SAMPLES * 1000 + rate / 2) / rate
+        let time = track.times_ms[i]
+        if time > expected + 1 || expected > time + 1 {
+            fail Problem { message: "discontinuous AAC timestamps at packet $i" }
+        }
+    }
+    let total = count * AAC_SAMPLES
+    let delay = ns_to_samples(track.delay_ns, rate)
+    let padding = ns_to_samples(track.padding_ns, rate)
+    if delay + padding >= total { fail Problem { message: "invalid AAC trim" } }
+    let (from, to) = sample_window(total - padding - delay, rate, start_ns, duration_ns)?
+    let start = delay + from
+    let end = delay + to
+    let heard = start / AAC_SAMPLES
+    let first = if heard == 0 { 0 } else { heard - 1 }
+    let last = (end + AAC_SAMPLES - 1) / AAC_SAMPLES
+    let packets = Vec.with_capacity<Vec<u8>>(last - first)
+    for i in first..last { packets.push(track.packets[i].clone()) }
+    mp4read.Audio {
+        config: track.config.clone(),
+        rate,
+        channels: track.channels,
+        packets,
+        times_ms: [(i * AAC_SAMPLES * 1000 + rate / 2) / rate for i in 0..last - first],
+        delay_ns: samples_to_ns(start - first * AAC_SAMPLES, rate),
+        padding_ns: samples_to_ns(last * AAC_SAMPLES - end, rate),
+    }
+}
+
+priv fn read_wav(wav: [u8]) -> sound.Pcm fails { Problem } {
+    try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "PCM input: $e" } }
+}
+
+priv fn write_wav(pcm: [u8], rate: u64, channels: u64) -> Vec<u8> fails { Problem } {
+    try { sound.pcm_to_wav(pcm, rate.to_u32(), channels.to_u8())? }
+    catch { e => fail Problem { message: "PCM output: $e" } }
+}
+
+priv fn trim_wav(wav: [u8], start_ns: u64, duration_ns: u64) -> Vec<u8> fails { Problem } {
+    let pcm = read_wav(wav)?
+    let align = pcm.channels * 2
+    let (from, to) = sample_window(pcm.bytes.len() / align, pcm.rate, start_ns, duration_ns)?
+    write_wav(pcm.bytes[from * align..to * align], pcm.rate, pcm.channels)?
+}
+
+/// Converts between mono and stereo with FFmpeg's default levels: a mono mix is the average of
+/// both sides, and each stereo side is the mono sound 3 dB down.
+priv fn remix(wav: [u8], channels: u64) -> Vec<u8> fails { Problem } {
+    if channels != 1 && channels != 2 { fail Problem { message: "expected -ac 1 or 2" } }
+    let pcm = read_wav(wav)?
+    if pcm.channels == channels { return write_wav(pcm.bytes, pcm.rate, channels)? }
+    let frames = pcm.bytes.len() / (pcm.channels * 2)
+    if frames * channels * 2 > LIMIT - 44 { fail Problem { message: "remixed PCM exceeds 256 MiB" } }
+    let out = Vec.with_capacity<u8>(frames * channels * 2)
+    for i in 0..frames {
+        // Fixed point with 15 fractional bits, rounded to nearest.
+        if channels == 1 {
+            let sum = std.bytes.load_i16_le(pcm.bytes, i * 4).to_i64() +
+                std.bytes.load_i16_le(pcm.bytes, i * 4 + 2).to_i64()
+            out.push_u16_le(((sum * 16384 + 16384) >> 15).to_u16())
+        } else {
+            let side = ((std.bytes.load_i16_le(pcm.bytes, i * 2).to_i64() * 23170 + 16384) >> 15).to_u16()
+            out.push_u16_le(side)
+            out.push_u16_le(side)
+        }
+    }
+    write_wav(out, pcm.rate, channels)?
+}
+
+/// Applies -af, then -ac and -ar. Trimming comes first and is the caller's job, so filter times
+/// count from the start of the cut.
+priv fn edit_wav(move wav: Vec<u8>, o: Options) -> Vec<u8> fails { Problem } {
+    if !o.af.is_empty() { wav = audio_filters(wav, o.af)? }
+    // Mix down before resampling and up after it, so resampling handles fewer channels.
+    if o.ac != 0 && o.ac != 2 { wav = remix(wav, o.ac)? }
+    if o.ar != 0 { wav = resample(wav, o.ar)? }
+    if o.ac == 2 { wav = remix(wav, 2)? }
+    move wav
+}

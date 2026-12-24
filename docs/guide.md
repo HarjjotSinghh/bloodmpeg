@@ -2,7 +2,7 @@
 
 bloodmpeg reimplements FFmpeg workflows in [Blood](https://github.com/anomalyco/blood). The command is `bmpeg`. It can transcode H.264 and AAC-LC, remux compressed tracks, apply video filters and write streams to a pipe or HLS playlist.
 
-The software H.264 and AAC-LC codecs, container handling and streaming logic are written in Blood. Blood's packages supply FFV1 and FLAC. On macOS, two C adapters connect the optional hardware paths to Apple VideoToolbox. The executable runs without FFmpeg.
+The software H.264 and AAC-LC codecs, container handling and streaming logic are written in Blood. Blood's packages supply FFV1 and FLAC. C adapters connect Apple VideoToolbox, optional codec libraries and libcurl. The executable runs without FFmpeg.
 
 ## Build and test
 
@@ -15,7 +15,9 @@ bmpeg --help
 make test
 ```
 
-Tests need Python 3, FFmpeg with libx264 and AAC, ffprobe and xxd. They generate temporary fixtures and compare decoded pixels, audio samples, packet hashes and timestamps against FFmpeg. The integration tests run `bmpeg` with an empty executable search path. Use the Make target to supply the Matroska fixtures. On a Mac with H.264 hardware, run `BMPEG_TEST_VT=1 make test` to include VideoToolbox and `sh vtdec/tests/run.sh` for extra pixel comparisons.
+Tests need Python 3, FFmpeg with libx264, libx265 and AAC, ffprobe and xxd. They generate temporary fixtures and compare decoded pixels, audio samples, packet hashes and timestamps against FFmpeg. The integration tests run `bmpeg` with an empty executable search path. Use the Make target to supply the Matroska fixtures. On a Mac with H.264 hardware, run `BMPEG_TEST_VT=1 make test` to include VideoToolbox and `sh vtdec/tests/run.sh` for extra pixel comparisons.
+
+Set `BMPEG_TEST_CODECS=1` to exercise the optional MP3, Opus, HEVC, VP9 and AV1 paths. Set `BMPEG_TEST_LARGE=1` for a copy with over 256 MiB of actual video packets. Allow at least 1.5 GB free for that test.
 
 ## Try it
 
@@ -28,6 +30,55 @@ ffmpeg -n -f lavfi -i testsrc2=size=320x180:rate=24:duration=3 \
 bmpeg -i out/source.mp4 -vf hflip,scale=640:360 -c:v h264 -c:a copy out/filtered.mp4
 bmpeg -i out/source.mp4 -vn out/audio.wav
 ```
+
+### Inspect and cut
+
+```sh
+bmpeg --probe clip.mp4
+bmpeg -i clip.mp4 -ss 00:00:02.500 -t 5 -c:a aac cut.mp4
+bmpeg -i clip.mp4 -ss 2.5 -t 5 -vn speech.wav
+bmpeg -i large.mp4 -c copy another.mp4
+```
+
+`--probe` prints JSON for local H.264 MP4, AAC M4A or ADTS, FFV1 MKV, WAV, FLAC and Y4M files. Use seconds or a clock time for `-ss` and `-t`. The first sets the start, the second sets the duration. H.264 decoding starts at the nearest usable preceding IDR frame. Other decoders may have to process the whole prefix. Re-encode for arbitrary video boundaries. Compressed video copy needs an independently decodable start and a contiguous run of packets. AAC edits use delay and padding. Raw ADTS cannot carry those edits.
+
+For regular local H.264 MP4 inputs above 256 MiB, the CLI indexes up to one million video packets and reads them on demand. It accepts a movie index and individual pictures up to 64 MiB each. Audio still has to fit in 256 MiB. Use `-c copy` for a regular MP4 copy without cuts or metadata changes. This reads video twice and writes the output incrementally. To trim a large input, re-encode a short section. Audio-only extraction still uses the buffered input path.
+
+### Work with other codecs
+
+On Apple silicon, install the optional libraries **before building** to enable all of these examples. VP9 and AV1 require headers at build time. Rebuild if you installed them later.
+
+```sh
+brew install mpg123 lame opus libvpx dav1d
+make build
+bmpeg -i recording.mp3 -ac 1 -ar 16000 -af volume=0.5 speech.wav
+bmpeg -i speech.wav -c:a libopus -b:a 64k speech.opus
+bmpeg -i recording.wav -c:a libmp3lame -b:a 128k recording.mp3
+bmpeg -i clip.mp4 -an -c:v libvpx-vp9 -b:v 800k clip.webm
+bmpeg -i clip.webm -c copy clip.ivf
+bmpeg -i av1.ivf frames.y4m
+bmpeg -i camera.mp4 -c:v copy original.hevc
+bmpeg -i camera.mp4 -an decoded.y4m
+```
+
+- MP3 uses mpg123 and LAME. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass` and `areverse`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo.
+- Blood handles video-only WebM and IVF packet copy at constant frame rates. VP9 encoding and decoding use libvpx. AV1 decoding uses dav1d. These video outputs omit audio. Use `-an` to discard audio from a WebM input. WebM with Opus output and AV1 encoding are still pending.
+- HEVC Main decoding uses VideoToolbox. Use constant-rate, progressive 8-bit 4:2:0 video in a regular MP4 or raw Annex B stream. Raw `.hevc` and `.h265` inputs default to 25 fps. HEVC extraction needs an HEVC source. There is no HEVC encoder.
+- These video paths buffer decoded pictures. Keep clips short, especially at high resolution. Y4M output and the intermediate frames for VP9 encoding have a 256 MiB cap.
+
+### Use captions, tags, graphs and URLs
+
+```sh
+bmpeg -i captions.srt captions.vtt
+bmpeg -i clip.mp4 -c copy -metadata title="Day one" tagged.mp4
+bmpeg -i clip.mp4 -filter_complex '[0:v]split[a][b];[b]hflip[c];[a][c]hstack[out]' -map '[out]' pair.mp4
+bmpeg -i https://example.org/clip.mp4 -c copy local.mp4
+bmpeg -i https://example.org/show.m3u8 -c copy show.ts
+```
+
+Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and expects a 200 response without redirects. The filename must end in the format extension. Downloads are buffered up to 256 MiB. HLS input accepts a completed, unencrypted media playlist with simple relative TS filenames in the same directory. It joins those segments into one transport stream. Live and master playlists are unsupported.
+
+Captions convert between standalone SRT and WebVTT files. Tags such as `title`, `artist`, `album` and `comment` are written to regular MP4 or M4A output. Set the tags you want to keep explicitly. Video graphs can split one input, filter the branches and combine them with `hstack`, `vstack` or `overlay`. Use one output and map it as `[out]`.
 
 ### Encode and remux
 
@@ -104,6 +155,6 @@ Chain up to 16 filters in order. Options are `hflip`, `vflip`, `gray` (neutral c
 - **Native H.264 output** uses Constrained Baseline, I/P pictures, one reference and one slice per picture. The quantized encoder inserts an IDR every 120 pictures by default. Set `-g` from 1 to 255 to change it. HLS chooses an interval based on the segment target. The lossless encoder uses exact prediction and falls back to raw macroblocks when needed, with an IDR every 60 pictures. Bitrate targets are approximate. There is no hard peak rate or two-pass mode. Large or noisy streams may exceed hardware decoder limits. Raw Annex B output contains video only and carries no container timestamps.
 - **AAC-LC decoding** accepts mono or stereo, one 1024-sample frame per packet and standard sample rates from 7350 to 96000 Hz. The decoder handles long and short windows, mid/side and intensity stereo, noise substitution and temporal noise shaping. HE-AAC, multichannel decoding and mixing are unsupported. AAC stream copy can carry more channels, subject to container limits.
 - **Timing** uses rounded millisecond presentation times internally. The MP4 writer restores constant frame intervals when they fit that grid. For variable rates, the last picture uses the duration from the longest run of equal decode intervals. MP4 stream copy rebuilds decode timestamps. Complex edits, delayed audio, extra tracks and metadata such as color annotations can be rejected or lost.
-- **Resource limits** apply to buffered inputs (MP4, MKV and audio), buffered encoded packets and decoded WAV output at 256 MiB each. Regular MP4 and MKV output buffers up to 100,000 pictures. The display reorder queue holds at most 16 pictures or 256 MiB. The AAC input limit is 500,000 packets. Peak memory can exceed these individual limits. Use lowercase file extensions.
+- **Resource limits** apply to buffered inputs (including MKV and audio), buffered encoded packets and decoded WAV output at 256 MiB each. Buffered MP4 and MKV output allows up to 100,000 pictures. Indexed MP4 copy has separate limits above. The display reorder queue holds at most 16 pictures or 256 MiB. The AAC input limit is 500,000 packets. Peak memory can exceed these individual limits. Use lowercase file extensions.
 
-This prototype is for trusted clips. Blood is pre-alpha. Only the documented subset of FFmpeg options is supported. Network protocols, HLS input and fragmented MP4 input are outside that subset.
+This prototype is for trusted clips. Blood is pre-alpha. Only the documented subset of FFmpeg options is supported. Fragmented MP4 input remains unsupported.

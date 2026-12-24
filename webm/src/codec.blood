@@ -1,0 +1,283 @@
+namespace webm
+
+/// What a container needs to know about one frame. Everything but the flags is set by keyframes only.
+priv struct Info {
+    /// Decoding can start here.
+    key: bool
+    /// The first frame header is that of a shown keyframe, though its sequence header may be missing.
+    key_frame: bool
+    width: u64
+    height: u64
+    /// CodecPrivate.
+    config: Vec<u8>
+}
+
+priv fn plain_info() -> Info {
+    Info { key: false, key_frame: false, width: 0, height: 0, config: [] }
+}
+
+priv fn check_first(v: Video, info: Info) -> () fails { Error } {
+    check(info.key, "first frame is not a keyframe")?
+    check(info.width == v.width && info.height == v.height, "video size differs from its first frame")?
+}
+
+/// Reads bits, most significant first.
+priv struct Bits { data: Vec<u8>, at: u64 }
+
+priv fn take(mut r: Bits, n: u64) -> u64 fails { Error } {
+    check(r.data.len() * 8 - r.at >= n, "truncated video header")?
+    let v: u64 = 0
+    for _ in 0..n {
+        v = (v << 1) | ((r.data[r.at / 8].to_u64() >> (7 - r.at % 8)) & 1)
+        r.at += 1
+    }
+    v
+}
+
+priv fn flag(mut r: Bits) -> bool fails { Error } {
+    take(mut r, 1)? == 1
+}
+
+/// Reads the uncompressed header of a VP9 frame, or of the first frame in a superframe.
+priv fn vp9_frame(d: [u8]) -> Info fails { Error } {
+    // No field used here lies beyond this.
+    let r = Bits { data: std.slice.to_vec(d[0..std.num.min(d.len(), 16)]), at: 0 }
+    check(take(mut r, 2)? == 2, "invalid VP9 frame")?
+    let low = take(mut r, 1)?
+    let profile = low + take(mut r, 1)? * 2
+    if profile == 3 { check(!flag(mut r)?, "unsupported VP9 profile")? }
+    let info = plain_info()
+    if flag(mut r)? { return info } // shows an earlier frame again
+    if flag(mut r)? { return info } // not a keyframe
+    let _ = take(mut r, 2)? // show_frame, error_resilient_mode
+    check(take(mut r, 24)? == 0x498342, "invalid VP9 keyframe")?
+    let depth: u64 = 8
+    if profile >= 2 { depth = if flag(mut r)? { 12 } else { 10 } }
+    let odd = profile % 2 == 1
+    let across = true
+    let down = true
+    if take(mut r, 3)? == 7 {
+        check(odd, "invalid VP9 colors")?
+        across = false
+        down = false
+        check(!flag(mut r)?, "invalid VP9 colors")?
+    } else {
+        let _ = flag(mut r)? // color_range
+        if odd {
+            across = flag(mut r)?
+            down = flag(mut r)?
+            check(!(across && down) && !flag(mut r)?, "invalid VP9 colors")?
+        }
+    }
+    info.width = take(mut r, 16)? + 1
+    info.height = take(mut r, 16)? + 1
+    info.key = true
+    info.key_frame = true
+    // Feature, length and value. The level is left out because the stream does not state it.
+    info.config = [1, 1, profile.to_u8(), 3, 1, depth.to_u8()]
+    // There is no code for 4:4:0.
+    if across || !down {
+        let sampling: u8 = if across && down { 1 } else if across { 2 } else { 3 }
+        info.config.push_bytes([4, 1, sampling])
+    }
+    info
+}
+
+/// An AV1 temporal unit without temporal delimiters, in which every OBU has a size field.
+priv struct Unit {
+    data: Vec<u8>
+    has_sequence: bool
+    info: Info
+}
+
+priv struct Sequence {
+    width: u64
+    height: u64
+    /// A still picture whose frames are all shown keyframes.
+    reduced: bool
+    /// The first four bytes of CodecPrivate.
+    head: Vec<u8>
+}
+
+priv fn av1_unit(d: [u8]) -> Unit fails { Error } {
+    let out: Vec<u8> = []
+    let sequence: Option<Sequence> = .None
+    let sequence_obu: Vec<u8> = []
+    let key_frame = false
+    let seen_frame = false
+    let at: u64 = 0
+    while at < d.len() {
+        let start = at
+        let header = d[at]
+        // The top bit and the lowest one are reserved.
+        check(header & 0x81 == 0, "invalid AV1 OBU")?
+        let kind = (header >> 3) & 15
+        at += if header & 4 != 0 { 2 } else { 1 }
+        check(at <= d.len(), "truncated AV1 OBU")?
+        let size = d.len() - at
+        if header & 2 != 0 {
+            let (value, next) = leb128(d, at)?
+            at = next
+            check(value <= d.len() - at, "truncated AV1 OBU")?
+            size = value
+        }
+        let body = at
+        at += size
+        if kind == 2 {
+            check(start == 0 && size == 0, "more than one AV1 temporal unit in a frame")?
+            continue
+        }
+        let obu: Vec<u8> = []
+        if header & 2 != 0 {
+            obu.push_bytes(d[start..at])
+        } else {
+            obu.push(header | 2)
+            if header & 4 != 0 { obu.push(d[start + 1]) }
+            push_leb128(mut obu, size)
+            obu.push_bytes(d[body..at])
+        }
+        out.push_bytes(obu)
+        if kind == 1 && sequence.is_none() {
+            check(!seen_frame, "AV1 sequence header after a frame")?
+            sequence = .Some(av1_sequence(d[body..at])?)
+            sequence_obu = obu
+        } else if (kind == 3 || kind == 6) && !seen_frame {
+            seen_frame = true
+            let still = if sequence is .Some(s) { s.reduced } else { false }
+            check(size != 0, "truncated AV1 frame")?
+            // show_existing_frame 0, frame_type KEY_FRAME, show_frame 1
+            key_frame = still || d[body] >> 4 == 1
+        }
+    }
+    check(seen_frame, "no AV1 frame in a packet")?
+    let info = plain_info()
+    info.key_frame = key_frame
+    let has_sequence = sequence.is_some()
+    if sequence is .Some(s) {
+        info.key = key_frame
+        info.width = s.width
+        info.height = s.height
+        info.config = s.head.clone()
+        info.config.push_bytes(sequence_obu)
+    }
+    Unit { data: out, has_sequence, info }
+}
+
+/// A little-endian base-128 number and the offset behind it.
+priv fn leb128(d: [u8], at: u64) -> (u64, u64) fails { Error } {
+    let v: u64 = 0
+    for i in 0..8 {
+        check(at + i < d.len(), "truncated AV1 OBU")?
+        let b = d[at + i].to_u64()
+        v = v | ((b & 127) << (7 * i))
+        if b < 128 {
+            check(v <= MAX_U32, "bad AV1 OBU size")?
+            return (v, at + i + 1)
+        }
+    }
+    fail Error { reason: "bad AV1 OBU size" }
+}
+
+priv fn push_leb128(mut out: Vec<u8>, v: u64) {
+    let rest = v
+    while rest >= 128 {
+        out.push((rest % 128 + 128).to_u8())
+        rest = rest / 128
+    }
+    out.push(rest.to_u8())
+}
+
+/// Reads a sequence header OBU's payload up to its color configuration.
+priv fn av1_sequence(d: [u8]) -> Sequence fails { Error } {
+    let r = Bits { data: std.slice.to_vec(d), at: 0 }
+    let profile = take(mut r, 3)?
+    check(profile <= 2, "unsupported AV1 profile")?
+    let _ = flag(mut r)? // still_picture
+    let reduced = flag(mut r)?
+    let level: u64 = 0
+    let tier: u64 = 0
+    if reduced {
+        level = take(mut r, 5)?
+    } else {
+        let model = false
+        let delay_bits: u64 = 0
+        if flag(mut r)? {
+            let _ = take(mut r, 64)? // num_units_in_display_tick, time_scale
+            if flag(mut r)? { skip_uvlc(mut r)? }
+            model = flag(mut r)?
+            if model {
+                delay_bits = take(mut r, 5)? + 1
+                let _ = take(mut r, 42)?
+            }
+        }
+        let delays = flag(mut r)?
+        let points = take(mut r, 5)? + 1
+        for i in 0..points {
+            let _ = take(mut r, 12)? // operating_point_idc
+            let l = take(mut r, 5)?
+            let t = if l > 7 { take(mut r, 1)? } else { 0 }
+            if i == 0 {
+                level = l
+                tier = t
+            }
+            if model && flag(mut r)? { let _ = take(mut r, 2 * delay_bits + 1)? }
+            if delays && flag(mut r)? { let _ = take(mut r, 4)? }
+        }
+    }
+    let width_bits = take(mut r, 4)? + 1
+    let height_bits = take(mut r, 4)? + 1
+    let width = take(mut r, width_bits)? + 1
+    let height = take(mut r, height_bits)? + 1
+    if !reduced && flag(mut r)? { let _ = take(mut r, 7)? } // frame id lengths
+    let _ = take(mut r, 3)? // 128x128 superblocks, filter intra, intra edge filter
+    if !reduced {
+        let _ = take(mut r, 4)? // interintra, masked, warped, dual filter
+        let order = flag(mut r)?
+        if order { let _ = take(mut r, 2)? }
+        // Screen content tools are chosen per frame, or forced on or off here.
+        let screen = flag(mut r)? || flag(mut r)?
+        if screen && !flag(mut r)? { let _ = flag(mut r)? }
+        if order { let _ = take(mut r, 3)? }
+    }
+    let _ = take(mut r, 3)? // superres, cdef, restoration
+
+    let high = take(mut r, 1)?
+    let twelve = if profile == 2 && high == 1 { take(mut r, 1)? } else { 0 }
+    let mono = if profile == 1 { 0 } else { take(mut r, 1)? }
+    let colors = if flag(mut r)? { take(mut r, 24)? } else { 0x020202 }
+    let across: u64 = 1
+    let down: u64 = 1
+    let place: u64 = 0
+    if mono == 1 {
+        let _ = flag(mut r)? // color_range
+    } else if colors == 0x010D00 { // sRGB
+        across = 0
+        down = 0
+    } else {
+        let _ = flag(mut r)? // color_range
+        if profile == 1 {
+            across = 0
+            down = 0
+        } else if profile == 2 {
+            across = if twelve == 1 { take(mut r, 1)? } else { 1 }
+            down = if twelve == 1 && across == 1 { take(mut r, 1)? } else { 0 }
+        }
+        if across == 1 && down == 1 { place = take(mut r, 2)? }
+    }
+    let head: Vec<u8> = [
+        0x81, // marker and version
+        (profile * 32 + level).to_u8(),
+        (tier * 128 + high * 64 + twelve * 32 + mono * 16 + across * 8 + down * 4 + place).to_u8(),
+        0, // no initial presentation delay
+    ]
+    Sequence { width, height, reduced, head }
+}
+
+priv fn skip_uvlc(mut r: Bits) -> () fails { Error } {
+    let zeros: u64 = 0
+    while !flag(mut r)? {
+        zeros += 1
+        check(zeros < 32, "invalid AV1 timing")?
+    }
+    let _ = take(mut r, zeros)?
+}

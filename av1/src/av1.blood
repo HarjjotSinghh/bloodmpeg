@@ -1,0 +1,218 @@
+/// AV1 decoding from IVF to Y4M, through an installed libdav1d.
+namespace av1
+
+const MAX_INPUT: u64 = 256 * 1024 * 1024
+const MAX_OUTPUT: u64 = 1024 * 1024 * 1024
+const MAX_SIDE: u64 = 4096
+const MARK: str = "FRAME\n"
+
+/// Why the input or the library was refused.
+@derive(Show)
+pub struct Error { pub reason: str }
+
+/// The address of the C session. Only this package can make one.
+@repr(transparent) @derive(Copy)
+pub struct Session { priv raw: u64 }
+
+/// The C side in c/av1.c. List it in `needs`, up to `main` or a test that provides it.
+pub extern service Native {
+    fn open(max_pixels: u32, mut raw: u64, mut status: i32) -> u32 = "bmpeg_av1_open"
+    fn send(session: Session, packet: [u8], mut status: i32) -> u32 = "bmpeg_av1_send"
+    fn next(session: Session, mut info: [u64], mut status: i32) -> u32 = "bmpeg_av1_next"
+    fn copy(session: Session, mut out: [u8]) -> u32 = "bmpeg_av1_copy"
+    fn close(session: Session) = "bmpeg_av1_close"
+}
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+// The result codes at the top of c/av1.c.
+fn check(code: u32, status: i32) fails { Error } {
+    if code == 0 { return }
+    fail Error { reason: match code {
+        2 => "this build has no AV1 support, rebuild with the dav1d 1.x headers installed",
+        3 => "AV1 decoding needs libdav1d, which is not installed",
+        4 => "the installed libdav1d has an incompatible version",
+        5 => "out of memory",
+        6 => "libdav1d could not start (status $status)",
+        7 => "libdav1d could not decode the AV1 data (status $status)",
+        _ => "libdav1d returned an unexpected picture"
+    } }
+}
+
+fn le(data: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size { v = v << 8 | data[at + size - 1 - i].to_u64() }
+    v
+}
+
+@derive(Copy)
+struct Packet { from: u64, to: u64, pts: u64 }
+
+// Ticks per second are `num / den`.
+struct Ivf { num: u64, den: u64, packets: Vec<Packet> }
+
+fn read_ivf(data: [u8]) -> Ivf fails { Error } {
+    refuse(data.len() > MAX_INPUT, "AV1 input exceeds 256 MiB")?
+    refuse(data.len() < 32, "truncated IVF header")?
+    refuse(!std.bytes.eq(data[0..4], "DKIF"), "expected an IVF file")?
+    refuse(le(data, 4, 2) != 0 || le(data, 6, 2) != 32, "unknown IVF version")?
+    refuse(!std.bytes.eq(data[8..12], "AV01"), "the IVF file is not AV1")?
+    let num = le(data, 16, 4)
+    let den = le(data, 20, 4)
+    refuse(num == 0 || den == 0, "invalid IVF time base")?
+    let packets: Vec<Packet> = []
+    let at: u64 = 32
+    // The frame count in the header is not reliable, as a live writer cannot fill it in.
+    while at < data.len() {
+        refuse(data.len() - at < 12, "truncated IVF frame header")?
+        let size = le(data, at, 4)
+        let pts = le(data, at + 4, 8)
+        at += 12
+        refuse(size == 0, "empty IVF frame")?
+        refuse(size > data.len() - at, "truncated IVF frame")?
+        refuse(pts >= 1u64 << 63, "invalid IVF timestamp")?
+        if packets.len() > 0 {
+            refuse(pts <= packets[packets.len() - 1].pts, "IVF timestamps must increase")?
+        }
+        packets.push(Packet { from: at, to: at + size, pts })
+        at += size
+    }
+    refuse(packets.is_empty(), "the IVF file has no frames")?
+    Ivf { num, den, packets }
+}
+
+@derive(Copy, Eq, Show)
+struct Rate { num: u64, den: u64 }
+
+fn reduced(num: u64, den: u64) -> Rate {
+    let a = num
+    let b = den
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    Rate { num: num / a, den: den / a }
+}
+
+// Tells whether every timestamp is within one tick of its place at this rate.
+fn fits(ivf: Ivf, rate: Rate) -> bool {
+    let first = ivf.packets[0].pts
+    if ivf.packets.len() > 0xFFFFFFFFFFFFFFFF / (ivf.num * rate.den) { return false }
+    for i in 0..ivf.packets.len() {
+        // Both sides are counted in ticks times `scale`.
+        let scale = ivf.den * rate.num
+        let ideal = i * (ivf.num * rate.den)
+        let real = ivf.packets[i].pts - first
+        if real > ideal / scale + 1 || real + 1 < ideal / scale { return false }
+    }
+    true
+}
+
+// Y4M has one fixed rate. Even steps give it exactly. Timestamps rounded to a coarse clock, such
+// as the milliseconds of WebM, are matched to a common rate. Anything else would change the timing.
+fn frame_rate(ivf: Ivf) -> Rate fails { Error } {
+    let step: u64 = if ivf.packets.len() > 1 { ivf.packets[1].pts - ivf.packets[0].pts } else { 1 }
+    let even = true
+    for i in 1..ivf.packets.len() {
+        even = even && ivf.packets[i].pts - ivf.packets[i - 1].pts == step
+    }
+    if even {
+        refuse(step >= 1u64 << 31, "unsupported AV1 frame rate")?
+        let rate = reduced(ivf.num, ivf.den * step)
+        if rate.num <= 1000000 && rate.den <= 1000000 && rate.num <= rate.den * 1000 && rate.num >= rate.den {
+            return rate
+        }
+        fail Error { reason: "expected an AV1 frame rate between 1 and 1000 fps" }
+    }
+    for n in [24u64, 25, 30, 50, 60, 48, 100, 120, 15, 12, 10] {
+        let rate = Rate { num: n, den: 1 }
+        if fits(ivf, rate) { return rate }
+    }
+    for n in [24000u64, 30000, 60000, 48000, 120000, 15000] {
+        let rate = Rate { num: n, den: 1001 }
+        if fits(ivf, rate) { return rate }
+    }
+    fail Error { reason: "AV1 video with a variable frame rate is not supported" }
+}
+
+// Positions in the array that bmpeg_av1_next fills.
+const WIDTH: u64 = 0
+const HEIGHT: u64 = 1
+const LAYOUT: u64 = 2
+const BITS: u64 = 3
+const FULL_RANGE: u64 = 4
+const SITING: u64 = 5
+
+fn frame_bytes(info: [u64]) -> u64 fails { Error } {
+    let w = info[WIDTH]
+    let h = info[HEIGHT]
+    refuse(w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE, "AV1 dimensions must be between 1 and 4096")?
+    refuse(info[BITS] != 8 || info[LAYOUT] != 1, "only 8-bit YUV420 AV1 is supported")?
+    w * h + (w + 1) / 2 * ((h + 1) / 2) * 2
+}
+
+fn y4m_head(info: [u64], rate: Rate) -> str {
+    let chroma = if info[SITING] == 1 { "C420mpeg2" } else { "C420jpeg" }
+    let range = if info[FULL_RANGE] == 1 { "FULL" } else { "LIMITED" }
+    "YUV4MPEG2 W${info[WIDTH]} H${info[HEIGHT]} F${rate.num}:${rate.den} Ip $chroma XCOLORRANGE=$range\n"
+}
+
+struct Writer { rate: Rate, count: u64, frames: u64, shape: Vec<u64>, out: Vec<u8> }
+
+// Takes every picture that is ready.
+fn Writer.take(mut w: Writer, session: Session) needs { Native } fails { Error } {
+    loop {
+        let info = Vec.filled<u64>(6, 0)
+        let status: i32 = 0
+        let code = Native.next(session, mut info, mut status)
+        if code == 1 { return }
+        check(code, status)?
+        let size = frame_bytes(info)?
+        if w.shape.is_empty() {
+            let head = y4m_head(info, w.rate)
+            refuse(w.count > (MAX_OUTPUT - head.len()) / (size + MARK.len()), "decoded AV1 video exceeds 1 GiB")?
+            w.out = Vec.with_capacity<u8>(head.len() + w.count * (size + MARK.len()))
+            w.out.append_copy(std.bytes.of_str(head))
+            w.shape = info.clone()
+        }
+        for i in 0..info.len() { refuse(info[i] != w.shape[i], "the AV1 picture format changes inside the video")? }
+        refuse(w.frames == w.count, "AV1 returned more pictures than IVF frames")?
+        w.out.append_copy(std.bytes.of_str(MARK))
+        let pixels = Vec.filled<u8>(size, 0)
+        check(Native.copy(session, mut pixels), 0)?
+        w.out.append_copy(pixels)
+        w.frames += 1
+    }
+}
+
+/// Decodes an AV1 IVF file, and returns it as Y4M with 8-bit 4:2:0 pictures.
+/// Each IVF frame has to hold one temporal unit, which shows one picture.
+pub fn decode(data: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let ivf = read_ivf(data)?
+    let rate = frame_rate(ivf)?
+    let raw: u64 = 0
+    let status: i32 = 0
+    let code = Native.open((MAX_SIDE * MAX_SIDE).to_u32(), mut raw, mut status)
+    check(code, status)?
+    let session = Session { raw }
+    defer Native.close(session)
+    let w = Writer { rate, count: ivf.packets.len(), frames: 0, shape: [], out: [] }
+    for packet in ivf.packets {
+        let bytes = data[packet.from..packet.to]
+        code = Native.send(session, bytes, mut status)
+        if code == 1 {
+            w.take(session)?
+            code = Native.send(session, bytes, mut status)
+        }
+        refuse(code == 1, "libdav1d did not accept an AV1 packet")?
+        check(code, status)?
+        w.take(session)?
+    }
+    // A second call without new data makes the library give up a picture that it still holds.
+    w.take(session)?
+    refuse(w.frames != w.count, "AV1 returned fewer pictures than IVF frames")?
+    w.out
+}

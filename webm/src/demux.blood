@@ -1,0 +1,320 @@
+namespace webm
+
+const EBML: u64 = 0x1A45DFA3
+const SEGMENT: u64 = 0x18538067
+const INFO: u64 = 0x1549A966
+const TRACKS: u64 = 0x1654AE6B
+const CLUSTER: u64 = 0x1F43B675
+const VOID: u64 = 0xEC
+
+/// Timestamp units in a file, at most.
+const MAX_TIME: u64 = 1152921504606846976
+
+/// The payload of an element of unknown size runs to the end of its parent.
+@derive(Copy)
+priv struct Element { id: u64, start: u64, end: u64, unknown: bool }
+
+@derive(Copy)
+priv struct Vint { value: u64, next: u64, unknown: bool }
+
+priv struct Track {
+    number: u64
+    codec: Codec
+    width: u64
+    height: u64
+    config: Vec<u8>
+    /// Zero if the file does not say.
+    frame_ns: u64
+}
+
+/// An EBML variable-length number with its length marker removed.
+priv fn vint(d: [u8], at: u64, limit: u64) -> Vint fails { Error } {
+    check(at < limit, "truncated WebM element")?
+    let first = d[at].to_u64()
+    check(first != 0, "bad WebM number")?
+    let len: u64 = 1
+    let marker: u64 = 0x80
+    while first < marker {
+        marker = marker / 2
+        len += 1
+    }
+    check(limit - at >= len, "truncated WebM element")?
+    let value = first - marker
+    let ones = marker - 1
+    for i in 1..len {
+        value = value * 256 + d[at + i].to_u64()
+        ones = ones * 256 + 255
+    }
+    Vint { value, next: at + len, unknown: value == ones }
+}
+
+priv fn element(d: [u8], at: u64, limit: u64) -> Element fails { Error } {
+    let raw = vint(d, at, limit)?
+    check(raw.next - at <= 4, "bad WebM element id")?
+    let id: u64 = 0
+    for i in at..raw.next {
+        id = id * 256 + d[i].to_u64()
+    }
+    let size = vint(d, raw.next, limit)?
+    if size.unknown { return Element { id, start: size.next, end: limit, unknown: true } }
+    check(size.value <= limit - size.next, "WebM element runs past its parent")?
+    Element { id, start: size.next, end: size.next + size.value, unknown: false }
+}
+
+/// An element inside a parent, where an unknown size is never valid.
+priv fn child(d: [u8], at: u64, limit: u64) -> Element fails { Error } {
+    let e = element(d, at, limit)?
+    check(!e.unknown, "unexpected unknown size")?
+    e
+}
+
+priv fn children(d: [u8], e: Element) -> Vec<Element> fails { Error } {
+    let out: Vec<Element> = []
+    let at = e.start
+    while at < e.end {
+        let c = child(d, at, e.end)?
+        out.push(c)
+        at = c.end
+    }
+    out
+}
+
+priv fn uint(d: [u8], e: Element) -> u64 fails { Error } {
+    check(e.end - e.start <= 8, "WebM integer is too long")?
+    let v: u64 = 0
+    for i in e.start..e.end {
+        v = (v << 8) | d[i].to_u64()
+    }
+    v
+}
+
+priv fn text_is(d: [u8], e: Element, want: [u8]) -> bool {
+    // Strings may be padded with zero bytes.
+    let end = e.end
+    while end > e.start && d[end - 1] == 0 {
+        end -= 1
+    }
+    d[e.start..end] == want
+}
+
+priv fn check_header(d: [u8], head: Element) -> () fails { Error } {
+    let known = false
+    for e in children(d, head)? {
+        if e.id == 0x4282 {
+            known = text_is(d, e, b"webm") || text_is(d, e, b"matroska")
+        } else if e.id == 0x42F7 || e.id == 0x4285 || e.id == 0x42F2 || e.id == 0x42F3 {
+            // EBMLReadVersion, DocTypeReadVersion, EBMLMaxIDLength, EBMLMaxSizeLength
+            let most: u64 = if e.id == 0x42F7 { 1 } else if e.id == 0x42F3 { 8 } else { 4 }
+            check(uint(d, e)? <= most, "unsupported WebM version")?
+        }
+    }
+    check(known, "not a WebM document")?
+}
+
+/// The video track. The numbers of audio tracks go to `skipped`, if `drop_audio` allows them.
+priv fn read_tracks(d: [u8], tracks: Element, drop_audio: bool, mut skipped: Vec<u64>) -> Track fails { Error } {
+    let found: Option<Element> = .None
+    for entry in children(d, tracks)? {
+        if entry.id != 0xAE { continue }
+        let kind: u64 = 0
+        let number: u64 = 0
+        for e in children(d, entry)? {
+            if e.id == 0x83 { kind = uint(d, e)? }
+            if e.id == 0xD7 { number = uint(d, e)? }
+        }
+        if kind == 1 {
+            check(found.is_none(), "more than one video track")?
+            found = .Some(entry)
+        } else {
+            check(kind == 2, "track is not video or audio")?
+            check(drop_audio, "file has an audio track, use -an to drop it")?
+            check(number != 0, "no track number")?
+            skipped.push(number)
+        }
+    }
+    let .Some(entry) = found else { fail Error { reason: "no video track" } }
+    let track = read_track(d, entry)?
+    check(!holds(skipped, track.number), "two tracks share a number")?
+    track
+}
+
+priv fn holds(numbers: [u64], n: u64) -> bool {
+    for have in numbers {
+        if have == n { return true }
+    }
+    false
+}
+
+priv fn read_track(d: [u8], entry: Element) -> Track fails { Error } {
+    let t = Track { number: 0, codec: .Vp9, width: 0, height: 0, config: [], frame_ns: 0 }
+    let vp9 = false
+    let private: Option<Element> = .None
+    for e in children(d, entry)? {
+        if e.id == 0xD7 {
+            t.number = uint(d, e)?
+        } else if e.id == 0x86 {
+            vp9 = text_is(d, e, b"V_VP9")
+            check(vp9 || text_is(d, e, b"V_AV1"), "codec is not VP9 or AV1")?
+            t.codec = if vp9 { .Vp9 } else { .Av1 }
+        } else if e.id == 0x63A2 {
+            private = .Some(e)
+        } else if e.id == 0x23E383 {
+            t.frame_ns = uint(d, e)?
+        } else if e.id == 0x6D80 {
+            fail Error { reason: "compressed or encrypted track" }
+        } else if e.id == 0x23314F {
+            let bits = uint(d, e)?
+            let one = if e.end - e.start == 4 { 0x3F800000 } else { 0x3FF0000000000000 }
+            check(bits == one, "track has its own time scale")?
+        } else if e.id == 0xE0 {
+            read_picture(d, e, mut t)?
+        }
+    }
+    check(vp9 || t.codec == .Av1, "no codec")?
+    check(t.number != 0, "no track number")?
+    check(t.width != 0 && t.height != 0 && t.width <= 65535 && t.height <= 65535, "bad video size")?
+    if t.codec == .Av1 {
+        if private is .Some(p) {
+            check(p.end - p.start >= 4 && d[p.start] == 0x81, "invalid AV1 configuration")?
+            t.config = std.slice.to_vec(d[p.start + 4..p.end])
+        }
+    }
+    t
+}
+
+/// Refuses what changes the picture outside the video stream, because IVF would lose it.
+priv fn read_picture(d: [u8], video: Element, mut t: Track) -> () fails { Error } {
+    let wide: u64 = 0
+    let tall: u64 = 0
+    let unit: u64 = 0
+    for e in children(d, video)? {
+        if e.id == 0xB0 {
+            t.width = uint(d, e)?
+        } else if e.id == 0xBA {
+            t.height = uint(d, e)?
+        } else if e.id == 0x54B0 {
+            wide = uint(d, e)?
+        } else if e.id == 0x54BA {
+            tall = uint(d, e)?
+        } else if e.id == 0x54B2 {
+            unit = uint(d, e)?
+        } else if e.id == 0x54AA || e.id == 0x54BB || e.id == 0x54CC || e.id == 0x54DD {
+            check(uint(d, e)? == 0, "cropped video")?
+        } else if e.id == 0x53C0 {
+            check(uint(d, e)? == 0, "video has transparency")?
+        } else if e.id == 0x53B8 {
+            check(uint(d, e)? == 0, "stereo video")?
+        } else if e.id == 0x7670 {
+            fail Error { reason: "projected video" }
+        }
+    }
+    // An unknown unit (4) says nothing about the shape. A missing side equals the coded one.
+    if unit != 4 && (wide != 0 || tall != 0) {
+        if wide == 0 { wide = t.width }
+        if tall == 0 { tall = t.height }
+        check(wide <= MAX_U32 && tall <= MAX_U32 && t.width <= 65535 && t.height <= 65535, "bad video size")?
+        check(wide * t.height == tall * t.width, "pixels are not square")?
+    }
+}
+
+/// Appends the frame in the SimpleBlock or Block `e` of a cluster that starts at `base`.
+priv fn read_block(d: [u8], e: Element, base: Option<u64>, track: u64, skipped: [u64], mut packets: Vec<Vec<u8>>, mut times: Vec<u64>) -> () fails { Error } {
+    let .Some(t) = base else { fail Error { reason: "block before cluster time" } }
+    let number = vint(d, e.start, e.end)?
+    if number.value != track {
+        check(holds(skipped, number.value), "block of an unknown track")?
+        return
+    }
+    let p = number.next
+    check(e.end - p > 3, "empty frame")?
+    check(d[p + 2] & 0x06 == 0, "laced video")?
+    check(d[p + 2] & 0x08 == 0, "invisible video frame")?
+    // The offset from the cluster time is a signed 16-bit number.
+    let ahead = t + d[p].to_u64() * 256 + d[p + 1].to_u64()
+    let back: u64 = if d[p] >= 0x80 { 65536 } else { 0 }
+    check(ahead >= back, "negative timestamp")?
+    check(packets.len() < MAX_FRAMES, "too many frames")?
+    packets.push(std.slice.to_vec(d[p + 3..e.end]))
+    times.push(ahead - back)
+}
+
+priv fn read_webm(d: [u8], drop_audio: bool) -> Video fails { Error } {
+    check(d.len() >= 4 && d[0..4] == [0x1A, 0x45, 0xDF, 0xA3], "not a WebM file")?
+    let head = child(d, 0, d.len())?
+    check_header(d, head)?
+    let segment = element(d, head.end, d.len())?
+    while segment.id == VOID && !segment.unknown {
+        segment = element(d, segment.end, d.len())?
+    }
+    check(segment.id == SEGMENT, "no WebM segment")?
+    check(segment.end == d.len(), "data after the WebM segment")?
+
+    let scale: u64 = 1000000
+    let found: Option<Track> = .None
+    let skipped: Vec<u64> = []
+    let packets: Vec<Vec<u8>> = []
+    let times: Vec<u64> = []
+    let at = segment.start
+    while at < segment.end {
+        let e = element(d, at, segment.end)?
+        check(!e.unknown || e.id == CLUSTER, "unexpected unknown size")?
+        at = e.end
+        if e.id == INFO {
+            for c in children(d, e)? {
+                if c.id == 0x2AD7B1 { scale = uint(d, c)? }
+            }
+            check(scale != 0 && scale <= NS_PER_S, "bad WebM time scale")?
+        } else if e.id == TRACKS {
+            check(found.is_none(), "second track list")?
+            found = .Some(read_tracks(d, e, drop_audio, mut skipped)?)
+        } else if e.id == CLUSTER {
+            let number: u64 = if found is .Some(t) { t.number } else { 0 }
+            check(number != 0, "cluster before tracks")?
+            at = read_cluster(d, e, number, skipped, mut packets, mut times)?
+        }
+    }
+    let .Some(t) = found else { fail Error { reason: "no video track" } }
+    check(!packets.is_empty(), "no video frames")?
+    let stated: Option<Rate> = .None
+    if t.frame_ns != 0 { stated = .Some(rate_of_duration(t.frame_ns)?) }
+    let rate = find_rate(times, scale, NS_PER_S, stated)?
+    Video { codec: t.codec, width: t.width, height: t.height, config: t.config.clone(), packets, rate }
+}
+
+/// Reads a cluster's frames and returns where the cluster ends.
+priv fn read_cluster(d: [u8], cluster: Element, track: u64, skipped: [u64], mut packets: Vec<Vec<u8>>, mut times: Vec<u64>) -> u64 fails { Error } {
+    let base: Option<u64> = .None
+    let at = cluster.start
+    while at < cluster.end {
+        let e = element(d, at, cluster.end)?
+        // A cluster of unknown size ends at the next top-level element. Those ids take 4 bytes.
+        if cluster.unknown && e.id >= 0x10000000 { return at }
+        check(!e.unknown, "unexpected unknown size")?
+        if e.id == 0xE7 {
+            let t = uint(d, e)?
+            check(t <= MAX_TIME, "timestamp is too large")?
+            base = .Some(t)
+        } else if e.id == 0xA3 {
+            read_block(d, e, base, track, skipped, mut packets, mut times)?
+        } else if e.id == 0xA0 {
+            let block: Option<Element> = .None
+            let extra = false
+            for c in children(d, e)? {
+                if c.id == 0xA1 {
+                    check(block.is_none(), "second block in a group")?
+                    block = .Some(c)
+                } else if c.id == 0x75A1 {
+                    extra = true
+                }
+            }
+            let .Some(b) = block else { fail Error { reason: "no block in a group" } }
+            let before = packets.len()
+            read_block(d, b, base, track, skipped, mut packets, mut times)?
+            check(!extra || packets.len() == before, "video frame has additional data")?
+        } else if e.id == 0xAF {
+            fail Error { reason: "encrypted block" }
+        }
+        at = e.end
+    }
+    cluster.end
+}

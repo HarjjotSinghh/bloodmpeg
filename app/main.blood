@@ -1,15 +1,39 @@
 namespace app
 
 priv fn convert(o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox } fails { Problem, std.sys.IoError } {
-    if o.audio_only { return audio_output(load(o.input)?, o)? }
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native } fails { Problem, std.sys.IoError } {
     try {
-        if o.raw_input() { return from_raw(o, move extra)? }
-        let data = load(o.input)?
-        if o.input.ends_with(".mp4") { return from_mp4(data, o, move extra)? }
+        if o.raw_input() && !netinput.is_url(o.input) { return from_raw(o, move extra)? }
+        let data = input_data(o.input)?
+        if o.input.ends_with(".y4m") { return from_frames(data, o, move extra)? }
+        if o.input.ends_with(".ivf") || o.input.ends_with(".webm") {
+            let ivf = ivf_input(move data, o)?
+            return from_frames(decode_ivf(ivf)?, o, move extra)?
+        }
+        if o.input.ends_with(".hevc") || o.input.ends_with(".h265") {
+            return from_frames(hevc.decode(data, 25)?, o, move extra)?
+        }
+        if o.input.ends_with(".mp4") {
+            if hevc_mp4(data)? is .Some(video) {
+                if o.format == "hevc" { return video.bytes }
+                if o.video == "copy" { fail Problem { message: "use .hevc for HEVC stream copy" } }
+                if !o.no_audio && extra.is_none() {
+                    match try mp4read.extract_audio(data) {
+                        .Ok(track) => { extra = .Some(transcode_audio(move track, o)?) },
+                        .Err(mp4read.Error { reason, .. }) => {
+                            if reason != "no audio track" { fail Problem { message: "HEVC audio: $reason" } }
+                        }
+                    }
+                }
+                return from_frames(hevc.decode_rate(video.bytes, video.rate.num, video.rate.den)?, o, move extra)?
+            }
+            if o.format == "hevc" { fail Problem { message: "no HEVC stream" } }
+            return from_mp4(data, o, move extra)?
+        }
         if o.input.ends_with(".mkv") { return from_mkv(data, o, move extra)? }
     } catch {
         Problem { message } => fail Problem { message },
+        hevc.Error { reason } => fail Problem { message: "HEVC: $reason" },
         avcenc.Error { reason } => fail Problem { message: "H.264 encoder: $reason" },
         avcquant.Error { reason } => fail Problem { message: "H.264 encoder: $reason" },
         mp4write.Error { reason } => fail Problem { message: "MP4 muxer: $reason" },
@@ -35,19 +59,55 @@ fn load(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoEr
     bytes.into_vec()
 }
 
-fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox } fails { Problem, std.sys.IoError } {
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native } fails { Problem, std.sys.IoError } {
     if args.len() == 1 && args[0] == "--help" {
         std.sys.Stdio.write_out(USAGE)?
         return
     }
+    if args.len() == 2 && args[0] == "--probe" { probe(args[1])?; return }
     let o = options(args)?
-    let output = o.output
+    let output = o.output.clone()
     if !o.to_pipe() && std.sys.Fs.exists(output)? { fail Problem { message: "output already exists: $output" } }
-    let extra: Option<mp4read.Audio> = if o.extra.is_empty() { .None } else {
-        .Some(compressed_track(load(o.extra)?, o.extra, o)?)
+    let result: Vec<u8> = []
+    if o.input.ends_with(".m3u8") {
+        result = playlist(o.input)?
+    } else if o.format == "srt" || o.format == "vtt" {
+        result = subtitles(input_data(o.input)?, o)?
+    } else if o.audio_only {
+        let data = input_data(o.input)?
+        result = export_audio(data, mut o)?
+    } else if o.raw_output() && o.video == "copy" {
+        result = ivf_output(ivf_input(input_data(o.input)?, o)?, o)?
+    } else {
+        let extra = extra_track(o)?
+        if o.input.ends_with(".mp4") && !netinput.is_url(o.input) && std.sys.Fs.stat(o.input)?.len > LIMIT {
+            let idx = file_index(o.input)?
+            let audio = select_audio(o, idx.audio.take(), move extra)?
+            if o.video == "copy" {
+                if o.format != "mp4" || o.trim() || !o.metadata.is_empty() {
+                    fail Problem { message: "large stream copy requires regular MP4 without cuts or tags" }
+                }
+                try { mp4write.copy_index(output, idx, audio)? }
+                catch {
+                    mp4write.Error { reason } => fail Problem { message: "MP4 muxer: $reason" },
+                    std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+                }
+                return
+            }
+            let src = geometry(idx.width, idx.height)?
+            let source: Option<mp4read.Index> = .Some(move idx)
+            result = decode_index(o, src, source, move audio)?
+        } else {
+            result = convert(o, move extra)?
+        }
+        if o.live() { return }
+        if o.format == "ivf" || o.format == "webm" {
+            let ivf = try { vp9.encode(result, o.vb)? }
+                catch { vp9.Error { reason } => fail Problem { message: "VP9: $reason" } }
+            result = ivf_output(move ivf, o)?
+        }
     }
-    let result = convert(o, move extra)?
-    if o.live() { return }
+    if !o.metadata.is_empty() { result = write_tags(move result, o.metadata)? }
     if o.to_pipe() { std.sys.Stdio.write_out(result)?; return }
     let fd = std.sys.Fs.open(output, .CreateNew)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -56,7 +116,7 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.To
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { vtenc.Native, vtdec.Toolbox } {
+    provide { vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native } {
         try {
             run(std.os.args())?
             0

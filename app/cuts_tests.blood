@@ -1,0 +1,113 @@
+namespace app
+
+// One length-prefixed NAL unit whose last byte says which frame it is.
+priv fn cut_packet(key: bool, id: u64) -> Vec<u8> { [0, 0, 0, 2, if key { 0x65 } else { 0x41 }, id.to_u8()] }
+
+priv fn cut_movie(times: [u64], keys: [u64]) -> mp4read.Movie {
+    let packets: Vec<Vec<u8>> = []
+    for i in 0..times.len() {
+        let key = false
+        for k in keys { if k == i { key = true } }
+        packets.push(cut_packet(key, i))
+    }
+    mp4read.Movie {
+        width: 16, height: 16, packets, times_ms: times.to_vec(), frame_ns: 40000000,
+        config: [1, 77, 0, 10, 0xFF, 0xE1, 0, 4, 0x67, 77, 0, 10, 1, 0, 2, 0x68, 0xEE],
+        audio: .Some(mp4read.Audio {
+            config: [0x11, 0x90], rate: 48000, channels: 2, packets: [[1], [2], [3]],
+            times_ms: [0, 21, 43], delay_ns: 21333333, padding_ns: 7
+        })
+    }
+}
+
+priv fn cut_range(start_ns: u64, duration_ns: u64) -> Options { Options { start_ns, duration_ns } }
+
+// The kept frame numbers and their new times, or the failure message.
+priv fn cut_result(times: [u64], keys: [u64], start_ms: u64, duration_ms: u64) -> str {
+    try {
+        let m = cut_copy(cut_movie(times, keys), cut_range(start_ms * 1000000, duration_ms * 1000000))?
+        let out = ""
+        for i in 0..m.packets.len() { out = "$out${m.packets[i][5]}@${m.times_ms[i]} " }
+        out
+    } catch { Problem { message } => message }
+}
+
+test "times read like FFmpeg" {
+    assert time_ns("0")? == 0
+    assert time_ns("5")? == 5000000000
+    assert time_ns("5.")? == 5000000000
+    assert time_ns("90.25")? == 90250000000
+    assert time_ns("1:2")? == 62000000000
+    assert time_ns("01:02:03.5")? == 3723500000000
+    assert time_ns("100:00:01")? == 360001000000000
+    assert time_ns("200ms")? == 200000000
+    assert time_ns("1.5ms")? == 1500000
+    assert time_ns("7us")? == 7000
+    assert time_ns("3s")? == 3000000000
+    assert time_ns("0.1234567899")? == 123456789
+}
+
+test "bad, negative and oversized times are refused" {
+    for text in ["", ".", ".5", "s", "ms", "-1", "+1", " 1", "1 ", "1e3", "1.2.3", "1.x", "1_0", "NaN",
+                 ":", "1:", ":1", "1:60", "90:00", "1:60:00", "1:2:3:4", "1:002", "1:02ms", "1.5:00", "1:-2",
+                 "1000000000", "277777:46:40", "18446744073709551616", "999999999999999999", "99999999999999999:00:00"] {
+        assert (try time_ns(text)).is_err()
+    }
+    assert time_ns("999999999.999999999")? == 999999999999999999
+}
+
+test "a copy without a cut or over the whole range keeps everything" {
+    assert cut_result([0, 40, 80], [0], 0, 0) == "0@0 1@40 2@80 "
+    assert cut_result([0, 40, 80], [0], 0, 9000) == "0@0 1@40 2@80 "
+}
+
+test "cuts at keyframes start at zero and leave audio alone" {
+    let times = [0u64, 40, 80, 120, 160, 200]
+    assert cut_result(times, [0, 3], 120, 0) == "3@0 4@40 5@80 "
+    assert cut_result(times, [0, 3], 120, 80) == "3@0 4@40 "
+    assert cut_result(times, [0, 3], 0, 120) == "0@0 1@40 2@80 "
+    // A start between frames keeps the wait before the keyframe, so audio stays in step.
+    assert cut_result(times, [0, 3], 100, 80) == "3@20 4@60 "
+    let m = cut_copy(cut_movie(times, [0, 3]), cut_range(120000000, 0))?
+    let .Some(a) = m.audio else { assert false; return }
+    assert a.packets.len() == 3 && a.times_ms == [0, 21, 43]
+    assert a.delay_ns == 21333333 && a.padding_ns == 7
+}
+
+test "a start away from a keyframe is refused" {
+    let times = [0u64, 40, 80, 120, 160]
+    assert cut_result(times, [0, 3], 80, 0) == "video copy cannot start at 80 ms, start at the keyframe at 0 ms or re-encode the video"
+    assert cut_result(times, [0, 3], 160, 0) == "video copy cannot start at 160 ms, start at the keyframe at 120 ms or re-encode the video"
+    assert cut_result(times, [0], 160, 0).starts_with("video copy cannot start")
+}
+
+test "reordered frames can only end where nothing kept needs a later frame" {
+    // Decode order I P B B, then a closed group with the same shape.
+    let times = [0u64, 120, 40, 80, 160, 280, 200, 240]
+    assert cut_result(times, [0, 4], 160, 0) == "4@0 5@120 6@40 7@80 "
+    assert cut_result(times, [0, 4], 0, 160) == "0@0 1@120 2@40 3@80 "
+    assert cut_result(times, [0, 4], 0, 40) == "0@0 "
+    assert cut_result(times, [0, 4], 0, 80).starts_with("video copy cannot end at 80 ms")
+    assert cut_result(times, [0, 4], 160, 80).starts_with("video copy cannot end at 240 ms")
+}
+
+test "leading pictures and empty ranges are refused" {
+    // An open group: frame 4 is shown before the I picture it follows, which is not an IDR.
+    assert cut_result([0, 40, 80, 160, 120, 200], [0], 120, 0).starts_with("video copy cannot start")
+    // Even a picture marked IDR cannot start the copy when a later packet is shown before it.
+    assert cut_result([0, 40, 80, 160, 120, 200], [0, 3], 120, 0).starts_with("video copy cannot start")
+    assert cut_result([0, 40], [0], 80, 0) == "no video frames in the requested range"
+}
+
+test "bounds round to the millisecond of the packet times" {
+    let m = cut_copy(cut_movie([0, 33, 67, 100], [0, 1]), cut_range(33333333, 66666667))?
+    assert m.times_ms == [0, 34]
+    assert (try cut_copy(cut_movie([0], [0]), cut_range(0xFFFFFFFFFFFFFFFF, 1))).is_err()
+}
+
+test "a cut movie muxes and reads back" {
+    let m = cut_copy(cut_movie([0, 120, 40, 80, 160, 280, 200, 240], [0, 4]), cut_range(160000000, 0))?
+    let data = mp4write.mux(m.width, m.height, m.config, m.packets, m.times_ms, m.frame_ns, .None)?
+    let back = mp4read.video_only(data)?
+    assert back.packets == m.packets && back.times_ms == m.times_ms
+}

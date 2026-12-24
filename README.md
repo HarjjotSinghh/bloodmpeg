@@ -6,15 +6,15 @@
 
 **Convert video and audio from the terminal.** `bmpeg` brings familiar FFmpeg commands to [Blood](https://github.com/anomalyco/blood). It runs without FFmpeg installed.
 
-Resize an MP4, extract its audio, or copy the tracks without re-encoding.
+Inspect a clip, cut it down, or save its audio.
 
 ```sh
-bmpeg -i clip.mp4 -vf scale=640:360 small.mp4
+bmpeg --probe clip.mp4
+bmpeg -i clip.mp4 -ss 2 -t 5 -vf scale=640:360 small.mp4
 bmpeg -i clip.mp4 -vn audio.wav
-bmpeg -i clip.mp4 -c copy copy.mp4
 ```
 
-This is an early prototype for small, trusted files. Start with an H.264 MP4 with stereo AAC-LC under 256 MiB. Use a fresh output name each time.
+Start with a trusted H.264 MP4 with stereo AAC-LC. Use a fresh output name each time. This prototype supports a [subset of FFmpeg workflows](docs/guide.md#compatibility-and-limits).
 
 ## Build on Apple silicon
 
@@ -26,7 +26,7 @@ export PATH="$PWD/out:$PATH"
 bmpeg --help
 ```
 
-The [user guide](docs/guide.md) includes a sample clip recipe, supported formats, streaming, hardware acceleration and [known limits](docs/guide.md#compatibility-and-limits).
+See the [user guide](docs/guide.md) for sample clips, optional codecs, streaming and hardware acceleration.
 
 [Roadmap](docs/roadmap.md) · [Download the progress dashboard](https://raw.githubusercontent.com/HarjjotSinghh/bloodmpeg/main/docs/progress.html) · [Contribute](CONTRIBUTING.md) · [Get help](SUPPORT.md)
 

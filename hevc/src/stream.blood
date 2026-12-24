@@ -1,0 +1,217 @@
+namespace hevc
+
+const VPS: u8 = 32
+const SPS: u8 = 33
+const PPS: u8 = 34
+const END_OF_SEQUENCE: u8 = 36
+const END_OF_STREAM: u8 = 37
+
+// The slice headers read here end well before this, even with the longest numbers.
+const SLICE_HEAD: u64 = 64
+
+@derive(Copy)
+struct Span { start: u64, end: u64 }
+
+@derive(Copy)
+struct Sequence { id: u64, width: u64, height: u64, poc_bits: u64 }
+
+@derive(Copy)
+struct PictureSet { id: u64, output_flag: bool, extra_bits: u64 }
+
+// One coded picture. `rank` orders the pictures for display, and is absent for a hidden one.
+struct Picture { slices: Vec<Span>, rank: Option<u64> }
+
+struct Stream { sets: Vec<Span>, size: Sequence, pictures: Vec<Picture> }
+
+fn kind(data: [u8], nal: Span) -> u8 { data[nal.start] >> 1 & 63 }
+
+// Finds the NAL units of the base layer. Zeros before a start code do not belong to a unit.
+fn split(data: [u8]) -> Vec<Span> fails { Error } {
+    let nals: Vec<Span> = []
+    let start: Option<u64> = .None
+    let zeros: u64 = 0
+    for i in 0..data.len() + 1 {
+        let last = i == data.len()
+        if !last && data[i] == 0 { zeros += 1; continue }
+        if last || (zeros >= 2 && data[i] == 1) {
+            let end = i - zeros
+            if start is .Some(from) {
+                refuse(end < from + 2, "empty NAL unit")?
+                refuse(data[from] & 0x80 != 0 || data[from + 1] & 7 == 0, "bad NAL unit header")?
+                if data[from] & 1 == 0 && data[from + 1] >> 3 == 0 { nals.push(Span { start: from, end }) }
+            } else {
+                refuse(end != 0 || last, "expected an Annex B start code")?
+            }
+            start = .Some(i + 1)
+        }
+        zeros = 0
+    }
+    nals
+}
+
+fn read_sps(nal: [u8]) -> Sequence fails { Error } {
+    let r = payload(nal, nal.len())
+    r.skip(4)?
+    let layers = r.take(3)?
+    refuse(layers > 6, "bad SPS")?
+    r.skip(4)?
+    let profile = r.take(5)?
+    let compatible = r.take(32)?
+    refuse(profile != 1 && compatible >> 30 & 1 == 0, "only the HEVC Main profile is supported")?
+    let progressive = r.flag()?
+    let interlaced = r.flag()?
+    refuse(interlaced && !progressive, "interlaced HEVC is not supported")?
+    // The rest of the constraint flags, and the level.
+    r.skip(46 + 8)?
+    if layers > 0 {
+        let present: Vec<u64> = []
+        for _ in 0..8 { present.push(r.take(2)?) }
+        for i in 0..layers {
+            if present[i] & 2 != 0 { r.skip(88)? }
+            if present[i] & 1 != 0 { r.skip(8)? }
+        }
+    }
+    let id = r.golomb()?
+    refuse(id > 15, "bad SPS")?
+    refuse(r.golomb()? != 1, "only 4:2:0 HEVC is supported")?
+    let width = r.golomb()?
+    let height = r.golomb()?
+    refuse(width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE, "unsupported video dimensions")?
+    if r.flag()? {
+        let left = r.golomb()? * 2
+        let right = r.golomb()? * 2
+        let top = r.golomb()? * 2
+        let bottom = r.golomb()? * 2
+        refuse(left != 0 || top != 0, "cropping at the left or top is not supported")?
+        refuse(right >= width || bottom >= height, "bad SPS cropping")?
+        width -= right
+        height -= bottom
+    }
+    refuse(width % 2 != 0 || height % 2 != 0, "unsupported video dimensions")?
+    refuse(r.golomb()? != 0 || r.golomb()? != 0, "only 8-bit HEVC is supported")?
+    let poc_bits = r.golomb()? + 4
+    refuse(poc_bits > 16, "bad SPS")?
+    Sequence { id, width, height, poc_bits }
+}
+
+fn read_pps(nal: [u8], sps: u64) -> PictureSet fails { Error } {
+    let r = payload(nal, SLICE_HEAD)
+    let id = r.golomb()?
+    refuse(id > 63, "bad PPS")?
+    refuse(r.golomb()? != sps, "PPS refers to a missing SPS")?
+    r.skip(1)?
+    let output_flag = r.flag()?
+    PictureSet { id, output_flag, extra_bits: r.take(3)? }
+}
+
+// VideoToolbox gets every parameter set at the start. A repeated one is fine, a changed one is not.
+fn collect(data: [u8], nals: [Span], wanted: u8) -> Vec<Span> fails { Error } {
+    let found: Vec<Span> = []
+    for nal in nals {
+        if kind(data, nal) != wanted { continue }
+        let known = false
+        for old in found {
+            known = known || std.bytes.eq(data[old.start..old.end], data[nal.start..nal.end])
+        }
+        if !known { found.push(nal) }
+    }
+    refuse(found.is_empty(), "missing VPS, SPS or PPS")?
+    refuse(found.len() > 64 || wanted != PPS && found.len() > 1, "parameter sets change inside the video")?
+    found
+}
+
+// Reads the whole stream: its parameter sets, then its pictures and their display order.
+fn parse(data: [u8]) -> Stream fails { Error } {
+    let nals = split(data)?
+    let sets = collect(data, nals, VPS)?
+    let sps = collect(data, nals, SPS)?[0]
+    sets.push(sps)
+    let size = read_sps(data[sps.start..sps.end])?
+    let pps: Vec<PictureSet> = []
+    for nal in collect(data, nals, PPS)? {
+        let set = read_pps(data[nal.start..nal.end], size.id)?
+        for old in pps { refuse(old.id == set.id, "parameter sets change inside the video")? }
+        pps.push(set)
+        sets.push(nal)
+    }
+
+    let pictures: Vec<Picture> = []
+    let range = (1u64 << size.poc_bits).to_i64()
+    // The count of coded video sequences so far. Order counts only compare within one of them.
+    let sequence: u64 = 0
+    let fresh = true
+    let skip_leading = false
+    let skipping = false
+    let previous: i64 = 0
+    for nal in nals {
+        let k = kind(data, nal)
+        if k == END_OF_SEQUENCE || k == END_OF_STREAM { fresh = true }
+        // The other values below 32 are reserved, and decoders ignore them.
+        if k > 21 || k > 9 && k < 16 { continue }
+        let r = payload(data[nal.start..nal.end], SLICE_HEAD)
+        if !r.flag()? {
+            if skipping { continue }
+            refuse(pictures.is_empty() || fresh, "picture has no first slice")?
+            pictures[pictures.len() - 1].slices.push(nal)
+            continue
+        }
+        let random_access = k >= 16
+        refuse(fresh && !random_access, "video does not start with a random access picture")?
+        // An IDR or BLA picture always starts a sequence, and a CRA one only at a fresh start.
+        let starts = random_access && (k <= 20 || fresh)
+        if random_access { skip_leading = starts; r.skip(1)? }
+        // These refer to pictures before the random access point, which are not there.
+        skipping = skip_leading && (k == 8 || k == 9)
+        if skipping { continue }
+
+        let id = r.golomb()?
+        let found: Option<PictureSet> = .None
+        for set in pps { if set.id == id { found = .Some(set) } }
+        let .Some(set) = found else { fail Error { reason: "slice refers to a missing PPS" } }
+        r.skip(set.extra_bits)?
+        let _ = r.golomb()?
+        let shown = if set.output_flag { r.flag()? } else { true }
+        let low = if k == 19 || k == 20 { 0i64 } else { r.take(size.poc_bits)?.to_i64() }
+        let order = low
+        if starts {
+            sequence += 1
+        } else {
+            let previous_low = previous & (range - 1)
+            order += previous - previous_low
+            if low < previous_low && previous_low - low >= range / 2 { order += range }
+            if low > previous_low && low - previous_low > range / 2 { order -= range }
+        }
+        // Leading pictures and those that others in their layer cannot refer to do not count.
+        let referable = k > 9 || k < 6 && k % 2 == 1
+        if data[nal.start + 1] & 7 == 1 && referable { previous = order }
+        fresh = false
+        let middle = 1i64 << 31
+        refuse(order < 0 - middle || order >= middle, "bad picture order count")?
+        let rank: Option<u64> = if shown { .Some(sequence << 32 | (order + middle).to_u64()) } else { .None }
+        pictures.push(Picture { slices: [nal], rank })
+    }
+    refuse(pictures.is_empty(), "stream has no pictures")?
+    Stream { sets, size, pictures }
+}
+
+// The place of each picture on screen, in decode order. Hidden pictures have none.
+fn places(pictures: [Picture]) -> Vec<Option<u64>> fails { Error } {
+    let ranks: Vec<u64> = []
+    for p in pictures { if p.rank is .Some(rank) { ranks.push(rank) } }
+    ranks.sort_u64()
+    for i in 1..std.num.max(ranks.len(), 1) {
+        refuse(ranks[i] == ranks[i - 1], "two pictures share an order count")?
+    }
+    let out: Vec<Option<u64>> = []
+    for p in pictures {
+        let .Some(rank) = p.rank else { out.push(.None); continue }
+        let low: u64 = 0
+        let high = ranks.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if ranks[mid] < rank { low = mid + 1 } else { high = mid }
+        }
+        out.push(.Some(low))
+    }
+    out
+}
