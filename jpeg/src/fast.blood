@@ -1,0 +1,154 @@
+namespace jpeg
+
+// The transform of `simple.blood` on eight rows or columns at once, for decoders in a hurry. Every
+// sample equals the plain version's. Blocks hold 64 coefficients column by column: the coefficient
+// of row `r` and column `c` is at `c * 8 + r`, so that the first pass needs no transposition.
+// Coefficients are 16-bit, which is what the bit streams of these codecs can say.
+
+/// One pair of factors for every lane pair.
+@inline(always)
+priv fn fast_by(a: i16, b: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+}
+
+/// Lines `i` and `j` of a block, lane by lane in turns.
+@inline(always)
+priv fn fast_zip(t: [i16; 64], i: u64, j: u64) -> simd<i16, 16> {
+    let a = i * 8
+    let b = j * 8
+    std.simd.i16x16.from_array([
+        t[a], t[b], t[a + 1], t[b + 1], t[a + 2], t[b + 2], t[a + 3], t[b + 3],
+        t[a + 4], t[b + 4], t[a + 5], t[b + 5], t[a + 6], t[b + 6], t[a + 7], t[b + 7]
+    ])
+}
+
+@inline(always)
+priv fn fast_mix(p: simd<i16, 16>, a: i16, b: i16, q: simd<i16, 16>, c: i16, d: i16) -> simd<i32, 8> {
+    std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(p, fast_by(a, b)), std.simd.i16x16.madd(q, fast_by(c, d)))
+}
+
+/// Stores a sum and a difference of eight lanes, shifted down, as lines `i` and `7 - i`.
+@inline(always)
+@overflow(wrap)
+priv fn fast_pair(a: simd<i32, 8>, b: simd<i32, 8>, shift: i32, mut to: [i16; 64], i: u64) {
+    let up = std.simd.i32x8.to_array(std.simd.i32x8.wrapping_add(a, b))
+    let down = std.simd.i32x8.to_array(std.simd.i32x8.wrapping_sub(a, b))
+    for k in 0u64..8 { to[i * 8 + k] = low16(up[k] >> shift).to_i16() }
+    for k in 0u64..8 { to[56 - i * 8 + k] = low16(down[k] >> shift).to_i16() }
+}
+
+/// One pass over eight lines of coefficients: line `n` of `t` holds coefficient `n` of every lane.
+@inline(always)
+@overflow(wrap)
+priv fn fast_pass(t: [i16; 64], bias: i32, shift: i32, mut to: [i16; 64]) {
+    let base = std.simd.i32x8.splat(bias)
+    let c04 = fast_zip(t, 0, 4)
+    let c26 = fast_zip(t, 2, 6)
+    let c13 = fast_zip(t, 1, 3)
+    let c57 = fast_zip(t, 5, 7)
+    let sum = std.simd.i32x8.wrapping_add(base, std.simd.i16x16.madd(c04, fast_by(16383, 16383)))
+    let gap = std.simd.i32x8.wrapping_add(base, std.simd.i16x16.madd(c04, fast_by(16383, -16383)))
+    let outer = std.simd.i16x16.madd(c26, fast_by(21407, 8867))
+    let inner = std.simd.i16x16.madd(c26, fast_by(8867, -21407))
+    fast_pair(std.simd.i32x8.wrapping_add(sum, outer), fast_mix(c13, 22725, 19266, c57, 12873, 4520), shift, mut to, 0)
+    fast_pair(std.simd.i32x8.wrapping_add(gap, inner), fast_mix(c13, 19266, -4520, c57, -22725, -12873), shift, mut to, 1)
+    fast_pair(std.simd.i32x8.wrapping_sub(gap, inner), fast_mix(c13, 12873, -22725, c57, 4520, 19266), shift, mut to, 2)
+    fast_pair(std.simd.i32x8.wrapping_sub(sum, outer), fast_mix(c13, 4520, -12873, c57, 19266, -22725), shift, mut to, 3)
+}
+
+/// Swaps rows and columns.
+@inline(always)
+priv fn fast_turn(t: [i16; 64], mut to: [i16; 64]) {
+    let a: [i16; 64] = [0; 64]
+    let b: [i16; 64] = [0; 64]
+    for i in 0u64..4 { std.simd.i16x16.store_slice(fast_zip(t, i, i + 4), mut a, i * 16) }
+    for i in 0u64..4 { std.simd.i16x16.store_slice(fast_zip(a, i, i + 4), mut b, i * 16) }
+    for i in 0u64..4 { std.simd.i16x16.store_slice(fast_zip(b, i, i + 4), mut to, i * 16) }
+}
+
+/// Transforms `t`, whose coefficients stand column by column, into samples or differences that
+/// stand row by row and are not clipped yet.
+@overflow(wrap)
+fn fast_transform(t: [i16; 64], mut to: [i16; 64]) {
+    let mid: [i16; 64] = [0; 64]
+    fast_pass(t, 1024, 11, mut mid)
+    // A row with nothing but its first coefficient is scaled, not transformed, and that differs.
+    let rest: [i16; 8] = [0; 8]
+    for n in 1u64..8 { for k in 0u64..8 { rest[k] = rest[k] | t[n * 8 + k] } }
+    let flat: [i16; 8] = [0; 8]
+    for k in 0u64..8 { flat[k] = low16(t[k].to_i32() * 8).to_i16() }
+    for n in 0u64..8 {
+        for k in 0u64..8 { mid[n * 8 + k] = if rest[k] == 0 { flat[k] } else { mid[n * 8 + k] } }
+    }
+    let turned: [i16; 64] = [0; 64]
+    fast_turn(mid, mut turned)
+    fast_pass(turned, 524256, 20, mut to)
+}
+
+/// The one value a block has when only its first coefficient is set.
+@overflow(wrap)
+@inline(always)
+priv fn fast_flat(c: i16) -> i32 {
+    (W4 * (low16(c.to_i32() * 8) + 32)) >> 20
+}
+
+@inline(always)
+priv fn fast_clip(v: i16) -> u8 {
+    std.num.clamp(v, 0, 255).to_u8()
+}
+
+/// Fills one row of eight samples with `v`.
+@inline(always)
+priv fn fast_fill(mut row: [u8], v: u8) {
+    if row.len() != 8 { return }
+    for x in 0u64..8 { row[x] = v }
+}
+
+/// Writes row `y` of `s`, clipped.
+@inline(always)
+priv fn fast_set(mut row: [u8], s: [i16; 64], y: u64) {
+    if row.len() != 8 { return }
+    for x in 0u64..8 { row[x] = fast_clip(s[y * 8 + x]) }
+}
+
+/// Adds row `y` of `s`, clipped.
+@inline(always)
+priv fn fast_sum(mut row: [u8], s: [i16; 64], y: u64) {
+    if row.len() != 8 { return }
+    for x in 0u64..8 { row[x] = fast_clip(row[x].to_i16() + s[y * 8 + x]) }
+}
+
+/// Writes the samples of a block of column by column coefficients to `d` at `at`, 8 rows `stride`
+/// apart, and clears the block. `last` is the position in coding order of the last coefficient
+/// that may be set. Nothing is written when the rows do not fit in `d`.
+pub fn fast_put(mut d: [u8], at: u64, stride: u64, mut t: [i16; 64], last: u64) {
+    let fits = at + 7 * stride + 8 <= d.len()
+    if last == 0 {
+        let v = std.num.clamp(fast_flat(t[0]), 0, 255).to_u8()
+        t[0] = 0
+        if !fits { return }
+        for y in 0u64..8 { fast_fill(mut d[at + y * stride..at + y * stride + 8], v) }
+        return
+    }
+    let s: [i16; 64] = [0; 64]
+    fast_transform(t, mut s)
+    t = [0; 64]
+    if !fits { return }
+    for y in 0u64..8 { fast_set(mut d[at + y * stride..at + y * stride + 8], s, y) }
+}
+
+/// Like `fast_put`, but adds the block to the samples that are there.
+pub fn fast_add(mut d: [u8], at: u64, stride: u64, mut t: [i16; 64], last: u64) {
+    let s: [i16; 64] = [0; 64]
+    if last == 0 {
+        let v = fast_flat(t[0]).to_i16()
+        t[0] = 0
+        if v == 0 { return }
+        s = [v; 64]
+    } else {
+        fast_transform(t, mut s)
+        t = [0; 64]
+    }
+    if at + 7 * stride + 8 > d.len() { return }
+    for y in 0u64..8 { fast_sum(mut d[at + y * stride..at + y * stride + 8], s, y) }
+}
