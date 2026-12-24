@@ -293,6 +293,8 @@ struct TsInUnit {
     pts: Option<u64>
     dts: Option<u64>
     data: Vec<u8>
+    /// Whether packets were lost between the one before and this one.
+    fresh: bool = false
 }
 
 /// The elementary streams in the order the packets arrive.
@@ -304,6 +306,8 @@ struct TsIn {
     audio_open: Vec<u8>
     video_bad: bool
     audio_bad: bool
+    /// Whether a sound packet was lost since the last whole one.
+    audio_lost: bool = false
     video_cc: u64
     audio_cc: u64
     dropped: u64
@@ -345,10 +349,15 @@ priv fn ts_in_close(mut s: TsIn, audio: bool) {
     let bad = if audio { s.audio_bad } else { s.video_bad }
     if audio { s.audio_bad = false } else { s.video_bad = false }
     if open.is_empty() { return }
-    if bad { s.dropped += 1; return }
-    if ts_in_unit(open) is .Some(u) {
-        if audio { s.audio.push(u) } else { s.video.push(u) }
-    } else { s.dropped += 1 }
+    if !bad && ts_in_unit(open) is .Some(u) {
+        if audio {
+            u.fresh = std.mem.replace(mut s.audio_lost, false)
+            s.audio.push(u)
+        } else { s.video.push(u) }
+        return
+    }
+    s.dropped += 1
+    if audio { s.audio_lost = true }
 }
 
 /// Feeds one packet of the chosen video or audio PID.
@@ -623,27 +632,64 @@ struct TsInSound {
     channels: u64
 }
 
+/// Whether an ADTS frame of `size` bytes at `p` is followed by another one. None when the data ends
+/// before that can be seen.
+priv fn ts_in_chained(d: [u8], p: u64, size: u64) -> Option<bool> {
+    if d.len() - p < size + TS_IX_HEADER { return .None }
+    .Some(ts_ix_adts(d[p + size..]).is_some())
+}
+
 /// Reads the sound of a demuxed stream. `anchor` is a picture time that the first sound stamp is
 /// unwrapped against.
+///
+/// A frame may go on in the next PES packet. The stamp of a packet is that of the first frame that
+/// starts in it. After a loss, and in a stream that starts inside a frame, reading goes on at the
+/// first header with another one behind it.
 priv fn ts_in_sound(s: TsIn, anchor: u64) -> TsInSound fails { Problem } {
     let r = TsInSound { frames: [], starts: [], nth: [], config: [], rate: 0, channels: 0 }
-    // Each PES packet holds whole ADTS frames, the first of them at the packet's time.
-    let al: Option<u64> = .Some(anchor)
+    let near = anchor
+    let start: Option<u64> = .None
+    let nth: u64 = 0
+    let rest: Vec<u8> = []
     for u in s.audio {
-        let part = try { mp4read.read_adts(u.data)? } catch { mp4read.Error { .. } => continue }
-        if u.pts is .None { continue }
-        if r.config.is_empty() {
-            r.config = part.config.clone()
-            r.rate = part.rate
-            r.channels = part.channels
-        } else if part.config != r.config { continue }
-        let t = ts_in_unwrap(al, u.pts ?? 0)
-        ts_in_need(r.starts.is_empty() || t >= r.starts[r.starts.len() - 1], "MPEG-TS sound time stamps go back")?
-        al = .Some(t)
-        for j in 0..part.packets.len() {
-            r.frames.push(part.packets[j].clone())
+        if u.fresh { rest = [] }
+        let locked = !rest.is_empty()
+        let old = rest.len()
+        let buf = std.mem.replace(mut rest, [])
+        buf.push_bytes(u.data)
+        let stamp = u.pts
+        let p: u64 = 0
+        while p < buf.len() {
+            if p >= old && stamp is .Some(raw) {
+                let t = ts_in_unwrap(.Some(near), raw)
+                if start is .Some(before) { ts_in_need(t >= before, "MPEG-TS sound time stamps go back")? }
+                ts_in_span(anchor, t)?
+                near = t
+                start = .Some(t)
+                nth = 0
+                stamp = .None
+            }
+            if buf.len() - p < TS_IX_HEADER { rest = buf[p..].to_vec(); break }
+            let .Some(h) = ts_ix_adts(buf[p..]) else { locked = false; p += 1; continue }
+            if !locked && p != old {
+                let next = ts_in_chained(buf, p, h.size)
+                if next is .None && p + h.size != buf.len() { rest = buf[p..].to_vec(); break }
+                if next is .Some(false) { p += 1; continue }
+            }
+            locked = true
+            if h.size > buf.len() - p { rest = buf[p..].to_vec(); break }
+            let frame = buf[p + h.head..p + h.size]
+            p += h.size
+            let own: Vec<u8> = [(h.config >> 8).to_u8(), (h.config & 255).to_u8()]
+            // Sound before the first stamp has no place in time, and a track has one format, AAC-LC.
+            let .Some(t) = start else { continue }
+            let n = nth
+            nth += 1
+            if h.config >> 11 != 2 || (!r.config.is_empty() && own != r.config) { continue }
+            if r.config.is_empty() { r.config = own; r.rate = h.rate; r.channels = h.channels }
+            r.frames.push(frame.to_vec())
             r.starts.push(t)
-            r.nth.push(j)
+            r.nth.push(n)
         }
     }
     r
