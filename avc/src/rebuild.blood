@@ -1,0 +1,398 @@
+namespace avc
+
+// The samples of a picture, once its syntax and motion are known. The three planes do not depend on
+// each other, and the inter macroblocks of a picture do not depend on its intra macroblocks. Intra
+// prediction uses samples from before deblocking, so that follows one macroblock row behind.
+
+/// The samples and motion of a picture that is or may become a reference.
+struct Frame {
+    y: Vec<u8>
+    cb: Vec<u8>
+    cr: Vec<u8>
+    cells: Vec<Cell>
+}
+
+/// A picture on its way from syntax to samples.
+struct Shot {
+    config: Shape
+    slices: Vec<avchead.Slice>
+    plans: Vec<Plan>
+    parsed: Vec<Parsed> = []
+    heads: Vec<Head> = []
+    edges: Vec<deblock.Edges> = []
+    scales: Scales
+    /// Where its samples and motion go.
+    slot: u64
+}
+
+/// The parts of the parameter sets that a picture still needs after its headers.
+@derive(Copy)
+struct Shape {
+    syntax: Syntax
+    width: u64
+    height: u64
+    chroma_offset: i64
+}
+
+@inline
+fn plane_of(f: Frame, channel: u64) -> [u8] from { f } {
+    if channel == 0 { f.y } else if channel == 1 { f.cb } else { f.cr }
+}
+
+@overflow(wrap)
+@inline(always)
+fn mean_line(mut d: [u8], s: [u8], n: u64) {
+    if d.len() != n || s.len() != n { return }
+    for i in 0..n { d[i] = ((d[i].to_u16() + s[i].to_u16() + 1u16) >> 1).to_u8() }
+}
+
+/// Weighted prediction, 8.4.2.3.2: factors for both lists, then the shift and offset.
+@derive(Copy)
+struct Blend {
+    left: i32
+    right: i32
+    shift: i32
+    offset: i32
+}
+
+@overflow(wrap)
+@inline(always)
+fn blend_line(mut d: [u8], s: [u8], n: u64, m: Blend) {
+    if d.len() != n || s.len() != n { return }
+    let round = (1i32 << m.shift) >> 1
+    for i in 0..n {
+        let v = m.left * d[i].to_i32() + m.right * s[i].to_i32()
+        d[i] = std.num.clamp(((v + round) >> m.shift) + m.offset, 0i32, 255i32).to_u8()
+    }
+}
+
+@inline(always)
+fn blend_lines(mut d: [u8], at: u64, stride: u64, s: [u8; 256], n: u64, h: u64, m: Blend, mean: bool) {
+    for y in 0..h {
+        let i = at + y * stride
+        if mean { mean_line(mut d[i..i + n], s[y * 16..y * 16 + n], n) }
+        else { blend_line(mut d[i..i + n], s[y * 16..y * 16 + n], n, m) }
+    }
+}
+
+/// Combines the prediction in `d` with the one in `s`, whose rows are 16 apart. Without a second
+/// prediction, the right factor is 0. `n` is 16, 8, 4 or 2.
+fn blend_block(mut d: [u8], at: u64, stride: u64, s: [u8; 256], n: u64, h: u64, m: Blend) {
+    let mean = m.left == m.right && m.offset == 0 && m.shift > 0 && m.left == 1i32 << (m.shift - 1)
+    if n == 16 { blend_lines(mut d, at, stride, s, 16, h, m, mean) }
+    else if n == 8 { blend_lines(mut d, at, stride, s, 8, h, m, mean) }
+    else if n == 4 { blend_lines(mut d, at, stride, s, 4, h, m, mean) }
+    else { blend_lines(mut d, at, stride, s, 2, h, m, mean) }
+}
+
+/// The weights of a block with references `i` and `j`, -1 for an unused list. None when the prediction
+/// stays as it is.
+fn weights_of(plan: Plan, s: avchead.Slice, channel: u64, i: i32, j: i32) -> Option<Blend> {
+    let both = i >= 0 && j >= 0
+    if plan.weigh != TABLES {
+        if !both { return .None }
+        if plan.weigh == EVEN { return .Some(Blend { left: 1, right: 1, shift: 1, offset: 0 }) }
+        let right = plan.implicit[(i * 32 + j).to_u64()]
+        return .Some(Blend { left: 64 - right, right, shift: 6, offset: 0 })
+    }
+    if both {
+        let a = s.weights0[i.to_u64()]
+        let b = s.weights1[j.to_u64()]
+        return .Some(Blend {
+            left: a.scale[channel].to_i32(), right: b.scale[channel].to_i32(), shift: a.denom[channel].to_i32() + 1
+            offset: ((a.offset[channel] + b.offset[channel] + 1) >> 1).to_i32()
+        })
+    }
+    let a = if i >= 0 { s.weights0[i.to_u64()] } else { s.weights1[j.to_u64()] }
+    let shift = a.denom[channel].to_i32()
+    if a.offset[channel] == 0 && a.scale[channel] == 1i64 << a.denom[channel] { return .None }
+    .Some(Blend { left: a.scale[channel].to_i32(), right: 0, shift, offset: a.offset[channel].to_i32() })
+}
+
+/// Where the macroblock row being rebuilt lies: `rows` of a plane from line `line`, `stride` wide.
+@derive(Copy)
+struct Site {
+    channel: u64
+    stride: u64
+    height: u64
+    /// The first line that the samples at hand hold.
+    line: u64
+}
+
+/// Predicts a block of `w` by `h` cells at cell (`x`, `y`) of the picture.
+@inline
+fn predict_block(mut d: [u8], mut spare: [u8; 256], site: Site, frames: [Frame], plan: Plan, s: avchead.Slice, v: Cell,
+                 x: u64, y: u64, w: u64, h: u64) {
+    // A cell is 4 luma or 2 chroma samples across.
+    let unit: u64 = if site.channel == 0 { 4 } else { 2 }
+    let at = (y * unit - site.line) * site.stride + x * unit
+    let first = v.r[0] >= 0
+    for l in 0..2u64 {
+        if v.r[l] < 0 { continue }
+        let plane = plane_of(frames[plan.slots[l * 32 + (v.r[l] & 31).to_u64()]], site.channel)
+        let mx = v.x[l].to_i64()
+        let my = v.y[l].to_i64()
+        if l == 1 && first {
+            if site.channel == 0 {
+                interpred.luma_block(mut spare, 0, 16, plane, site.stride, site.height, x * 4, y * 4, w * 4, h * 4, mx, my)
+            } else {
+                interpred.chroma_block(mut spare, 0, 16, plane, site.stride, site.height, x * 2, y * 2, w * 2, h * 2, mx, my)
+            }
+        } else if site.channel == 0 {
+            interpred.luma_block(mut d, at, site.stride, plane, site.stride, site.height, x * 4, y * 4, w * 4, h * 4, mx, my)
+        } else {
+            interpred.chroma_block(mut d, at, site.stride, plane, site.stride, site.height, x * 2, y * 2, w * 2, h * 2, mx, my)
+        }
+    }
+    let i = if first { v.r[0] & 31 } else { -1i32 }
+    let j = if v.r[1] >= 0 { v.r[1] & 31 } else { -1i32 }
+    if plan.weigh == EVEN && (i < 0 || j < 0) { return }
+    if weights_of(plan, s, site.channel, i, j) is .Some(m) {
+        blend_block(mut d, at, site.stride, spare, w * unit, h * unit, m)
+    }
+}
+
+/// Predicts an inter macroblock with as few blocks as its motion allows.
+fn predict_inter(mut d: [u8], mut spare: [u8; 256], site: Site, frames: [Frame], shot: Shot, addr: u64) {
+    let head = shot.heads[addr]
+    let plan = shot.plans[head.slice.to_u64()]
+    let s = shot.slices[head.slice.to_u64()]
+    let c = frames[shot.slot].cells[addr * 16..addr * 16 + 16]
+    let cols = shot.config.syntax.cols
+    let x = addr % cols * 4
+    let y = addr / cols * 4
+    if head.shape == WHOLE { predict_block(mut d, mut spare, site, frames, plan, s, c[0], x, y, 4, 4) }
+    else if head.shape == ROWS {
+        predict_block(mut d, mut spare, site, frames, plan, s, c[0], x, y, 4, 2)
+        predict_block(mut d, mut spare, site, frames, plan, s, c[8], x, y + 2, 4, 2)
+    } else if head.shape == COLUMNS {
+        predict_block(mut d, mut spare, site, frames, plan, s, c[0], x, y, 2, 4)
+        predict_block(mut d, mut spare, site, frames, plan, s, c[2], x + 2, y, 2, 4)
+    } else {
+        for n in 0..4u64 {
+            let i = n % 2 * 2
+            let j = n / 2 * 2
+            let at = j * 4 + i
+            let a = c[at]
+            if head.shape == QUARTERS || (alike(a, c[at + 1]) && alike(a, c[at + 4]) && alike(a, c[at + 5])) {
+                predict_block(mut d, mut spare, site, frames, plan, s, a, x + i, y + j, 2, 2)
+            } else if alike(a, c[at + 1]) && alike(c[at + 4], c[at + 5]) {
+                predict_block(mut d, mut spare, site, frames, plan, s, a, x + i, y + j, 2, 1)
+                predict_block(mut d, mut spare, site, frames, plan, s, c[at + 4], x + i, y + j + 1, 2, 1)
+            } else if alike(a, c[at + 4]) && alike(c[at + 1], c[at + 5]) {
+                predict_block(mut d, mut spare, site, frames, plan, s, a, x + i, y + j, 1, 2)
+                predict_block(mut d, mut spare, site, frames, plan, s, c[at + 1], x + i + 1, y + j, 1, 2)
+            } else {
+                for k in 0..4u64 {
+                    predict_block(mut d, mut spare, site, frames, plan, s, c[at + k / 2 * 4 + k % 2], x + i + k % 2,
+                                  y + j + k / 2, 1, 1)
+                }
+            }
+        }
+    }
+}
+
+/// Adds one luma residual block. `words` starts with its levels.
+@inline
+fn add_luma(mut d: [u8], stride: u64, at: u64, scales: Scales, head: Head, words: [i32]) {
+    let inter = head.kind == INTER
+    if head.eight {
+        let c: [i32; 64] = [0; 64]
+        scale8(mut c, words, scales.of8(if inter { 1 } else { 0 }, head.qp), head.qp)
+        high8.add_columns(mut d, stride, at, mut c)
+        return
+    }
+    let c: [i32; 16] = [0; 16]
+    scale4(mut c, words, 0, scales.of4(if inter { 3 } else { 0 }, head.qp), head.qp)
+    if words.len() == 1 && words[0] & 255 == 0 { add_dc4(mut d, stride, at, c[0]) }
+    else { add4(mut d, stride, at, mut c) }
+}
+
+/// Offset of the 4x4 block `n`, in decoding order, from the start of its macroblock.
+@inline
+fn block_at(n: u64, stride: u64) -> u64 { by(n & 15) * 4 * stride + bx(n & 15) * 4 }
+
+/// Adds the luma residual of an inter macroblock that starts at `at`.
+fn residue_luma(mut d: [u8], stride: u64, at: u64, shot: Shot, head: Head) {
+    let words = shot.parsed[head.slice.to_u64()].words
+    let w = head.luma.to_u64()
+    for _ in 0..head.luma_blocks {
+        let n = (words[w] & 255).to_u64()
+        let total = (words[w] >> 8).to_u64()
+        add_luma(mut d, stride, at + block_at(n, stride), shot.scales, head, words[w + 1..w + 1 + total])
+        w += 1 + total
+    }
+}
+
+/// Adds the residual of one chroma plane to the macroblock that starts at `at`.
+fn residue_chroma(mut d: [u8], stride: u64, at: u64, shot: Shot, head: Head, channel: u64) {
+    if head.chroma_blocks == 0 { return }
+    let words = shot.parsed[head.slice.to_u64()].words
+    let qp = chroma_qp(head.qp.to_i64(), shot.config.chroma_offset).to_u8()
+    let factors = shot.scales.of4((if head.kind == INTER { 3u64 } else { 0 }) + channel, qp)
+    let dc: [i32; 4] = [0; 4]
+    let from: [u64; 4] = [0; 4]
+    let len: [u64; 4] = [0; 4]
+    let w = head.chroma.to_u64()
+    for _ in 0..head.chroma_blocks {
+        let id = (words[w] & 255).to_u64()
+        let total = (words[w] >> 8).to_u64()
+        if id + 1 == channel { dc = chroma_dc(words[w + 1..w + 1 + total], factors, qp) }
+        else if id >= 2 && (id - 2) / 4 + 1 == channel {
+            from[(id - 2) % 4] = w + 1
+            len[(id - 2) % 4] = total
+        }
+        w += 1 + total
+    }
+    for n in 0..4u64 {
+        let to = at + n / 2 * 4 * stride + n % 2 * 4
+        if len[n] == 0 {
+            if dc[n] != 0 { add_dc4(mut d, stride, to, dc[n]) }
+            continue
+        }
+        let c: [i32; 16] = [0; 16]
+        scale4(mut c, words[from[n]..from[n] + len[n]], 1, factors, qp)
+        c[0] = dc[n]
+        add4(mut d, stride, to, mut c)
+    }
+}
+
+/// Rebuilds the inter macroblocks of row `row` in one plane. `d` has lines of the plane from
+/// `site.line`, and whatever the intra macroblocks in it hold does not matter yet.
+fn inter_row(mut d: [u8], site: Site, frames: [Frame], shot: Shot, row: u64) {
+    let cols = shot.config.syntax.cols
+    let side: u64 = if site.channel == 0 { 16 } else { 8 }
+    let spare: [u8; 256] = [0; 256]
+    for col in 0..cols {
+        let addr = row * cols + col
+        let head = shot.heads[addr]
+        if head.kind != INTER { continue }
+        predict_inter(mut d, mut spare, site, frames, shot, addr)
+        let at = (row * side - site.line) * site.stride + col * side
+        if site.channel == 0 { residue_luma(mut d, site.stride, at, shot, head) }
+        else { residue_chroma(mut d, site.stride, at, shot, head, site.channel) }
+    }
+}
+
+/// Whether a macroblock lends its samples to an intra macroblock of slice `own`.
+@inline
+fn shows(h: Head, own: u32, intra_only: bool) -> bool { h.slice == own && (!intra_only || h.kind != INTER) }
+
+/// Which neighbours an intra macroblock may predict from, 8.3.1.2.
+fn usable(shot: Shot, addr: u64) -> intrapred.Edges {
+    let cols = shot.config.syntax.cols
+    let own = shot.heads[addr].slice
+    let only = shot.config.syntax.constrained_intra
+    let col = addr % cols
+    intrapred.Edges {
+        left: col > 0 && shows(shot.heads[addr - 1], own, only)
+        top: addr >= cols && shows(shot.heads[addr - cols], own, only)
+        corner: addr >= cols && col > 0 && shows(shot.heads[addr - cols - 1], own, only)
+        right: addr >= cols && col + 1 < cols && shows(shot.heads[addr - cols + 1], own, only)
+    }
+}
+
+fn copy_pcm(mut d: [u8], stride: u64, at: u64, words: [i32], side: u64) {
+    for y in 0..side { for x in 0..side {
+        let i = y * side + x
+        d[at + y * stride + x] = (words[i / 4] >> (i % 4 * 8).to_i32()).to_u8()
+    } }
+}
+
+/// Rebuilds an intra macroblock in the whole luma plane.
+fn intra_luma(mut d: [u8], stride: u64, x: u64, y: u64, shot: Shot, head: Head, open: intrapred.Edges)
+    fails { intrapred.Error, high8.Error } {
+    let words = shot.parsed[head.slice.to_u64()].words
+    let w = head.luma.to_u64()
+    let left = head.luma_blocks.to_u64()
+    let at = y * stride + x
+    let dc: [i32; 16] = [0; 16]
+    let large = head.kind == INTRA16
+    if large {
+        intrapred.predict_ex(mut d, stride, x, y, 16, head.mode.to_u64(), open)?
+        if left > 0 && words[w] & 255 == 16 {
+            let total = (words[w] >> 8).to_u64()
+            dc = luma_dc(words[w + 1..w + 1 + total], shot.scales.of4(0, head.qp), head.qp)
+            w += 1 + total
+            left -= 1
+        }
+    }
+    let corners = high8.Edges { left: open.left, top: open.top, corner: open.corner, right: open.right }
+    let n: u64 = 0
+    while n < 16 {
+        let to = at + block_at(n, stride)
+        let i = by(n) * 4 + bx(n)
+        let mode = (head.modes >> (i * 4)) & 15
+        if head.kind == INTRA4 { intrapred.predict_ex(mut d, stride, x + bx(n) * 4, y + by(n) * 4, 4, mode, open)? }
+        else if head.kind == INTRA8 { high8.predict_ex(mut d, stride, x + bx(n) * 4, y + by(n) * 4, mode, corners)? }
+        if left > 0 && (words[w] & 255).to_u64() == n {
+            let total = (words[w] >> 8).to_u64()
+            let levels = words[w + 1..w + 1 + total]
+            if large {
+                let c: [i32; 16] = [0; 16]
+                scale4(mut c, levels, 1, shot.scales.of4(0, head.qp), head.qp)
+                c[0] = dc[i]
+                add4(mut d, stride, to, mut c)
+            } else { add_luma(mut d, stride, to, shot.scales, head, levels) }
+            w += 1 + total
+            left -= 1
+        } else if large && dc[i] != 0 { add_dc4(mut d, stride, to, dc[i]) }
+        n += if head.eight { 4u64 } else { 1 }
+    }
+}
+
+/// Rebuilds the intra macroblocks of a row. `d` is a whole plane, complete up to here.
+fn intra_row(mut d: [u8], channel: u64, shot: Shot, row: u64) fails { Error } {
+    let cols = shot.config.syntax.cols
+    let side: u64 = if channel == 0 { 16 } else { 8 }
+    let stride = cols * side
+    for col in 0..cols {
+        let addr = row * cols + col
+        let head = shot.heads[addr]
+        if head.kind == INTER { continue }
+        let at = row * side * stride + col * side
+        if head.kind == PCM {
+            let words = shot.parsed[head.slice.to_u64()].words
+            let from = head.luma.to_u64() + (if channel == 0 { 0u64 } else { 48 + channel * 16 })
+            copy_pcm(mut d, stride, at, words[from..from + side * side / 4], side)
+            continue
+        }
+        let open = usable(shot, addr)
+        try {
+            if channel == 0 { intra_luma(mut d, stride, col * 16, row * 16, shot, head, open)? }
+            else {
+                intrapred.predict_ex(mut d, stride, col * 8, row * 8, 8, head.chroma_mode.to_u64(), open)?
+                residue_chroma(mut d, stride, at, shot, head, channel)
+            }
+        } catch {
+            intrapred.Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
+            high8.Error { reason } => fail Error { reason: "macroblock $addr: $reason" }
+        }
+    }
+}
+
+/// Deblocks a macroblock row of a plane.
+fn smooth_row(mut d: [u8], channel: u64, shot: Shot, row: u64) {
+    let cols = shot.config.syntax.cols
+    let _ = if channel == 0 { deblock.luma_rows(mut d, cols * 16, shot.edges, row, row + 1) }
+        else { deblock.chroma_rows(mut d, cols * 8, shot.edges, shot.config.chroma_offset, row, row + 1) }
+}
+
+/// The place of a plane whose samples start at line `line`.
+fn site_of(shot: Shot, channel: u64, line: u64) -> Site {
+    let sub: u64 = if channel == 0 { 1 } else { 2 }
+    Site { channel, stride: shot.config.width / sub, height: shot.config.height / sub, line }
+}
+
+/// Turns a picture's syntax and motion into one of its planes. With `ready`, the inter macroblocks are
+/// there already. `frames` has the motion of the picture and all samples it refers to.
+fn paint(mut d: [u8], channel: u64, frames: [Frame], shot: Shot, ready: bool) fails { Error } {
+    let rows = shot.config.syntax.count / shot.config.syntax.cols
+    let site = site_of(shot, channel, 0)
+    for row in 0..rows {
+        if !ready { inter_row(mut d, site, frames, shot, row) }
+        intra_row(mut d, channel, shot, row)?
+        if row > 0 { smooth_row(mut d, channel, shot, row - 1) }
+    }
+    if rows > 0 { smooth_row(mut d, channel, shot, rows - 1) }
+}

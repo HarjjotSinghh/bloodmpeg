@@ -57,6 +57,8 @@ priv struct Sps {
     progressive: u64 = 1
     /// mb_adaptive_frame_field_flag, which only a stream that is not progressive carries.
     adaptive: u64 = 0
+    /// Bits of the fields for picture order count type 1.
+    cycle: Vec<u8> = []
     /// Left, right, top and bottom.
     crop: Vec<u64> = []
     vui: u64 = 0
@@ -113,6 +115,7 @@ priv fn Sps.nal(s: Sps) -> Vec<u8> {
     p.ue(s.frame_num_bits - 4)
     p.ue(s.poc_type)
     if s.poc_type == 0 { p.ue(2) }
+    if s.poc_type == 1 { p.bits.push_bytes(s.cycle) }
     p.ue(s.refs)
     p.put(s.gaps, 1)
     p.ue(s.mbs_w - 1)
@@ -323,7 +326,6 @@ test "unsupported parameter sets are refused" {
     assert bad_sps(Sps { profile: 100, chroma_depth: 9 }) == "only 8-bit video is supported"
     assert bad_sps(Sps { profile: 100, bypass: 1 }) == "lossless transform bypass is not supported"
     assert bad_sps(Sps { profile: 100, scaling: 1, lists: eight(no_list()) }) == "accepted"
-    assert bad_sps(Sps { poc_type: 1 }) == "picture order count type 1 is not supported"
     assert bad_sps(Sps { gaps: 1 }) == "frame number gaps are not supported"
     assert bad_sps(Sps { refs: 17 }) == "header value out of range"
     assert bad_sps(Sps { mbs_w: 1056 }) == "header value out of range"
@@ -533,13 +535,11 @@ test "list changes and marking commands outside the supported set are refused" {
     assert bad_high(Head { refs: lists([0, 0, 3], [1, 0, 0]) })? == "accepted"
     // Both may be present and empty.
     assert bad_high(Head { refs: lists([3], [0]) })? == "accepted"
-    assert bad_high(Head { refs: lists([2, 0, 3], []) })? == "long-term references are not supported"
+    assert bad_high(Head { refs: lists([2, 16, 3], []) })? == "header value out of range"
     assert bad_high(Head { refs: lists([4, 0, 3], []) })? == "header value out of range"
     assert bad_high(Head { refs: lists([0, 16, 3], []) })? == "header value out of range"
     assert bad_high(Head { refs: lists([0, 0, 0, 0, 3], []) })? == "too many reference list changes"
-    for op in 2..7 {
-        assert bad_high(Head { refs: lists([], [op, 0, 0, 0]) })? == "only reference marking command 1 is supported"
-    }
+    assert bad_high(Head { refs: lists([], [7, 0, 0, 0]) })? == "header value out of range"
     assert bad_high(Head { refs: lists([], [1, 14, 0]) })? == "accepted"
     assert bad_high(Head { refs: lists([], [1, 15, 0]) })? == "header value out of range"
     assert bad_high(Head { refs: lists([], [1, 0, 1, 1, 1, 2, 1, 3, 0]) })? == "accepted"
@@ -558,18 +558,49 @@ test "pictures that are not references have no marking" {
     assert s.refs0 == 1 && s.refs1 == 0 && s.weights0.is_empty()
 }
 
-test "a bottom field that comes first is refused where B slices may follow" {
+test "slices tell the order of their bottom field" {
     let c = parse(record(Sps { profile: 77, poc_type: 0 }.nal(), Pps { poc_delta: 1 }.nal(), 4))?
     // Six bits of picture order count, then a delta of 1 (010), 0 (1) or -1 (011).
-    for (delta, want) in [
-        (vec([0, 1, 0]), "accepted"),
-        (vec([1]), "accepted"),
-        (vec([0, 1, 1]), "bottom field first is not supported")
-    ] {
+    for (delta, want) in [(vec([0, 1, 0]), 1i64), (vec([1]), 0), (vec([0, 1, 1]), -1)] {
         let order: Vec<u8> = [0, 0, 0, 1, 0, 0]
         order.push_bytes(delta)
-        assert slice_error(c, sample([Head { order }.nal(4)], 4)) == want
+        let s = slice(c, sample([Head { order }.nal(4)], 4))?
+        assert s.poc_lsb == 4 && s.poc_delta[0] == want && s.poc_delta[1] == 0
     }
+}
+
+test "picture order count type 1 is read from the SPS and the slice" {
+    // Slices carry differences, -1 for other pictures, 1 for the bottom field, a cycle of 2 and 3.
+    let cycle: Vec<u8> = [0]
+    cycle.push_bytes(codes([2, 1, 2, 3, 5]))
+    let c = parse(record(Sps { profile: 77, poc_type: 1, cycle: cycle.clone() }.nal(), Pps { poc_delta: 1 }.nal(), 4))?
+    assert c.poc_type == 1 && c.poc_non_ref == -1 && c.poc_bottom == 1
+    assert std.slice.eq(c.poc_cycle, [2i64, 3])
+    let s = slice(c, sample([Head { order: codes([3, 4]) }.nal(4)], 4))?
+    assert s.poc_delta[0] == 2 && s.poc_delta[1] == -2
+    // Without the PPS flag there is one difference, and none when the SPS says so.
+    let c = parse(record(Sps { profile: 77, poc_type: 1, cycle: cycle.clone() }.nal(), Pps {}.nal(), 4))?
+    let s = slice(c, sample([Head { order: codes([3]) }.nal(4)], 4))?
+    assert s.poc_delta[0] == 2 && s.poc_delta[1] == 0
+    cycle[0] = 1
+    let c = parse(record(Sps { profile: 77, poc_type: 1, cycle }.nal(), Pps { poc_delta: 1 }.nal(), 4))?
+    let s = slice(c, sample([Head {}.nal(4)], 4))?
+    assert s.poc_delta[0] == 0 && s.poc_delta[1] == 0
+    let long: Vec<u8> = [0]
+    long.push_bytes(codes([0, 0, 256]))
+    assert bad_sps(Sps { poc_type: 1, cycle: long }) == "header value out of range"
+}
+
+test "every reference marking command and long-term list changes are read" {
+    let c = parse(record(Sps { profile: 77, refs: 4 }.nal(), Pps { refs: 2 }.nal(), 4))?
+    let refs = lists([2, 3, 0, 1, 3], [2, 5, 3, 0, 7, 4, 16, 5, 6, 15, 0])
+    let s = slice(c, sample([Head { refs }.nal(4)], 4))?
+    assert std.slice.eq(s.mods0, [LONG_TERM + 3, -2])
+    assert std.slice.eq([m.op for m in s.marks], [2u64, 3, 4, 5, 6])
+    assert std.slice.eq([m.a for m in s.marks], [5u64, 1, 16, 0, 15])
+    assert std.slice.eq([m.b for m in s.marks], [0u64, 7, 0, 0, 0])
+    assert bad_high(Head { refs: lists([], [4, 17, 0]) })? == "header value out of range"
+    assert bad_high(Head { refs: lists([], [6, 16, 0]) })? == "header value out of range"
 }
 
 priv fn is_weight(w: Weight, denom: [i64], scale: [i64], offset: [i64]) -> bool {
@@ -591,7 +622,7 @@ test "every field of handmade I, P and B slices" {
     assert p.is_p && !p.is_b && !p.idr && p.is_ref && p.frame_num == 1 && p.poc_lsb == 8
     assert p.refs0 == 3 && p.refs1 == 0 && p.cabac_init == 2 && p.qp == 29
     assert std.slice.eq(p.mods0, [-1i64, 16, -16]) && p.mods1.is_empty()
-    assert p.adaptive && std.slice.eq(p.remove, [3u64, 1])
+    assert p.adaptive && std.slice.eq([m.a for m in p.marks], [3u64, 1]) && p.marks[0].op == 1
     assert p.weights0.len() == 3 && p.weights1.is_empty()
     assert is_weight(p.weights0[0], [5, 3, 3], [-128, 8, 8], [127, 0, 0])
     assert is_weight(p.weights0[1], [5, 3, 3], [32, 4, 6], [0, -5, -7])
@@ -601,7 +632,7 @@ test "every field of handmade I, P and B slices" {
     assert b.is_b && !b.is_p && !b.is_ref && b.frame_num == 2 && b.poc_lsb == 4
     assert !b.direct_spatial && b.refs0 == 2 && b.refs1 == 1 && b.cabac_init == 1 && b.qp == 26
     assert std.slice.eq(b.mods0, [5i64]) && std.slice.eq(b.mods1, [-3i64])
-    assert !b.adaptive && b.remove.is_empty()
+    assert !b.adaptive && b.marks.is_empty()
     assert b.weights0.len() == 2 && b.weights1.len() == 1
     assert is_weight(b.weights0[0], [0, 7, 7], [1, 128, 128], [0, 0, 0])
     assert is_weight(b.weights0[1], [0, 7, 7], [2, 128, 128], [1, 0, 0])
