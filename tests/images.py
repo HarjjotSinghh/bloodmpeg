@@ -593,6 +593,145 @@ def check_sequences(work):
     assert size_of(work / "copy_06.jpg") == (W, H) and not (work / "copy_07.jpg").exists()
 
 
+def check_name_patterns(work):
+    """How `%d` in a file name becomes a number, compared with the names FFmpeg writes."""
+    video = work / "test.mp4"
+    for name in ("a%d.png", "b%3d.png", "c%03d.png", "d%0d.png"):
+        made = []
+        for tool, run in (("ours", bmpeg), ("theirs", ffmpeg)):
+            folder = work / f"names_{tool}_{name[0]}"
+            folder.mkdir()
+            run("-i", str(video), "-frames:v", "2", str(folder / name))
+            made.append(sorted(p.name for p in folder.iterdir()))
+        assert made[0] == made[1] and len(made[0]) == 2, (name, made)
+    # Not a pattern this build knows: refused, with no file left behind.
+    folder = work / "names_bad"
+    folder.mkdir()
+    for name in ("%é.png", "%0é.png", "%", "%0", "%99d.png", "%d%d.png", "%d_%q.png"):
+        bmpeg("-i", str(video), "-frames:v", "2", str(folder / name), reject=True)
+    assert not list(folder.iterdir()), list(folder.iterdir())
+
+
+def check_sequence_start(work):
+    """The first picture of a sequence is the first one found among five numbers, as in FFmpeg."""
+    picture = make_png(34, 18, 2, 8, False)
+    for given, first, found in ((None, 0, True), (None, 1, True), (None, 4, True), (None, 5, False),
+                                (7, 7, True), (7, 11, True), (7, 12, False)):
+        folder = work / f"start_{given}_{first}"
+        folder.mkdir()
+        for n in range(first, first + 3):
+            (folder / f"{n:03d}.png").write_bytes(picture)
+        option = [] if given is None else ["-start_number", str(given)]
+        out = folder / "out.mp4"
+        bmpeg(*option, "-i", str(folder / "%03d.png"), str(out), reject=not found)
+        if found:
+            assert probe(out)[0] == 3, (given, first, probe(out))
+        else:
+            assert not out.exists(), (given, first)
+
+
+def check_option_sides(work):
+    """`-start_number` and `-loop` mean the input before `-i` and the output after it."""
+    src = work / "sides"
+    src.mkdir()
+    for n in range(7, 10):
+        (src / f"{n:03d}.png").write_bytes(make_png(34, 18, 2, 8, False))
+    pattern = str(src / "%03d.png")
+    for after, first in (([], 1), (["-start_number", "3"], 3), (["-start_number", "0"], 0)):
+        out = work / f"sides_{first}"
+        out.mkdir()
+        bmpeg("-start_number", "7", "-i", pattern, *after, str(out / "%03d.png"))
+        made = sorted(p.name for p in out.iterdir())
+        assert made == [f"{n:03d}.png" for n in range(first, first + 3)], (after, made)
+    video, still = str(work / "test.mp4"), str(src / "007.png")
+    bad = work / "sides_bad"
+    bad.mkdir()
+    # Options that would do nothing on the side they stand.
+    bmpeg("-start_number", "7", "-i", video, "-frames:v", "2", str(bad / "%03d.png"), reject=True)
+    bmpeg("-start_number", "7", "-i", pattern, "-start_number", "7", str(bad / "a.mp4"), reject=True)
+    bmpeg("-loop", "1", "-i", video, "-t", "1", str(bad / "b.gif"), reject=True)
+    bmpeg("-i", video, "-t", "1", "-loop", "1", str(bad / "c.gif"), reject=True)
+    bmpeg("-i", still, "-loop", "1", "-t", "1", str(bad / "d.mp4"), reject=True)
+    bmpeg("-framerate", "10", "-i", video, "-frames:v", "2", str(bad / "%03d.png"), reject=True)
+    bmpeg("-start_number", "7", "-i", pattern, "-framerate", "10", str(bad / "e.mp4"), reject=True)
+    assert not list(bad.iterdir()), list(bad.iterdir())
+    # The usual way to write "repeat for ever", next to a held picture.
+    held = work / "sides.gif"
+    bmpeg("-loop", "1", "-framerate", "10", "-i", still, "-t", "2", "-loop", "0", str(held))
+    assert gif_delays(held) == [200], gif_delays(held)
+
+
+def check_picture_limits(work):
+    """More pictures than one command takes are refused, not quietly cut."""
+    most = 100000
+    src = work / "many"
+    src.mkdir()
+    # Links to a few files: one file can carry only some 65000 of them.
+    for n in range(1, most + 2):
+        path, real = src / f"{n}.png", src / f"{n - n % 50000 + 1}.png"
+        if path == real:
+            path.write_bytes(make_png(16, 16, 0, 8, False))
+        elif not path.exists():
+            if not real.exists():
+                real.write_bytes(make_png(16, 16, 0, 8, False))
+            os.link(real, path)
+    pattern, out = str(src / "%d.png"), work / "many.mp4"
+    bmpeg("-i", pattern, str(out), reject=True)
+    bmpeg("-framerate", "1", "-i", pattern, "-t", "86000", "-ss", "20000", str(out), reject=True)
+    assert not out.exists()
+    bmpeg("-i", pattern, "-frames:v", "3", str(out))
+    assert probe(out)[0] == 3
+    timed = work / "many_timed.mp4"
+    bmpeg("-i", pattern, "-t", "1", str(timed))
+    assert probe(timed)[0] == 25
+    # One frame too many from a video.
+    long = work / "long.y4m"
+    frame = b"FRAME\n" + bytes([90]) * 256 + bytes([128]) * 128
+    long.write_bytes(b"YUV4MPEG2 W16 H16 F25:1 Ip A1:1 C420jpeg\n" + frame * (most + 1))
+    whole = work / "long.gif"
+    bmpeg("-i", str(long), str(whole), reject=True)
+    assert not whole.exists()
+    bmpeg("-i", str(long), "-frames:v", str(most), str(whole))
+    assert sum(gif_delays(whole)) == most * 4, gif_delays(whole)
+    long.unlink()
+
+
+def check_frame_limit(work):
+    """`-frames:v` counts the frames of the output, after `-ss` and the filters, as in FFmpeg."""
+    src = work / "limit"
+    src.mkdir()
+    for n in range(1, 51):
+        rows = b"".join(b"\0" + bytes([n * 4 + 16]) * 32 for _ in range(32))
+        header = struct.pack(">IIBBBBB", 32, 32, 8, 0, 0, 0, 0)
+        (src / f"{n:02d}.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+
+    def levels(path):
+        out = ffmpeg("-i", str(path), "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+        return list(out)
+
+    pictures = ["-i", str(src / "%02d.png")]
+    looped = ["-loop", "1", *pictures]
+    cases = ((pictures, ["-frames:v", "5"]), (pictures, ["-ss", "0.4", "-frames:v", "5"]),
+             (pictures, ["-vf", "fps=5", "-frames:v", "3"]), (pictures, ["-vf", "fps=50", "-frames:v", "7"]),
+             (pictures, ["-vf", "trim=start=1", "-frames:v", "4"]), (pictures, ["-ss", "1.8", "-frames:v", "40"]),
+             (looped, ["-ss", "1.8", "-frames:v", "10"]), (looped, ["-vf", "fps=5", "-frames:v", "12"]),
+             (looped, ["-t", "0.2", "-frames:v", "40"]), (looped, ["-vf", "trim=end=1", "-frames:v", "40"]))
+    for number, (source, options) in enumerate(cases):
+        theirs = work / f"limit_{number}_theirs.mkv"
+        ffmpeg(*source, *options, "-c:v", "ffv1", str(theirs))
+        want = levels(theirs)
+        for name in ("ours.mp4", "ours.mkv", "ours.y4m"):
+            ours = work / f"limit_{number}_{name}"
+            bmpeg(*source, *options, *(["-c:v", "ffv1"] if name == "ours.mkv" else []), str(ours))
+            got = levels(ours)
+            assert len(got) == len(want) and all(abs(a - b) <= 3 for a, b in zip(got, want)), (options, name, got, want)
+        folder = work / f"limit_{number}"
+        folder.mkdir()
+        bmpeg(*source, *options, str(folder / "%03d.png"))
+        assert len(list(folder.iterdir())) == len(want), (options, len(want), list(folder.iterdir()))
+
+
 def check_still(work):
     video = work / "test.mp4"
     still = work / "still.png"
@@ -787,6 +926,12 @@ def check_gif_output(work):
     bmpeg("-loop", "1", "-framerate", "10", "-i", str(still), "-t", "3", str(held))
     assert gif_delays(held) == [300], gif_delays(held)
     assert psnr(gif_frames(held, (W, H))[0], rgb(still)) >= 25
+    # One GIF frame lasts 655.35 seconds at most, so a longer hold takes more than one.
+    longer = work / "longer.gif"
+    bmpeg("-loop", "1", "-framerate", "1", "-i", str(still), "-t", "700", str(longer))
+    assert sum(gif_delays(longer)) == 70000, gif_delays(longer)
+    frames = ffmpeg("-i", str(longer), "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+    assert frames == gif_frames(held, (W, H))[0] * len(gif_delays(longer))
     # Two different pictures from numbered files make a slide show.
     for n, t in enumerate((0, 2), start=1):
         ffmpeg("-ss", str(t), "-i", str(video), "-frames:v", "1", str(work / f"slide_{n}.png"))
@@ -852,6 +997,8 @@ def check_bmp_ppm_refusals(work):
         "depth.bmp": poke(good, 28, 7, 2),
         "header.bmp": poke(good, 14, 8),
         "offset.bmp": poke(good, 10, len(good) + 1),
+        "nooffset.bmp": poke(good, 10, 0),
+        "inheader.bmp": poke(good, 10, 53),
         "badindex.bmp": poke(make_bmp(34, 18, 4)[0], 46, 2),
         "truncated.ppm": pnm[:len(pnm) // 2],
         "huge.ppm": b"P6\n65535 65535\n255\n" + bytes(100),
@@ -936,6 +1083,11 @@ def main():
         check_png_input(work)
         check_jpeg_input(work)
         check_sequences(work)
+        check_name_patterns(work)
+        check_sequence_start(work)
+        check_option_sides(work)
+        check_picture_limits(work)
+        check_frame_limit(work)
         check_still(work)
         check_input_refusals(work)
         check_bmp_ppm_output(work)
