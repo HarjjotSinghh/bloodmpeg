@@ -1,0 +1,464 @@
+namespace app
+
+// The timed text of MP4 and QuickTime files, which FFmpeg calls mov_text. This file turns ASS events into
+// its samples and back. A sample is a length, UTF-8 text, and boxes: `styl` gives runs of characters their
+// style, `hlit` and `hclr` colour one more run. Positions count characters.
+//
+// Kept both ways: bold, italic, underline, font, size, colour and opacity, line breaks and one highlight.
+// Everything else that ASS can say is lost, as in FFmpeg.
+
+/// The most text that one sample can hold, as its length has 16 bits.
+const SUBS_TX3G_TEXT: u64 = 65535
+/// The most fonts that a description keeps.
+const SUBS_TX3G_FONTS: u64 = 1024
+
+/// How characters look. `flags` has 1 for bold, 2 for italic and 4 for underline, `font` is a number from
+/// the font table, and `color` is `0xRRGGBBAA`.
+@derive(Copy, Eq, Show)
+struct SubsLook { font: u64, flags: u64, size: u64, color: u64 }
+
+/// A run of characters from `start` up to `end` that do not look as the description says.
+@derive(Copy, Eq, Show)
+struct SubsRun { start: u64, end: u64, look: SubsLook }
+
+/// What a sample description says: how plain text looks, the colour behind it as `0xRRGGBBAA`, where it
+/// stands on a number pad, and the fonts with their numbers.
+struct SubsTx3g { look: SubsLook, back: u64, align: i64, fonts: Vec<str>, ids: Vec<u64> }
+
+/// `0xAABBGGRR` with alpha 0 for opaque as `0xRRGGBBAA` with alpha 255 for opaque.
+priv fn subs_flip(color: u64) -> u64 {
+    (color & 0xff) << 24 | (color & 0xff00) << 8 | (color >> 8 & 0xff00) | (255 - (color >> 24 & 0xff))
+}
+
+/// The other way round.
+priv fn subs_unflip(color: u64) -> u64 {
+    (255 - (color & 0xff)) << 24 | (color & 0xff00) << 8 | (color >> 8 & 0xff00) | (color >> 24 & 0xff)
+}
+
+priv fn subs_flags(s: AssStyle) -> u64 {
+    (if s.bold { 1 } else { 0 }) | (if s.italic { 2 } else { 0 }) | (if s.under { 4 } else { 0 })
+}
+
+/// The description for a script: the look of its style `Default`, or of its first one, and the fonts of
+/// all styles.
+fn subs_tx3g_from(script: AssScript) -> SubsTx3g {
+    let s = script.styles[script.style("Default") ?? 0]
+    let fonts: Vec<str> = [s.font.clone()]
+    for other in script.styles {
+        if fonts.len() < SUBS_TX3G_FONTS && !fonts.contains(other.font) { fonts.push(other.font.clone()) }
+    }
+    let ids: Vec<u64> = [i + 1 for i in 0..fonts.len()]
+    SubsTx3g {
+        look: SubsLook { font: 1, flags: subs_flags(s), size: s.size.to_u64() & 0xff, color: subs_flip(s.fill) },
+        back: subs_flip(s.back), align: 2, fonts, ids,
+    }
+}
+
+priv fn subs_put(mut o: Vec<u8>, value: u64, size: u64) {
+    for i in 0..size { o.push((value >> (size - 1 - i) * 8 & 0xff).to_u8()) }
+}
+
+priv fn subs_put_look(mut o: Vec<u8>, look: SubsLook) {
+    subs_put(mut o, look.font, 2)
+    subs_put(mut o, look.flags, 1)
+    subs_put(mut o, look.size, 1)
+    subs_put(mut o, look.color, 4)
+}
+
+/// The sample entry with its header, as an MP4 file has it but without a `btrt` box.
+fn SubsTx3g.entry(d: SubsTx3g) -> Vec<u8> {
+    let o: Vec<u8> = []
+    subs_put(mut o, 0, 4)
+    o.push_bytes(std.bytes.of_str("tx3g"))
+    subs_put(mut o, 1, 8)
+    // No display flags, centred at the bottom, and no box of its own.
+    subs_put(mut o, 0x01ff, 6)
+    subs_put(mut o, d.back, 4)
+    subs_put(mut o, 0, 8)
+    subs_put(mut o, 0, 4)
+    subs_put_look(mut o, d.look)
+    let table: Vec<u8> = []
+    for i in 0..d.fonts.len() {
+        let name = d.fonts[i][0..d.fonts[i].floor_char_boundary(std.num.min(255, d.fonts[i].len()))]
+        subs_put(mut table, d.ids[i], 2)
+        subs_put(mut table, name.len(), 1)
+        table.push_bytes(std.bytes.of_str(name))
+    }
+    subs_put(mut o, table.len() + 10, 4)
+    o.push_bytes(std.bytes.of_str("ftab"))
+    subs_put(mut o, d.fonts.len(), 2)
+    o.push_bytes(table)
+    let size = o.len()
+    for i in 0..4 { o[i] = (size >> (3 - i) * 8 & 0xff).to_u8() }
+    o
+}
+
+// ---- writing samples ----
+
+/// One sample while its text is read.
+priv struct SubsPen {
+    base: SubsLook, look: SubsLook, start: u64 = 0, at: u64 = 0
+    text: Vec<u8>, runs: Vec<SubsRun> = []
+    lit: Option<u64> = .None, lit_end: u64 = 0, lit_color: u64 = 0
+}
+
+/// Ends the run before this place, unless something here has done so already. The next one starts plain.
+priv fn SubsPen.turn(mut p: SubsPen) {
+    if p.start == p.at { return }
+    if p.look != p.base { p.runs.push(SubsRun { start: p.start, end: p.at, look: p.look }) }
+    p.look = p.base
+    p.start = p.at
+}
+
+priv fn SubsPen.raise(mut p: SubsPen, flags: u64) {
+    if p.look.flags & flags == flags { return }
+    p.turn()
+    p.look.flags |= flags
+}
+
+priv fn SubsPen.lower(mut p: SubsPen, flags: u64) {
+    if p.look.flags & flags == 0 { return }
+    p.turn()
+    p.look.flags &= 7 ^ flags
+}
+
+/// Sets the colour, `0xRRGGBB00`, and leaves the opacity.
+priv fn SubsPen.paint(mut p: SubsPen, color: u64) {
+    if p.look.color & 0xffffff00 == color { return }
+    p.turn()
+    p.look.color = color | (p.look.color & 0xff)
+}
+
+priv fn SubsPen.fade(mut p: SubsPen, alpha: u64) {
+    if p.look.color & 0xff == alpha { return }
+    p.turn()
+    p.look.color = (p.look.color & 0xffffff00) | alpha
+}
+
+/// The field has 8 bits, and FFmpeg keeps the lowest ones of a larger size.
+priv fn SubsPen.scale(mut p: SubsPen, size: u64) {
+    if p.look.size == size { return }
+    p.turn()
+    p.look.size = size & 0xff
+}
+
+/// Sets the font by its name. One that no style has becomes the first one.
+priv fn SubsPen.face(mut p: SubsPen, d: SubsTx3g, name: str) {
+    let id: u64 = 1
+    for i in 0..d.fonts.len() { if d.fonts[i] == name { id = d.ids[i]; break } }
+    if p.look.font == id { return }
+    p.turn()
+    p.look.font = id
+}
+
+/// Goes over to a style of the script, or ends the run when there is none of that name.
+priv fn SubsPen.dress(mut p: SubsPen, d: SubsTx3g, script: AssScript, name: str) {
+    let .Some(i) = script.style(name) else { p.turn(); return }
+    let s = script.styles[i]
+    let color = subs_flip(s.fill)
+    p.raise(subs_flags(s))
+    p.paint(color & 0xffffff00)
+    p.fade(color & 0xff)
+    p.scale(s.size.to_u64())
+    p.face(d, s.font)
+}
+
+/// The number behind a code such as `fs`, or none.
+priv fn subs_tail_number(code: str, skip: u64) -> Option<u64> {
+    let tail = code[skip..code.len()]
+    if !sub_digits(tail) { return .None }
+    .Some(ass_number(tail, 0.0, 1000000.0).to_u64())
+}
+
+/// Follows one code of an event in the style `home`. Unknown ones do nothing.
+priv fn SubsPen.code(mut p: SubsPen, d: SubsTx3g, script: AssScript, home: str, code: str) {
+    if code.starts_with("r") {
+        let name = code[1..code.len()]
+        p.dress(d, script, if name.is_empty() || script.style(name).is_none() { home } else { name })
+    } else if code.starts_with("fn") {
+        p.face(d, code[2..code.len()])
+    } else if code == "fs" {
+        p.scale(0)
+    } else if code.starts_with("fs") {
+        if subs_tail_number(code, 2) is .Some(size) { p.scale(size) }
+    } else if code == "1c" || code.starts_with("1c&H") {
+        p.paint(if code == "1c" { 0xffffff00 } else { subs_flip(ass_color(code[2..code.len()])) & 0xffffff00 })
+    } else if code == "1a" || code.starts_with("1a&H") {
+        p.fade(if code == "1a" { 0xff } else { 255 - (ass_color(code[2..code.len()]) & 0xff) })
+    } else if code == "2c" || code.starts_with("2c&H") {
+        if p.lit.is_some() { p.lit_end = p.at; return }
+        p.lit = .Some(p.at)
+        p.lit_color = subs_flip(ass_color(code[2..code.len()])) & 0xffffff00 | (p.look.color & 0xff)
+    } else {
+        let flag: u64 = if code.starts_with("b") { 1 } else if code.starts_with("i") { 2 } else if code.starts_with("u") { 4 } else { return }
+        let rest = code[1..code.len()]
+        if rest == "1" { p.raise(flag) } else if rest == "0" || rest.is_empty() { p.lower(flag) }
+    }
+}
+
+/// The sample for the ASS text `text` in the style `style`. Fails when the text is too long for one.
+fn SubsTx3g.sample(d: SubsTx3g, script: AssScript, style: str, text: str) -> Vec<u8> fails { Problem } {
+    let p = SubsPen { base: d.look, look: d.look, text: [] }
+    p.dress(d, script, style)
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let next: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+        if bytes[i] == 92 && (next == 78 || next == 110) {
+            p.text.push(10)
+            p.at += 1
+            i += 2
+        } else if bytes[i] == 123 && next == 92 {
+            let close = markup_find(text, i, 125)
+            // FFmpeg gives up on a group without an end.
+            if close >= bytes.len() { break }
+            let group = text[i + 2..close].clone()
+            for code in group.split("\\") { p.code(d, script, style, code) }
+            i = close + 1
+        } else {
+            p.text.push(bytes[i])
+            if bytes[i] & 0xc0 != 0x80 { p.at += 1 }
+            i += 1
+        }
+    }
+    p.turn()
+    if p.text.len() > SUBS_TX3G_TEXT { fail Problem { message: "subtitle text exceeds 65535 bytes, the limit of MP4" } }
+    p.packed()
+}
+
+/// The length, the text and the boxes.
+priv fn SubsPen.packed(p: SubsPen) -> Vec<u8> {
+    let o: Vec<u8> = []
+    subs_put(mut o, p.text.len(), 2)
+    o.push_bytes(p.text)
+    if !p.runs.is_empty() {
+        subs_put(mut o, 10 + 12 * p.runs.len(), 4)
+        o.push_bytes(std.bytes.of_str("styl"))
+        subs_put(mut o, p.runs.len(), 2)
+        for r in p.runs {
+            subs_put(mut o, r.start, 2)
+            subs_put(mut o, r.end, 2)
+            subs_put_look(mut o, r.look)
+        }
+    }
+    if p.lit is .Some(start) {
+        subs_put(mut o, 12, 4)
+        o.push_bytes(std.bytes.of_str("hlit"))
+        subs_put(mut o, start, 2)
+        subs_put(mut o, if p.lit_end != 0 { p.lit_end } else { p.at }, 2)
+        subs_put(mut o, 12, 4)
+        o.push_bytes(std.bytes.of_str("hclr"))
+        subs_put(mut o, p.lit_color, 4)
+    }
+    o
+}
+
+// ---- reading ----
+
+priv fn subs_get(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + size { v = v << 8 | d[i].to_u64() }
+    v
+}
+
+priv fn subs_get_look(d: [u8], at: u64) -> SubsLook {
+    SubsLook { font: subs_get(d, at, 2), flags: d[at + 2].to_u64() & 7, size: d[at + 3].to_u64(), color: subs_get(d, at + 4, 4) }
+}
+
+/// Reads a sample entry with its header. One that is cut off or damaged gives FFmpeg's plain look: Arial
+/// in white, 16 high, centred at the bottom.
+fn subs_tx3g_read(entry: [u8]) -> SubsTx3g {
+    subs_tx3g_parse(entry) ?? SubsTx3g {
+        look: SubsLook { font: 1, flags: 0, size: 16, color: 0xffffffff }, back: 0xff, align: 2, fonts: ["Arial"], ids: [1],
+    }
+}
+
+priv fn subs_tx3g_parse(e: [u8]) -> Option<SubsTx3g> {
+    if e.len() < 56 { return .None }
+    let across: i64 = if e[20] == 0 { 1 } else if e[20] == 1 { 2 } else { 3 }
+    let row: i64 = if e[21] == 0 { 6 } else if e[21] == 1 { 3 } else { 0 }
+    let count = subs_get(e, 54, 2)
+    let fonts: Vec<str> = []
+    let ids: Vec<u64> = []
+    let at: u64 = 56
+    for _ in 0..count {
+        if e.len() - at < 3 { return .None }
+        let size = e[at + 2].to_u64()
+        if e.len() - at - 3 < size { return .None }
+        if fonts.len() < SUBS_TX3G_FONTS {
+            let name = try { std.text.from_utf8_slice(e[at + 3..at + 3 + size])? } catch { _ => return .None }
+            // A comma or a line end would break the line of the style.
+            if name.contains(",") || name.contains("\n") || name.contains("\r") { return .None }
+            ids.push(subs_get(e, at, 2))
+            fonts.push(name.clone())
+        }
+        at += 3 + size
+    }
+    .Some(SubsTx3g { look: subs_get_look(e, 38), back: subs_get(e, 22, 4), align: across + row, fonts, ids })
+}
+
+/// The name of a font by its number.
+priv fn SubsTx3g.font(d: SubsTx3g, id: u64) -> Option<str> {
+    for i in 0..d.ids.len() { if d.ids[i] == id { return .Some(d.fonts[i].clone()) } }
+    .None
+}
+
+/// How a style of a script says that `flag` is set.
+priv fn subs_on(look: SubsLook, flag: u64) -> str { if look.flags & flag != 0 { "-1" } else { "0" } }
+
+/// The head of an ASS script whose style `Default` looks as the description says.
+fn SubsTx3g.head(d: SubsTx3g) -> Vec<str> {
+    let fill = sub_lower(subs_hex(subs_unflip(d.look.color), 1))
+    let back = sub_lower(subs_hex(subs_unflip(d.back), 1))
+    let style = "Style: Default,${d.font(d.look.font) ?? "Arial"},${d.look.size},&H$fill,&H$fill,&H$back,&H$back,${subs_on(d.look, 1)},${subs_on(d.look, 2)},${subs_on(d.look, 4)},0,100,100,0,0,1,1,0,${d.align},10,10,10,1"
+    [if line.starts_with("Style: ") { style.clone() } else { line.clone() } for line in ass_head()]
+}
+
+/// A number in upper-case hexadecimal of at least `width` digits.
+priv fn subs_hex(value: u64, width: u64) -> str {
+    let digits = std.bytes.of_str("0123456789ABCDEF")
+    let count = width
+    while count < 16 && value >> count * 4 != 0 { count += 1 }
+    let out: Vec<u8> = []
+    for i in 0..count { out.push(digits[value >> (count - 1 - i) * 4 & 15]) }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// The boxes behind the text of a sample.
+priv struct SubsBoxes { runs: Vec<SubsRun> = [], lit: Option<SubsRun> = .None, colored: bool = false, color: u64 = 0, wrap: Option<u64> = .None }
+
+/// Reads the boxes from `from` on. A box that is cut off ends the list, and so does a run that starts inside
+/// the one before or ends before it starts.
+priv fn subs_boxes(d: [u8], from: u64) -> SubsBoxes {
+    let b = SubsBoxes {}
+    let at = from
+    while at < d.len() && d.len() - at >= 8 {
+        let size = subs_get(d, at, 4)
+        if size < 8 || size > d.len() - at { break }
+        let kind = d[at + 4..at + 8]
+        let body = d[at + 8..at + size]
+        if std.bytes.eq(kind, b"styl") && body.len() >= 2 {
+            let count = subs_get(body, 0, 2)
+            if count * 12 > body.len() - 2 { break }
+            b.runs = []
+            let last: u64 = 0
+            for i in 0..count {
+                let r = SubsRun { start: subs_get(body, 2 + 12 * i, 2), end: subs_get(body, 4 + 12 * i, 2), look: subs_get_look(body, 6 + 12 * i) }
+                if r.end < r.start || r.start < last { break }
+                if r.end == r.start { continue }
+                last = r.end
+                b.runs.push(r)
+            }
+        } else if std.bytes.eq(kind, b"hlit") && body.len() >= 4 {
+            b.lit = .Some(SubsRun { start: subs_get(body, 0, 2), end: subs_get(body, 2, 2), look: subs_plain() })
+        } else if std.bytes.eq(kind, b"hclr") && body.len() >= 4 {
+            b.colored = true
+            b.color = subs_get(body, 0, 4)
+        } else if std.bytes.eq(kind, b"twrp") && body.len() >= 1 {
+            b.wrap = .Some(if body[0] == 1 { 1 } else { 2 })
+        }
+        at += size
+    }
+    b
+}
+
+priv fn subs_plain() -> SubsLook { SubsLook { font: 0, flags: 0, size: 0, color: 0 } }
+
+/// `0xRRGGBBAA` as the `&HBBGGRR&` of a code, with at least `width` digits.
+priv fn subs_code_color(color: u64, width: u64) -> str { subs_hex(subs_unflip(color) & 0xffffff, width) }
+
+/// The codes that go from the plain look to `r`.
+priv fn SubsTx3g.codes(d: SubsTx3g, r: SubsLook) -> str {
+    let out = ""
+    let base = d.look
+    for (flag, letter) in [(1u64, "b"), (2, "i"), (4, "u")] {
+        if (r.flags ^ base.flags) & flag != 0 { out.push(if r.flags & flag != 0 { "{\\${letter}1}" } else { "{\\${letter}0}" }) }
+    }
+    if r.size != base.size { out.push("{\\fs${r.size}}") }
+    if r.font != base.font && d.font(r.font) is .Some(name) { out.push("{\\fn$name}") }
+    if r.color & 0xffffff00 != base.color & 0xffffff00 { out.push("{\\1c&H${subs_code_color(r.color, 1)}&}") }
+    if r.color & 0xff != base.color & 0xff { out.push("{\\1a&H${subs_hex(255 - (r.color & 0xff), 2)}&}") }
+    out
+}
+
+/// The ASS text of a sample, or none for one that only fills time. Fails for text that is not UTF-8.
+fn SubsTx3g.text(d: SubsTx3g, sample: [u8]) -> Option<str> fails { Problem } {
+    if sample.len() < 2 { fail Problem { message: "damaged subtitle sample" } }
+    let size = subs_get(sample, 0, 2)
+    if sample.len() == 2 && size == 0 { return .None }
+    let end = std.num.min(2 + size, sample.len())
+    let text = try { std.text.from_utf8_slice(sample[2..end])? } catch { _ => fail Problem { message: "subtitles must be UTF-8" } }
+    let bytes = std.bytes.of_str(text)
+    let boxes = subs_boxes(sample, end)
+    let out = if boxes.wrap is .Some(n) { "{\\q$n}" } else { "" }
+    let run: u64 = 0
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if run < boxes.runs.len() && boxes.runs[run].end == at { out.push("{\\r}"); run += 1 }
+        if run < boxes.runs.len() && boxes.runs[run].start == at { out.push(d.codes(boxes.runs[run].look)) }
+        if boxes.lit is .Some(lit) { out.push(d.highlight(boxes, lit, at)) }
+        let from = i
+        i += 1
+        while i < bytes.len() && bytes[i] & 0xc0 == 0x80 { i += 1 }
+        if bytes[from] == 10 { out.push("\\N") } else if bytes[from] != 13 && bytes[from] != 0 { out.push(text[from..i]) }
+        at += 1
+    }
+    .Some(out)
+}
+
+/// The codes for the start or the end of the highlight at character `at`. Without a colour of its own it
+/// swaps black and white.
+priv fn SubsTx3g.highlight(d: SubsTx3g, b: SubsBoxes, lit: SubsRun, at: u64) -> str {
+    let out = ""
+    if at == lit.start { out.push(if b.colored { "{\\2c&H${sub_lower(subs_code_color(b.color, 6))}&}" } else { "{\\1c&H000000&}{\\2c&HFFFFFF&}" }) }
+    if at == lit.end {
+        let plain = subs_code_color(d.look.color, 1)
+        out.push(if b.colored { "{\\2c&H$plain&}" } else { "{\\1c&H$plain&}{\\2c&H$plain&}" })
+    }
+    out
+}
+
+// ---- tracks ----
+
+/// Ticks per second of the timed text that is made here, as in FFmpeg.
+const SUBS_TX3G_SCALE: u64 = 1000000
+
+/// ASS events as a track of timed text in memory, with its clock starting at zero. Empty samples fill the
+/// time between the events. One that starts during another ends it, as only one sample can show.
+fn subs_tx3g_track(subs: Subtitles, language: u64, name: str) -> mp4read.TrackFile fails { Problem } {
+    let script = ass_script(subs)?
+    let d = subs_tx3g_from(script)
+    let held: Vec<u8> = []
+    let spans: Vec<mp4read.Span> = []
+    let begins: Vec<u64> = []
+    // When the event before is over.
+    let over: u64 = 0
+    for c in subs.cues {
+        let start = c.start * 1000
+        if !begins.is_empty() && start <= begins[begins.len() - 1] { start = begins[begins.len() - 1] + 1 }
+        if start > over {
+            begins.push(over)
+            spans.push(mp4read.Span { at: held.len(), size: 2 })
+            subs_put(mut held, 0, 2)
+        }
+        let comma = c.tail.find(",") ?? c.tail.len()
+        let data = d.sample(script, c.tail[0..comma], c.text)?
+        begins.push(start)
+        spans.push(mp4read.Span { at: held.len(), size: data.len() })
+        held.push_bytes(data)
+        over = start + (c.end - c.start) * 1000
+    }
+    begins.push(over)
+    spans.push(mp4read.Span { at: held.len(), size: 2 })
+    subs_put(mut held, 0, 2)
+    let deltas: Vec<u64> = [if i + 1 < begins.len() { begins[i + 1] - begins[i] } else { 0 } for i in 0..begins.len()]
+    let info = mp4read.TrackInfo {
+        sound: false, scale: SUBS_TX3G_SCALE, language, name: std.slice.to_vec(std.bytes.of_str(name)), entry: d.entry(),
+        kind: std.slice.to_vec(b"tx3g"), setup: [], setup_kind: [], rate: 0, channels: 0, pcm: .None, mask: 0,
+        matrix: std.slice.to_vec(b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00"),
+        shown_width: 0, shown_height: 0, enabled: true, spans, deltas, shifts: [], keys: [], wait: 0, start: 0, length: 0,
+        handler: std.slice.to_vec(b"sbtl"),
+    }
+    try { mp4read.track_held(info, held)? } catch { mp4read.Error { at: _, reason } => fail Problem { message: reason } }
+}
