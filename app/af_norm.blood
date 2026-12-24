@@ -1,0 +1,505 @@
+namespace app
+
+// loudnorm: EBU R128 loudness normalization with a true peak limiter, after FFmpeg's af_loudnorm.
+// The dynamic mode works at 192 kHz in 100 ms steps on a 3 s window. Only those windows are held at
+// 192 kHz: the sound comes in and goes out through a rate conversion of one step at a time.
+const NORM_RATE: u64 = 192000
+const NORM_STEP: u64 = 19200
+const NORM_WINDOW: u64 = 576000
+const NORM_LIMITER: u64 = 40320
+// 10 ms of attack and of look-ahead.
+const NORM_ATTACK: i64 = 1920
+const NORM_RELEASE: i64 = 19200
+
+struct NormPlan {
+    target_i: f64, target_lra: f64, target_tp: f64,
+    measured_i: f64, measured_lra: f64, measured_tp: f64, measured_thresh: f64,
+    offset: f64, linear: bool, dual: bool, print: u64
+}
+
+priv fn norm_parse(body: str) -> NormPlan fails { Problem } {
+    let a = fx_args("loudnorm", body)?
+    a.refuse(["stats_file"])?
+    NormPlan {
+        target_i: a.real("i", -70.0, -5.0, -24.0)?, target_lra: a.real("lra", 1.0, 50.0, 7.0)?,
+        target_tp: a.real("tp", -9.0, 0.0, -2.0)?,
+        measured_i: a.real("measured_i", -99.0, 0.0, 0.0)?, measured_lra: a.real("measured_lra", 0.0, 99.0, 0.0)?,
+        measured_tp: a.real("measured_tp", -99.0, 99.0, 99.0)?,
+        measured_thresh: a.real("measured_thresh", -99.0, 0.0, -70.0)?,
+        offset: a.real("offset", -99.0, 99.0, 0.0)?, linear: a.flag("linear", true)?,
+        dual: a.flag("dual_mono", false)?, print: a.choice("print_format", ["none", "json", "summary"], 0)?
+    }
+}
+
+// Whether the measured values allow one fixed gain for the whole sound. Otherwise the mode is dynamic.
+fn NormPlan.fixed(p: NormPlan) -> bool {
+    p.linear && p.measured_tp != 99.0 && p.measured_thresh != -70.0 && p.measured_lra != 0.0 && p.measured_i != 0.0
+        && p.measured_tp + p.target_i - p.measured_i <= p.target_tp && p.measured_lra <= p.target_lra
+}
+
+// Converts interleaved float samples between two rates, any stretch at a time.
+struct NormTap { up: u64, down: u64, kernel: Kernel, lane: Vec<f32> }
+
+fn NormTap.new(from: u64, to: u64) -> NormTap {
+    let shared = common_divisor(from, to)
+    NormTap { up: to / shared, down: from / shared, kernel: Kernel.new(to / shared, from / shared), lane: [] }
+}
+
+// Frames that `frames` input frames become.
+fn NormTap.length(t: NormTap, frames: u64) -> u64 { (frames * t.up + t.down / 2) / t.down }
+
+// Fills `into` with output frames `first` to `first + count`. `samples` starts at input frame `base`;
+// frames outside it are silent.
+fn NormTap.pull(mut t: NormTap, samples: [f32], base: u64, channels: u64, first: u64, count: u64, mut into: Vec<f32>) {
+    into.clear()
+    if count == 0 { return }
+    for _ in 0..count * channels { into.push(0.0) }
+    let lead = t.kernel.taps / 2 - 1
+    let from = first * t.down / t.up
+    let last = (first + count - 1) * t.down / t.up
+    let frames = samples.len() / channels
+    for c in 0..channels {
+        t.lane.clear()
+        for i in from..last + t.kernel.taps {
+            let inside = i >= lead + base && i - lead - base < frames
+            t.lane.push(if inside { samples[(i - lead - base) * channels + c] } else { 0.0 })
+        }
+        for n in 0..count {
+            let at = (first + n) * t.down / t.up - from
+            into[n * channels + c] = Kernel.sample(t.kernel, t.lane.view_of()[at..at + t.kernel.taps], (first + n) * t.down % t.up, t.up)
+        }
+    }
+}
+
+// Takes 192 kHz samples in order and keeps them at the output rate, on the 16-bit scale.
+struct NormSink {
+    channels: u64
+    // Whether the output stays at 192 kHz.
+    same: bool
+    tap: NormTap
+    held: Vec<f32>
+    base: u64
+    taken: u64
+    made: u64
+    chunk: Vec<f32>
+    out: Vec<f32>
+}
+
+fn NormSink.new(rate: u64, channels: u64, count: u64) -> NormSink {
+    NormSink { channels, same: rate == NORM_RATE, tap: NormTap.new(NORM_RATE, rate),
+        held: [], base: 0, taken: 0, made: 0, chunk: [], out: Vec.with_capacity<f32>(count * channels) }
+}
+
+// `last` says that no more samples come.
+fn NormSink.put(mut s: NormSink, samples: [f64], last: bool) {
+    if s.same {
+        for x in samples { s.out.push((x * 32768.0).to_f32()) }
+        return
+    }
+    for x in samples { s.held.push((x * 32768.0).to_f32()) }
+    s.taken += samples.len() / s.channels
+    // An output frame needs half a kernel of samples after it.
+    let taps = s.tap.kernel.taps
+    let ready = if last { s.tap.length(s.taken) }
+        else if s.taken <= taps { 0 } else { (s.taken - taps) * s.tap.up / s.tap.down }
+    if ready <= s.made { return }
+    s.tap.pull(s.held, s.base, s.channels, s.made, ready - s.made, mut s.chunk)
+    for x in s.chunk { s.out.push(x) }
+    s.made = ready
+    let oldest = ready * s.tap.down / s.tap.up
+    if oldest > taps + s.base {
+        let drop = std.num.min(oldest - taps - s.base, s.held.len() / s.channels)
+        s.held = s.held.view_of()[drop * s.channels..s.held.len()].to_vec()
+        s.base += drop
+    }
+}
+
+enum NormState { Out, Attack, Sustain, Release }
+
+// `window` is a ring of the last 3 s of input, `ring` one of the next 210 ms after the gain.
+// Positions count values, not frames.
+struct Norm {
+    plan: NormPlan
+    channels: u64
+    ceiling: f64
+    offset: f64
+    before: LoudMeter
+    after: LoudMeter
+    window: Vec<f64>
+    read: u64
+    write: u64
+    ring: Vec<f64>
+    place: u64
+    delta: Vec<f64>
+    weights: Vec<f64>
+    index: u64
+    prior: f64
+    above: bool
+    opening: bool
+    state: NormState
+    from: f64
+    to: f64
+    count: i64
+    attack: i64
+    env: u64
+    peak: u64
+    last: Vec<f64>
+    out: Vec<f64>
+}
+
+priv fn norm_gain(decibels: f64) -> f64 { std.f64.pow(10.0, decibels / 20.0) }
+
+fn Norm.new(plan: NormPlan, channels: u64, rate: u64) -> Norm {
+    let weights = Vec.with_capacity<f64>(21)
+    let total = 0.0
+    for i in 0..21 {
+        let x = i.to_f64() - 10.0
+        weights.push(std.f64.exp(-(x * x) / 24.5))
+        total += weights[i]
+    }
+    for elem in mut weights { elem = elem / total }
+    Norm { plan: plan.clone(), channels, ceiling: norm_gain(plan.target_tp), offset: norm_gain(plan.offset),
+        before: LoudMeter.new(rate, channels, plan.dual), after: LoudMeter.new(rate, channels, plan.dual),
+        window: [], read: 0, write: 0, ring: [0.0 for _ in 0..NORM_LIMITER * channels], place: 0,
+        delta: [1.0 for _ in 0..30], weights: move weights, index: 1, prior: 1.0, above: false, opening: true,
+        state: .Out, from: 1.0, to: 1.0, count: 0, attack: NORM_ATTACK, env: 0, peak: 0,
+        last: [0.0 for _ in 0..channels], out: [] }
+}
+
+// The gains of 21 steps around `index`, weighted by a Gaussian.
+fn Norm.smooth(n: Norm, index: u64) -> f64 {
+    let start = if index > 10 { index - 10 } else { index + 20 }
+    let sum = 0.0
+    for i in 0..21 { sum += n.delta[(start + i) % 30] * n.weights[i] }
+    sum
+}
+
+@inline
+fn Norm.level(n: Norm, at: u64) -> f64 {
+    let size = n.ring.len()
+    std.f64.abs(n.ring[if at >= size { at - size } else { at }])
+}
+
+// Looks for the first local maximum over the ceiling, 10 ms ahead of `offset`. Answers its distance, or
+// -1, and its size over all channels.
+fn Norm.find(mut n: Norm, offset: i64, count: i64) -> (i64, f64) {
+    let size = n.ring.len()
+    let ahead = ((offset + NORM_ATTACK) * n.channels.to_i64()).to_u64()
+    let at = (n.place + ahead) % size
+    if n.opening { for c in 0..n.channels { n.last[c] = n.level((at + size - n.channels + c) % size) } }
+    for i in 0..count {
+        for c in 0..n.channels {
+            let now = n.level(at + c)
+            if now > n.ceiling && i > 0 && n.last[c] <= now && n.level(at + c + n.channels) <= now {
+                let top = for k in 2..12 { if n.level(at + c + k * n.channels) > now { break false } } else { true }
+                // FFmpeg keeps the older previous sample here.
+                if !top { continue }
+                let most = 0.0
+                for d in 0..n.channels {
+                    n.last[d] = n.level(at + d)
+                    most = std.num.max(most, n.last[d])
+                }
+                n.peak = at
+                return (i, most)
+            }
+            n.last[c] = now
+        }
+        at += n.channels
+        if at >= size { at -= size }
+    }
+    (-1, 0.0)
+}
+
+// Scales the frame at the envelope position and moves on.
+@inline
+fn Norm.shape(mut n: Norm, gain: f64) {
+    for c in 0..n.channels { n.ring[n.env + c] = n.ring[n.env + c] * gain }
+    n.env += n.channels
+    if n.env >= n.ring.len() { n.env -= n.ring.len() }
+}
+
+// A loud opening starts limited.
+fn Norm.open(mut n: Norm) {
+    let span = NORM_ATTACK.to_u64() * n.channels
+    let most = 0.0
+    for i in 0..span { most = std.num.max(most, std.f64.abs(n.ring[i])) }
+    if most > n.ceiling {
+        n.to = n.ceiling / most
+        n.state = .Sustain
+        for i in 0..span { n.ring[i] = n.ring[i] * n.to }
+        // FFmpeg leaves its envelope position at zero, so the hold covers these samples again.
+    }
+}
+
+// Limits the next `count` frames of the ring and leaves them in `out`. Every turn of the loop either
+// changes the state towards one that advances `done` or advances it.
+fn Norm.limit(mut n: Norm, count: i64) {
+    if n.opening { n.open() }
+    let done: i64 = 0
+    while done < count {
+        match n.state {
+            .Out => {
+                let (ahead, size) = n.find(done, count - done)
+                if ahead < 0 { done = count; continue }
+                done += ahead - n.attack
+                n.count = 0
+                n.from = 1.0
+                n.to = n.ceiling / size
+                n.state = .Attack
+                let back = n.attack.to_u64() * n.channels
+                n.env = if n.peak >= back { n.peak - back } else { n.peak + n.ring.len() - back }
+            }
+            .Attack => {
+                while n.count < n.attack && done < count {
+                    n.shape(n.from - n.count.to_f64() / (n.attack - 1).to_f64() * (n.from - n.to))
+                    n.count += 1
+                    done += 1
+                }
+                if done < count { n.count = 0; n.attack = NORM_ATTACK; n.state = .Sustain }
+            }
+            .Sustain => {
+                let (ahead, size) = n.find(done, count)
+                let gain = if ahead < 0 { 1.0 } else { n.ceiling / size }
+                if ahead < 0 {
+                    n.state = .Release
+                    n.from = n.to
+                    n.to = 1.0
+                    n.count = 0
+                } else if gain < n.to {
+                    n.state = .Attack
+                    n.attack = std.num.max(ahead, 2)
+                    n.from = n.to
+                    n.to = gain
+                    n.count = 0
+                } else {
+                    n.count = 0
+                    while n.count < ahead && done < count {
+                        n.shape(n.to)
+                        n.count += 1
+                        done += 1
+                    }
+                }
+            }
+            .Release => {
+                while n.count < NORM_RELEASE && done < count {
+                    n.shape(n.from + n.count.to_f64() / (NORM_RELEASE - 1).to_f64() * (n.to - n.from))
+                    n.count += 1
+                    done += 1
+                }
+                if done < count { n.count = 0; n.state = .Out }
+            }
+        }
+    }
+    let at = n.place
+    for _ in 0..count.to_u64() * n.channels {
+        n.out.push(std.f64.clamp(n.ring[at], -n.ceiling, n.ceiling))
+        at += 1
+        if at == n.ring.len() { at = 0 }
+    }
+}
+
+// Moves one value from the window to the limiter's ring.
+@inline
+fn Norm.feed(mut n: Norm, gain: f64) {
+    n.ring[n.place] = n.window[n.read] * gain
+    n.place += 1
+    if n.place == n.ring.len() { n.place = 0 }
+    n.read += 1
+    if n.read == n.window.len() { n.read = 0 }
+}
+
+// The first 3 s. Leaves 100 ms in `out`.
+fn Norm.first(mut n: Norm, move input: Vec<f64>) {
+    n.before.add(input)
+    n.window = move input
+    let short = n.before.shortterm()
+    n.above = short >= n.plan.measured_thresh
+    let gain = if short <= -70.0 { 0.0 } else if n.above { n.plan.target_i - short } else { n.plan.target_i - n.plan.measured_i }
+    for elem in mut n.delta { elem = norm_gain(gain) }
+    n.prior = norm_gain(gain)
+    let scale = n.prior * n.offset
+    for _ in 0..n.ring.len() { n.feed(scale) }
+    n.out.clear()
+    n.limit(NORM_STEP.to_i64())
+    n.after.add(n.out)
+    n.opening = false
+}
+
+// One step of input, shorter only at the end. Leaves as many frames in `out`.
+fn Norm.next(mut n: Norm, input: [f64]) {
+    n.before.add(input)
+    let frames = input.len() / n.channels
+    let gain = n.smooth((n.index + 10) % 30)
+    let later = n.smooth((n.index + 11) % 30)
+    for i in 0..frames {
+        let g = (gain + i.to_f64() / frames.to_f64() * (later - gain)) * n.offset
+        for c in 0..n.channels {
+            n.window[n.write] = input[i * n.channels + c]
+            n.write += 1
+            if n.write == n.window.len() { n.write = 0 }
+            n.feed(g)
+        }
+    }
+    n.place = (n.place + (NORM_STEP - frames) * n.channels) % n.ring.len()
+    n.out.clear()
+    n.limit(frames.to_i64())
+    n.after.add(n.out)
+    n.adapt()
+}
+
+// Chooses the gain of the step just measured.
+fn Norm.adapt(mut n: Norm) {
+    let short = n.before.shortterm()
+    if !n.above {
+        if short > n.plan.measured_thresh { n.prior *= 1.0058 }
+        if n.after.shortterm() >= n.plan.target_i { n.above = true }
+    }
+    if !(short < n.before.threshold() || short <= -70.0 || !n.above) {
+        let half = n.plan.target_lra / 2.0
+        let away = std.f64.clamp(short - n.before.global(), -half, half)
+        n.prior = norm_gain(away + n.plan.target_i - short)
+    }
+    n.delta[n.index] = n.prior
+    n.index = (n.index + 1) % 30
+}
+
+// The last 2.9 s at one gain. Hands each step to `sink`.
+fn Norm.finish(mut n: Norm, mut sink: NormSink) {
+    let back = (NORM_LIMITER - NORM_STEP) * n.channels
+    n.read = (n.read + n.window.len() - back) % n.window.len()
+    let gain = n.smooth((n.index + 10) % 30) * n.offset
+    let left = (NORM_WINDOW - NORM_STEP) * n.channels
+    let tail = Vec.with_capacity<f64>(left)
+    for i in 0..left { tail.push(n.window[(n.read + i) % n.window.len()]) }
+    n.before.add(tail)
+    n.place = 0
+    for _ in 0..n.ring.len() { n.feed(gain) }
+    left -= n.ring.len()
+    let steps = NORM_WINDOW / NORM_STEP - 1
+    for step in 0..steps {
+        n.out.clear()
+        n.limit(NORM_STEP.to_i64())
+        for _ in 0..NORM_STEP * n.channels {
+            n.feed(if left > 0 { gain } else { 0.0 })
+            if left > 0 { left -= 1 }
+        }
+        n.after.add(n.out)
+        sink.put(n.out, step + 1 == steps)
+    }
+}
+
+fn Norm.report(n: Norm, mut notes: Vec<str>, fixed: bool) {
+    if n.plan.print == 0 { return }
+    let level = n.after.global()
+    let mode = if fixed { "linear" } else { "dynamic" }
+    notes.push("[loudnorm]")
+    if n.plan.print == 1 {
+        notes.push("{")
+        for part in 0..2 {
+            let side = if part == 0 { "input" } else { "output" }
+            let (i, tp, lra, thresh) = if part == 0 { norm_values(n.before) } else { norm_values(n.after) }
+            notes.push("\t\"${side}_i\" : \"${fx_fixed(i, 2)}\",")
+            notes.push("\t\"${side}_tp\" : \"${if tp >= 0.0 && part == 1 { "+" } else { "" }}${fx_fixed(tp, 2)}\",")
+            notes.push("\t\"${side}_lra\" : \"${fx_fixed(lra, 2)}\",")
+            notes.push("\t\"${side}_thresh\" : \"${fx_fixed(thresh, 2)}\",")
+        }
+        notes.push("\t\"normalization_type\" : \"$mode\",")
+        notes.push("\t\"target_offset\" : \"${fx_fixed(n.plan.target_i - level, 2)}\"")
+        notes.push("}")
+        return
+    }
+    for part in 0..2 {
+        let side = if part == 0 { "Input" } else { "Output" }
+        let gap = if part == 0 { " " } else { "" }
+        let (i, tp, lra, thresh) = if part == 0 { norm_values(n.before) } else { norm_values(n.after) }
+        notes.push("$side Integrated:  $gap${norm_signed(i)} LUFS")
+        notes.push("$side True Peak:   $gap${norm_signed(tp)} dBTP")
+        notes.push("$side LRA:         $gap${fx_padded(fx_fixed(lra, 1), 6)} LU")
+        notes.push("$side Threshold:   $gap${norm_signed(thresh)} LUFS")
+        notes.push("")
+    }
+    notes.push("Normalization Type:   ${if fixed { "Linear" } else { "Dynamic" }}")
+    notes.push("Target Offset:      ${norm_signed(n.plan.target_i - level)} LU")
+}
+
+priv fn norm_values(m: LoudMeter) -> (f64, f64, f64, f64) { (m.global(), fx_decibels(m.peak), m.range(), m.threshold()) }
+
+// C's %+6.1f.
+priv fn norm_signed(value: f64) -> str {
+    let text = fx_fixed(value, 1)
+    fx_padded(if value < 0.0 { text } else { "+$text" }, 6)
+}
+
+// Multiplies the whole sound by the plan's offset at its own rate.
+fn Norm.scale(mut n: Norm, samples: [f64]) {
+    n.out.clear()
+    for x in samples { n.out.push(x * n.offset) }
+    n.after.add(n.out)
+}
+
+priv fn norm_block(samples: [f32]) -> Vec<f64> { [x.to_f64() / 32768.0 for x in samples] }
+
+/// Runs loudnorm. The dynamic mode answers 192 kHz sound like FFmpeg, or `wanted` Hz when that is not
+/// zero, for a caller that would convert to that rate next.
+priv fn norm_run(mut notes: Vec<str>, plan: NormPlan, samples: [f32], rate: u64, channels: u64, wanted: u64) -> FxTrack fails { Problem } {
+    loud_rate("loudnorm", rate)?
+    if plan.fixed() {
+        let n = Norm.new(plan, channels, rate)
+        n.offset = norm_gain(plan.target_i - plan.measured_i)
+        let out = Vec.with_capacity<f32>(samples.len())
+        let step = rate * channels
+        let at: u64 = 0
+        while at < samples.len() {
+            let end = std.num.min(at + step, samples.len())
+            let block = norm_block(samples[at..end])
+            n.before.add(block)
+            n.scale(block)
+            for x in n.out { out.push((x * 32768.0).to_f32()) }
+            at = end
+        }
+        n.report(mut notes, true)
+        return FxTrack { rate, channels, samples: out }
+    }
+    let final_rate = if wanted == 0 { NORM_RATE } else { wanted }
+    let tap = NormTap.new(rate, NORM_RATE)
+    let total = tap.length(samples.len() / channels)
+    let count = total * final_rate / NORM_RATE + 1
+    if count > (LIMIT - 44) / (2 * channels) {
+        fail Problem { message: "loudnorm: $final_rate Hz output exceeds 256 MiB; ask for a lower rate with -ar" }
+    }
+    let n = Norm.new(plan, channels, NORM_RATE)
+    let sink = NormSink.new(final_rate, channels, count)
+    let chunk: Vec<f32> = []
+    let at: u64 = std.num.min(total, NORM_WINDOW)
+    norm_take(mut tap, samples, rate, channels, 0, at, mut chunk)
+    let head = norm_block(chunk)
+    if at < NORM_WINDOW {
+        n.before.add(head)
+        let gain = norm_gain(plan.target_i - n.before.global())
+        // Silence has no loudness to correct. FFmpeg's gain is infinite there.
+        n.offset = if n.before.peak <= 0.0 { 1.0 } else if n.before.peak * gain < n.ceiling { gain } else { n.ceiling / n.before.peak }
+        n.scale(head)
+        sink.put(n.out, true)
+        n.report(mut notes, true)
+        return FxTrack { rate: final_rate, channels, samples: move sink.out }
+    }
+    n.first(move head)
+    sink.put(n.out, false)
+    while at < total {
+        let frames = std.num.min(NORM_STEP, total - at)
+        norm_take(mut tap, samples, rate, channels, at, frames, mut chunk)
+        n.next(norm_block(chunk))
+        sink.put(n.out, false)
+        at += frames
+    }
+    n.finish(mut sink)
+    n.report(mut notes, false)
+    FxTrack { rate: final_rate, channels, samples: move sink.out }
+}
+
+// Frames `first` to `first + count` of the sound at 192 kHz.
+priv fn norm_take(mut tap: NormTap, samples: [f32], rate: u64, channels: u64, first: u64, count: u64, mut into: Vec<f32>) {
+    if rate != NORM_RATE { tap.pull(samples, 0, channels, first, count, mut into); return }
+    into.clear()
+    for x in samples[first * channels..(first + count) * channels] { into.push(x) }
+}

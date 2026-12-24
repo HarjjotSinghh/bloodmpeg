@@ -14,8 +14,8 @@ The samples must be identical too, except where a case names a tolerance:
   * aresample: both use windowed-sinc conversion with different kernels. Frame counts are exact,
     and the signal-to-noise ratio between the two outputs on a smooth signal must exceed 50 dB.
 
-loudnorm, atempo, acompressor and dynaudnorm are refused with an explanation; the cases below
-check the refusal and that no output file is left behind.
+Broken chains are refused with an explanation; the cases below check the refusal and that no output
+file is left behind. The loudness, dynamics and tempo filters have their own suite, audio_dynamics.py.
 """
 import math
 import os
@@ -268,9 +268,9 @@ def flac_output():
 def refusals():
     stereo = work / "s44.wav"
     cases = [
-        ("loudnorm", "loudnorm"), ("loudnorm=I=-16", "loudnorm"), ("atempo=1.5", "atempo"),
-        ("atempo=0.5", "atempo"), ("acompressor", "acompressor"), ("acompressor=threshold=0.1", "acompressor"),
-        ("dynaudnorm", "dynaudnorm"), ("atrim=start_pts=100", "atrim"), ("atrim=start=x", "atrim"),
+        ("loudnorm=I=0", "loudnorm"), ("loudnorm=I=x", "loudnorm"), ("atempo=101", "atempo"),
+        ("atempo=0.4", "atempo"), ("acompressor=ratio=21", "acompressor"), ("acompressor=threshold=2", "acompressor"),
+        ("dynaudnorm=g=2", "dynaudnorm"), ("atrim=start_pts=100", "atrim"), ("atrim=start=x", "atrim"),
         ("atrim=start=-1", "atrim"),
         # FFmpeg writes an empty WAV for these; this program refuses empty output files.
         ("atrim=start=5", "no audio samples"), ("atrim=end=0", "no audio samples"),
@@ -285,13 +285,13 @@ def refusals():
         ("bass=g=3:p=1", "bass"), ("bass=g=3:mix=0.5", "bass"), ("treble=g=3:w=0", "treble"),
         ("treble=f=0", "treble"), ("silencedetect=n=loud", "silencedetect"),
         ("silencedetect=d=x", "silencedetect"), ("silencedetect=mono=2", "silencedetect"),
-        ("nosuchfilter=1", "nosuchfilter"), ("atrim=start=1,atempo=2", "atempo"),
+        ("nosuchfilter=1", "nosuchfilter"), ("atrim=start=1,atempo=0", "atempo"),
     ]
     for spec, name in cases:
         message = refuse("refusal", stereo, spec)
         print(f"  {spec}: {message.strip()}")
         if name in ("loudnorm", "atempo", "acompressor", "dynaudnorm"):
-            assert "not supported" in message and name in message, (spec, message)
+            assert name in message, (spec, message)
         if name == "no audio samples":
             assert name in message, (spec, message)
         if name == "aresample":
