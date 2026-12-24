@@ -1,5 +1,7 @@
-/// Reads ordinary (not fragmented) MP4 files that hold one H.264 video track in Baseline, Main or
-/// High profile and at most one AAC-LC audio track. Everything else is refused.
+/// Reads ordinary (not fragmented) MP4 and QuickTime MOV files that hold one H.264 video track in
+/// Baseline, Main or High profile and at most one AAC-LC audio track. Everything else is refused.
+/// Timecode and data tracks are skipped. Uncompressed sound is left out of `parse` and comes from
+/// `extract_pcm`.
 ///
 /// `parse` takes a file held in memory. `open_index` reads one from disk and leaves the video there.
 /// `extract_audio` takes only the AAC-LC track and does not care what the other tracks hold.
@@ -541,6 +543,49 @@ priv fn description(d: [u8], stbl: Atom) -> Atom fails { Error } {
     atom(d, stsd.start + 8, stsd)?
 }
 
+/// The esds box of an mp4a entry. QuickTime's versions 1 and 2 have more fields in front of the
+/// boxes and may hold the esds box inside a wave box. An entry that is not laid out as its version
+/// says is an unknown one.
+priv fn sound_esds(d: [u8], entry: Atom) -> Atom fails { Error } {
+    let version = field(d, entry, 8, 2)?
+    if version > 2 { fail Error { at: entry.at, reason: "unknown audio description" } }
+    let from: u64 = if version == 0 { 28 } else if version == 1 { 44 } else { 64 }
+    let found: Option<Atom> = .None
+    if version == 0 {
+        found = esds_in(d, entry, from, 0)?
+    } else {
+        found = try { esds_in(d, entry, from, 0)? } catch { Error { .. } => fail Error { at: entry.at, reason: "unknown audio description" } }
+        if found.is_none() { fail Error { at: entry.at, reason: "unknown audio description" } }
+    }
+    let .Some(esds) = found else { fail Error { at: entry.at, reason: "no esds box" } }
+    esds
+}
+
+/// The only esds box among the boxes of `parent` that start `from` bytes in, or in a wave box among
+/// them. QuickTime may end the list with four or more zero bytes.
+priv fn esds_in(d: [u8], parent: Atom, from: u64, depth: u64) -> Option<Atom> fails { Error } {
+    let found: Option<Atom> = .None
+    let at = parent.start + from
+    if at > parent.end { fail Error { at: parent.at, reason: "short box" } }
+    while parent.end - at >= 8 {
+        let room = Atom { kind: 0, at, start: at, end: parent.end }
+        if field(d, room, 0, 4)? == 0 { break }
+        let a = atom(d, at, parent)?
+        at = a.end
+        let inner: Option<Atom> = .None
+        if a.kind == tag("esds") {
+            inner = .Some(a)
+        } else if a.kind == tag("wave") && depth == 0 {
+            inner = esds_in(d, a, 0, 1)?
+        }
+        if inner is .Some(x) {
+            if found.is_some() { fail Error { at: a.at, reason: "more than one esds box" } }
+            found = .Some(x)
+        }
+    }
+    found
+}
+
 /// An audio track without its packets, and where those are.
 priv fn read_audio(d: [u8], trak: Atom, source: Source, mut left: u64) -> (Audio, Vec<Span>) fails { Error } {
     let movie_scale = source.scale
@@ -548,9 +593,7 @@ priv fn read_audio(d: [u8], trak: Atom, source: Source, mut left: u64) -> (Audio
     let stbl = need(d, need(d, mdia, "minf")?, "stbl")?
     let entry = description(d, stbl)?
     if entry.kind != tag("mp4a") { fail Error { at: entry.at, reason: "audio codec is not mp4a" } }
-    // QuickTime's later versions have more fields in front of the boxes.
-    if field(d, entry, 8, 2)? != 0 { fail Error { at: entry.at, reason: "unknown audio description" } }
-    let .Some(esds) = find(d, entry, 28, "esds")? else { fail Error { at: entry.at, reason: "no esds box" } }
+    let esds = sound_esds(d, entry)?
     let asc = sound_config(d, esds)?
     let Format { rate, channels, .. } = sound_format(d, asc)?
     let mdhd = need(d, mdia, "mdhd")?
@@ -616,18 +659,55 @@ priv fn handler(data: [u8], trak: Atom) -> u64 fails { Error } {
     field(data, need(data, need(data, trak, "mdia")?, "hdlr")?, 8, 4)?
 }
 
-/// Parses a whole MP4 file held in memory. The result owns copies of everything it needs.
+/// Parses a whole MP4 or MOV file held in memory. The result owns copies of everything it needs.
 pub fn parse(data: [u8]) -> Movie fails { Error } {
-    read_movie(data, true)?
+    read_movie(data, true, false)?
 }
 
 /// Read just the AVC track. Discarded audio and subtitle tracks need no codec support.
 pub fn video_only(data: [u8]) -> Movie fails { Error } {
-    read_movie(data, false)?
+    read_movie(data, false, false)?
 }
 
-priv fn read_movie(data: [u8], keep_audio: bool) -> Movie fails { Error } {
-    let (movie, video, sound) = read_tracks(data, open(data)?, keep_audio, MAX_FRAMES)?
+/// Like `parse`, for a copy that keeps the way the video is turned. `display_matrix` says how.
+pub fn parse_copy(data: [u8]) -> Movie fails { Error } {
+    read_movie(data, true, true)?
+}
+
+/// Like `video_only`, for a copy that keeps the way the video is turned.
+pub fn video_only_copy(data: [u8]) -> Movie fails { Error } {
+    read_movie(data, false, true)?
+}
+
+/// The nine numbers, 36 bytes, of the video track's transformation matrix from its tkhd box, as
+/// the file holds them. The identity matrix is 00010000 00000000 00000000 00000000 00010000 ...
+/// 40000000. A file without a video track gives the identity matrix.
+pub fn display_matrix(data: [u8]) -> Vec<u8> fails { Error } {
+    let moov = open(data)?.moov
+    let at = moov.start
+    while at < moov.end {
+        let a = atom(data, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") || handler(data, a)? != tag("vide") { continue }
+        let tkhd = need(data, a, "tkhd")?
+        let from: u64 = if wide(data, tkhd)? { 52 } else { 40 }
+        let _ = field(data, tkhd, from + 32, 4)?
+        return std.slice.to_vec(data[tkhd.start + from..tkhd.start + from + 36])
+    }
+    identity_matrix()
+}
+
+/// The matrix that leaves the video as it is coded.
+pub fn identity_matrix() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..9 {
+        out.push_u32_be(if i == 8 { 0x40000000 } else if i == 0 || i == 4 { 0x10000 } else { 0 })
+    }
+    out
+}
+
+priv fn read_movie(data: [u8], keep_audio: bool, turned: bool) -> Movie fails { Error } {
+    let (movie, video, sound) = read_tracks(data, open(data)?, keep_audio, turned, MAX_FRAMES)?
     let prefix = prefix_size(movie.config)
     for s in video { check_unit(data, s.at, s.at + s.size, prefix)? }
     let Movie { width, height, config, times_ms, frame_ns, audio, .. } = move movie
@@ -643,7 +723,7 @@ priv fn read_movie(data: [u8], keep_audio: bool) -> Movie fails { Error } {
 priv fn prefix_size(config: [u8]) -> u64 { (config[4] & 3).to_u64() + 1 }
 
 /// A movie without its packets, then where those of the video and of the audio are.
-priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, limit: u64) -> (Movie, Vec<Span>, Vec<Span>)
+priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, turned: bool, limit: u64) -> (Movie, Vec<Span>, Vec<Span>)
     fails { Error }
 {
     let moov = source.moov
@@ -661,14 +741,18 @@ priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, limit: u64) ->
             video = .Some(a)
         } else if !keep_audio { continue }
         else if holds == tag("soun") {
+            if is_pcm_track(data, a)? { continue }
             if sound.is_some() { fail Error { at: a.at, reason: "more than one audio track" } }
             sound = .Some(a)
+        } else if holds == tag("tmcd") || holds == tag("data") {
+            // Timecode and data tracks carry nothing to show or hear, and FFmpeg ignores them too.
+            continue
         } else {
             fail Error { at: a.at, reason: "track is not video or audio" }
         }
     }
     let .Some(trak) = video else { fail Error { at: moov.at, reason: "no video track" } }
-    check_matrix(data, need(data, trak, "tkhd")?)?
+    if !turned { check_matrix(data, need(data, trak, "tkhd")?)? }
     let mdia = need(data, trak, "mdia")?
     let scale = timescale(data, need(data, mdia, "mdhd")?)?
     let stbl = need(data, need(data, mdia, "minf")?, "stbl")?

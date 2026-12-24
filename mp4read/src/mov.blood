@@ -1,0 +1,263 @@
+namespace mp4read
+
+// Uncompressed sound in QuickTime files: sowt, twos, raw, in24, in32 and lpcm tracks.
+
+/// Bytes of uncompressed sound that `extract_pcm` reads, before and after it is made 16-bit.
+const MAX_PCM: u64 = 256 * 1024 * 1024
+
+/// 16-bit little-endian interleaved samples, which is what FFmpeg's WAV output holds for these
+/// tracks.
+pub struct Pcm {
+    pub rate: u64
+    /// One or two.
+    pub channels: u64
+    pub samples: Vec<u8>
+}
+
+/// How the samples of one entry are stored.
+@derive(Copy)
+priv struct PcmFormat {
+    /// 1 to 4 bytes in each sample.
+    bytes: u64
+    big: bool
+    signed: bool
+}
+
+/// Whether an entry type is one of the uncompressed sound types that a QuickTime file may hold.
+priv fn pcm_kind(kind: u64) -> bool {
+    kind == tag("sowt") || kind == tag("twos") || kind == tag("raw ") || kind == tag("in24") || kind == tag("in32")
+        || kind == tag("lpcm") || kind == tag("fl32") || kind == tag("fl64")
+}
+
+/// Whether the audio track holds uncompressed sound.
+priv fn is_pcm_track(data: [u8], trak: Atom) -> bool fails { Error } {
+    let stbl = need(data, need(data, need(data, trak, "mdia")?, "minf")?, "stbl")?
+    pcm_kind(description(data, stbl)?.kind)
+}
+
+/// Whether `extract_pcm` has a track to read.
+pub fn has_pcm(data: [u8]) -> bool {
+    try { pcm_track(data, open(data)?)?.is_some() } catch { Error { .. } => false }
+}
+
+/// The only audio track if it holds uncompressed sound.
+priv fn pcm_track(data: [u8], source: Source) -> Option<Atom> fails { Error } {
+    let moov = source.moov
+    let found: Option<Atom> = .None
+    let sounds: u64 = 0
+    let at = moov.start
+    while at < moov.end {
+        let a = atom(data, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") || handler(data, a)? != tag("soun") { continue }
+        sounds += 1
+        if sounds > 1 { fail Error { at: a.at, reason: "more than one audio track" } }
+        if is_pcm_track(data, a)? { found = .Some(a) }
+    }
+    found
+}
+
+/// The 64-bit floating-point number whose bits are `v`, when it is a whole number of at most 32 bits.
+priv fn whole_rate(v: u64) -> u64 {
+    let exponent = (v >> 52) & 0x7FF
+    // Zero, signs, fractions, infinities and anything below 1 or above 2^32 are not rates.
+    if (v >> 63) != 0 || exponent < 1023 || exponent > 1054 { return 0 }
+    let shift = exponent - 1023
+    let mantissa = (v & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    if shift < 52 && (mantissa & ((1u64 << (52 - shift)) - 1)) != 0 { return 0 }
+    if shift >= 52 { mantissa << (shift - 52) } else { mantissa >> (52 - shift) }
+}
+
+/// The sample rate, channel count and storage of the single entry of a sound track.
+priv fn pcm_format(d: [u8], entry: Atom, scale: u64) -> (u64, u64, PcmFormat) fails { Error } {
+    let at = entry.at
+    let version = field(d, entry, 8, 2)?
+    if version > 2 { fail Error { at, reason: "unknown audio description" } }
+    let kind = entry.kind
+    let rate: u64 = 0
+    let channels: u64 = 0
+    let bits: u64 = 0
+    let flags: u64 = 0
+    if version == 2 {
+        rate = whole_rate(field(d, entry, 32, 8)?)
+        channels = field(d, entry, 40, 4)?
+        bits = field(d, entry, 48, 4)?
+        flags = field(d, entry, 52, 4)?
+    } else {
+        rate = field(d, entry, 24, 2)?
+        if rate == 0 { rate = scale }
+        channels = field(d, entry, 16, 2)?
+        bits = field(d, entry, 18, 2)?
+    }
+    if rate == 0 || rate > 192000 { fail Error { at, reason: "bad audio sample rate" } }
+    if channels == 0 || channels > 2 { fail Error { at, reason: "unsupported audio channels" } }
+    let format = PcmFormat { bytes: bits / 8, big: false, signed: true }
+    let unsupported = Error { at, reason: "unsupported audio format" }
+    if kind == tag("sowt") {
+        // FFmpeg writes signed 8-bit sound as sowt as well.
+        if bits != 8 && bits != 16 { fail unsupported }
+    } else if kind == tag("twos") {
+        if bits == 0 || bits > 32 || bits % 8 != 0 { fail unsupported }
+        format.big = true
+    } else if kind == tag("raw ") {
+        if bits != 8 { fail unsupported }
+        format.signed = false
+    } else if kind == tag("in24") || kind == tag("in32") {
+        // FFmpeg writes 16 in the header of these and the real width in the name. Big-endian is
+        // QuickTime's default and an enda box inside a wave box can say otherwise.
+        format.bytes = if kind == tag("in24") { 3 } else { 4 }
+        let from: u64 = if version == 0 { 28 } else if version == 1 { 44 } else { 64 }
+        let little = child_in(d, entry, from, "enda", 0)?
+        format.big = if little is .Some(enda) { field(d, enda, 0, 2)? == 0 } else { true }
+    } else if kind == tag("lpcm") {
+        // Bit 0 says floating point, 1 big-endian and 2 signed.
+        if version != 2 || (flags & 1) != 0 || bits == 0 || bits > 32 || bits % 8 != 0 { fail unsupported }
+        format.big = (flags & 2) != 0
+        format.signed = (flags & 4) != 0
+        if !format.signed && format.bytes != 1 { fail unsupported }
+    } else {
+        fail unsupported
+    }
+    (rate, channels, format)
+}
+
+/// The first box named `name` among the boxes of `parent` that start `from` bytes in, or inside a
+/// wave box among them. QuickTime may end a list with four or more zero bytes.
+priv fn child_in(d: [u8], parent: Atom, from: u64, name: str, depth: u64) -> Option<Atom> fails { Error } {
+    let at = parent.start + from
+    if at > parent.end { fail Error { at: parent.at, reason: "short box" } }
+    while parent.end - at >= 8 {
+        let room = Atom { kind: 0, at, start: at, end: parent.end }
+        if field(d, room, 0, 4)? == 0 { break }
+        let a = atom(d, at, parent)?
+        at = a.end
+        if a.kind == tag(name) { return .Some(a) }
+        if a.kind == tag("wave") && depth == 0 {
+            if child_in(d, a, 0, name, 1)? is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+/// Where the sound of a track is, one span for each chunk. The sample table counts samples, which
+/// are single frames for sound like this, so a chunk holds its count times the sample size.
+priv fn pcm_spans(d: [u8], stbl: Atom, source: Source, mut left: u64) -> Vec<Span> fails { Error } {
+    let mdat = source.mdat
+    let stsz = need(d, stbl, "stsz")?
+    let same = field(d, stsz, 4, 4)?
+    let frames = field(d, stsz, 8, 4)?
+    if frames == 0 { fail Error { at: stsz.at, reason: "track has no packets" } }
+    let _ = rows(d, stsz, 12, if same == 0 { 4 } else { 0 })?
+
+    let width: u64 = 4
+    let table = find(d, stbl, 0, "stco")?
+    if find(d, stbl, 0, "co64")? is .Some(long) {
+        if table.is_some() { fail Error { at: long.at, reason: "both stco and co64" } }
+        width = 8
+        table = .Some(long)
+    }
+    let .Some(offsets) = table else { fail Error { at: stbl.at, reason: "no chunk offsets" } }
+    let chunks = rows(d, offsets, 8, width)?
+    let stsc = need(d, stbl, "stsc")?
+    let runs = rows(d, stsc, 8, 12)?
+    if runs == 0 || field(d, stsc, 8, 4)? != 1 { fail Error { at: stsc.at, reason: "bad chunk map" } }
+
+    let spans: Vec<Span> = []
+    let counted: u64 = 0
+    let run: u64 = 0
+    for c in 0..chunks {
+        if run + 1 < runs && field(d, stsc, 20 + run * 12, 4)? == c + 1 { run += 1 }
+        let per_chunk = field(d, stsc, 12 + run * 12, 4)?
+        if per_chunk == 0 || field(d, stsc, 16 + run * 12, 4)? != 1 {
+            fail Error { at: stsc.at, reason: "bad chunk map" }
+        }
+        if per_chunk > frames - counted { fail Error { at: stsc.at, reason: "chunks hold too many frames" } }
+        let at = field(d, offsets, 8 + c * width, width)?
+        if at < mdat.start || at > mdat.end { fail Error { at: offsets.at, reason: "chunk outside the media data" } }
+        let size: u64 = 0
+        if same != 0 {
+            size = per_chunk * same
+        } else {
+            for k in 0..per_chunk { size += field(d, stsz, 12 + (counted + k) * 4, 4)? }
+        }
+        counted += per_chunk
+        if size == 0 { fail Error { at: stsz.at, reason: "empty frame" } }
+        if size > mdat.end - at { fail Error { at: in_buffer(at, source.base), reason: "frame outside the media data" } }
+        if size > left { fail Error { at: in_buffer(at, source.base), reason: "frames overlap" } }
+        left -= size
+        spans.push(Span { at, size })
+    }
+    if run + 1 != runs { fail Error { at: stsc.at, reason: "bad chunk map" } }
+    if counted != frames { fail Error { at: stsc.at, reason: "chunks hold too few frames" } }
+    spans
+}
+
+/// One sample of `bytes` bytes at `at`, shifted so that the lowest value is zero, which is how a
+/// signed sample comes and an unsigned one is already.
+priv fn raw_sample(d: [u8], at: u64, format: PcmFormat) -> u64 {
+    let v: u64 = 0
+    for i in 0..format.bytes {
+        let b = if format.big { d[at + i] } else { d[at + format.bytes - 1 - i] }
+        v = (v << 8) | b.to_u64()
+    }
+    if format.signed { v ^ (1u64 << (8 * format.bytes - 1)) } else { v }
+}
+
+/// The 16-bit result for one sample: the top 16 bits, which is what FFmpeg 9.1 keeps. `v` is offset
+/// by half its range, so that dropping low bits rounds down for negative sound as well.
+priv fn to_16(v: u64, bytes: u64) -> u64 {
+    if bytes == 1 { v * 256 } else { v >> (8 * bytes - 16) }
+}
+
+/// Makes 16-bit little-endian samples out of what the spans hold.
+priv fn convert_pcm(d: [u8], spans: [Span], format: PcmFormat) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(0)
+    let unit = format.bytes
+    for s in spans {
+        let n = s.size / unit
+        out.reserve(n * 2)
+        for i in 0..n {
+            let at = s.at + i * unit
+            // Two bytes need no arithmetic: the little-endian ones are copied and the others swapped.
+            if unit == 2 && format.signed {
+                if format.big { out.push(d[at + 1]); out.push(d[at]) } else { out.push(d[at]); out.push(d[at + 1]) }
+            } else {
+                let b = to_16(raw_sample(d, at, format), unit) ^ 0x8000
+                out.push((b & 255).to_u8())
+                out.push((b >> 8).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// The uncompressed sound of the only audio track of a MOV or MP4 file held in memory, turned into
+/// 16-bit samples the way FFmpeg 9.1 does when it writes WAV: 8-bit sound is widened and 24 and 32 bits
+/// lose their low bits without rounding (FFmpeg 6 rounded to the nearest).
+///
+/// One or two channels of sowt, twos, raw, in24, in32 and integer lpcm are read, in version 0, 1 or 2
+/// entries. Floating point sound, more channels, an edit list that moves or cuts the track, and
+/// more than 256 MiB of sound are refused.
+pub fn extract_pcm(data: [u8]) -> Pcm fails { Error } {
+    let source = open(data)?
+    let .Some(track) = pcm_track(data, source)? else { fail Error { at: source.moov.at, reason: "no uncompressed audio track" } }
+    let mdia = need(data, track, "mdia")?
+    let stbl = need(data, need(data, mdia, "minf")?, "stbl")?
+    let entry = description(data, stbl)?
+    let (rate, channels, format) = pcm_format(data, entry, timescale(data, need(data, mdia, "mdhd")?)?)?
+    let edit = read_edit(data, track, source.scale, timescale(data, need(data, mdia, "mdhd")?)?)?
+    if edit.wait != 0 { fail Error { at: edit.at, reason: "audio starts late" } }
+    if edit.start != 0 { fail Error { at: edit.at, reason: "edit cuts off audio packets" } }
+    let left = std.num.min(source.mdat.end - source.mdat.start, MAX_PCM)
+    let spans = pcm_spans(data, stbl, source, mut left)?
+    let total: u64 = 0
+    for s in spans { total += s.size }
+    if total % (format.bytes * channels) != 0 { fail Error { at: stbl.at, reason: "sound ends inside a frame" } }
+    // The edit may only be a note of the whole length, which is what FFmpeg writes.
+    if edit.length != 0 {
+        let frames = total / (format.bytes * channels)
+        let covered = (edit.length * rate + source.scale / 2) / source.scale
+        if covered < frames { fail Error { at: edit.at, reason: "edit cuts off audio packets" } }
+    }
+    Pcm { rate, channels, samples: convert_pcm(data, spans, format) }
+}
