@@ -8,6 +8,7 @@ packets (bytes, key flags, times), the decoded pictures and the decoded sound. T
 container name are checked, and what bmpeg cannot write as MOV must be refused with a message.
 """
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -134,12 +135,25 @@ def check_input_family(work, label, source):
     check_copy(work, source, label)
 
 
+def check_tags(work, source):
+    """Tags given by hand are read back as FFmpeg reads its own."""
+    out, ref = work / "tag.mov", work / "tag.ref.mov"
+    flags = ["-i", str(source), "-c", "copy", "-metadata", "title=A film", "-metadata", "artist=Someone"]
+    bmpeg(*flags, str(out))
+    ffmpeg(*flags, str(ref))
+
+    def tags(path):
+        info = json.loads(command("ffprobe", "-v", "error", "-of", "json", "-show_format", str(path)))
+        return {k: v for k, v in info["format"].get("tags", {}).items() if k != "encoder"}
+
+    assert tags(out) == tags(ref) and tags(out)["title"] == "A film", (tags(out), tags(ref))
+
+
 def check_refusals(work, source):
-    # No pipe, no fragments, no tags: the QuickTime writer has none of them.
+    # No pipe and no fragments: the QuickTime writer has neither.
     bmpeg("-i", str(source), "-c", "copy", "-f", "mov", "-", reject=True)
     bmpeg("-i", str(source), "-c", "copy", "-movflags", "+empty_moov", str(work / "frag.mov"), reject=True)
-    bmpeg("-i", str(source), "-c", "copy", "-metadata", "title=x", str(work / "tag.mov"), reject=True)
-    assert not (work / "frag.mov").exists() and not (work / "tag.mov").exists()
+    assert not (work / "frag.mov").exists()
     # A refused conversion never leaves a half file.
     bmpeg("-i", str(source), "-c", "copy", str(work / "new.mov"))
     bmpeg("-i", str(source), "-c", "copy", str(work / "new.mov"), reject=True)
@@ -170,6 +184,7 @@ def tests(work):
     yield "sound alone copied to MOV", lambda: check_audio_only(work, plain, "plain")
     yield "WAV encoded to MOV", lambda: check_wav_to_mov(work)
     yield "cut copy to MOV", lambda: check_cut(work, long)
+    yield "tags in MOV", lambda: check_tags(work, plain)
     yield "refusals", lambda: check_refusals(work, plain)
 
 

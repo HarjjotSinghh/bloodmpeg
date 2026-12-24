@@ -95,10 +95,15 @@ def check_hidden(work, src):
     stream, packets = probe(got)
     assert min(p["pts"] for p in packets) < 0, "the frames before the start should show before zero"
     assert packets[0]["key"], "the copy starts with a keyframe"
-    # Limit: bmpeg cannot read an edit list that hides frames yet, so it refuses with a message.
+    # A copy of the cut hides the same packets, and a cut of the cut is that of FFmpeg.
     again = work / "hidden-again.mp4"
-    bmpeg("-i", str(got), "-c", "copy", str(again), reject=True)
-    assert not again.exists()
+    bmpeg("-i", str(got), "-c", "copy", str(again))
+    assert probe(again)[1] == packets, "the second copy moved the packets"
+    second, ref = work / "hidden-cut.mp4", work / "hidden-cut.ref.mp4"
+    flags = ["-ss", "0.5", "-i", str(got), "-c", "copy"]
+    bmpeg(*flags, str(second))
+    ffmpeg(*flags, str(ref))
+    assert shown_times(second) == shown_times(ref) and frames(second) == frames(ref), "the second cut differs"
 
 
 def check_end_refused(work, src):

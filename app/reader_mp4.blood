@@ -1,0 +1,374 @@
+namespace app
+
+// Decoding of MP4 and MOV files that the older readers refuse or read wrong: edit lists that hide
+// pictures, tracks that start late, pictures that are turned, sound of other kinds than AAC, several
+// tracks, and files above 256 MiB. Pictures are read one at a time, so an H.264 file may have any size.
+// Files with none of this keep their old path.
+
+/// Shown times are moved by this much to make room for negative ones.
+const READER_ZERO: i64 = 0x1000000000000000
+
+/// The tables of a file of the MP4 family. None when they cannot be read and the older paths have
+/// their own words for it, which is so up to 256 MiB.
+fn reader_open(path: str) -> Option<mp4read.TrackFile> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    try { .Some(mp4read.open_tracks(path)?) } catch {
+        mp4read.Error { at, reason } => {
+            if std.sys.Fs.stat(path)?.len <= LIMIT || path.ends_with(".mp4") && !mov_has_fragments(path)? { return .None }
+            fail Problem { message: "MP4 byte $at: $reason" }
+        },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+/// When a track starts to play, in nanoseconds from the start of the movie.
+fn reader_begin(source: mp4read.TrackFile, n: u64) -> u64 fails { Problem } {
+    try { mp4write.copy_first(source.tracks[n])? } catch { mp4write.Error { reason } => fail Problem { message: reason } }
+}
+
+/// When the first thing in the file plays, wanted or not. FFmpeg counts time from there.
+fn reader_base(source: mp4read.TrackFile) -> u64 fails { Problem } {
+    let base = LONGEST_NS
+    for i in 0..source.tracks.len() {
+        if !source.tracks[i].spans.is_empty() { base = std.num.min(base, reader_begin(source, i)?) }
+    }
+    base
+}
+
+/// The pictures of a track in decode order: when each is shown, in ticks from `READER_ZERO` on, and what
+/// the edit list lets through.
+priv struct ReaderShow {
+    keys: Vec<u64>
+    /// The first and the last tick that play, where the last one is not part of it.
+    from: u64
+    until: u64
+    /// The tick that is the start of the output of a job without `-ss`.
+    zero: u64
+    scale: u64
+}
+
+/// Whether the edit list lets this picture through.
+priv fn reader_seen(s: ReaderShow, key: u64) -> bool { key >= s.from && key < s.until }
+
+/// The time of a picture that plays, in nanoseconds.
+priv fn reader_time(s: ReaderShow, key: u64) -> u64 {
+    if key > s.zero { copy_time(key - s.zero, s.scale) } else { 0 }
+}
+
+priv fn reader_show(t: mp4read.TrackInfo, base_ns: u64) -> ReaderShow fails { Problem } {
+    let keys = [(v + READER_ZERO).to_u64() for v in t.shown()]
+    let edited = t.start != 0 || t.length != 0 || t.wait != 0
+    let zero = READER_ZERO.to_u64()
+    let from = if edited { zero + t.start } else { 0 }
+    let until = if t.length == 0 { std.u64.MAX } else { zero + t.start + t.length }
+    let first: Option<u64> = .None
+    for k in keys {
+        if k >= from && k < until { first = .Some(if first is .Some(best) { std.num.min(best, k) } else { k }) }
+    }
+    let .Some(start) = first else { fail Problem { message: "edit list shows nothing" } }
+    // The first picture that plays comes at the start of the edit, wherever it was in it.
+    let origin = if edited { start } else { std.num.min(start, zero) }
+    let show = ReaderShow { keys, from, until, zero: origin, scale: t.scale }
+    // The movie starts `base_ns` after its own zero, and the track `wait` ticks after that zero.
+    let late = copy_ticks(base_ns, t.scale)
+    show.zero = if late > t.wait { origin + (late - t.wait) } else { origin - (t.wait - late) }
+    show
+}
+
+/// The run of samples to decode for the time from `start` up to `stop`, which is zero for no end: from a
+/// picture that needs none before it, up to the last one in decode order that is wanted.
+priv fn reader_run(source: mp4read.TrackFile, n: u64, s: ReaderShow, start: u64, stop: u64) -> (u64, u64)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let first: Option<u64> = .None
+    let end: u64 = 0
+    let target = std.u64.MAX
+    for i in 0..s.keys.len() {
+        if !reader_seen(s, s.keys[i]) { continue }
+        let time = reader_time(s, s.keys[i])
+        if time < start || stop != 0 && time >= stop { continue }
+        if first.is_none() { first = .Some(i) }
+        target = std.num.min(target, s.keys[i])
+        end = i + 1
+    }
+    let .Some(i) = first else { fail Problem { message: "no video frames in range" } }
+    while i > 0 {
+        if s.keys[i] <= target && source.tracks[n].is_key(i) && reader_starts(source, n, i)? { return (i, end) }
+        i -= 1
+    }
+    (0, end)
+}
+
+priv fn reader_sample(source: mp4read.TrackFile, n: u64, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    try { source.sample(n, i)? } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+/// Whether a decoder can start at this sample: an IDR picture, or for HEVC any random access picture.
+priv fn reader_starts(source: mp4read.TrackFile, n: u64, i: u64) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = source.tracks[n]
+    let packet = reader_sample(source, n, i)?
+    if reader_is_hevc(t) {
+        let kind = reader_nal(packet, hevc_config(t.setup, reader_hvcc(t))?.prefix)
+        return kind >= 16 && kind <= 21
+    }
+    try { mp4write.is_idr(t.setup, packet)? } catch { mp4write.Error { reason } => fail Problem { message: "H.264: $reason" } }
+}
+
+priv fn reader_is_hevc(t: mp4read.TrackInfo) -> bool { std.bytes.eq(t.setup_kind, std.bytes.of_str("hvcC")) }
+
+priv fn reader_is_avc(t: mp4read.TrackInfo) -> bool { std.bytes.eq(t.setup_kind, std.bytes.of_str("avcC")) }
+
+priv fn reader_hvcc(t: mp4read.TrackInfo) -> HevcBox { HevcBox { kind: 0, at: 0, start: 0, end: t.setup.len() } }
+
+/// The kind of the first HEVC NAL unit with a picture in a sample, or 64 for none.
+priv fn reader_nal(packet: [u8], prefix: u64) -> u64 {
+    let p: u64 = 0
+    while packet.len() - p > prefix {
+        let size: u64 = 0
+        for i in 0..prefix { size = size << 8 | packet[p + i].to_u64() }
+        p += prefix
+        let kind = (packet[p].to_u64() >> 1) & 63
+        if kind < 32 { return kind }
+        if size > packet.len() - p { return 64 }
+        p += size
+    }
+    64
+}
+
+/// The size of the pictures as the sample entry gives it.
+priv fn reader_size(t: mp4read.TrackInfo) -> Geometry fails { Problem } {
+    let e = t.entry
+    if e.len() < 36 { fail Problem { message: "video track without a size" } }
+    geometry(e[32].to_u64() << 8 | e[33].to_u64(), e[34].to_u64() << 8 | e[35].to_u64())?
+}
+
+/// The length of most frames in nanoseconds. As in the older reader, the longest run of equal ones counts.
+priv fn reader_frame_ns(t: mp4read.TrackInfo) -> u64 fails { Problem } {
+    let (best, most) = (t.deltas[0], 0u64)
+    let i: u64 = 0
+    while i < t.deltas.len() {
+        let run = i
+        while i < t.deltas.len() && t.deltas[i] == t.deltas[run] { i += 1 }
+        if i - run > most && t.deltas[run] != 0 { most = i - run; best = t.deltas[run] }
+    }
+    let ns = copy_time(best, t.scale)
+    if ns == 0 || ns > 10000000000000 { fail Problem { message: "bad video frame time" } }
+    ns
+}
+
+/// Hands the decoded pictures to the output in the order they are shown, turned as the track says.
+priv struct ReaderOut {
+    show: ReaderShow
+    /// The keys of the pictures to come, in order, and the next of them.
+    order: Vec<u64>
+    next: u64
+    waiting: Vec<Pending>
+    src: Geometry
+    turn: Plan
+    /// How long the last picture plays.
+    last_ns: u64
+}
+
+priv fn reader_out(t: mp4read.TrackInfo, show: ReaderShow, move order: Vec<u64>, src: Geometry) -> ReaderOut fails { Problem } {
+    order.sort_u64()
+    let last = copy_time(t.deltas[t.deltas.len() - 1], t.scale)
+    ReaderOut { show: show.clone(), order, next: 0, waiting: [], src, turn: turn_plan(t.matrix, src)?,
+        last_ns: if last == 0 { reader_frame_ns(t)? } else { last } }
+}
+
+/// Takes one decoded picture and pushes those whose turn has come. Hidden ones are dropped here.
+priv fn reader_push(mut r: ReaderOut, mut output: Sink, key: u64, move pixels: Vec<u8>)
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    r.waiting.push(Pending { time: key, pixels })
+    while !r.waiting.is_empty() {
+        let next = r.order[r.next]
+        let j: u64 = 0
+        while j < r.waiting.len() && r.waiting[j].time != next { j += 1 }
+        if j == r.waiting.len() { break }
+        let .Some(ready) = r.waiting.try_remove(j) else { fail Problem { message: "invalid display queue" } }
+        r.next += 1
+        if !reader_seen(r.show, next) { continue }
+        let Pending { pixels, .. } = move ready
+        let picture = if r.turn.filters.is_empty() { move pixels } else { apply(move pixels, r.src, r.turn)? }
+        let time = reader_time(r.show, next)
+        let span = r.last_ns
+        if r.next < r.order.len() && reader_seen(r.show, r.order[r.next]) { span = reader_time(r.show, r.order[r.next]) - time }
+        output.push(move picture, time, span)?
+    }
+    if r.waiting.len() > 16 || r.waiting.len() * r.src.bytes() > LIMIT { fail Problem { message: "video reordering buffer exceeded" } }
+}
+
+/// Decodes the pictures of track `n` and writes them as the options say.
+priv fn reader_decode(o: Options, source: mp4read.TrackFile, n: u64, base_ns: u64, move audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, hevc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, vtdec.Error, hevc.Error, std.sys.IoError } {
+    let t = source.tracks[n]
+    let src = reader_size(t)?
+    let show = reader_show(t, base_ns)?
+    let stop = if o.duration_ns == 0 { 0 } else { o.start_ns + o.duration_ns }
+    let (first, end) = reader_run(source, n, show, o.start_ns, stop)?
+    let turned = turn_plan(t.matrix, src)?
+    if reader_is_hevc(t) {
+        let (stream, keys) = reader_hevc(source, n, show, first, end)?
+        let out = reader_out(t, show, keys.clone(), src)?
+        keys.sort_u64()
+        let y4m = hevc_frames(stream, 25, 1)?
+        let raw = y4m_header(y4m)?
+        // The frames have the size that the stream says, which the box may have wrong.
+        if raw.size.w != src.w || raw.size.h != src.h { fail Problem { message: "HEVC picture size differs from the MP4 track" } }
+        let step = Y4M_MARK.len() + src.bytes()
+        if (y4m.len() - raw.first) != keys.len() * step { fail Problem { message: "HEVC stream does not decode to one picture for each packet" } }
+        let output = sink(o, turned.dst, reader_frame_ns(t)?, move audio)?
+        defer Sink.close(move output)
+        reader_check_start(o, out)?
+        for i in 0..keys.len() {
+            let at = raw.first + i * step + Y4M_MARK.len()
+            reader_push(mut out, mut output, keys[i], y4m[at..at + src.bytes()].to_vec())?
+        }
+        return output.finish()?
+    }
+    let hard = Vec.new_linear<vtdec.Decoder>()
+    defer close_decoder(move hard)
+    let soft: Vec<avc.Decoder> = []
+    if o.hardware { hard.push_linear(vtdec.Decoder.new(t.setup, src.w, src.h)?) } else {
+        soft.push(try { avc.Decoder.new(t.setup, src.w, src.h)? }
+            catch { avc.Error { reason } => fail Problem { message: "H.264: $reason" } })
+    }
+    let out = reader_out(t, show, show.keys[first..end].to_vec(), src)?
+    let output = sink(o, turned.dst, reader_frame_ns(t)?, move audio)?
+    defer Sink.close(move output)
+    reader_check_start(o, out)?
+    for i in first..end {
+        let packet = reader_sample(source, n, i)?
+        let frame = if o.hardware { hard[0].decode(packet)? } else {
+            try { soft[0].decode(packet)? } catch { avc.Error { reason } => fail Problem { message: "H.264 frame $i: $reason" } }
+        }
+        reader_push(mut out, mut output, show.keys[i], move frame)?
+    }
+    if !out.waiting.is_empty() { fail Problem { message: "incomplete display queue" } }
+    output.finish()?
+}
+
+/// Fragments have no place for a late start.
+priv fn reader_check_start(o: Options, r: ReaderOut) fails { Problem } {
+    if o.format != "fmp4" || o.start_ns != 0 { return }
+    for key in r.order {
+        if !reader_seen(r.show, key) { continue }
+        if reader_time(r.show, key) != 0 { fail Problem { message: "fragmented MP4 requires video starting at zero" } }
+        return
+    }
+}
+
+/// The HEVC stream of the samples from `first` up to `end` with start codes, up to 256 MiB, and when its
+/// pictures are shown. A decoder that starts at a CRA or BLA picture leaves out the RASL pictures that
+/// follow it, as they need pictures from before, so these have no time here.
+priv fn reader_hevc(source: mp4read.TrackFile, n: u64, s: ReaderShow, first: u64, end: u64) -> (Vec<u8>, Vec<u64>)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = source.tracks[n]
+    let config = hevc_config(t.setup, reader_hvcc(t))?
+    let stream: Vec<u8> = []
+    let keys: Vec<u64> = []
+    let starts: u64 = 0
+    let open = false
+    for i in first..end {
+        let packet = reader_sample(source, n, i)?
+        let kind = reader_nal(packet, config.prefix)
+        if kind >= 16 && kind <= 21 { starts += 1; open = starts == 1 && kind != 19 && kind != 20 }
+        if open && (kind == 8 || kind == 9) { continue }
+        hevc_sample(packet, 0, packet.len(), i == first, mut config, mut stream)?
+        keys.push(s.keys[i])
+    }
+    (move stream, move keys)
+}
+
+/// Whether the output has no place for sound.
+priv fn reader_silent(o: Options) -> bool { o.raw_output() || o.video == "image" || o.format == "h264" || o.format == "gif" }
+
+/// Whether the older readers do this job right, for a file that `reader_open` could read.
+priv fn reader_plain(o: Options, source: mp4read.TrackFile, n: u64) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if source.len > LIMIT && (!o.input.ends_with(".mp4") || mov_has_fragments(o.input)?) { return false }
+    let videos: u64 = 0
+    for t in source.tracks {
+        if t.wait != 0 { return false }
+        if !t.sound && !t.spans.is_empty() { videos += 1 }
+    }
+    let t = source.tracks[n]
+    if videos != 1 || !turn_none(t.matrix) || reader_base(source)? != 0 { return false }
+    if t.start != 0 || t.length != 0 {
+        let show = reader_show(t, 0)?
+        for key in show.keys { if !reader_seen(show, key) { return false } }
+        if show.zero != show.from { return false }
+    }
+    if o.no_audio || !o.extra.is_empty() || reader_silent(o) && !(o.format == "webm" && o.require_audio) { return true }
+    let picks = copy_sound(o, source)?
+    if picks.is_empty() { return true }
+    picks.len() == 1 && sound_simple(source, picks[0]) && reader_begin(source, picks[0])? == 0
+}
+
+/// Whether this file has the reader for the job: an MP4 or MOV with H.264 or HEVC pictures to decode, and
+/// something in it that the older readers cannot do.
+fn reader_takes(o: Options) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !mov_family(o.input) || netinput.is_url(o.input) || o.video == "copy" || !o.mix.is_empty() { return false }
+    let source = reader_open(o.input)?
+    if source is .Some(file) {
+        if copy_video(file) is .Some(n) {
+            let t = file.tracks[n]
+            if reader_is_avc(t) || reader_is_hevc(t) { return !reader_plain(o, file, n)? }
+        }
+    }
+    if !mkv_map_plain(o) { fail Problem { message: "-map 0:a:N needs an MP4 or MOV with H.264 or HEVC video" } }
+    false
+}
+
+/// Does a job that `reader_takes` has agreed to. `ogg` gets the sound for WebM.
+fn reader_convert(o: Options, mut ogg: Vec<u8>, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, hevc.Native } fails { Problem, std.sys.IoError } {
+    let .Some(source) = reader_open(o.input)? else { fail Problem { message: "invalid MP4 file" } }
+    let .Some(n) = copy_video(source) else { fail Problem { message: "no video track" } }
+    let base = reader_base(source)?
+    if o.format == "webm" && o.require_audio && o.extra.is_empty() { ogg = reader_webm(o, source, base)? }
+    let audio: Option<mp4read.Audio> = if o.no_audio || reader_silent(o) { .None }
+        else if extra.is_some() { move extra } else { reader_audio(o, source, base)? }
+    try { reader_decode(o, source, n, base, move audio)? } catch {
+        Problem { message } => fail Problem { message },
+        hevc.Error { reason } => fail Problem { message: "HEVC: $reason" },
+        avcenc.Error { reason } => fail Problem { message: "H.264 encoder: $reason" },
+        avcquant.Error { reason } => fail Problem { message: "H.264 encoder: $reason" },
+        mp4write.Error { reason } => fail Problem { message: "MP4 muxer: $reason" },
+        vtenc.Error { reason } => fail Problem { message: "VideoToolbox encoder: $reason" },
+        vtdec.Error { reason } => fail Problem { message: "VideoToolbox decoder: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        _ => fail Problem { message: "invalid or unsupported FFV1 video" }
+    }
+}
+
+/// The one track of sound that the job takes, or none.
+priv fn reader_pick(o: Options, source: mp4read.TrackFile) -> Option<u64> fails { Problem } {
+    let picks = copy_sound(o, source)?
+    if picks.len() > 1 { fail Problem { message: "one audio stream goes to this output, pick it with -map 0:a:N" } }
+    if picks.is_empty() || source.tracks[picks[0]].spans.is_empty() {
+        if o.require_audio { fail Problem { message: "missing mapped audio stream" } }
+        return .None
+    }
+    .Some(picks[0])
+}
+
+priv fn reader_audio(o: Options, source: mp4read.TrackFile, base_ns: u64) -> Option<mp4read.Audio>
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    let .Some(n) = reader_pick(o, source)? else { return .None }
+    sound_track(o, source, n, sound_wait(source, n, base_ns)?)?
+}
+
+/// The sound for WebM as an Ogg Opus file.
+priv fn reader_webm(o: Options, source: mp4read.TrackFile, base_ns: u64) -> Vec<u8>
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    let .Some(n) = reader_pick(o, source)? else { return [] }
+    let wait_ns = sound_wait(source, n, base_ns)?
+    if sound_codec(source.tracks[n]) == "opus" && wait_ns == 0 {
+        let file = sound_raw(source, n)?
+        return webm_track(file.data, file.name, o)?
+    }
+    webm_track(sound_late(sound_decoded(source, n)?, wait_ns)?, "track.wav", o)?
+}
