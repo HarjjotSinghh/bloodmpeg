@@ -1,0 +1,141 @@
+namespace app
+
+// Planar YUV 4:2:0 scaling modelled on FFmpeg's swscale. Each plane is filtered in two passes,
+// rows first, then columns, with fixed-point taps that follow swscale's tap count, tap
+// positions, kernels and error-diffused normalisation. The 14-bit horizontal and 12-bit vertical
+// taps give the same 8-bit steps as swscale's C path. Neighbor is exact. The other kernels differ
+// from FFmpeg's SIMD output by a few steps at most (see tests/filters.py for the measured limits).
+// Only sizes up to 4096 reach this code, so every product fits in 64 bits.
+const SCALE_NEIGHBOR: u64 = 0
+const SCALE_BILINEAR: u64 = 1
+const SCALE_BICUBIC: u64 = 2
+const SCALE_LANCZOS: u64 = 3
+
+/// Kernel for an FFmpeg `flags=` value such as `bicubic` or `+lanczos`. Other flags are refused.
+fn scale_kernel(flags: str) -> u64 fails { Problem } {
+    let kernel = SCALE_BICUBIC
+    for word in flags.split("+") {
+        if word.is_empty() { continue }
+        if word == "neighbor" { kernel = SCALE_NEIGHBOR }
+        else if word == "bilinear" { kernel = SCALE_BILINEAR }
+        else if word == "bicubic" { kernel = SCALE_BICUBIC }
+        else if word == "lanczos" { kernel = SCALE_LANCZOS }
+        else { fail Problem { message: "scale flag '$word' is not supported (use neighbor, bilinear, bicubic or lanczos)" } }
+    }
+    kernel
+}
+
+priv struct Taps { size: u64, first: Vec<u64>, count: Vec<u64>, coef: Vec<i64> }
+
+priv fn weight(kernel: u64, f: f64) -> f64 {
+    if kernel == SCALE_BILINEAR { return std.f64.max(1.0 - f, 0.0) }
+    if kernel == SCALE_BICUBIC {
+        let c = 0.6
+        if f >= 2.0 { return 0.0 }
+        if f < 1.0 { return ((12.0 - 6.0 * c) * f * f * f + (6.0 * c - 18.0) * f * f + 6.0) / 6.0 }
+        return (-6.0 * c * f * f * f + 30.0 * c * f * f - 48.0 * c * f + 24.0 * c) / 6.0
+    }
+    if f >= 3.0 { return 0.0 }
+    if f == 0.0 { return 1.0 }
+    let pf = std.f64.PI * f
+    std.f64.sin(pf) * std.f64.sin(pf / 3.0) / (pf * pf / 3.0)
+}
+
+priv fn Taps.new(kernel: u64, src: u64, dst: u64, one: i64) -> Taps {
+    let inc: i64 = (((src << 16) + (dst >> 1)) / dst).to_i64()
+    let s = src.to_i64()
+    let d = dst.to_i64()
+    if kernel == SCALE_NEIGHBOR {
+        let t = Taps { size: 1, first: Vec.new<u64>(), count: Vec.new<u64>(), coef: Vec.new<i64>() }
+        let at: i64 = (inc >> 1) - 32768
+        for i in 0..dst {
+            let p = std.num.clamp((at + 32768 + i.to_i64() * inc) >> 16, 0, s - 1)
+            t.first.push(p.to_u64())
+            t.count.push(1)
+            t.coef.push(1)
+        }
+        return t
+    }
+    let factor: i64 = if kernel == SCALE_BILINEAR { 2 } else if kernel == SCALE_BICUBIC { 4 } else { 6 }
+    let size: i64 = if inc <= 65536 { 1 + factor } else { 1 + (factor * s + d - 1) / d }
+    size = std.num.max(std.num.min(size, s - 2), 1)
+    let t = Taps { size: size.to_u64(), first: Vec.new<u64>(), count: Vec.new<u64>(), coef: Vec.new<i64>() }
+    let at: i64 = inc - 65536
+    let raw = Vec.filled<f64>(size.to_u64(), 0.0)
+    for i in 0..dst {
+        let pos: i64 = (at - (size - 2) * 65536) >> 17
+        for j in 0..size.to_u64() { raw[j] = 0.0 }
+        let low = std.num.clamp(pos, 0, s - 1)
+        for j in 0..size.to_u64() {
+            let xx = pos + j.to_i64()
+            let dist: i64 = (xx * 131072 - at).abs() * 8192
+            if inc > 65536 { dist = dist * d / s }
+            let w = weight(kernel, dist.to_f64() / 1073741824.0)
+            let slot = (std.num.clamp(xx, 0, s - 1) - low).to_u64()
+            raw[slot] += w
+        }
+        let last = std.num.clamp(pos + size - 1, 0, s - 1)
+        let n = (last - low + 1).to_u64()
+        let total = 0.0
+        for j in 0..n { total += raw[j] }
+        let err = 0.0
+        for j in 0..n {
+            let v = raw[j] * one.to_f64() / total + err
+            let iv = std.f64.floor(v + 0.5)
+            err = v - iv
+            t.coef.push(iv.to_i64())
+        }
+        for _ in n..size.to_u64() { t.coef.push(0) }
+        t.first.push(low.to_u64())
+        t.count.push(n)
+        at += 2 * inc
+    }
+    t
+}
+
+priv fn scale_plane(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, mut out: Vec<u8>) {
+    let h = Taps.new(kernel, sw, dw, 16384)
+    let v = Taps.new(kernel, sh, dh, 4096)
+    if kernel == SCALE_NEIGHBOR {
+        for y in 0..dh {
+            let row = base + v.first[y] * sw
+            for x in 0..dw { out.push(src[row + h.first[x]]) }
+        }
+        return
+    }
+    let tmp = Vec.filled<i32>(sh * dw, 0)
+    for y in 0..sh {
+        let row = base + y * sw
+        for x in 0..dw {
+            let at = row + h.first[x]
+            let c = x * h.size
+            let sum: i64 = 0
+            for t in 0..h.count[x] { sum += src[at + t].to_i64() * h.coef[c + t] }
+            tmp[y * dw + x] = std.num.min(sum >> 7, 32767).to_i32()
+        }
+    }
+    let acc = Vec.filled<i64>(dw, 0)
+    for y in 0..dh {
+        for x in 0..dw { acc[x] = 64 << 12 }
+        let c = y * v.size
+        for t in 0..v.count[y] {
+            let w = v.coef[c + t]
+            let row = (v.first[y] + t) * dw
+            for x in 0..dw { acc[x] += tmp[row + x].to_i64() * w }
+        }
+        for x in 0..dw { out.push(std.num.clamp(acc[x] >> 19, 0, 255).to_u8()) }
+    }
+}
+
+/// Scales one frame from `input` to `output` with `kernel`. Both are even sizes.
+fn scale_frame(src: [u8], input: Geometry, output: Geometry, kernel: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(output.bytes())
+    scale_plane(src, 0, input.w, input.h, output.w, output.h, kernel, mut out)
+    let base = input.w * input.h
+    let cw = input.w / 2
+    let ch = input.h / 2
+    for plane in 0..2 {
+        scale_plane(src, base + plane * cw * ch, cw, ch, output.w / 2, output.h / 2, kernel, mut out)
+    }
+    out
+}
