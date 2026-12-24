@@ -1,0 +1,366 @@
+namespace app
+
+// Runs commands whose filter graph needs more than one stream of single pictures: several video
+// inputs, timing filters on a branch, sound next to pictures, stills and inputs with their own
+// `-ss` and `-t`. The graph is planned first and the pictures are drawn one at a time.
+
+/// The command line of such a run. `rest` holds the options for the encoder and the output.
+struct GraphArgs {
+    asks: Vec<GraphAsk>
+    spec: str
+    /// The `-vf` filters.
+    chain: str
+    maps: Vec<str>
+    rest: Vec<str>
+    duration_ns: u64
+    frames: u64
+    no_audio: bool
+}
+
+/// Filters that only the graph engine has.
+priv fn graph_needs(item: str) -> bool {
+    let (name, text) = build_item(item)
+    if graph_among(["tile", "select", "reverse", "loop", "tpad", "zoompan", "hqdn3d", "xfade", "concat", "null"], name) { return true }
+    if text.contains("enable=") || text.contains("alpha=1") { return true }
+    if name == "format" { return graph_among(["yuva420p", "rgba", "argb", "bgra", "abgr"], text) }
+    if name == "rotate" {
+        let src = Geometry { w: 64, h: 64 }
+        return try { rotate_parse(text, src)?.moves(src) } catch { _ => false }
+    }
+    false
+}
+
+// Reads the names of the `-vf` filters. Broken text stays with the ordinary code and its errors.
+priv fn graph_chain(spec: str) -> bool {
+    try { for item in split_top(spec, 44)? { if graph_needs(item.trim()) { return true } } } catch { _ => { return false } }
+    false
+}
+
+// True when a graph on one input needs the engine.
+priv fn graph_single(spec: str) -> bool {
+    let nodes = try { build_parse(spec)? } catch { _ => return false }
+    for node in nodes {
+        let (name, _) = build_item(node.text)
+        if graph_needs(node.text) || graph_among(["fps", "setpts", "trim", "fade"], name) { return true }
+        if name != "amix" && build_is_sound(node.text) { return true }
+        if name == "overlay" { if try { graph_overlay(node.text)?; false } catch { _ => true } { return true } }
+    }
+    false
+}
+
+/// True when this file has to run the command `args`.
+fn graph_call(args: [str]) -> bool {
+    if args.len() < 3 { return false }
+    let end = args.len() - 1
+    let inputs: u64 = 0
+    let graph = ""
+    let chain = ""
+    let label = ""
+    let i: u64 = 0
+    while i < end {
+        let key = args[i]
+        i += 1
+        if key == "-an" || key == "-vn" { continue }
+        if i >= end { break }
+        let value = args[i]
+        i += 1
+        if key == "-i" { inputs += 1 }
+        if key == "-filter_complex" { graph = value.clone() }
+        if key == "-vf" { chain = value.clone() }
+        if key == "-map" && value.starts_with("[") { label = value.clone() }
+    }
+    if graph.is_empty() { return !chain.is_empty() && graph_chain(chain) }
+    let labels: Vec<str> = []
+    let start = try { graph_labels(graph, 0, mut labels)? } catch { Problem { .. } => return false }
+    // A graph that is only amix makes sound files too, which the audio code does.
+    if graph[start..graph.len()].starts_with("amix") && !graph.contains(";") && !graph.contains(":v") { return false }
+    if inputs > 1 { return true }
+    (!label.is_empty() && label != "[out]") || graph_single(graph)
+}
+
+priv fn graph_ask() -> GraphAsk {
+    GraphAsk { path: "", start_ns: 0, duration_ns: 0, looped: false, rate: TimingRate { num: 0, den: 1 } }
+}
+
+/// Sorts the options. Those in front of an `-i` belong to that input.
+fn graph_args(args: [str]) -> GraphArgs fails { Problem } {
+    let end = args.len() - 1
+    let last: u64 = 0
+    for i in 0..end { if args[i] == "-i" { last = i } }
+    let out = GraphArgs { asks: [], spec: "", chain: "", maps: [], rest: ["-i", "graph.mp4"], duration_ns: 0, frames: 0, no_audio: false }
+    let ask = graph_ask()
+    let until: u64 = 0
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < end {
+        let key = args[i]
+        let front = i < last
+        i += 1
+        if key == "-vn" { fail Problem { message: "-vn is not supported with a filter graph for video" } }
+        if key == "-an" { out.no_audio = true; out.rest.push(key.clone()); continue }
+        if i == end || args[i].is_empty() { fail Problem { message: "missing value for $key" } }
+        let value = args[i]
+        i += 1
+        if key == "-i" {
+            if out.asks.len() >= AMIX_MAX { fail Problem { message: "too many inputs" } }
+            if until > 0 {
+                if until <= ask.start_ns { fail Problem { message: "-to must be after -ss" } }
+                ask.duration_ns = until - ask.start_ns
+            }
+            ask.path = value.clone()
+            out.asks.push(ask)
+            ask = graph_ask()
+            until = 0
+            seen.clear()
+            continue
+        }
+        let once = graph_among(["-ss", "-t", "-to", "-loop", "-framerate", "-filter_complex", "-vf", "-frames:v", "-vframes"], key)
+        if once && seen.contains(key) { fail Problem { message: "repeated option $key" } }
+        if once { seen.push(key.clone()) }
+        if key == "-t" || key == "-to" {
+            let ns = time_ns(value)?
+            if ns == 0 { fail Problem { message: "duration must be positive" } }
+            if key == "-t" {
+                if until > 0 { fail Problem { message: "-t conflicts with -to" } }
+                if front { ask.duration_ns = ns } else { out.duration_ns = ns }
+            } else if front {
+                if ask.duration_ns > 0 { fail Problem { message: "-t conflicts with -to" } }
+                until = ns
+            } else { fail Problem { message: "-to after the inputs is not supported, use -t" } }
+        } else if key == "-ss" {
+            if !front { fail Problem { message: "-ss after the inputs is not supported with this filter graph, put it before -i" } }
+            ask.start_ns = time_ns(value)?
+        } else if key == "-loop" && front {
+            if value != "0" && value != "1" { fail Problem { message: "expected -loop 0 or 1" } }
+            ask.looped = value == "1"
+        } else if (key == "-framerate" || key == "-r") && front {
+            let (num, den) = image_rate(value)?
+            let g = timing_gcd(num, den)
+            ask.rate = TimingRate { num: num / g, den: den / g }
+        } else if key == "-filter_complex" {
+            if !out.spec.is_empty() { fail Problem { message: "repeated option -filter_complex" } }
+            out.spec = value.clone()
+        } else if key == "-vf" {
+            if !out.chain.is_empty() { fail Problem { message: "repeated option -vf" } }
+            out.chain = value.clone()
+        } else if key == "-map" {
+            out.maps.push(value.clone())
+        } else if key == "-frames:v" || key == "-vframes" {
+            out.frames = number(value)?
+            if out.frames == 0 { fail Problem { message: "expected $key of at least 1" } }
+        } else if key == "-r" || key == "-hwaccel" || key == "-hls_time" {
+            fail Problem { message: "$key is not supported with this filter graph" }
+        } else if key == "-c" {
+            fail Problem { message: "-c is not supported with this filter graph, use -c:v or -c:a" }
+        } else {
+            out.rest.push(key.clone())
+            out.rest.push(value.clone())
+        }
+    }
+    if out.asks.is_empty() { fail Problem { message: "expected -i INPUT" } }
+    if !out.spec.is_empty() && !out.chain.is_empty() { fail Problem { message: "filter graph conflicts with -vf" } }
+    if out.frames > 0 && image_format_of(args[end]) { out.rest.push("-frames:v"); out.rest.push("1") }
+    out.rest.push(args[end].clone())
+    out
+}
+
+priv fn image_format_of(path: str) -> bool {
+    for end in [".png", ".jpg", ".jpeg", ".bmp", ".ppm"] { if path.ends_with(end) { return true } }
+    false
+}
+
+/// What the graph sends to the file: a picture reel, and a sound link or a whole input's sound.
+priv struct GraphEnds { video: Option<Reel>, track: Option<GraphTrack>, whole: u64 }
+
+priv const GRAPH_NONE: u64 = 18446744073709551615
+
+priv fn GraphEnds.pad(mut e: GraphEnds, mut b: GraphBuild, pad: u64) fails { Problem } {
+    if b.pads[pad].sound {
+        if e.track.is_some() || e.whole != GRAPH_NONE { fail Problem { message: "expected at most one audio output" } }
+        e.track = .Some(b.take_track(pad))
+    } else {
+        if e.video.is_some() { fail Problem { message: "expected exactly one video output" } }
+        e.video = .Some(b.take_reel(pad))
+    }
+}
+
+// Follows `-map`, or FFmpeg's choice of streams without it.
+priv fn graph_ends(mut b: GraphBuild, inputs: [GraphInput], maps: [str], no_audio: bool) -> GraphEnds fails { Problem } {
+    let e = GraphEnds { video: .None, track: .None, whole: GRAPH_NONE }
+    // Outputs without a label go to the file by themselves.
+    for pad in 0..b.pads.len() {
+        if !b.pads[pad].used && b.pads[pad].name.starts_with("[") { b.pads[pad].used = true; e.pad(mut b, pad)? }
+    }
+    for map in maps {
+        if map.starts_with("[") && map.ends_with("]") && map.len() > 2 {
+            let name = map[1..map.len() - 1].clone()
+            let .Some(pad) = b.find(name) else { fail Problem { message: "-map $map does not name an output of the graph" } }
+            if b.pads[pad].used { fail Problem { message: "-map $map names a link that is already used" } }
+            b.pads[pad].used = true
+            e.pad(mut b, pad)?
+            continue
+        }
+        let .Some(found) = build_stream(map, false) else { fail Problem { message: "unsupported -map $map" } }
+        if !map.contains(":") { fail Problem { message: "unsupported -map $map, name a stream such as $map:v" } }
+        if found.0 >= inputs.len() { fail Problem { message: "there is no input ${found.0}" } }
+        if found.1 {
+            if e.track.is_some() || e.whole != GRAPH_NONE { fail Problem { message: "expected at most one audio output" } }
+            if !inputs[found.0].has_sound() { fail Problem { message: "${inputs[found.0].path} has no audio stream" } }
+            e.whole = found.0
+            b.read[found.0] = true
+        } else {
+            let pad = b.open(inputs, found.0, false)?
+            e.pad(mut b, pad)?
+        }
+    }
+    for pad in b.pads { if !pad.used { fail Problem { message: "graph output [${pad.name}] needs a matching -map" } } }
+    if maps.is_empty() {
+        if e.video.is_none() {
+            let best = GRAPH_NONE
+            let area: u64 = 0
+            for k in 0..inputs.len() {
+                if inputs[k].reel is .Some(r) { if r.w * r.h > area { best = k; area = r.w * r.h } }
+            }
+            if best != GRAPH_NONE { let pad = b.open(inputs, best, false)?; e.pad(mut b, pad)? }
+        }
+        if e.track.is_none() && !no_audio {
+            let most: u64 = 0
+            for k in 0..inputs.len() {
+                let channels = inputs[k].channels()
+                if channels > most { most = channels; e.whole = k }
+            }
+            if e.whole != GRAPH_NONE { b.read[e.whole] = true }
+        }
+    }
+    for k in 0..inputs.len() { if !b.read[k] { fail Problem { message: "input $k is not used by the graph" } } }
+    if e.video.is_none() { fail Problem { message: "expected exactly one video output" } }
+    e
+}
+
+/// The channels of the input's sound, 0 without sound.
+fn GraphInput.channels(i: GraphInput) -> u64 {
+    if i.track is .Some(t) { return t.channels }
+    if i.wav.is_empty() { return 0 }
+    try { read_wav(i.wav)?.channels } catch { _ => 0 }
+}
+
+// The sound of the file. An AAC track that nothing cuts or filters goes on as it is.
+priv fn graph_audio(move e: GraphEnds, mut inputs: Vec<GraphInput>, o: Options, duration_ns: u64) -> Option<mp4read.Audio> fails { Problem } {
+    let wav: Vec<u8> = []
+    if e.track.take() is .Some(track) {
+        if o.no_audio { fail Problem { message: "-an conflicts with a mapped audio output" } }
+        if o.audio == "copy" { fail Problem { message: "joined audio requires AAC encoding, not copy" } }
+        if !o.af.is_empty() { fail Problem { message: "-af cannot follow sound from the filter graph, add the filters to the graph" } }
+        wav = track_wav(move track)?
+    } else if e.whole != GRAPH_NONE {
+        if o.no_audio { fail Problem { message: "-an conflicts with a mapped audio output" } }
+        let input = inputs[e.whole]
+        if input.start_ns == 0 && input.duration_ns == 0 && duration_ns == 0 && input.track.is_some() {
+            let .Some(track) = inputs[e.whole].track.take() else { return .None }
+            return .Some(transcode_audio(move track, o)?)
+        }
+        if o.audio == "copy" { fail Problem { message: "-c:a copy cannot cut sound here, use AAC encoding" } }
+        wav = inputs[e.whole].sound()?
+    } else {
+        if o.edits_pcm() || o.require_audio { fail Problem { message: "the output has no audio stream" } }
+        return .None
+    }
+    wav = edit_wav(move wav, o)?
+    if duration_ns > 0 { wav = trim_wav(wav, 0, duration_ns)? }
+    .Some(encode_pcm(wav, o)?)
+}
+
+/// Runs the graph of `args` and writes the output file.
+fn graph_main(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    try { graph_work(args)? }
+    catch {
+        Problem { message } => fail Problem { message },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        avcenc.Error { reason } => fail Problem { message: "H.264 encoder: $reason" },
+        avcquant.Error { reason } => fail Problem { message: "H.264 encoder: $reason" },
+        vtenc.Error { reason } => fail Problem { message: "hardware encoder: $reason" },
+        mp4write.Error { reason } => fail Problem { message: "MP4 muxer: $reason" },
+        _ => fail Problem { message: "FFV1 encoding failed" }
+    }
+}
+
+priv fn graph_work(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, opus.Native, mp3.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, mp4write.Error, std.sys.IoError } {
+    let parsed = graph_args(args)?
+    let o = options(parsed.rest)?
+    let picture = o.image_output()
+    if picture && (parsed.frames != 1 || o.image_sequence() || !image_format_of(o.output)) {
+        fail Problem { message: "a filter graph writes one picture, use -frames:v 1 and a PNG, JPEG, BMP or PPM file" }
+    }
+    if !picture {
+        if o.to_pipe() || o.live() || o.audio_only || o.raw_output() || (o.format != "mp4" && o.format != "mkv") {
+            fail Problem { message: "this filter graph writes MP4, MOV or MKV files only" }
+        }
+        if o.video != "h264" && o.video != "ffv1" { fail Problem { message: "expected an H.264 or FFV1 encoder" } }
+    }
+    let output = o.output.clone()
+    if std.sys.Fs.exists(output)? { fail Problem { message: "output already exists: $output" } }
+
+    let inputs: Vec<GraphInput> = []
+    for ask in parsed.asks { inputs.push(graph_open(ask, LIMIT / parsed.asks.len())?) }
+    let b = build_new(mut inputs)?
+    let maps = parsed.maps.clone()
+    let spec = parsed.spec.clone()
+    if !parsed.chain.is_empty() {
+        // `-vf` filters the one video that goes into the file.
+        let from: u64 = 0
+        let placed = false
+        for m in 0..maps.len() {
+            if build_stream(maps[m], false) is .Some(found) && !found.1 && !placed { from = found.0; maps[m] = "[vf]"; placed = true }
+        }
+        if !maps.is_empty() && !placed { fail Problem { message: "-vf needs a video stream" } }
+        while maps.is_empty() && from + 1 < inputs.len() && inputs[from].reel.is_none() { from += 1 }
+        spec = "[$from:v]${parsed.chain}${if maps.is_empty() { "" } else { "[vf]" }}"
+    }
+    build_graph(mut b, spec, inputs)?
+    let ends = graph_ends(mut b, inputs, maps, o.no_audio)?
+    let .Some(root) = ends.video.take() else { fail Problem { message: "expected exactly one video output" } }
+    if parsed.duration_ns > 0 {
+        root = reel_trim(root, ReelCut { start: -1, end: (parsed.duration_ns / 1000).to_i64(), span: -1, start_frame: -1, end_frame: -1 })
+    }
+    if parsed.frames > 0 {
+        root = reel_trim(root, ReelCut { start: -1, end: -1, span: -1, start_frame: -1, end_frame: std.num.min(parsed.frames, REEL_FRAMES).to_i64() })
+    }
+    let slots = reel_slots(root)?
+    let size = geometry(root.w, root.h)?
+    let easel = easel_new(b.board, slots)
+    if picture {
+        let cel = easel.draw(b.board, mut inputs, slots[0].pic)?
+        let rgb = image_from_frame(cel.pix, size.w, size.h)
+        let data = image_encode(o.format, size.w, size.h, rgb, o.img.quality)?
+        image_write(output, data)?
+        std.sys.Stdio.eprintln("wrote $output (${data.len()} bytes)")
+        return
+    }
+    let frame_ns = graph_frame_ns(root, inputs)
+    let audio = graph_audio(move ends, mut inputs, o, parsed.duration_ns)?
+    let encoder = sink(o, size, frame_ns, move audio)?
+    defer Sink.close(move encoder)
+    for slot in slots {
+        let cel = easel.draw(b.board, mut inputs, slot.pic)?
+        if cel.pix.len() != size.bytes() { fail Problem { message: "invalid frame length" } }
+        encoder.push(std.mem.replace(mut cel.pix, []), slot.t, slot.dur)?
+    }
+    let result = encoder.finish()?
+    if !o.metadata.is_empty() { result = write_tags(move result, o.metadata)? }
+    if o.mov { result = mov_quicktime(result)? }
+    let fd = std.sys.Fs.open(output, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, result)?
+    std.sys.Stdio.eprintln("wrote $output (${result.len()} bytes)")
+}
+
+// The length of one picture for the encoder's rate control: the rate of the output, or that of the
+// first video input when the output has none.
+priv fn graph_frame_ns(root: Reel, inputs: [GraphInput]) -> u64 {
+    if root.rate.num > 0 { return (root.rate.den * 1000000000 + root.rate.num / 2) / root.rate.num }
+    for input in inputs {
+        if input.reel is .Some(r) { if r.rate.num > 0 { return (r.rate.den * 1000000000 + r.rate.num / 2) / r.rate.num } }
+    }
+    40000000
+}

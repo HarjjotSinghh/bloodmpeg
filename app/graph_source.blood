@@ -1,0 +1,268 @@
+namespace app
+
+// Inputs of a filter graph: H.264 films in the MP4 family, Matroska and MPEG-TS, still pictures,
+// and files that only hold sound. A film is read forward one picture at a time. Its times are put
+// back on the grid of its frame rate, because the readers round them to milliseconds.
+
+/// One `-i` with the options in front of it.
+struct GraphAsk { path: str, start_ns: u64, duration_ns: u64, looped: bool, rate: TimingRate }
+
+/// A film that is being decoded. An indexed file keeps its packets on disk, and `packets` is empty.
+struct GraphFilm {
+    index: Option<mp4read.Index>
+    packets: Vec<Vec<u8>>
+    times: Vec<u64>
+    order: Vec<u64>
+    decoder: avc.Decoder
+    size: Geometry
+    next: u64
+    pending: Vec<Pending>
+    limit: u64
+}
+
+/// An open input. `base` is the number of its first picture on the board, the others follow.
+struct GraphInput {
+    path: str
+    base: u64
+    given: u64
+    reel: Option<Reel>
+    /// The film, or nothing for a still picture or sound alone.
+    films: Vec<GraphFilm>
+    still: Option<Cel>
+    track: Option<mp4read.Audio>
+    /// Decoded sound of a file that is not AAC.
+    wav: Vec<u8>
+    start_ns: u64
+    duration_ns: u64
+}
+
+fn GraphInput.shown(i: GraphInput) -> u64 { i.given }
+
+fn GraphInput.has_sound(i: GraphInput) -> bool { i.track.is_some() || !i.wav.is_empty() }
+
+/// How many pictures the input can deliver.
+fn GraphInput.pictures(i: GraphInput) -> u64 {
+    if i.films.len() > 0 { i.films[0].order.len() } else if i.still.is_some() { 1 } else { 0 }
+}
+
+priv fn graph_still(path: str) -> bool {
+    path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg") || path.ends_with(".bmp") || path.ends_with(".ppm")
+}
+
+/// Opens the input. `limit` caps the bytes of decoded pictures that may wait for their turn.
+fn graph_open(ask: GraphAsk, limit: u64) -> GraphInput
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    let path = ask.path.clone()
+    let input = GraphInput {
+        path, base: 0, given: 0, reel: .None, films: [], still: .None, track: .None, wav: [],
+        start_ns: ask.start_ns, duration_ns: ask.duration_ns
+    }
+    if graph_still(ask.path) { graph_open_still(mut input, ask)?; return move input }
+    if ask.looped { fail Problem { message: "-loop works on pictures only, not on ${ask.path}" } }
+    if ask.rate.num != 0 { fail Problem { message: "-framerate works on pictures only, not on ${ask.path}" } }
+    if external_audio(ask.path) { input.wav = audio_wav(ask.path, load(ask.path)?)?; return move input }
+    if ask.path.ends_with(".wav") {
+        input.wav = load(ask.path)?
+        let _ = read_wav(input.wav)?
+        return move input
+    }
+    if ask.path.ends_with(".m4a") || ask.path.ends_with(".aac") {
+        input.track = .Some(audio_input(load(ask.path)?, ask.path)?)
+        return move input
+    }
+    graph_open_film(mut input, ask, limit)?
+    input
+}
+
+priv fn graph_open_still(mut input: GraphInput, ask: GraphAsk) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let data = load(ask.path)?
+    let img = image_load(data)?
+    let alpha: Vec<u8> = if data.len() > 8 && data[0] == 137 {
+        try { png.decode_alpha(data, IMAGE_PIXELS)? } catch { png.Error { reason } => fail Problem { message: "PNG: $reason" } }
+    } else { [] }
+    if img.width > 4096 || img.height > 4096 { fail Problem { message: "a picture in a graph is at most 4096x4096" } }
+    let rate = if ask.rate.num == 0 { TimingRate { num: 25, den: 1 } } else { ask.rate }
+    let reel = Reel {
+        shots: [Shot { t: 0, dur: 1, pic: 0 }], tb: TimingRate { num: rate.den, den: rate.num }, rate, end: 1,
+        endless: ask.looped, w: img.width, h: img.height, alpha: !alpha.is_empty()
+    }
+    if ask.looped { reel.shots = [Shot { t: n.to_i64(), dur: 1, pic: 0 } for n in 0..REEL_FRAMES] }
+    if !ask.looped && ask.start_ns > 0 { fail Problem { message: "-ss is past the end of ${ask.path}" } }
+    input.reel = .Some(graph_window(reel, ask, 0)?)
+    input.still = .Some(cel_from_rgb(img.rgb, move alpha, img.width, img.height))
+}
+
+/// Keeps what `-ss` and `-t` leave of an input and moves its start to 0.
+priv fn graph_window(r: Reel, ask: GraphAsk, origin: i64) -> Reel fails { Problem } {
+    let nano = TimingRate { num: 1, den: 1000000000 }
+    if ask.start_ns > 1000000000000000 || ask.duration_ns > 1000000000000000 { fail Problem { message: "time out of range" } }
+    let skip = reel_near(ask.start_ns.to_i64(), nano, r.tb) + origin
+    let span = if ask.duration_ns == 0 { -1 } else { reel_near(ask.duration_ns.to_i64(), nano, r.tb) }
+    let out: Vec<Shot> = []
+    let end: i64 = 0
+    let cut = false
+    for s in r.shots {
+        let t = s.t - skip
+        if t < 0 { continue }
+        if span >= 0 && (t >= span || (out.len() > 0 && t - out[0].t >= span)) { cut = true; break }
+        out.push(Shot { t, dur: s.dur, pic: s.pic })
+        end = t + s.dur
+    }
+    if out.is_empty() { fail Problem { message: "-ss and -t leave no pictures of ${ask.path}" } }
+    let kept = reel_like(r, move out, end)
+    if cut { kept.endless = false }
+    kept
+}
+
+priv fn graph_open_film(mut input: GraphInput, ask: GraphAsk, limit: u64) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = ask.path.clone()
+    let index: Option<mp4read.Index> = .None
+    let packets: Vec<Vec<u8>> = []
+    let times: Vec<u64> = []
+    let config: Vec<u8> = []
+    let frame_ns: u64 = 0
+    let size = Geometry { w: 0, h: 0 }
+    let count: u64 = 0
+    // Matroska keeps milliseconds, so its times are already exact.
+    let coarse = path.ends_with(".mkv")
+    if mov_family(path) && !mov_has_fragments(path)? {
+        let found = file_index(path)?
+        size = geometry(found.width, found.height)?
+        times = found.times_ms.clone()
+        config = found.config.clone()
+        frame_ns = found.frame_ns
+        count = found.packets.len()
+        input.track = found.audio.take()
+        index = .Some(move found)
+    } else {
+        let movie = graph_movie(path)?
+        size = geometry(movie.width, movie.height)?
+        input.track = movie.audio.take()
+        times = movie.times_ms.clone()
+        config = movie.config.clone()
+        frame_ns = movie.frame_ns
+        packets = std.mem.replace(mut movie.packets, [])
+        count = packets.len()
+    }
+    if times.is_empty() { fail Problem { message: "$path has no video frames" } }
+    if count != times.len() { fail Problem { message: "$path has an unexpected packet count" } }
+    let order = times.clone()
+    order.sort_u64()
+    for i in 1..order.len() {
+        if order[i] == order[i - 1] { fail Problem { message: "$path has two pictures at the same time" } }
+    }
+    let ticks = path.ends_with(".ts") || path.ends_with(".m2ts")
+    let reel = graph_film_reel(order, frame_ns, coarse, ticks)
+    reel.w = size.w
+    reel.h = size.h
+    let origin = if input.track.is_some() { 0 } else { reel.shots[0].t }
+    input.reel = .Some(graph_window(reel, ask, origin)?)
+    let decoder = try { avc.Decoder.new(config, size.w, size.h)? }
+        catch { avc.Error { reason } => fail Problem { message: "H.264: $reason" } }
+    input.films.push(GraphFilm { index, packets, times, order, decoder, size, next: 0, pending: [], limit })
+}
+
+// Reads a Matroska, MPEG-TS or fragmented film into memory.
+priv fn graph_movie(path: str) -> mp4read.Movie needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if path.ends_with(".mkv") {
+        let m = mkv_open(path)?
+        let .Some(v) = mkv_nth(m, 1, 0) else { fail Problem { message: "$path has no video track" } }
+        return mkv_movie(m, v, mkv_nth(m, 2, 0))?
+    }
+    if path.ends_with(".ts") || path.ends_with(".m2ts") { return ts_in_movie(load(path)?)? }
+    if !mov_family(path) {
+        fail Problem { message: "a graph reads MP4, MOV, MKV, TS, pictures and sound files, not $path" }
+    }
+    let data = mov_plain(path, load(path)?)?
+    try { mp4read.parse(data)? }
+        catch { mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" } }
+}
+
+/// The reel of a film from its sorted times in milliseconds. FFmpeg writes MP4 with a time base of
+/// the frame rate, doubled until it passes 10000, and MPEG-TS with 1/90000.
+priv fn graph_film_reel(order: [u64], frame_ns: u64, coarse: bool, ticks: bool) -> Reel {
+    let found = probe_rate(frame_ns)
+    let known = found.num != 0 && found.num <= 1000000 && found.den <= 1000000
+    let rate = if known { TimingRate { num: found.num, den: found.den } } else { TimingRate { num: 0, den: 1 } }
+    let milli = TimingRate { num: 1, den: 1000 }
+    let tb = milli
+    if ticks { tb = TimingRate { num: 1, den: 90000 } }
+    else if known && !coarse {
+        let den = rate.num
+        while den < 10000 { den *= 2 }
+        tb = TimingRate { num: 1, den }
+    }
+    let frame = TimingRate { num: rate.den, den: rate.num }
+    let snapped: Vec<i64> = []
+    if known && !coarse {
+        for ms in order {
+            let k = reel_near(ms.to_i64(), milli, frame)
+            let off = reel_near(k, frame, milli) - ms.to_i64()
+            snapped.push(if off.abs() <= 1 { reel_near(k, frame, tb) } else { reel_near(ms.to_i64(), milli, tb) })
+        }
+        // Pictures closer together than the grid keep their own times.
+        for i in 1..snapped.len() { if snapped[i] <= snapped[i - 1] { snapped = []; break } }
+    }
+    let dur = std.num.max(1, if known { reel_near(1, frame, tb) } else { frame_ns.to_i64() / 1000000 })
+    let shots: Vec<Shot> = []
+    for i in 0..order.len() {
+        let t = if snapped.len() == order.len() { snapped[i] } else { reel_near(order[i].to_i64(), milli, tb) }
+        shots.push(Shot { t, dur, pic: i })
+    }
+    let end = shots[shots.len() - 1].t + dur
+    Reel { shots, tb, rate, end, endless: false, w: 0, h: 0, alpha: false }
+}
+
+/// Gives the next picture in display order, or an empty one when `keep` is false.
+fn GraphInput.advance(mut i: GraphInput, keep: bool) -> Cel needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    i.given += 1
+    if i.films.is_empty() {
+        if i.still is .Some(c) { return c.duplicate() }
+        fail Problem { message: "${i.path} has no pictures" }
+    }
+    let pixels = graph_decode(mut i.films[0], i.given - 1)?
+    if !keep { return cel_new(0, 0, []) }
+    cel_new(i.films[0].size.w, i.films[0].size.h, move pixels)
+}
+
+// Decodes until picture `n` in display order is ready.
+priv fn graph_decode(mut f: GraphFilm, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if n >= f.order.len() { fail Problem { message: "picture $n is past the end of the input" } }
+    let want = f.order[n]
+    while true {
+        let j: u64 = 0
+        while j < f.pending.len() && f.pending[j].time != want { j += 1 }
+        if j < f.pending.len() {
+            let .Some(ready) = f.pending.try_remove(j) else { fail Problem { message: "invalid display queue" } }
+            let Pending { pixels, .. } = move ready
+            return move pixels
+        }
+        if f.next >= f.times.len() { fail Problem { message: "incomplete display queue" } }
+        let owned: Vec<u8> = if f.index is .Some(index) {
+            try { index.packet(f.next)? }
+            catch {
+                mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+                std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+            }
+        } else { std.mem.replace(mut f.packets[f.next], []) }
+        let frame = try { f.decoder.decode(owned.view_of())? }
+            catch { avc.Error { reason } => fail Problem { message: "H.264 frame ${f.next}: $reason" } }
+        f.pending.push(Pending { time: f.times[f.next], pixels: frame })
+        f.next += 1
+        if f.pending.len() > 16 || f.pending.len() * f.size.bytes() > f.limit {
+            fail Problem { message: "video reordering buffer exceeded" }
+        }
+    }
+    []
+}
+
+/// The sound of the input as 16-bit PCM in a WAV file, cut by its `-ss` and `-t`.
+fn GraphInput.sound(i: GraphInput) -> Vec<u8> fails { Problem } {
+    let wav: Vec<u8> = if i.track is .Some(track) {
+        try { decode_audio(track)? }
+            catch { Problem { message } => fail Problem { message }, e => fail Problem { message: "PCM conversion: $e" } }
+    } else { i.wav.clone() }
+    if wav.is_empty() { fail Problem { message: "${i.path} has no audio stream" } }
+    if i.start_ns == 0 && i.duration_ns == 0 { return move wav }
+    trim_wav(wav, i.start_ns, i.duration_ns)?
+}
