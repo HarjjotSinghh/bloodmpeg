@@ -1,0 +1,245 @@
+namespace flv
+
+/// Tags of one kind that carry packets, which is 38 hours of 30 pictures per second.
+const MAX_PACKETS: u64 = 4000000
+/// Tags of any kind, so that a file of empty ones ends.
+const MAX_TAGS: u64 = 20000000
+/// Bytes that are read at a time while the headers of the tags are looked at.
+const WINDOW: u64 = 64 * 1024
+/// Bytes at the start of a payload that say what it holds.
+const PEEK: u64 = 16
+/// Bytes in the decoder settings of a track.
+const MAX_CONFIG: u64 = 1024 * 1024
+
+/// One packet, which stays in the file.
+@derive(Copy, Eq, Show)
+pub struct Packet {
+    pub at: u64
+    pub size: u64
+    /// When it is decoded, in milliseconds.
+    pub ms: u64
+    /// How much later than that it is shown, in milliseconds. It may be negative.
+    pub shift: i64
+    pub key: bool
+}
+
+pub struct Track {
+    /// None for a codec that is not known here.
+    pub codec: Option<Codec>
+    /// What to call the codec in a message.
+    pub name: str
+    /// The avcC or hvcC record, or the AudioSpecificConfig. Empty for MP3.
+    pub config: Vec<u8> = []
+    pub packets: Vec<Packet> = []
+}
+
+/// The tracks of a file, whose packets stay on disk.
+pub struct File {
+    pub video: Option<Track> = .None
+    pub sound: Option<Track> = .None
+    /// Whether the file ends inside a tag. That tag is left out.
+    pub cut: bool = false
+    priv path: str
+    /// The file as it was when it was opened.
+    priv seen: std.sys.Stat
+}
+
+/// Opens a file of any length and lists its packets.
+///
+/// Memory holds about 40 bytes per packet, and there may be 4,000,000 per track. A file that ends inside
+/// a tag, as a recording does that was stopped, gives the whole tags before it. A track of a codec that
+/// is not known here has a name and no packets. Settings that change in the middle are refused.
+pub fn open(path: str) -> File needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let seen = std.sys.Fs.stat_fd(fd)?
+    check(seen.kind is .File, "not a regular file")?
+    let w = Window { start: 0, bytes: [], len: seen.len }
+    check(seen.len >= 9 && w.has(fd, 0, 9)?, "not an FLV file")?
+    let head = w.view(0, 9)
+    check(head[0] == 70 && head[1] == 76 && head[2] == 86 && head[3] == 1, "not an FLV file")?
+    let first = number(head, 5, 4)
+    check(first >= 9 && first <= seen.len, "bad header size")?
+    let f = File { path: path.clone(), seen }
+    f.walk(fd, mut w, first)?
+    f
+}
+
+/// Goes through the tags. The first one follows the four bytes of a size that belongs to no tag.
+priv fn File.walk(mut f: File, fd: std.os.Fd, mut w: Window, first: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let at = first + TAG_TAIL
+    let count: u64 = 0
+    while at < w.len {
+        check(count < MAX_TAGS, "too many tags")?
+        count += 1
+        if w.len - at < TAG_HEAD { f.cut = true; return }
+        w.has(fd, at, TAG_HEAD)?
+        let head = w.view(at, TAG_HEAD)
+        let kind = head[0].to_u64()
+        let size = number(head, 1, 3)
+        let ms = head[7].to_u64() << 24 | number(head, 4, 3)
+        check(kind & 0x20 == 0, "encrypted tags are not supported")?
+        check(kind == TAG_SOUND || kind == TAG_VIDEO || kind == TAG_SCRIPT, "damaged tag at byte $at")?
+        let body = at + TAG_HEAD
+        if size > w.len - body { f.cut = true; return }
+        if kind != TAG_SCRIPT && size > 0 {
+            let peek = std.num.min(size, PEEK)
+            w.has(fd, body, peek)?
+            let start = std.slice.to_vec(w.view(body, peek))
+            let t = if kind == TAG_VIDEO { video_tag(start, size)? } else { sound_tag(start, size)? }
+            if kind == TAG_VIDEO { track_add(fd, mut f.video, t, body, size, ms)? } else { track_add(fd, mut f.sound, t, body, size, ms)? }
+        }
+        at = body + size + TAG_TAIL
+    }
+}
+
+/// What a tag holds.
+@derive(Copy)
+priv enum Part {
+    /// Decoder settings.
+    Config
+    /// A packet that is shown so much after it is decoded.
+    Packet(i64)
+    /// Nothing that is needed.
+    Other
+}
+
+/// The start of a payload.
+priv struct Start {
+    codec: Option<Codec>
+    name: str
+    key: bool
+    part: Part
+    /// Bytes before the settings or the packet.
+    skip: u64
+}
+
+priv fn unknown(name: str) -> Start { Start { codec: .None, name: name.clone(), key: false, part: .Other, skip: 0 } }
+
+/// A number of 24 bits that may be negative.
+priv fn signed(v: u64) -> i64 { if v >= 0x800000 { v.to_i64() - 0x1000000 } else { v.to_i64() } }
+
+priv fn video_tag(d: [u8], size: u64) -> Start fails { Error } {
+    if d[0] & 0x80 != 0 { return enhanced_tag(d, size)? }
+    let kind = d[0] >> 4
+    let codec = d[0] & 15
+    if codec != 7 {
+        let names: [str; 8] = ["codec 0", "codec 1", "Sorenson H.263", "Screen Video", "VP6", "VP6 with alpha", "Screen Video 2", ""]
+        return unknown(if codec < 7 { names[codec] } else if codec == 12 { "HEVC with the codec number 12" } else { "codec $codec" })
+    }
+    let out = Start { codec: .Some(.Avc), name: "H.264", key: kind == 1, part: .Other, skip: 5 }
+    // A command for the player and not a picture.
+    if kind == 5 { return out }
+    check(size >= 5 && d.len() >= 5, "video tag is too short")?
+    check(d[1] <= 2, "bad H.264 packet type")?
+    if d[1] == 0 { out.part = .Config } else if d[1] == 1 { out.part = .Packet(signed(number(d, 2, 3))) }
+    out
+}
+
+/// The video header of Enhanced RTMP: a packet type and a code of four letters.
+priv fn enhanced_tag(d: [u8], size: u64) -> Start fails { Error } {
+    let kind = d[0] >> 4 & 7
+    let sort = d[0] & 15
+    check(size >= 5 && d.len() >= 5, "video tag is too short")?
+    if sort == 6 { return unknown("several video tracks in one tag") }
+    check(sort <= 5, "video tags with extra data are not supported")?
+    let hevc = std.bytes.eq(d[1..5], std.bytes.of_str("hvc1"))
+    if !hevc && !std.bytes.eq(d[1..5], std.bytes.of_str("avc1")) {
+        for (code, name) in [("av01", "AV1"), ("vp09", "VP9"), ("vp08", "VP8"), ("vvc1", "VVC")] {
+            if std.bytes.eq(d[1..5], std.bytes.of_str(code)) { return unknown(name) }
+        }
+        return unknown("a codec with an unknown code")
+    }
+    let out = Start { codec: .Some(if hevc { .Hevc } else { .Avc }), name: if hevc { "HEVC" } else { "H.264" }, key: kind == 1, part: .Other, skip: 5 }
+    if kind == 5 { return out }
+    if sort == 0 { out.part = .Config }
+    if sort == 3 { out.part = .Packet(0) }
+    if sort == 1 {
+        check(size >= 8 && d.len() >= 8, "video tag is too short")?
+        out.part = .Packet(signed(number(d, 5, 3)))
+        out.skip = 8
+    }
+    out
+}
+
+priv fn sound_tag(d: [u8], size: u64) -> Start fails { Error } {
+    let codec = d[0] >> 4
+    // Codec 14 is MP3 at 8 kHz.
+    if codec == 2 || codec == 14 { return Start { codec: .Some(.Mp3), name: "MP3", key: true, part: .Packet(0), skip: 1 } }
+    if codec != 10 {
+        let names: [str; 16] = ["PCM", "ADPCM", "", "PCM", "Nellymoser", "Nellymoser", "Nellymoser", "G.711 A-law", "G.711 mu-law",
+            "sound with an enhanced header", "", "Speex", "codec 12", "codec 13", "", "codec 15"]
+        return unknown(names[codec])
+    }
+    check(size >= 2 && d.len() >= 2, "sound tag is too short")?
+    check(d[1] <= 1, "bad AAC packet type")?
+    Start { codec: .Some(.Aac), name: "AAC", key: true, part: if d[1] == 0 { .Config } else { .Packet(0) }, skip: 2 }
+}
+
+/// Adds what one tag holds to its track.
+priv fn track_add(fd: std.os.Fd, mut track: Option<Track>, s: Start, body: u64, size: u64, ms: u64)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let t = track.take() ?? Track { codec: s.codec, name: s.name.clone() }
+    t.add(fd, s, body, size, ms)?
+    track = .Some(move t)
+}
+
+priv fn Track.add(mut t: Track, fd: std.os.Fd, s: Start, body: u64, size: u64, ms: u64)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check(t.codec == s.codec && t.name == s.name, "the codec changes from ${t.name} to ${s.name}")?
+    if s.skip > size { return }
+    match s.part {
+        .Config => {
+            let config = fetch(fd, body + s.skip, size - s.skip, MAX_CONFIG)?
+            // Some writers end a track with empty settings.
+            if config.is_empty() { return }
+            check(t.config.is_empty() || std.bytes.eq(t.config, config), "the ${t.name} settings change in the middle of the file")?
+            t.config = config
+        }
+        .Packet(shift) => {
+            if size == s.skip { return }
+            check(t.codec == .Some(.Mp3) || !t.config.is_empty(), "${t.name} packet before the decoder settings")?
+            check(t.packets.len() < MAX_PACKETS, "too many packets")?
+            t.packets.push(Packet { at: body + s.skip, size: size - s.skip, ms, shift, key: s.key })
+        }
+        .Other => {}
+    }
+}
+
+priv fn fetch(fd: std.os.Fd, at: u64, size: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check(size <= most, "packet is too large")?
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let got = std.sys.Fs.read_at(fd, at, size, mut bytes)?
+    check(got == size, "file ends early")?
+    bytes.into_vec()
+}
+
+/// The part of the file that was read last.
+priv struct Window {
+    start: u64
+    bytes: Vec<u8>
+    len: u64
+}
+
+/// Makes `size` bytes at `at` ready for `view`. False if the file does not hold them.
+priv fn Window.has(mut w: Window, fd: std.os.Fd, at: u64, size: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if at > w.len || size > w.len - at { return false }
+    if at >= w.start && at + size <= w.start + w.bytes.len() { return true }
+    w.bytes = fetch(fd, at, std.num.min(w.len - at, WINDOW), WINDOW)?
+    w.start = at
+    true
+}
+
+priv fn Window.view(w: Window, at: u64, size: u64) -> [u8] { w.bytes[at - w.start..at - w.start + size] }
+
+/// Reads one packet. The file is opened for it, and refused when it was replaced or written to since
+/// `open`.
+pub fn File.packet(f: File, p: Packet) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(f.path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let now = std.sys.Fs.stat_fd(fd)?
+    if now.file_id() != f.seen.file_id() || now.len != f.seen.len || now.modified != f.seen.modified {
+        fail Error { reason: "file changed after it was opened" }
+    }
+    fetch(fd, p.at, p.size, TAG_MOST)?
+}
