@@ -148,15 +148,17 @@ def mp4_errors():
     for name in ["constrained", "slices"]:
         convert("-i", name + ".mp4", name + ".mkv")
         assert pixels(name + ".mkv") == pixels(name + ".mp4"), name
-    for name in ["alac", "broken"]:
-        convert("-i", name + ".mp4", "bad.mkv", reject=True)
-        assert not Path("bad.mkv").exists()
+    convert("-i", "alac.mp4", "alac.mkv")
+    assert pixels("alac.mkv") == pixels("alac.mp4")
+    assert [s["codec_name"] for s in probe("alac.mkv")[0]] == ["ffv1", "aac"]
+    convert("-i", "broken.mp4", "bad.mkv", reject=True)
+    assert not Path("bad.mkv").exists()
     for source in ["alac.mp4", "tracks.mp4"]:
         target = "video-" + source
         convert("-i", source, "-an", "-c:v", "copy", target)
         verify_copy(source, target, "v")
         assert not packets(target, "a")
-    print("PASS several slices, constrained intra, unwanted audio tracks and damaged video")
+    print("PASS several slices, constrained intra, ALAC sound, unwanted audio tracks and damaged video")
 
 
 def audio():
