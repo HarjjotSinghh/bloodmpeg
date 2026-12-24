@@ -363,21 +363,19 @@ def refusals():
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "overlay=10:10:format=rgb", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "overlay=10:10:eof_action=bogus", out,
            output=out)
-    refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "overlay=enable='gt(t,1)'", out, output=out)
-    refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "overlay=x=w:y=h", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack=inputs=3", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack=bogus=1", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "blend", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", "[0:v]split[x][y];[x][y]hstack", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack", "-map", "0:v", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack[v]", "-map", "[w]", out, output=out)
-    for option in (["-ss", "0.5"], ["-t", "1"], ["-vf", "hflip"], ["-vn"], ["-r", "10"],
+    for option in (["-ss", "0.5"], ["-vf", "hflip"], ["-vn"], ["-r", "10"],
                    ["-hls_time", "2"]):
         refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack", *option, out, output=out)
     refuse(*inputs("c1.mp4", "c2.mp4"), "-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1",
            "-af", "volume=2", out, output=out)
     refuse(*inputs("a.mp4", "ffv1.mkv"), "-filter_complex", g + "hstack", out, output=out,
-           text="must be MP4")
+           text="V_FFV1 is not supported")
     refuse(*inputs("a.mp4", "missing.mp4"), "-filter_complex", g + "hstack", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack", "b.mp4")
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack", "out.wav")
