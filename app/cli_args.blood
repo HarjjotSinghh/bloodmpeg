@@ -1,0 +1,204 @@
+namespace app
+
+// Splits an FFmpeg style command line into one argument list per output file. Each list has the
+// shape `options` reads: every input with its options, the options of this output, the output.
+
+/// More outputs than this in one command are refused.
+const CLI_OUTPUTS: u64 = 16
+/// The message level of FFmpeg's "info", the default. Below it only warnings and errors are shown.
+const CLI_INFO: i64 = 32
+const CLI_ERROR: i64 = 16
+
+struct CliPlan {
+    /// `-y`: replace output files that exist. Without it bmpeg refuses them, as FFmpeg does when
+    /// nobody can answer its question.
+    overwrite: bool = false
+    never: bool = false
+    level: i64 = CLI_INFO
+    jobs: Vec<Vec<str>> = []
+}
+
+/// Reads a `-loglevel` value: a name or a number, after any `repeat+`, `level+` or `time+` flags.
+fn cli_level(text: str) -> i64 fails { Problem } {
+    let parts = text.split("+")
+    for i in 0..parts.len() - 1 {
+        let flag = parts[i]
+        if !flag.is_empty() && flag != "repeat" && flag != "level" && flag != "time" && flag != "datetime" {
+            fail Problem { message: "invalid -loglevel $text" }
+        }
+    }
+    let name: str = parts[parts.len() - 1].clone()
+    if name == "repeat" || name == "level" { return CLI_INFO }
+    let names = ["quiet", "panic", "fatal", "error", "warning", "info", "verbose", "debug", "trace"]
+    for i in 0..names.len() {
+        if name == names[i] { return i.to_i64() * 8 - 8 }
+    }
+    let low = name.starts_with("-")
+    let digits: str = if low { name[1..name.len()].clone() } else { name.clone() }
+    if digits.is_empty() || digits.len() > 4 { fail Problem { message: "invalid -loglevel $text" } }
+    let value = try { number(digits)? } catch { _ => fail Problem { message: "invalid -loglevel $text" } }
+    if low { -value.to_i64() } else { value.to_i64() }
+}
+
+// Options without a value that say how to run, not what to make. They may stand anywhere.
+priv fn cli_global(key: str) -> bool {
+    key == "-y" || key == "-n" || key == "-hide_banner" || key == "-nostdin" || key == "-stdin" ||
+        key == "-stats" || key == "-nostats"
+}
+
+// bmpeg never writes subtitle or data streams next to video or sound, so these ask for nothing.
+priv fn cli_idle(key: str) -> bool { key == "-sn" || key == "-dn" }
+
+/// Options without a value that `options` and `multi_args` read.
+fn cli_flag(key: str) -> bool { key == "-an" || key == "-vn" || key == "-shortest" }
+
+/// The name `options` knows for one of FFmpeg's other spellings.
+fn cli_key(key: str) -> str {
+    if key == "-vcodec" || key == "-codec:v" || key == "-c:v:0" || key == "-codec:v:0" { return "-c:v" }
+    if key == "-acodec" || key == "-codec:a" || key == "-c:a:0" || key == "-codec:a:0" { return "-c:a" }
+    if key == "-codec" { return "-c" }
+    if key == "-filter:v" || key == "-filter:v:0" { return "-vf" }
+    if key == "-filter:a" || key == "-filter:a:0" { return "-af" }
+    if key == "-vframes" || key == "-frames:v:0" { return "-frames:v" }
+    if key == "-ab" || key == "-b:a:0" { return "-b:a" }
+    if key == "-b" || key == "-b:v:0" { return "-b:v" }
+    if key == "-lavfi" { return "-filter_complex" }
+    if key == "-r:v" { return "-r" }
+    if key == "-s:v" { return "-s" }
+    if key == "-ar:a" { return "-ar" }
+    if key == "-ac:a" { return "-ac" }
+    key.clone()
+}
+
+/// The codec name `options` knows for FFmpeg's encoder libraries.
+priv fn cli_codec(key: str, value: str) -> str {
+    if key == "-c:v" && value == "libx264" { return "h264" }
+    if key == "-c:v" && value == "libx265" { return "hevc" }
+    if key == "-c:a" && value == "libfdk_aac" { return "aac" }
+    value.clone()
+}
+
+/// Whether the last argument names a file to write rather than an option.
+priv fn cli_is_output(text: str) -> bool { !text.starts_with("-") || text == "-" }
+
+// `-c copy` sets both codecs, and a `-c:v` or `-c:a` next to it wins for its own stream.
+priv fn cli_settle_copy(list: [str]) -> Vec<str> {
+    let video = false
+    let audio = false
+    let both = false
+    let i: u64 = 0
+    while i < list.len() {
+        let key = list[i]
+        if cli_flag(key) { i += 1; continue }
+        if key == "-c:v" { video = true }
+        if key == "-c:a" { audio = true }
+        if key == "-c" && i + 1 < list.len() && list[i + 1] == "copy" { both = true }
+        i += 2
+    }
+    let out: Vec<str> = []
+    i = 0
+    while i < list.len() {
+        let key = list[i]
+        let wide = if cli_flag(key) || i + 1 == list.len() { 1u64 } else { 2 }
+        if both && (video || audio) && key == "-c" && wide == 2 && list[i + 1] == "copy" {
+            if !video { out.push("-c:v"); out.push("copy") }
+            if !audio { out.push("-c:a"); out.push("copy") }
+        } else {
+            for k in 0..wide { out.push(list[i + k].clone()) }
+        }
+        i += wide
+    }
+    out
+}
+
+priv struct CliDraft { options: Vec<str>, output: str }
+
+/// Splits the command line. Options before `-i` stay with that input, options after the inputs
+/// belong to the next output, and options after the last output are refused.
+fn cli_split(args: [str]) -> CliPlan fails { Problem } {
+    let plan = CliPlan {}
+    let inputs: Vec<str> = []
+    let pending: Vec<str> = []
+    let drafts: Vec<CliDraft> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        i += 1
+        if cli_global(raw) {
+            if raw == "-y" { plan.overwrite = true }
+            if raw == "-n" { plan.never = true }
+            continue
+        }
+        if cli_idle(raw) { continue }
+        if cli_is_output(raw) {
+            if drafts.len() == CLI_OUTPUTS { fail Problem { message: "at most $CLI_OUTPUTS outputs in one command" } }
+            drafts.push(CliDraft { options: std.mem.replace(mut pending, []), output: raw.clone() })
+            continue
+        }
+        let key = cli_key(raw)
+        if cli_flag(key) { pending.push(key); continue }
+        if i == args.len() || args[i].is_empty() { fail Problem { message: "missing value for $raw" } }
+        let value = args[i]
+        i += 1
+        if key == "-loglevel" || key == "-v" { plan.level = cli_level(value)?; continue }
+        pending.push(key.clone())
+        pending.push(cli_codec(key, value))
+        if key == "-i" {
+            for item in pending { inputs.push(item.clone()) }
+            pending = []
+        }
+    }
+    if plan.overwrite && plan.never { fail Problem { message: "-y and -n cannot be used together" } }
+    if drafts.is_empty() {
+        if args.len() < 3 { fail Problem { message: USAGE } }
+        fail Problem { message: "expected an output file" }
+    }
+    if !pending.is_empty() { fail Problem { message: "option ${pending[0]} comes after the last output" } }
+    for draft in drafts {
+        let job: Vec<str> = []
+        for item in inputs { job.push(item.clone()) }
+        for item in cli_settle_copy(draft.options) { job.push(item.clone()) }
+        job.push(draft.output.clone())
+        plan.jobs.push(move job)
+    }
+    plan
+}
+
+/// Whether `-loglevel` hides error messages. A command line that cannot be read hides nothing.
+fn cli_silent(args: [str]) -> bool {
+    for i in 1..args.len() {
+        if args[i - 1] != "-loglevel" && args[i - 1] != "-v" { continue }
+        let level = try { cli_level(args[i])? } catch { Problem { .. } => CLI_INFO }
+        if level < CLI_ERROR { return true }
+    }
+    false
+}
+
+/// The files a job reads, in order.
+fn cli_inputs(job: [str]) -> Vec<str> {
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < job.len() {
+        if cli_flag(job[i]) { i += 1; continue }
+        if job[i] == "-i" { paths.push(job[i + 1].clone()) }
+        i += 2
+    }
+    paths
+}
+
+/// Checks what several outputs of one command cannot do. They run one after the other and read
+/// the inputs again each time, so nothing may come from a pipe or a live playlist.
+fn cli_check_jobs(jobs: [Vec<str>]) fails { Problem } {
+    if jobs.len() < 2 { return }
+    for path in cli_inputs(jobs[0]) {
+        if path == "-" || path.starts_with("pipe:") { fail Problem { message: "several outputs cannot read standard input" } }
+        if path.ends_with(".m3u8") { fail Problem { message: "several outputs cannot read a playlist" } }
+    }
+    for i in 0..jobs.len() {
+        let output = jobs[i][jobs[i].len() - 1]
+        for k in 0..i {
+            if jobs[k][jobs[k].len() - 1] == output { fail Problem { message: "output $output is given twice" } }
+        }
+        if !multi_call(jobs[i]) { options(jobs[i])? }
+    }
+}
