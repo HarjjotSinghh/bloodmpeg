@@ -1,0 +1,276 @@
+namespace mpeg4
+
+// MPEG-4 Part 2 video (ISO/IEC 14496-2), Simple and Advanced Simple profile, as DivX, Xvid and
+// FFmpeg write it: I, P and B pictures, four vectors, quarter samples, interlaced coding, both ways
+// of scaling, packets inside of pictures, and several pictures in one chunk. The samples are the
+// ones FFmpeg gives, with the transform of Xvid for its streams and `simple` for others.
+//
+// Refused: global motion and sprites, shapes, data partitioning, scalable streams, a size that
+// changes, and damaged pictures. Of the faults of old encoders only the rounding of vectors in DivX
+// is known here.
+
+/// The most samples a picture may have.
+const MAX_SAMPLES: u64 = 4096 * 4096
+
+/// A decoded frame, in display order.
+pub struct Frame {
+    /// Planar 4:2:0 samples: width * height of luma, then the two chroma planes.
+    pub pixels: Vec<u8>
+    /// The time that came with the chunk of the picture.
+    pub time: i64
+    pub key: bool
+}
+
+@derive(Copy)
+struct Label {
+    time: i64
+    key: bool
+}
+
+/// The clock of a stream, which gives the distance of B pictures from their references.
+@derive(Copy)
+struct Clock {
+    base: i64
+    last_base: i64
+    /// Time of the last I or P picture, and how long after the one before it came.
+    reference: i64
+    span: i64
+    /// Length of a frame, taken from the first B picture; 0 before it.
+    frame: i64
+}
+
+/// Decodes one stream. Keeps two reference frames and the frame in progress.
+pub struct Decoder {
+    /// The last stream header. Its size is 0 before the first one.
+    pub stream: Stream
+    /// Pictures found so far, and how many of them the encoder left out as repeats.
+    pub pictures: u64
+    pub repeats: u64
+    tables: Tables
+    maker: Maker
+    side: Side
+    clock: Clock
+    packet: u32
+    cur: Vec<u8>
+    last: Vec<u8>
+    next: Vec<u8>
+    next_label: Option<Label>
+    /// A B picture has come, so references wait for the next one before they are shown.
+    delayed: bool
+    block: [i32; 64]
+}
+
+/// A decoder for a stream with the codec tag `tag` in its file, or empty. Some tags stand for Xvid.
+pub fn Decoder.new(tag: str) -> Decoder {
+    let xvid = tag == "XVID" || tag == "XVIX" || tag == "RMP4" || tag == "ZMP4" || tag == "SIPP"
+    Decoder {
+        stream: stream_new(), pictures: 0, repeats: 0, tables: tables_new(),
+        maker: Maker { xvid, divx: 0, build: 0, named: false }, side: side_new(0, 0),
+        clock: Clock { base: 0, last_base: 0, reference: 0, span: 0, frame: 0 }, packet: 0, cur: [], last: [],
+        next: [], next_label: .None, delayed: false, block: [0; 64]
+    }
+}
+
+/// Decodes everything in `d`, a chunk of the file or the stream headers it keeps elsewhere, and
+/// adds the frames that are now due for display to `out`. `time` goes with the pictures in `d`.
+pub fn Decoder.decode(mut v: Decoder, d: [u8], time: i64, mut out: Vec<Frame>) fails { mpeg2.Error } {
+    let at = mpeg2.next_start(d, 0)
+    while at < d.len() {
+        let next = mpeg2.next_start(d, at + 4)
+        let code = d[at + 3]
+        let body = d[at + 4..next]
+        if code >= 0x20 && code <= 0x2F {
+            v.new_stream(read_stream(body)?)?
+        } else if code == 0xB2 {
+            v.maker.learn(body)
+        } else if code == 0xB3 {
+            v.read_group(body)
+        } else if code == 0xB6 {
+            v.picture(body, time, mut out)?
+        }
+        at = next
+    }
+}
+
+/// Undoes the packing of DivX and Xvid, which put a P picture and the B picture after it into one
+/// chunk of an AVI file and a tiny placeholder into the next.
+pub struct Unpacker {
+    held: Vec<u8>
+}
+
+pub fn Unpacker.new() -> Unpacker { Unpacker { held: [] } }
+
+/// The most bytes a placeholder has.
+const PLACEHOLDER: u64 = 19
+
+/// The pictures of the chunk `d` as if they had not been packed: a second picture is held back, and
+/// takes the place of the placeholder that comes next.
+pub fn Unpacker.next(mut u: Unpacker, d: [u8]) -> Vec<u8> {
+    let second = d.len()
+    let first = d.len()
+    let count: u64 = 0
+    let at = mpeg2.next_start(d, 0)
+    while at < d.len() {
+        if d[at + 3] == 0xB6 {
+            count += 1
+            if count == 1 { first = at } else if count == 2 { second = at }
+        }
+        at = mpeg2.next_start(d, at + 4)
+    }
+    if count == 1 && d.len() - first <= PLACEHOLDER && !u.held.is_empty() { return std.mem.take(mut u.held) }
+    if count == 2 {
+        u.held = d[second..].to_vec()
+        return d[..second].to_vec()
+    }
+    d.to_vec()
+}
+
+/// Adds the frame that still waits for its turn at the end of the stream to `out`.
+pub fn Decoder.flush(mut v: Decoder, mut out: Vec<Frame>) {
+    if v.next_label is .Some(label) { out.push(crop(v.next, v.stream, v.side.columns, label)) }
+    v.next_label = .None
+}
+
+/// Takes a stream header. It may come again, with the same size.
+fn Decoder.new_stream(mut v: Decoder, move s: Stream) fails { mpeg2.Error } {
+    if v.stream.width == 0 {
+        let columns = (s.width + 15) / 16
+        let rows = (s.height + 15) / 16
+        mpeg2.refuse(columns * rows * 256 > MAX_SAMPLES, "the picture is larger than 4096x4096")?
+        v.side = side_new(columns, rows)
+    } else {
+        mpeg2.refuse(s.width != v.stream.width || s.height != v.stream.height, "the picture size changes in the stream")?
+    }
+    v.clock.frame = 0
+    // A repeated header does not bring back what a B picture has disproved.
+    if v.delayed { s.low_delay = false }
+    v.stream = s
+}
+
+/// Takes the time in front of a group of pictures: hours, minutes and seconds.
+fn Decoder.read_group(mut v: Decoder, d: [u8]) {
+    let b = mpeg2.bits_at(0)
+    let hours = b.read(d, 5)
+    let minutes = b.read(d, 6)
+    let _ = b.flag(d)
+    v.clock.base = ((hours * 60 + minutes) * 60 + b.read(d, 6)).to_i64()
+}
+
+/// The quotient, rounded to the nearest whole number.
+fn rounded(a: i64, b: i64) -> i64 {
+    if a >= 0 { (a + b / 2) / b } else { (a - b / 2) / b }
+}
+
+/// The distances of a B picture in ticks and in fields: from reference to reference, and from the
+/// first one to the picture.
+@derive(Copy)
+struct Distance {
+    span: i64
+    ahead: i64
+    field_span: i64
+    field_ahead: i64
+}
+
+/// Moves the clock to a picture. A B picture whose time does not lie between its references gives
+/// `None`, and is left out, as FFmpeg does.
+fn Clock.advance(mut c: Clock, p: Plane, ticks: i64, interlaced: bool) -> Option<Distance> {
+    if p.kind != BOTH_PLANE {
+        c.last_base = c.base
+        c.base += p.seconds.to_i64()
+        let time = c.base * ticks + p.tick.to_i64()
+        c.span = time - c.reference
+        c.reference = time
+        return .Some(Distance { span: 1, ahead: 1, field_span: 4, field_ahead: 2 })
+    }
+    let time = (c.last_base + p.seconds.to_i64()) * ticks + p.tick.to_i64()
+    let ahead = c.span - (c.reference - time)
+    if c.span <= ahead || ahead <= 0 || c.span >= 32768 { return .None }
+    if c.frame == 0 { c.frame = ahead }
+    let before = rounded(c.reference - c.span, c.frame)
+    let field_span = (rounded(c.reference, c.frame) - before) * 2
+    let field_ahead = (rounded(time, c.frame) - before) * 2
+    if field_span <= field_ahead || field_ahead <= 1 {
+        if interlaced { return .None }
+        field_span = 4
+        field_ahead = 2
+    }
+    if field_span >= 32768 { return .None }
+    .Some(Distance { span: c.span, ahead, field_span, field_ahead })
+}
+
+/// Decodes one picture.
+fn Decoder.picture(mut v: Decoder, d: [u8], time: i64, mut out: Vec<Frame>) fails { mpeg2.Error } {
+    mpeg2.refuse(v.stream.width == 0, "a picture comes before the MPEG-4 stream header")?
+    let b = mpeg2.bits_at(0)
+    let p = read_plane(mut b, d, v.stream)?
+    v.pictures += 1
+    let distance = v.clock.advance(p, v.stream.ticks.to_i64(), v.stream.interlaced)
+    if !p.coded {
+        v.repeats += 1
+        return
+    }
+    if p.kind == BOTH_PLANE {
+        v.delayed = true
+        v.stream.low_delay = false
+    }
+    let .Some(far) = distance else { return }
+    // Pictures at the start may refer to frames from before it; FFmpeg skips them.
+    if p.kind != INTRA_PLANE && v.next.is_empty() { return }
+    if p.kind == BOTH_PLANE && v.last.is_empty() { return }
+    let samples = v.side.columns * ((v.stream.height + 15) / 16) * 384
+    if v.cur.len() != samples { v.cur = Vec.filled<u8>(samples, 0) }
+    let s = v.scene(p, far)
+    v.packet += 1
+    let w = Walk { b, mb: 0, packet: v.packet, scale: p.scale, last: [0; 8], block: [0; 64] }
+    decode_plane(d, mut v.cur, v.last, v.next, s, v.tables, mut w, mut v.side)?
+    v.packet = w.packet
+    let label = Label { time, key: p.kind == INTRA_PLANE }
+    if p.kind == BOTH_PLANE {
+        out.push(crop(v.cur, v.stream, v.side.columns, label))
+        return
+    }
+    if v.next_label is .Some(old) { out.push(crop(v.next, v.stream, v.side.columns, old)) }
+    std.mem.swap(mut v.last, mut v.next)
+    std.mem.swap(mut v.next, mut v.cur)
+    v.next_label = if v.stream.low_delay { .None } else { .Some(label) }
+    if v.stream.low_delay { out.push(crop(v.next, v.stream, v.side.columns, label)) }
+}
+
+/// Collects what the macroblocks of a picture need.
+fn Decoder.scene(v: Decoder, p: Plane, far: Distance) -> Scene {
+    let s = v.stream
+    let m = v.maker
+    let old = m.divx != 0 && m.build < 1814
+    let quirks: u32 = 0
+    if m.divx != 0 { quirks = QUIRK_FIELD }
+    if old && m.divx > 502 { quirks = quirks | QUIRK_TABLE } else if old && m.divx >= 500 { quirks = quirks | QUIRK_ODD }
+    let rows = (s.height + 15) / 16
+    Scene {
+        plane: p, rows, interlaced: s.interlaced, resync: s.resync, ticks: s.ticks, clock_bits: s.clock_bits,
+        matrices: s.matrices, intra: s.intra, inter: s.inter, xvid: m.xvid, whole_direct: m.divx != 0,
+        mover: Mover {
+            columns: v.side.columns, rows, width: s.width.to_i64(), height: s.height.to_i64(), quarter: s.quarter,
+            down: p.down, quirks
+        },
+        span: far.span.to_i32(), ahead: far.ahead.to_i32(), field_span: far.field_span.to_i32(),
+        field_ahead: far.field_ahead.to_i32()
+    }
+}
+
+/// Copies the visible part of a frame.
+fn crop(cur: [u8], s: Stream, columns: u64, label: Label) -> Frame {
+    let rows = (s.height + 15) / 16
+    let cw = (s.width + 1) / 2
+    let ch = (s.height + 1) / 2
+    let pixels: Vec<u8> = Vec.with_capacity(s.width * s.height + 2 * cw * ch)
+    for i in 0u64..3 {
+        let stride = if i == 0 { columns * 16 } else { columns * 8 }
+        let offset = if i == 0 { 0 } else { columns * rows * (192 + 64 * i) }
+        let w = if i == 0 { s.width } else { cw }
+        for y in 0..if i == 0 { s.height } else { ch } {
+            let row = offset + y * stride
+            pixels.push_bytes(cur[row..row + w])
+        }
+    }
+    Frame { pixels, time: label.time, key: label.key }
+}
