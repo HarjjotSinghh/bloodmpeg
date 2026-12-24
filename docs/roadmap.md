@@ -4,15 +4,17 @@
 
 ## What you can use today
 
-Inspect and trim H.264 MP4 recordings, copy large MP4 and FFV1 MKV files, follow live HLS and mix audio tracks. Optional libraries add MP3, Opus, VP9 and AV1 support. The [user guide](guide.md) lists examples, dependencies and limits.
+Inspect and trim H.264 MP4 recordings, copy and cut large MP4 and FFV1 MKV files, put HEVC in MP4, join and overlay clips, read HLS playlists and mix audio tracks. Optional libraries add MP3, Opus, VP9 and AV1 support. The [user guide](guide.md) lists examples, dependencies and limits.
 
 ## Next milestone
 
-1. Cut large MP4 and MKV files without re-encoding.
-2. Read long audio tracks in chunks and stream encoded packets to disk.
-3. Write HEVC video into MP4 and add AV1 output to more containers.
-4. Read HLS master playlists and handle stream discontinuities.
-5. Combine video from separate inputs and mix their sound.
+1. Decode HEVC P and B frames in Blood.
+2. Read and write MOV, H.264 in MKV, and MPEG-TS input.
+3. Save frames as images and read image sequences.
+4. Change frame rate and timing, fade and trim inside filters.
+5. Match x264's quality options and speed up H.264 decoding.
+
+The [parity list](parity.md) shows every tracked FFmpeg feature with its state and test.
 
 ## How to read the dashboard
 
