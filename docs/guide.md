@@ -73,9 +73,11 @@ bmpeg -i phone.mov -c copy phone.mp4
 bmpeg -i clip.mp4 clip.mov
 bmpeg -i show.mkv -map 0:v -map 0:a:1 -c copy second-language.mp4
 bmpeg -i broadcast.ts -c copy broadcast.mp4
+bmpeg -i show.mkv -map 0 -c copy same-tracks.mkv
+bmpeg -i show.mkv -map 0:s:0 captions.srt
 ```
 
-These inputs and fragmented MP4 are read into memory, up to 256 MiB. MOV carries AAC or integer PCM audio and no tags. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. HEVC in MKV or MPEG-TS copies whole files only; cuts and filters encode it again as H.264.
+MOV and fragmented MP4 are read into memory, up to 256 MiB. MPEG-TS files can have any size. MOV carries AAC or integer PCM audio and no tags. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. `-map 0` keeps every track, chapter and tag from MKV to MKV. Text subtitles in MKV also go to SRT, WebVTT or ASS files.
 
 ### Use AVI, Motion JPEG and older video
 
@@ -215,7 +217,7 @@ bmpeg -i out/source.mp4 -movflags +empty_moov out/fragmented.mp4
 
 Y4M files and stdin (`-` or `pipe:0`) are read one frame at a time. Send Annex B H.264, MPEG-TS or fragmented MP4 to stdout with `-f h264`, `-f mpegts` or `-f mp4` and `-` or `pipe:1`. The first frame can leave before the next one arrives. Fragmented MP4 uses one fragment per packet. Use `-c copy` to preserve H.264 packets, including B-frames, when converting a regular MP4 to fragmented MP4. ADTS audio can also go to stdout with `-f adts` after encoding finishes.
 
-HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory. Serve those files with a separate HTTP server. Segments start at IDR pictures, so use a regular keyframe interval close to `-hls_time` (1–60 seconds, default 2). An unexpectedly long keyframe gap can exceed the published target duration and stop the stream. Each segment is limited to 64 MiB, with up to 100,000 segments. MPEG-TS and HLS stop with the video. Fragmented MP4 keeps the full audio track. They can leave partial output if a later frame fails.
+HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory. Use `-hls_segment_type fmp4` for fragmented MP4 segments, `-hls_playlist_type vod` for a finished playlist, or `-hls_list_size N` to keep only the last segments in it. Serve those files with a separate HTTP server. Segments start at IDR pictures, so use a regular keyframe interval close to `-hls_time` (1–60 seconds, default 2). An unexpectedly long keyframe gap can exceed the published target duration and stop the stream. Each segment is limited to 64 MiB, with up to 100,000 segments. MPEG-TS and HLS stop with the video. Fragmented MP4 keeps the full audio track. They can leave partial output if a later frame fails.
 
 ### Use the Mac's video hardware
 
