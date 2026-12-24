@@ -1,0 +1,291 @@
+namespace hevcwrite
+
+// The bench on which one coding tree unit is decided. Source, prediction and reconstruction use the
+// same layout, so one index works in all of them: luma with 128 places per row, then Cb and Cr with
+// 64, each with a row above the unit, 16 (chroma 8) samples left of it and half a unit right of it.
+
+const LUMA_AT: u64 = 144
+const CHROMA_AT: u64 = 8392
+const CHROMA_NEXT: u64 = 2112
+const AREA: u64 = 12560
+
+/// The place of sample (x, y) of a plane.
+@inline(always)
+@overflow(wrap)
+fn place(c: u64, x: u64, y: u64) -> u64 {
+    if c == 0 { LUMA_AT + y * 128 + x } else { CHROMA_AT + (c - 1) * CHROMA_NEXT + y * 64 + x }
+}
+
+@inline(always)
+fn stride_of(c: u64) -> u64 { if c == 0 { 128 } else { 64 } }
+
+/// What is known of 8x8 samples of the picture once they are coded. Bit i of `full` tells whether
+/// the 4x4 luma block i has levels in its transform block.
+@derive(Copy)
+struct Spot {
+    motion: Motion
+    intra: bool
+    skip: bool
+    depth: u8
+    full: u8
+    qp: i8
+}
+
+const NO_SPOT: Spot = Spot { motion: STILL, intra: false, skip: false, depth: 0, full: 0, qp: 0 }
+
+/// The best way found so far to code a block of one size without splitting it.
+struct Keep {
+    rec: Vec<u8>
+    lev: Vec<i16>
+    cu: Cu
+    cost: i64
+    ctx: [u8; 156]
+}
+
+/// Prices at one quantizer, times 256.
+@derive(Copy)
+struct Price {
+    qp: i64
+    /// A bit against squared differences, and against plain ones.
+    square: i64
+    plain: i64
+    /// The weight of squared chroma differences.
+    chroma: i64
+    luma_scale: [Scale; 6]
+    chroma_scale: [Scale; 6]
+}
+
+const NO_COST: i64 = 1 << 60
+
+struct Work {
+    src: Vec<u8>
+    rec: Vec<u8>
+    pred: Vec<u8>
+    lev: Vec<i16>
+    best: Vec<Keep>
+    /// 10 by 9 spots: the row above the unit, and the column left of it before each row.
+    near: Vec<Spot>
+    /// Luma modes of 4x4 blocks, 17 by 17 with the column to the left and the row above.
+    modes: Vec<u8>
+    units: Vec<Cu>
+    coder: Coder
+    bench: Bench
+    edge: Edge
+    res: Vec<i16>
+    coef: Vec<i16>
+    back: Vec<i16>
+    /// Where the unit is and how large the picture is, in luma samples.
+    cx: u64
+    cy: u64
+    w: u64
+    h: u64
+}
+
+fn Work.make(w: u64, h: u64) -> Work {
+    let best: Vec<Keep> = []
+    for _ in 0..4 {
+        best.push(Keep { rec: Vec.filled(AREA, 0), lev: Vec.filled(6144, 0), cu: Cu.at(0, 0, 3, INTRA, 0), cost: NO_COST, ctx: [0u8; 156] })
+    }
+    Work {
+        src: Vec.filled(AREA, 0), rec: Vec.filled(AREA, 0), pred: Vec.filled(AREA, 0), lev: Vec.filled(6144, 0), best,
+        near: Vec.filled(90, NO_SPOT), modes: Vec.filled(289, 1), units: [], coder: Coder.with([0u8; 156], false),
+        bench: Bench.make(), edge: Edge.make(), res: Vec.filled(1024, 0), coef: Vec.filled(1024, 0), back: Vec.filled(1024, 0),
+        cx: 0, cy: 0, w, h
+    }
+}
+
+/// Whether the 4x4 block at (x, y) of the unit is coded before the one at place `z` in decoding order.
+fn Work.known(w: Work, t: Tables, x: i64, y: i64, z: u64) -> bool {
+    let px = w.cx.to_i64() + x
+    let py = w.cy.to_i64() + y
+    if px < 0 || py < 0 || px >= w.w.to_i64() || py >= w.h.to_i64() { return false }
+    if y < 0 { return true }
+    if y >= 64 { return false }
+    if x < 0 { return true }
+    if x >= 64 { return false }
+    t.order[((x >> 2) + (y >> 2) * 16).to_u64()].to_u64() < z
+}
+
+/// The samples around a block of n by n at (x, y) of plane `c`.
+fn Work.around(w: Work, t: Tables, c: u64, x: u64, y: u64, n: u64) -> Around {
+    let s: u64 = if c == 0 { 0 } else { 1 }
+    let lx = (x << s).to_i64()
+    let ly = (y << s).to_i64()
+    let size = (n << s).to_i64()
+    let z = t.order[((lx >> 2) + (ly >> 2) * 16).to_u64()].to_u64()
+    let left = w.cx.to_i64() + lx > 0
+    let top = w.cy.to_i64() + ly > 0
+    let below: u64 = 0
+    let right: u64 = 0
+    if left && w.known(t, lx - 1, ly + size, z) {
+        below = std.num.min(n, (w.h - w.cy - (ly + size).to_u64()) >> s)
+    }
+    if top && w.known(t, lx + size, ly - 1, z) {
+        right = std.num.min(n, (w.w - w.cx - (lx + size).to_u64()) >> s)
+    }
+    Around { left, corner: left && top, top, below, right }
+}
+
+@inline(always)
+fn spot_at(x: i64, y: i64) -> u64 { (((y >> 3) + 1) * 10 + (x >> 3) + 1).to_u64() }
+
+/// The difference between source and prediction of a square, row after row.
+@overflow(wrap)
+priv fn Work.subtract(mut w: Work, at: u64, stride: u64, n: u64) {
+    for y in 0..n {
+        let a = w.src[at + y * stride..at + y * stride + n]
+        let b = w.pred[at + y * stride..at + y * stride + n]
+        let o = w.res.slice_mut(y * n, y * n + n)
+        for x in 0..n { o[x] = a[x].to_i16() - b[x].to_i16() }
+    }
+}
+
+@overflow(wrap)
+priv fn Work.restore_square(mut w: Work, at: u64, stride: u64, n: u64) {
+    for y in 0..n {
+        let b = w.pred[at + y * stride..at + y * stride + n]
+        let r = w.back[y * n..y * n + n]
+        let o = w.rec.slice_mut(at + y * stride, at + y * stride + n)
+        for x in 0..n { o[x] = std.num.min(std.num.max(b[x].to_i16() + r[x], 0), 255).to_u8() }
+    }
+}
+
+/// Copies a square of `n` by `n` samples between two areas.
+fn copy_square(from: Vec<u8>, mut to: Vec<u8>, at: u64, stride: u64, n: u64) {
+    for y in 0..n {
+        let i = at + y * stride
+        std.slice.copy_bytes(mut to[i..i + n], from[i..i + n])
+    }
+}
+
+/// How a square is coded: `intra` picks the rounding, `sine` the transform of 4x4 intra luma.
+@derive(Copy)
+struct Way {
+    intra: bool
+    scan: u64
+    hide: bool
+}
+
+/// Codes the square at (x, y) of plane `c`, whose prediction is ready: levels, reconstruction and
+/// the price of the levels in the coder. Returns whether it has levels, and its squared error.
+fn Work.square(mut w: Work, t: Tables, p: Price, c: u64, x: u64, y: u64, log2: u64, way: Way) -> (bool, i64) {
+    let n = 1u64 << log2
+    let at = place(c, x, y)
+    let stride = stride_of(c)
+    let s = if c == 0 { p.luma_scale[log2] } else { p.chroma_scale[log2] }
+    let sine = way.intra && c == 0 && log2 == 2
+    let whole = n * n
+    let z = if c == 0 { t.order[(x >> 2) + (y >> 2) * 16].to_u64() * 16 } else { 4096 + (c - 1) * 1024 + t.order[(x >> 1) + (y >> 1) * 16].to_u64() * 4 }
+    w.subtract(at, stride, n)
+    forward(mut w.bench, t, w.res, mut w.coef, log2, sine)
+    let some = quantize(w.coef, whole, mut w.lev, z, s, if way.intra { 171 } else { 85 })
+    if some > 1 && way.hide {
+        hide_signs(t, w.coef, mut w.lev, z, s, log2, way.scan)
+        some = 0
+        for v in w.lev[z..z + whole] { some += if v != 0 { 1 } else { 0 } }
+    }
+    let plain = squares(w.src, at, stride, w.pred, at, stride, n, n)
+    if some > 0 {
+        let (max_x, max_y) = restore(w.lev[z..z + whole], mut w.back, s, log2)
+        inverse(mut w.bench, t, mut w.back, log2, sine, max_x, max_y)
+        w.restore_square(at, stride, n)
+        let error = squares(w.src, at, stride, w.rec, at, stride, n, n)
+        let ctx = w.coder.ctx
+        let bits = w.coder.bits
+        w.coder.levels(t, w.lev, z, log2, if c == 0 { 0 } else { 1 }, way.scan, way.hide)
+        let weight = if c == 0 { 256 } else { p.chroma }
+        let gain = (plain - error) * weight
+        if gain > (((w.coder.bits - bits).to_i64() * p.square) >> 10) { return (true, error) }
+        w.coder.ctx = ctx
+        w.coder.bits = bits
+        std.slice.fill(mut w.lev.slice_mut(z, z + whole), 0)
+    }
+    copy_square(w.pred, mut w.rec, at, stride, n)
+    (false, plain)
+}
+
+/// The cost of what the coder holds and a squared error in 1/256.
+@inline(always)
+fn cost_of(p: Price, error: i64, bits: u64) -> i64 { error + ((bits.to_i64() * p.square) >> 10) }
+
+/// Starts a trial of a block from the contexts before it.
+fn Work.restart(mut w: Work, ctx: [u8; 156]) {
+    w.coder.ctx = ctx
+    w.coder.bits = 0
+}
+
+/// How many of the units left of and above a block are skipped, and how many are smaller than it.
+fn Work.beside(w: Work, x: u64, y: u64, depth: u64) -> (u64, u64) {
+    let skips: u64 = 0
+    let smaller: u64 = 0
+    if w.cx + x > 0 {
+        let s = w.near[spot_at(x.to_i64() - 1, y.to_i64())]
+        if s.skip { skips += 1 }
+        if s.depth.to_u64() > depth { smaller += 1 }
+    }
+    if w.cy + y > 0 {
+        let s = w.near[spot_at(x.to_i64(), y.to_i64() - 1)]
+        if s.skip { skips += 1 }
+        if s.depth.to_u64() > depth { smaller += 1 }
+    }
+    (skips, smaller)
+}
+
+/// Copies a block of all planes, and its levels, from the bench to its keep or back.
+fn Work.save(mut w: Work, t: Tables, u: Cu, cost: i64) {
+    let d = 6 - u.log2
+    let n = 1u64 << u.log2
+    copy_square(w.rec, mut w.best[d].rec, place(0, u.x, u.y), 128, n)
+    for c in 1..3 { copy_square(w.rec, mut w.best[d].rec, place(c, u.x / 2, u.y / 2), 64, n / 2) }
+    let z = t.order[(u.x >> 2) + (u.y >> 2) * 16].to_u64()
+    if u.cbf != 0 { copy_levels(w.lev, mut w.best[d].lev, z, n) }
+    w.best[d].cu = u
+    w.best[d].cost = cost
+    w.best[d].ctx = w.coder.ctx
+}
+
+fn Work.load(mut w: Work, t: Tables, d: u64) {
+    let u = w.best[d].cu
+    let n = 1u64 << u.log2
+    copy_square(w.best[d].rec, mut w.rec, place(0, u.x, u.y), 128, n)
+    for c in 1..3 { copy_square(w.best[d].rec, mut w.rec, place(c, u.x / 2, u.y / 2), 64, n / 2) }
+    let z = t.order[(u.x >> 2) + (u.y >> 2) * 16].to_u64()
+    if u.cbf != 0 { copy_levels(w.best[d].lev, mut w.lev, z, n) }
+    w.coder.ctx = w.best[d].ctx
+}
+
+priv fn copy_levels(from: Vec<i16>, mut to: Vec<i16>, z: u64, n: u64) {
+    let _ = std.slice.copy_from(mut to.slice_mut(z * 16, z * 16 + n * n), from[z * 16..z * 16 + n * n])
+    let q = n * n / 4
+    for c in 0..2 {
+        let at = 4096 + c * 1024 + z * 4
+        let _ = std.slice.copy_from(mut to.slice_mut(at, at + q), from[at..at + q])
+    }
+}
+
+/// Notes a chosen unit for the ones after it.
+fn Work.commit(mut w: Work, u: Cu) {
+    w.units.push(u)
+    let n = 1u64 << u.log2
+    let spot = Spot { motion: if u.kind == INTRA { STILL } else { u.motion }, intra: u.kind == INTRA, skip: u.kind == SKIP, depth: (6 - u.log2).to_u8(), full: 0, qp: u.qp }
+    for y in 0..n / 8 {
+        for x in 0..n / 8 {
+            let part: u64 = if u.four && u.log2 > 3 { (if x * 16 >= n { 1 } else { 0 }) + (if y * 16 >= n { 2 } else { 0 }) } else { 0 }
+            spot.full = if u.four && u.log2 == 3 {
+                (u.cbf & 15).to_u8()
+            } else if ((u.cbf >> part.to_u32()) & 1) != 0 {
+                15
+            } else {
+                0
+            }
+            w.near[spot_at((u.x + x * 8).to_i64(), (u.y + y * 8).to_i64())] = spot
+        }
+    }
+    for y in 0..n / 4 {
+        let i = (u.y / 4 + y + 1) * 17 + u.x / 4 + 1
+        for x in 0..n / 4 {
+            let part: u64 = if u.nxn { y * 2 + x } else { 0 }
+            w.modes[i + x] = if u.kind == INTRA { u.modes[part] } else { 1 }
+        }
+    }
+}
