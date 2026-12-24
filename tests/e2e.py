@@ -597,6 +597,10 @@ def hevc_inter():
     subprocess.run([sys.executable, suites / "hevc_inter.py", binary], check=True)
 
 
+def hevc_main10():
+    subprocess.run([sys.executable, suites / "hevc_main10.py", binary], check=True)
+
+
 def h264_streams():
     subprocess.run([sys.executable, suites / "h264_streams.py", binary], check=True)
 
@@ -700,6 +704,7 @@ with tempfile.TemporaryDirectory() as tmp:
     hevc_decode()
     filters()
     hevc_inter()
+    hevc_main10()
     h264_streams()
     mov()
     mov_output()

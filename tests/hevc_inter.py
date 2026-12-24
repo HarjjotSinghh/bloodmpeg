@@ -116,8 +116,22 @@ def case(name, fn):
         print(f"FAIL {name}: {error}")
 
 
+def require_slices(path):
+    """Fails unless some picture has a second slice: x265 drops the option without a word."""
+    data, at, more = path.read_bytes(), 0, 0
+    while (at := data.find(b"\0\0\1", at) + 3) > 2 and at + 2 < len(data):
+        more += (data[at] >> 1) & 63 < 32 and data[at + 2] < 0x80
+    assert more, "the fixture has one slice per picture"
+
+
 def check(name, size, frames, x265, **kw):
-    case(name, lambda: compare(make(name, size, frames, x265, **kw)))
+    def run_case():
+        path = make(name, size, frames, x265, **kw)
+        if name.startswith("slices_"):
+            require_slices(path)
+        return compare(path)
+
+    case(name, run_case)
 
 
 # ---- Annex B surgery for the random access cases --------------------------------------------------------
@@ -169,6 +183,29 @@ def open_gop_start():
     return compare(from_second_irap(path, "cra_start"))
 
 
+def drops_waiting(name, x265, change, left):
+    """A new sequence can drop the pictures that still wait for their turn. `change` edits one unit of
+    the stream into a list of units, and `left` pictures of the 24 remain."""
+    def body():
+        path = make(f"{name}_source", "96x64", 24, f"keyint=8:min-keyint=8:scenecut=0:bframes=4:b-adapt=0:{x265}")
+        out = work / f"{name}.hevc"
+        units = nal_units(path.read_bytes())
+        out.write_bytes(join([v for i, u in enumerate(units) for v in change(i, u)]))
+        shown = compare(out)
+        assert shown == left, f"{shown} pictures"
+        return shown
+    case(name, body)
+
+
+def dropped_pictures():
+    # no_output_of_prior_pics_flag is the second bit behind the unit header of a random access picture.
+    drops_waiting("idr_drops_waiting", "open-gop=0",
+                  lambda i, u: [u[:2] + bytes([u[2] | 0x40]) + u[3:] if kind(u) in (19, 20) else u], 20)
+    # A CRA picture behind an end of sequence drops them without a flag, and loses its leading pictures.
+    drops_waiting("eos_drops_waiting", "open-gop=1",
+                  lambda i, u: [b"\x48\x01", u] if kind(u) == 32 and i else [u], 16)
+
+
 def to_mp4(path, name):
     out = work / f"{name}.mp4"
     result = ffmpeg("-i", str(path), "-c:v", "copy", "-use_editlist", "0", "-f", "mp4", str(out))
@@ -203,6 +240,7 @@ def matrix():
     check("repeat_headers", "96x64", 16, "keyint=8:min-keyint=8:scenecut=0:repeat-headers=1:qp=28")
     check("temporal_layers", "96x64", 16, "temporal-layers=3:bframes=3:qp=28")
     case("cra_start", open_gop_start)
+    dropped_pictures()
     # Coding tools.
     check("rect_amp", "96x64", 8, "rect=1:amp=1:rd=4:qp=26")
     check("no_rect", "96x64", 8, "no-rect=1:no-amp=1:qp=26")
@@ -288,6 +326,11 @@ def refusals():
     heads = [u for u in units if kind(u) in (32, 33, 34)]
     # Without its first picture the stream has nothing to start from.
     finishes("refuse_no_start", join(heads + [u for u in units[slices[1]:] if kind(u) < 32]), may_decode=False)
+    # Without a thread pool x265 still takes `slices` but loses all blocks after the first slice, which has no
+    # end. FFmpeg reports errors and shows noise in their place.
+    lossy = make("slices_lost_source", "320x240", 4, "slices=3:pools=none:qp=28")
+    require_slices(lossy)
+    finishes("refuse_unended_slice", lossy.read_bytes(), may_decode=False)
     # A picture removed from the middle leaves references missing: the decoder invents grey pictures or refuses.
     finishes("damaged_missing_picture", join(units[:slices[4]] + units[slices[5]:]))
     finishes("damaged_missing_ref_picture", join(units[:slices[1]] + units[slices[2]:]))
@@ -337,4 +380,7 @@ speed()
 print(f"{counts['pass']} passed, {counts['fail']} failed")
 if failures:
     print("failed:", ", ".join(failures))
+    sys.exit(1)
+if not counts["pass"]:
+    print("no case has a name with any of:", ", ".join(only))
     sys.exit(1)

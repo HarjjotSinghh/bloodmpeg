@@ -108,11 +108,21 @@ def wanted(name):
     return not only or any(f in name for f in only)
 
 
+def require_slices(path):
+    """Fails unless some picture has a second slice: x265 drops the option without a word."""
+    data, at, more = path.read_bytes(), 0, 0
+    while (at := data.find(b"\0\0\1", at) + 3) > 2 and at + 2 < len(data):
+        more += (data[at] >> 1) & 63 < 32 and data[at + 2] < 0x80
+    assert more, "the fixture has one slice per picture"
+
+
 def check(name, size, frames, x265, **kw):
     if not wanted(name):
         return
     try:
         path = make(name, size, frames, x265, **kw)
+        if name.startswith("slices_"):
+            require_slices(path)
         expected = reference(path)
         actual = decode(path)
         if actual != expected:
@@ -138,17 +148,21 @@ def check(name, size, frames, x265, **kw):
 
 
 RANGE_LPS = None
-NEXT_LPS = None
+# transIdxLps of table 9-53. The decoder joins it with the other transitions in one table.
+NEXT_LPS = [
+    0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12,
+    13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24,
+    24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33,
+    33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
+]
 
 
 def cabac_tables():
-    global RANGE_LPS, NEXT_LPS
+    global RANGE_LPS
     if RANGE_LPS is None:
         text = (Path(__file__).resolve().parent.parent / "hevcdec/src/tables.blood").read_text()
         body = re.search(r"RANGE_LPS: \[\[u8; 4\]; 64\] = \[(.*?)\n\]", text, re.S).group(1)
         RANGE_LPS = [[int(v) for v in row.split(",")] for row in re.findall(r"\[([^\]]*)\]", body)]
-        body = re.search(r"NEXT_LPS: \[u8; 64\] = \[(.*?)\n\]", text, re.S).group(1)
-        NEXT_LPS = [int(v) for v in body.replace("\n", " ").split(",") if v.strip()]
         assert len(RANGE_LPS) == 64 and len(NEXT_LPS) == 64
     return RANGE_LPS, NEXT_LPS
 
@@ -722,4 +736,7 @@ speed()
 print(f"{counts['pass']} passed, {counts['fail']} failed")
 if failures:
     print("failed:", ", ".join(failures))
+    sys.exit(1)
+if not counts["pass"]:
+    print("no case has a name with any of:", ", ".join(only))
     sys.exit(1)

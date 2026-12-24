@@ -1,12 +1,20 @@
-/// HEVC Main decoding in pure Blood, from Annex B to Y4M.
+/// HEVC Main and Main 10 decoding in pure Blood, from NAL units to pictures or from Annex B to Y4M.
 namespace hevcdec
 
 const INPUT_LIMIT: u64 = 256 * 1024 * 1024
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024 * 1024
 const FRAME: str = "FRAME\n"
 
-/// Where the decoder stands between NAL units.
-struct Run {
+/// Decodes one stream NAL unit by NAL unit and gives its pictures in display order.
+///
+/// Feed every unit to `unit`, call `take` until it is empty after each one, then `finish` and `take`
+/// again. The stream must be 4:2:0 with 8 or 10 bits, progressive, one picture size throughout. I,
+/// P and B slices are decoded, with references kept in a decoded picture buffer of at most 17
+/// pictures, fewer above 23 megapixels. A picture waits for its turn only as long as the sequence
+/// parameter set says pictures may be reordered, so at most 16 more are held. Timing stored in the
+/// stream is ignored. Left out are leading pictures whose references are missing, and waiting ones
+/// that a new sequence tells the decoder to drop.
+pub struct Decoder {
     ps: Params = Params.new()
     dec: Dec = Dec.new()
     // The last independent slice header of the picture being decoded.
@@ -20,24 +28,22 @@ struct Run {
     poc: i64 = 0
     prev_poc: i64 = 0
     shown: bool = true
-    seq: u64 = 0
-    num: u64 = 25
-    den: u64 = 1
-    // Output so far: the Y4M header, then one `FRAME` and one picture each in decoding order.
-    out: Vec<u8> = []
-    keys: Vec<u64> = []
+    // The caller's tag of the open picture.
+    tag: u64 = 0
+    // The picture size and depth of the stream, known once a picture was shown.
     width: u64 = 0
     height: u64 = 0
-    step: u64 = 0
+    bits: u64 = 0
+    // Pictures whose turn has not come, then those that `take` hands out, then used ones.
+    waiting: Vec<Picture> = []
+    ready: std.VecDeque<Picture> = std.VecDeque.new()
+    spare: Vec<Picture> = []
 }
 
-/// Decodes a whole Annex B stream to a Y4M file at a constant rate, in display order.
-///
-/// The stream must be Main profile: 8-bit 4:2:0, progressive, one picture size throughout. I, P and
-/// B slices are decoded, with references kept in a decoded picture buffer of at most 17 pictures.
-/// Timing stored in the stream is ignored. Every picture meant for display is kept and sorted by
-/// order count at the end, so the output buffer is not bounded by the picture buffer. Leading
-/// pictures whose references are missing are left out.
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+/// Decodes a whole Annex B stream to a Y4M file at a constant rate, in display order. 10-bit streams
+/// give 10-bit samples. The file is built in memory; use `Decoder` to work picture by picture.
 pub fn decode(data: [u8], fps: u64) -> Vec<u8> fails { Error } {
     decode_rate(data, fps, 1)?
 }
@@ -46,15 +52,43 @@ pub fn decode(data: [u8], fps: u64) -> Vec<u8> fails { Error } {
 pub fn decode_rate(data: [u8], num: u64, den: u64) -> Vec<u8> fails { Error } {
     refuse(den == 0 || den > 4294967295 || num < den || num > den * 1000, "expected a frame rate between 1 and 1000 fps")?
     refuse(data.len() > INPUT_LIMIT, "HEVC stream exceeds 256 MiB")?
-    let run = Run { num, den }
-    let nals = split(data)?
-    for n in nals { run.nal(data, n)? }
-    run.finish()?
-    refuse(run.keys.len() == 0, "stream has no visible pictures")?
-    run.ordered()
+    let d = Decoder {}
+    let out: Vec<u8> = []
+    for n in split(data)? {
+        d.unit(data[n.start..n.end], 0)?
+        d.drain(mut out, num, den)?
+    }
+    d.finish()?
+    d.drain(mut out, num, den)?
+    refuse(out.len() == 0, "stream has no visible pictures")?
+    out
 }
 
-fn Run.nal(mut r: Run, data: [u8], n: Nal) fails { Error } {
+fn Decoder.drain(mut d: Decoder, mut out: Vec<u8>, num: u64, den: u64) fails { Error } {
+    while d.take() is .Some(p) {
+        if out.len() == 0 { out.push_str(p.y4m_header(num, den)) }
+        refuse(out.len() + FRAME.len() + p.size() > OUTPUT_LIMIT, "decoded video exceeds 4 GiB")?
+        out.push_str(FRAME)
+        p.write(mut out)
+        d.reuse(move p)
+    }
+}
+
+/// The next picture in display order, if one is due.
+pub fn Decoder.take(mut d: Decoder) -> Option<Picture> { d.ready.pop_front() }
+
+/// Gives back a picture that is no longer needed, so that its memory serves the next one.
+pub fn Decoder.reuse(mut d: Decoder, move p: Picture) {
+    if d.spare.len() < 2 { d.spare.push(move p) }
+}
+
+/// Decodes one NAL unit, given without its start code or length. `tag` comes back with the picture
+/// that starts in this unit.
+pub fn Decoder.unit(mut r: Decoder, data: [u8], tag: u64) fails { Error } {
+    let .Some(n) = nal_header(data, 0, data.len())? else { return }
+    // These can only stand before the first slice of a picture, so the open one is complete. It must
+    // not see parameter sets that change under it.
+    if n.kind >= VPS && n.kind <= EOB { r.close()? }
     if n.kind == SPS {
         let bits = Bits { data: payload(data, n), at: 0 }
         let s = parse_sps(mut bits)?
@@ -64,41 +98,48 @@ fn Run.nal(mut r: Run, data: [u8], n: Nal) fails { Error } {
         let p = parse_pps(mut bits)?
         r.ps.pps[p.id] = p
     } else if n.kind == EOS || n.kind == EOB {
-        r.finish()?
         r.after_eos = true
     } else if n.kind <= 9 || (n.kind >= 16 && n.kind <= 21) {
-        r.slice(data, n)?
+        r.slice(data, n, tag)?
     }
 }
 
-// Whether the slice segment starts a picture: its first bit.
-fn first_in_picture(data: [u8], n: Nal) -> bool {
-    n.end > n.start + 2 && (data[n.start + 2] & 0x80) != 0
+/// Ends the stream: every picture still held becomes due.
+pub fn Decoder.finish(mut r: Decoder) fails { Error } {
+    r.close()?
+    r.release(0)?
 }
 
-fn Run.slice(mut r: Run, data: [u8], n: Nal) fails { Error } {
+/// Whether a slice starts a picture: the first bit after the unit header.
+pub fn first_in_picture(data: [u8], n: Nal) -> bool {
+    n.kind < 32 && n.end > n.start + 2 && (data[n.start + 2] & 0x80) != 0
+}
+
+fn Decoder.slice(mut r: Decoder, data: [u8], n: Nal, tag: u64) fails { Error } {
     let first = first_in_picture(data, n)
     let irap = is_irap(n.kind)
     if !r.started && !irap { return }
     if first {
-        r.finish()?
+        r.close()?
         if irap { r.no_rasl = r.after_eos || n.kind <= 20 }
     }
     // Leading pictures of a random access point cannot be decoded without earlier pictures.
     if (n.kind == 8 || n.kind == 9) && r.no_rasl { return }
-    let pl = payload(data, n)
-    let bits = Bits { data: pl.clone(), at: 0 }
+    let bits = Bits { data: payload(data, n), at: 0 }
     let sl = parse_slice(mut bits, n.kind, r.ps, r.prev)?
-    if first { r.begin(n, sl)? }
+    if first {
+        r.tag = tag
+        r.begin(n, sl)?
+    }
     refuse(!r.open, "slice without the start of a picture")?
     refuse(sl.pps_id != r.pps_id, "slices of one picture use different parameter sets")?
     if !sl.dependent { r.prev = sl.clone() }
     r.dec.sl = sl
-    r.dec.segment(move pl)?
+    r.dec.segment(std.mem.replace(mut bits.data, []))?
 }
 
 // Starts a picture: its order count, output flag and the decoder's picture state.
-fn Run.begin(mut r: Run, n: Nal, sl: Slice) fails { Error } {
+fn Decoder.begin(mut r: Decoder, n: Nal, sl: Slice) fails { Error } {
     let pps = r.ps.pps[sl.pps_id].clone()
     let sps = r.ps.sps[pps.sps_id].clone()
     let irap = is_irap(n.kind)
@@ -114,7 +155,12 @@ fn Run.begin(mut r: Run, n: Nal, sl: Slice) fails { Error } {
         if lsb > prev_lsb && lsb - prev_lsb > max / 2 { msb = prev_msb - max }
     }
     r.poc = msb + lsb
-    if restart && r.started && r.keys.len() > 0 { r.seq += 1 }
+    if restart {
+        // The stream may drop what still waits. A clean random access picture gets here only behind
+        // an end of sequence, which has the same effect.
+        if sl.no_output_prior || n.kind == 21 { r.waiting = [] }
+        r.release(0)?
+    }
     r.started = true
     if irap { r.after_eos = false }
     // Only pictures that later ones may refer to as the previous anchor count.
@@ -132,7 +178,7 @@ fn Run.begin(mut r: Run, n: Nal, sl: Slice) fails { Error } {
 }
 
 /// Ends the open picture: loop filters, then keeps it for output.
-fn Run.finish(mut r: Run) fails { Error } {
+fn Decoder.close(mut r: Decoder) fails { Error } {
     if !r.open { return }
     r.open = false
     for i in 0..r.dec.ctb_slice.len() {
@@ -143,73 +189,33 @@ fn Run.finish(mut r: Run) fails { Error } {
     r.dec.store()?
 }
 
-// The Y4M header for the first picture.
-fn header(s: Sps, w: u64, h: u64, num: u64, den: u64) -> str {
-    let aspect = if s.sar_w == 0 || s.sar_h == 0 { "0:0" } else { "${s.sar_w}:${s.sar_h}" }
-    let range = if s.full_range { " XCOLORRANGE=FULL" } else { "" }
-    "YUV4MPEG2 W$w H$h F$num:$den Ip A$aspect C420jpeg$range\n"
-}
-
-// Appends the cropped picture to the output.
-fn Run.keep(mut r: Run) fails { Error } {
-    let s = r.dec.sps.clone()
-    let dw = r.dec.w
-    let dh = r.dec.h
-    refuse(s.crop_left + s.crop_right >= dw || s.crop_top + s.crop_bottom >= dh, "bad conformance window")?
-    let w = dw - s.crop_left - s.crop_right
-    let h = dh - s.crop_top - s.crop_bottom
-    refuse(w % 2 != 0 || h % 2 != 0 || s.crop_left % 2 != 0 || s.crop_top % 2 != 0, "odd cropped picture size")?
-    if r.keys.len() == 0 {
-        r.width = w
-        r.height = h
-        r.step = FRAME.len() + w * h * 3 / 2
-        r.out.push_str(header(s, w, h, r.num, r.den))
+// Queues a copy of the finished picture for output.
+fn Decoder.keep(mut r: Decoder) fails { Error } {
+    let held = (r.waiting.len() + 1) * r.dec.w * r.dec.h
+    refuse(held > HELD_LUMA, "pictures waiting for output need too much memory")?
+    let p = r.spare.pop() ?? Picture {}
+    r.dec.show(mut p)?
+    if r.bits == 0 {
+        r.width = p.width
+        r.height = p.height
+        r.bits = p.bits
     }
-    refuse(w != r.width || h != r.height, "the picture size changes inside the stream")?
-    refuse(r.out.len() + r.step > OUTPUT_LIMIT, "decoded video exceeds 4 GiB")?
-    r.out.push_str(FRAME)
-    append(mut r.out, r.dec, s, w, h)
-    r.keys.push(((r.seq << 32) + (r.poc + 2147483648).to_u64()))
+    refuse(p.width != r.width || p.height != r.height, "the picture size changes inside the stream")?
+    refuse(p.bits != r.bits, "the bit depth changes inside the stream")?
+    p.tag = r.tag
+    p.order = r.poc
+    r.waiting.push(move p)
+    r.release(r.dec.sps.reorder)?
 }
 
-fn append(mut out: Vec<u8>, d: Dec, s: Sps, w: u64, h: u64) {
-    for c in 0..3 {
-        let base = d.base(c)
-        let stride = d.stride(c)
-        let left = if c == 0 { s.crop_left } else { s.crop_left / 2 }
-        let top = if c == 0 { s.crop_top } else { s.crop_top / 2 }
-        let cw = if c == 0 { w } else { w / 2 }
-        let ch = if c == 0 { h } else { h / 2 }
-        for y in 0..ch {
-            let at = base + (top + y) * stride + left
-            out.push_bytes(d.planes[at..at + cw])
+// Makes the first pictures in display order due until at most `keep` are waiting.
+fn Decoder.release(mut r: Decoder, keep: u64) fails { Error } {
+    while r.waiting.len() > keep {
+        let k: u64 = 0
+        for i in 1..r.waiting.len() {
+            if r.waiting[i].order < r.waiting[k].order { k = i }
         }
+        let p = try { r.waiting.swap_remove(k)? } catch { _ => fail Error { reason: "no picture waits for output" } }
+        r.ready.push_back(move p)
     }
-}
-
-// The output with its pictures in display order.
-fn Run.ordered(r: Run) -> Vec<u8> {
-    let n = r.keys.len()
-    let sorted = true
-    for i in 1..n { if r.keys[i] < r.keys[i - 1] { sorted = false } }
-    if sorted { return r.out.clone() }
-    let order: Vec<u64> = []
-    for i in 0..n {
-        order.push(i)
-        let j = i
-        while j > 0 && r.keys[order[j - 1]] > r.keys[order[j]] {
-            let t = order[j]
-            order[j] = order[j - 1]
-            order[j - 1] = t
-            j -= 1
-        }
-    }
-    let head = r.out.len() - n * r.step
-    let out = Vec.with_capacity<u8>(r.out.len())
-    out.push_bytes(r.out[0..head])
-    for i in order {
-        let at = head + i * r.step
-        out.push_bytes(r.out[at..at + r.step])
-    }
-    out
 }
