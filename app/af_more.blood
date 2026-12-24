@@ -1,0 +1,505 @@
+namespace app
+
+// More `-af` filters: equalizer, bass, treble, adelay, atrim, asetpts, aresample, pan and silencedetect.
+// `afilter.blood` parses the chain and runs these through `fx_parse`. Like the rest of `-af` they work on
+// a whole mono or stereo PCM16 file in memory. Option values are plain decimals: no `1k` suffixes, no
+// expressions, no time strings with colons.
+
+// Filters that FFmpeg has and this program does not, each with the reason.
+priv fn fx_refusal(name: str) -> str {
+    if name == "loudnorm" { return "loudnorm is not supported: the EBU R128 measurement and limiter are not ported" }
+    if name == "atempo" { return "atempo is not supported: its overlap-add search is not ported" }
+    if name == "acompressor" { return "acompressor is not supported: its knee and envelope code is not ported" }
+    "dynaudnorm is not supported: its gaussian gain smoothing is not ported"
+}
+
+priv fn fx_refused(name: str) -> bool {
+    name == "loudnorm" || name == "atempo" || name == "acompressor" || name == "dynaudnorm"
+}
+
+priv fn fx_known(name: str) -> bool {
+    name == "equalizer" || name == "bass" || name == "treble" || name == "adelay" || name == "atrim"
+        || name == "asetpts" || name == "aresample" || name == "pan" || name == "silencedetect"
+}
+
+// Long name first, then its aliases. The order is FFmpeg's positional order.
+priv fn fx_options(name: str) -> Vec<str> {
+    if name == "equalizer" { return ["frequency f", "width_type t", "width w", "gain g"] }
+    if name == "bass" || name == "treble" { return ["frequency f", "width_type t", "width w", "gain g", "poles p"] }
+    if name == "adelay" { return ["delays", "all"] }
+    if name == "atrim" {
+        return ["start", "starti", "end", "endi", "start_pts", "end_pts", "duration", "durationi", "start_sample", "end_sample"]
+    }
+    if name == "aresample" { return ["sample_rate osr out_sample_rate"] }
+    if name == "silencedetect" { return ["noise n", "duration d", "mono m"] }
+    []
+}
+
+// Band filters share one biquad runner. `kind` is 0 for a peaking equalizer, 1 for bass, 2 for treble.
+// `unit` is 0 for Q, 1 for Hz, 2 for kHz, 3 for octaves and 4 for slope.
+@derive(Copy)
+struct FxBand { kind: u64, frequency: f64, unit: u64, width: f64, gain: f64 }
+
+// One channel's delay: milliseconds, or a count of samples when `samples` is set.
+@derive(Copy)
+struct FxHold { amount: f64, samples: bool }
+
+struct FxDelay { holds: Vec<FxHold>, all: bool }
+
+// Times are microseconds. Samples are indexes of the sample, counted from zero.
+@derive(Copy)
+struct FxCut {
+    has_start: bool, start: u64, has_end: bool, end: u64, has_span: bool, span: u64,
+    has_first: bool, first: u64, has_last: bool, last: u64
+}
+
+// Two output rows of two input columns, row-major. A kind of 0 names a channel as `cN`, 1 as `FL` or
+// `FR`, 2 as `FC`. Rows already hold normalised gains.
+struct FxPan { outputs: u64, gains: Vec<f64>, kinds: Vec<u64> }
+
+@derive(Copy)
+struct FxSilence { noise: f64, length_us: u64, mono: bool }
+
+enum Fx {
+    Band(FxBand), Delay(FxDelay), Cut(FxCut), Pan(FxPan), Rate(u64), Silence(FxSilence), Keep
+}
+
+// The audio after a filter that changes its shape.
+struct FxTrack { rate: u64, channels: u64, samples: Vec<f32> }
+
+priv fn fx_load(bytes: [u8]) -> Vec<f32> {
+    let count = bytes.len() / 2
+    let samples = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let word = bytes[2 * i].to_i64() | (bytes[2 * i + 1].to_i64() << 8)
+        samples.push((if word >= 32768 { word - 65536 } else { word }).to_f32())
+    }
+    samples
+}
+
+priv fn fx_store(samples: [f32], rate: u64, channels: u64) -> Vec<u8> fails { Problem } {
+    // FFmpeg writes an empty WAV here; the WAV container code of this program refuses empty audio.
+    if samples.is_empty() { fail Problem { message: "no audio samples are left after filtering; empty output files are not supported" } }
+    let out = Vec.with_capacity<u8>(samples.len() * 2)
+    for s in samples {
+        let v = std.f64.clamp(std.f64.round_ties_even(s.to_f64()), -32768.0, 32767.0).to_i64()
+        out.push_u16_le((if v < 0 { v + 65536 } else { v }).to_u16())
+    }
+    try { sound.pcm_to_wav(out, rate.to_u32(), channels.to_u8())? }
+        catch { e => fail Problem { message: "PCM output: $e" } }
+}
+
+// A signed decimal.
+priv fn fx_signed(label: str, text: str) -> f64 fails { Problem } {
+    let negative = text.starts_with("-")
+    let body = if negative || text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let value = decimal(label, body)?
+    if negative { -value } else { value }
+}
+
+priv fn fx_frames(us: u64, rate: u64) -> u64 { (us * rate + 500000) / 1000000 }
+
+priv fn fx_width_unit(label: str, text: str) -> u64 fails { Problem } {
+    if text.is_empty() || text == "q" { return 0 }
+    if text == "h" { return 1 }
+    if text == "k" { return 2 }
+    if text == "o" { return 3 }
+    if text == "s" { return 4 }
+    fail Problem { message: "$label: unsupported width_type '$text', expected h, q, o, s or k" }
+}
+
+priv fn fx_band(name: str, v: Vec<str>) -> FxBand fails { Problem } {
+    let kind: u64 = if name == "equalizer" { 0 } else if name == "bass" { 1 } else { 2 }
+    if kind == 0 && v[0].is_empty() { fail Problem { message: "equalizer: frequency is required" } }
+    let fallback = if kind == 1 { 100.0 } else { 3000.0 }
+    let frequency = if v[0].is_empty() { fallback } else { decimal(name, v[0])? }
+    let width = if v[2].is_empty() { if kind == 0 { 1.0 } else { 0.5 } } else { decimal(name, v[2])? }
+    let gain = if v[3].is_empty() { 0.0 } else { fx_signed(name, v[3])? }
+    if v.len() > 4 && !v[4].is_empty() && v[4] != "2" {
+        fail Problem { message: "$name: only two poles are supported" }
+    }
+    if frequency < 1.0 || frequency > 1000000.0 { fail Problem { message: "$name: frequency out of range" } }
+    if width <= 0.0 || width > 99999.0 { fail Problem { message: "$name: width out of range" } }
+    if gain < -900.0 || gain > 900.0 { fail Problem { message: "$name: gain out of range" } }
+    FxBand { kind, frequency, unit: fx_width_unit(name, v[1])?, width, gain }
+}
+
+priv fn fx_sinh(x: f64) -> f64 { (std.f64.exp(x) - std.f64.exp(-x)) / 2.0 }
+
+// RBJ audio EQ cookbook sections, normalised by a0, as libavfilter's biquads build them.
+priv fn fx_biquad(b: FxBand, rate: u64) -> Biquad fails { Problem } {
+    let label = if b.kind == 0 { "equalizer" } else if b.kind == 1 { "bass" } else { "treble" }
+    let hz = rate.to_f64()
+    if b.frequency * 2.0 >= hz { fail Problem { message: "$label: frequency must be below half of $rate Hz" } }
+    let a = std.f64.pow(10.0, b.gain / 40.0)
+    let w0 = 2.0 * std.f64.PI * b.frequency / hz
+    let s = std.f64.sin(w0)
+    let c = std.f64.cos(w0)
+    let alpha = if b.unit == 0 { s / (2.0 * b.width) }
+        else if b.unit == 1 { s / (2.0 * b.frequency / b.width) }
+        else if b.unit == 2 { s / (2.0 * b.frequency / (b.width * 1000.0)) }
+        else if b.unit == 3 { s * fx_sinh(0.34657359027997264 * b.width * w0 / s) }
+        else {
+            let inner = (a + 1.0 / a) * (1.0 / b.width - 1.0) + 2.0
+            if inner < 0.0 { fail Problem { message: "$label: slope width is too large" } }
+            s / 2.0 * std.f64.sqrt(inner)
+        }
+    if b.kind == 0 {
+        let a0 = 1.0 + alpha / a
+        return Biquad { b0: (1.0 + alpha * a) / a0, b1: -2.0 * c / a0, b2: (1.0 - alpha * a) / a0,
+            a1: -2.0 * c / a0, a2: (1.0 - alpha / a) / a0 }
+    }
+    // FFmpeg's shelves use sqrt(2A) * alpha where the cookbook has 2 sqrt(A) * alpha (measured, all width types).
+    let shelf = std.f64.sqrt(2.0 * a) * alpha
+    if b.kind == 1 {
+        let a0 = (a + 1.0) + (a - 1.0) * c + shelf
+        return Biquad { b0: a * ((a + 1.0) - (a - 1.0) * c + shelf) / a0,
+            b1: 2.0 * a * ((a - 1.0) - (a + 1.0) * c) / a0,
+            b2: a * ((a + 1.0) - (a - 1.0) * c - shelf) / a0,
+            a1: -2.0 * ((a - 1.0) + (a + 1.0) * c) / a0, a2: ((a + 1.0) + (a - 1.0) * c - shelf) / a0 }
+    }
+    let a0 = (a + 1.0) - (a - 1.0) * c + shelf
+    Biquad { b0: a * ((a + 1.0) + (a - 1.0) * c + shelf) / a0,
+        b1: -2.0 * a * ((a - 1.0) + (a + 1.0) * c) / a0,
+        b2: a * ((a + 1.0) + (a - 1.0) * c - shelf) / a0,
+        a1: 2.0 * ((a - 1.0) - (a + 1.0) * c) / a0, a2: ((a + 1.0) - (a - 1.0) * c - shelf) / a0 }
+}
+
+priv fn fx_hold(text: str) -> FxHold fails { Problem } {
+    let samples = text.ends_with("S")
+    let body = if samples { text[0..text.len() - 1].clone() } else { text.clone() }
+    let amount = decimal("adelay", body)?
+    if amount > 86400000.0 { fail Problem { message: "adelay: delay '$text' exceeds 24 hours" } }
+    FxHold { amount, samples }
+}
+
+priv fn fx_delay_parse(v: Vec<str>) -> FxDelay fails { Problem } {
+    if v[0].is_empty() { fail Problem { message: "adelay: delays are required" } }
+    if !v[1].is_empty() && v[1] != "0" && v[1] != "1" { fail Problem { message: "adelay: all must be 0 or 1" } }
+    let holds = Vec.new<FxHold>()
+    for text in v[0].split("|") { holds.push(fx_hold(text)?) }
+    if holds.len() > 8 { fail Problem { message: "adelay: at most 8 channels" } }
+    FxDelay { holds, all: v[1] == "1" }
+}
+
+// Delays are whole samples. Milliseconds convert with truncation. The output grows by the longest delay.
+priv fn fx_delay(d: FxDelay, samples: [f32], rate: u64, channels: u64) -> FxTrack fails { Problem } {
+    if d.holds.len() > channels { fail Problem { message: "adelay: ${d.holds.len()} delays for $channels channels" } }
+    let shifts: Vec<u64> = []
+    let longest: u64 = 0
+    for c in 0..channels {
+        let at = if c < d.holds.len() { c } else if d.all { d.holds.len() - 1 } else { channels }
+        let amount = if at == channels { 0.0 }
+            else if d.holds[at].samples { d.holds[at].amount }
+            else { d.holds[at].amount * rate.to_f64() / 1000.0 }
+        shifts.push(std.f64.trunc(amount).to_u64())
+        longest = std.num.max(longest, shifts[c])
+    }
+    let frames = samples.len() / channels
+    if longest > LIMIT || (frames + longest) > (LIMIT - 44) / (channels * 2) {
+        fail Problem { message: "adelay: delayed PCM exceeds 256 MiB" }
+    }
+    let total = (frames + longest) * channels
+    let out = Vec.with_capacity<f32>(total)
+    for _ in 0..total { out.push(0.0) }
+    for i in 0..frames {
+        for c in 0..channels { out[(i + shifts[c]) * channels + c] = samples[i * channels + c] }
+    }
+    FxTrack { rate, channels, samples: out }
+}
+
+// `a` and `b` are aliases of one option.
+priv fn fx_pick(label: str, v: Vec<str>, a: u64, b: u64) -> str fails { Problem } {
+    if !v[a].is_empty() && !v[b].is_empty() { fail Problem { message: "$label: repeated option '${v[b]}'" } }
+    if v[a].is_empty() { v[b].clone() } else { v[a].clone() }
+}
+
+priv fn fx_cut_parse(v: Vec<str>) -> FxCut fails { Problem } {
+    if !v[4].is_empty() || !v[5].is_empty() { fail Problem { message: "atrim: start_pts and end_pts are not supported" } }
+    let start = fx_pick("atrim", v, 0, 1)?
+    let end = fx_pick("atrim", v, 2, 3)?
+    let span = fx_pick("atrim", v, 6, 7)?
+    let cut = FxCut {
+        has_start: !start.is_empty(), start: if start.is_empty() { 0 } else { microseconds("atrim", "start", start)? },
+        has_end: !end.is_empty(), end: if end.is_empty() { 0 } else { microseconds("atrim", "end", end)? },
+        has_span: !span.is_empty(), span: if span.is_empty() { 0 } else { microseconds("atrim", "duration", span)? },
+        has_first: !v[8].is_empty(), first: if v[8].is_empty() { 0 } else { number(v[8])? },
+        has_last: !v[9].is_empty(), last: if v[9].is_empty() { 0 } else { number(v[9])? }
+    }
+    if cut.has_span && cut.span == 0 { fail Problem { message: "atrim: duration must be positive" } }
+    if cut.first > 1000000000000 || cut.last > 1000000000000 { fail Problem { message: "atrim: sample position out of range" } }
+    if !(cut.has_start || cut.has_end || cut.has_span || cut.has_first || cut.has_last) {
+        fail Problem { message: "atrim: needs start, end, duration, start_sample or end_sample" }
+    }
+    cut
+}
+
+// Keeps the samples from the latest start to the earliest end. A duration counts from the start, or from
+// the beginning of the audio without one. Times round to the nearest sample.
+priv fn fx_cut(c: FxCut, samples: [f32], rate: u64, channels: u64) -> FxTrack {
+    let frames = samples.len() / channels
+    let first: u64 = 0
+    let last = frames
+    if c.has_start { first = std.num.max(first, fx_frames(c.start, rate)) }
+    if c.has_first { first = std.num.max(first, c.first) }
+    if c.has_end { last = std.num.min(last, fx_frames(c.end, rate)) }
+    if c.has_last { last = std.num.min(last, c.last) }
+    if c.has_span {
+        let base = if c.has_start { fx_frames(c.start, rate) } else { 0 }
+        last = std.num.min(last, base + fx_frames(c.span, rate))
+    }
+    // Like FFmpeg, an empty selection gives an empty file and not an error.
+    if first >= last { return FxTrack { rate, channels, samples: [] } }
+    let out = Vec.with_capacity<f32>((last - first) * channels)
+    for i in first * channels..last * channels { out.push(samples[i]) }
+    FxTrack { rate, channels, samples: out }
+}
+
+// Only expressions that leave every sample in place. FFmpeg's own parser is much wider.
+priv fn fx_setpts(body: str) -> Fx fails { Problem } {
+    let text = if body.starts_with("expr=") { body[5..body.len()].clone() } else { body.clone() }
+    if text != "PTS-STARTPTS" && text != "PTS" && text != "N/SR/TB" && text != "N/(SR*TB)" {
+        fail Problem { message: "asetpts: unsupported expression '$text', expected PTS-STARTPTS, PTS or N/SR/TB" }
+    }
+    .Keep
+}
+
+priv fn fx_rate_parse(v: Vec<str>) -> u64 fails { Problem } {
+    if v[0].is_empty() { fail Problem { message: "aresample: sample rate is required" } }
+    let rate = try { number(v[0])? } catch { _ => fail Problem { message: "aresample: sample rate '${v[0]}' is not a whole number" } }
+    if rate < RESAMPLE_MIN || rate > RESAMPLE_MAX {
+        fail Problem { message: "aresample: sample rate must be $RESAMPLE_MIN to $RESAMPLE_MAX Hz" }
+    }
+    rate
+}
+
+// Resamples with the same kernel as `-ar`.
+priv fn fx_rate(rate: u64, samples: [f32], from: u64, channels: u64) -> FxTrack fails { Problem } {
+    let wav = resample(fx_store(samples, from, channels)?, rate)?
+    let pcm = try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "PCM input: $e" } }
+    FxTrack { rate: pcm.rate, channels: pcm.channels, samples: fx_load(pcm.bytes) }
+}
+
+// Channel names answer 0 to 1 for `c0` and `c1`, 10 and 11 for `FL` and `FR`, and 20 for `FC`.
+priv fn fx_pan_slot(name: str) -> u64 fails { Problem } {
+    if name == "c0" { return 0 }
+    if name == "c1" { return 1 }
+    if name == "FL" { return 10 }
+    if name == "FR" { return 11 }
+    if name == "FC" { return 20 }
+    fail Problem { message: "pan: unsupported channel '$name', expected c0, c1, FL, FR or FC" }
+}
+
+// Splits `0.5*c0-c1` into signed terms such as `0.5*c0` and `-c1`.
+priv fn fx_pan_terms(expr: str) -> Vec<str> {
+    let terms = Vec.new<str>()
+    let current = ""
+    for i in 0..expr.len() {
+        let c = expr.byte(i)
+        let one = expr[i..i + 1].clone()
+        if (c == 43 || c == 45) && i > 0 {
+            terms.push(current.clone())
+            current = if c == 45 { "-" } else { "" }
+        } else { current = "$current$one" }
+    }
+    terms.push(current)
+    terms
+}
+
+priv fn fx_pan_add(mut gains: Vec<f64>, mut kinds: Vec<u64>, row: u64, text: str) fails { Problem } {
+    let negative = text.starts_with("-")
+    let term = if negative || text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let parts = term.split("*")
+    if parts.len() > 2 || term.is_empty() { fail Problem { message: "pan: invalid term '$text'" } }
+    let gain = 1.0
+    let name = parts[0].clone()
+    if parts.len() == 2 {
+        if plain_decimal(parts[0]) { gain = decimal("pan", parts[0])?; name = parts[1].clone() }
+        else if plain_decimal(parts[1]) { gain = decimal("pan", parts[1])? }
+        else { fail Problem { message: "pan: invalid term '$text'" } }
+    }
+    if gain > 1000.0 { fail Problem { message: "pan: gain '$text' is too large" } }
+    let slot = fx_pan_slot(name)?
+    let at = row * 2 + slot % 10
+    gains[at] = gains[at] + if negative { -gain } else { gain }
+    kinds[at] = slot / 10
+}
+
+priv fn fx_pan_parse(body: str) -> FxPan fails { Problem } {
+    let parts = body.split("|")
+    if parts.len() < 2 { fail Problem { message: "pan: expected a layout and channel assignments" } }
+    let layout = parts[0]
+    let outputs: u64 = if layout == "mono" || layout == "1c" { 1 } else if layout == "stereo" || layout == "2c" { 2 } else {
+        fail Problem { message: "pan: unsupported layout '$layout', expected mono, stereo, 1c or 2c" }
+    }
+    let gains: Vec<f64> = [0.0 for _ in 0..4]
+    let kinds: Vec<u64> = [0 for _ in 0..4]
+    let done: Vec<bool> = [false for _ in 0..2]
+    for k in 1..parts.len() {
+        let spec = parts[k]
+        let sep = spec.len()
+        for i in 0..spec.len() { if sep == spec.len() && (spec.byte(i) == 61 || spec.byte(i) == 60) { sep = i } }
+        if sep == spec.len() || sep + 1 == spec.len() { fail Problem { message: "pan: invalid assignment '$spec'" } }
+        let slot = fx_pan_slot(spec[0..sep].clone())?
+        let row = slot % 10
+        let fits = row < outputs && (slot < 10 || (slot < 20 && outputs == 2) || (slot >= 20 && outputs == 1))
+        if !fits { fail Problem { message: "pan: output channel '${spec[0..sep]}' is not in layout $layout" } }
+        if done[row] { fail Problem { message: "pan: output channel '${spec[0..sep]}' is set twice" } }
+        done[row] = true
+        for term in fx_pan_terms(spec[sep + 1..spec.len()].clone()) { fx_pan_add(mut gains, mut kinds, row, term)? }
+        if spec.byte(sep) == 60 {
+            let sum = gains[row * 2] + gains[row * 2 + 1]
+            if std.f64.abs(sum) >= 0.00001 {
+                gains[row * 2] = gains[row * 2] / sum
+                gains[row * 2 + 1] = gains[row * 2 + 1] / sum
+            }
+        }
+    }
+    FxPan { outputs, gains, kinds }
+}
+
+// Mixes with the integer matrix FFmpeg's resampler uses for 16-bit samples: gains in Q15, a rounding
+// bias and an arithmetic shift. In float mode the gains stay exact. An output with no assignment is silent.
+priv fn fx_pan(p: FxPan, samples: [f32], rate: u64, channels: u64, whole: bool) -> FxTrack fails { Problem } {
+    if channels > 2 { fail Problem { message: "pan: only mono and stereo input is supported" } }
+    for at in 0..4 {
+        if p.gains[at] == 0.0 { continue }
+        let column = at % 2
+        let kind = p.kinds[at]
+        if column >= channels || (kind == 1 && channels != 2) || (kind == 2 && channels != 1) {
+            fail Problem { message: "pan: input channel ${column} is not in a $channels-channel input" }
+        }
+    }
+    // Measured against FFmpeg: the 15-bit gains of one output row come from rounding the running sum of
+    // its gains, so that the row's total is right to a half step (0.3 and 0.3 become 9830 and 9831).
+    let q: Vec<i64> = [0 for _ in 0..4]
+    for o in 0..2 {
+        let total = 0.0
+        let before: i64 = 0
+        for c in 0..2 {
+            total += p.gains[o * 2 + c]
+            let now = std.f64.round_ties_even(total * 32768.0).to_i64()
+            q[o * 2 + c] = now - before
+            before = now
+        }
+    }
+    let frames = samples.len() / channels
+    let out = Vec.with_capacity<f32>(frames * p.outputs)
+    for i in 0..frames {
+        for o in 0..p.outputs {
+            if whole {
+                let sum: i64 = 0
+                for c in 0..channels { sum += q[o * 2 + c] * samples[i * channels + c].to_f64().to_i64() }
+                out.push(std.f64.clamp(((sum + 16384) >> 15).to_f64(), -32768.0, 32767.0).to_f32())
+            } else {
+                let sum = 0.0
+                for c in 0..channels { sum += p.gains[o * 2 + c] * samples[i * channels + c].to_f64() }
+                out.push(sum.to_f32())
+            }
+        }
+    }
+    FxTrack { rate, channels: p.outputs, samples: out }
+}
+
+// A threshold is a linear amplitude, or decibels with a dB suffix.
+priv fn fx_noise(text: str) -> f64 fails { Problem } {
+    let db = text.ends_with("dB")
+    let value = fx_signed("silencedetect", if db { text[0..text.len() - 2].clone() } else { text.clone() })?
+    let level = if db { std.f64.pow(10.0, value / 20.0) } else { value }
+    if level < 0.0 || level > 1.0 { fail Problem { message: "silencedetect: noise '$text' is outside 0 to 1" } }
+    level
+}
+
+priv fn fx_silence_parse(v: Vec<str>) -> FxSilence fails { Problem } {
+    if !v[2].is_empty() && v[2] != "0" && v[2] != "1" { fail Problem { message: "silencedetect: mono must be 0 or 1" } }
+    let length_us = if v[1].is_empty() { 2000000 } else { microseconds("silencedetect", "duration", v[1])? }
+    FxSilence { noise: if v[0].is_empty() { 0.001 } else { fx_noise(v[0])? }, length_us, mono: v[2] == "1" }
+}
+
+// Six significant digits without trailing zeros, like C's %.6g. Callers pass 0 or more.
+priv fn fx_g6(value: f64) -> str {
+    if value <= 0.0 { return "0" }
+    let e = std.f64.trunc(std.f64.log10(value)).to_i64()
+    if std.f64.pow(10.0, e.to_f64()) > value { e -= 1 }
+    let digits = std.f64.round_ties_even(value * std.f64.pow(10.0, (5 - e).to_f64())).to_i64()
+    if digits >= 1000000 { digits /= 10; e += 1 }
+    let all = "$digits"
+    let keep = all.len()
+    while keep > 1 && all.byte(keep - 1) == 48 { keep -= 1 }
+    if e < -4 || e >= 6 {
+        let head = all[0..1].clone()
+        let fraction = all[1..keep].clone()
+        let tail = if keep > 1 { ".$fraction" } else { "" }
+        let power = if e < 0 { -e } else { e }
+        let sign = if e < 0 { "-" } else { "+" }
+        let pad = if power < 10 { "0" } else { "" }
+        return "$head${tail}e$sign$pad$power"
+    }
+    if e < 0 {
+        let zeros = ""
+        for _ in 0..(-e - 1) { zeros = "${zeros}0" }
+        let digits_text = all[0..keep].clone()
+        return "0.$zeros$digits_text"
+    }
+    let places = e.to_u64() + 1
+    let whole = all[0..places].clone()
+    if keep <= places { return whole }
+    let fraction = all[places..keep].clone()
+    "$whole.$fraction"
+}
+
+priv fn fx_report(mut notes: Vec<str>, mono: bool, channel: u64, text: str) {
+    let prefix = if mono { "channel: $channel | " } else { "" }
+    notes.push("[silencedetect] $prefix$text")
+}
+
+// Reports silences as FFmpeg prints them on stderr (one line per entry of `notes`) and leaves the audio alone. A sample is silent when its
+// magnitude is below the noise level. Without `mono` every channel's samples share one run, so the run
+// must last `duration` times the channel count samples; the start is the first sample of the run.
+priv fn fx_silence(mut notes: Vec<str>, s: FxSilence, samples: [f32], rate: u64, channels: u64) {
+    let lanes = if s.mono { channels } else { 1 }
+    let need = fx_frames(s.length_us, rate) * channels / lanes
+    let counts: Vec<u64> = [0 for _ in 0..lanes]
+    let starts: Vec<i64> = [-1 for _ in 0..lanes]
+    // Measured against FFmpeg: a 16-bit sample is silent when its size is below the whole number part of noise * 32767.
+    let limit = std.f64.floor(s.noise * 32767.0)
+    let seconds = rate.to_f64()
+    for at in 0..samples.len() {
+        let lane = at % lanes
+        let frame = (at / channels).to_i64()
+        if std.f64.abs(samples[at].to_f64()) < limit {
+            if starts[lane] < 0 {
+                counts[lane] += 1
+                if counts[lane] >= need {
+                    starts[lane] = frame + 1 - (need * lanes / channels).to_i64()
+                    fx_report(mut notes, s.mono, lane, "silence_start: ${fx_g6(starts[lane].to_f64() / seconds)}")
+                }
+            }
+        } else {
+            if starts[lane] >= 0 { fx_silence_end(mut notes, s.mono, lane, starts[lane], frame, seconds) }
+            starts[lane] = -1
+            counts[lane] = 0
+        }
+    }
+    for lane in 0..lanes {
+        if starts[lane] >= 0 { fx_silence_end(mut notes, s.mono, lane, starts[lane], (samples.len() / channels).to_i64(), seconds) }
+    }
+}
+
+priv fn fx_silence_end(mut notes: Vec<str>, mono: bool, lane: u64, start: i64, end: i64, seconds: f64) {
+    let at = fx_g6(end.to_f64() / seconds)
+    let length = fx_g6((end - start).to_f64() / seconds)
+    fx_report(mut notes, mono, lane, "silence_end: $at | silence_duration: $length")
+}
+
+/// Parses one filter of `fx_known`. Fails with the reason for options that are out of range or unsupported.
+priv fn fx_parse(name: str, body: str) -> Fx fails { Problem } {
+    if name == "pan" { return .Pan(fx_pan_parse(body)?) }
+    if name == "asetpts" { return fx_setpts(body)? }
+    let v = audio_values(name, body)?
+    if name == "adelay" { return .Delay(fx_delay_parse(v)?) }
+    if name == "atrim" { return .Cut(fx_cut_parse(v)?) }
+    if name == "aresample" { return .Rate(fx_rate_parse(v)?) }
+    if name == "silencedetect" { return .Silence(fx_silence_parse(v)?) }
+    .Band(fx_band(name, v)?)
+}
