@@ -256,7 +256,7 @@ def refusals():
     no("[0:v]split=99" + "".join(f"[s{k}]" for k in range(99)))
     no("[x]hflip[x];[x][1:v]hstack")
     no("[0:v][1:v]hstack[v];[0:v]null[v]", extra=("-map", "[v]"))
-    no("[0:v][1:v]hstack", extra=("-ss", "0.5"))
+    no("[0:v][1:v]hstack", extra=("-ss", "9"))
     no("[0:v][1:v]hstack", ["-ss", "9", "-i", "a.mp4"] + i("b.mp4"))
     no("[0:v][1:v]hstack", ["-t", "0", "-i", "a.mp4"] + i("b.mp4"))
     no("[0:v][1:v]hstack", ["-ss", "1", "-to", "0.5", "-i", "a.mp4"] + i("b.mp4"))
@@ -268,6 +268,41 @@ def refusals():
     for bad in ("cut.png", "text.png", "cut.ts", "missing.png"):
         no("[0:v][1:v]overlay=0:0", i("a.mp4", bad))
     print("PASS wrong sizes, bad filters, missing sound, empty cuts and damaged inputs are refused", flush=True)
+
+
+def outputs():
+    """The options that follow the inputs do the same with a graph as without one."""
+    pair = i("a.mp4", "b.mp4")
+    heard = i("t1.mp4", "t2.mp4")
+    va = ("-map", "[v]", "-map", "[a]")
+    mix = "[0:v][1:v]hstack[v];[0:a][1:a]amix=inputs=2[a]"
+    table("options after the inputs", [
+        ("out_ss", pair, "[0:v][1:v]hstack", {"extra": ("-ss", "0.52")}),
+        ("out_to", pair, "[0:v][1:v]hstack", {"extra": ("-to", "0.8")}),
+        ("out_ss_to", pair, "[0:v][1:v]hstack", {"extra": ("-ss", "0.24", "-to", "0.9")}),
+        ("out_ss_t", pair, "[0:v][1:v]hstack", {"extra": ("-ss", "0.24", "-t", "0.6")}),
+        ("out_size", pair, "[0:v][1:v]hstack", {"extra": ("-s", "160x48"), "floor": 45}),
+        ("sseof", i("a.mp4") + ["-sseof", "-0.6", "-i", "b.mp4"], "[0:v][1:v]hstack"),
+        ("sound_ss", heard, mix, {"extra": (*va, "-ss", "0.4"), "sound": True}),
+        ("sound_to", heard, mix, {"extra": (*va, "-to", "0.7"), "sound": True}),
+        ("sound_frames", heard, mix, {"extra": (*va, "-frames:v", "9"), "sound": True}),
+        ("sound_shortest", i("t1.mp4", "music.wav"), "[0:v]hflip[v];[1:a]volume=0.5[a]",
+         {"extra": (*va, "-shortest"), "sound": True}),
+        ("loop_shortest", i("t1.mp4"), "[0:v]loop=loop=-1:size=10[v];[0:a]volume=0.5[a]",
+         {"extra": (*va, "-shortest"), "sound": True}),
+    ])
+
+
+def several():
+    """One call with a graph can write several files, and `-y` replaces one that is there."""
+    graph = "[0:v][1:v]hstack"
+    base.ffmpeg(*i("a.mp4", "b.mp4"), "-filter_complex", graph, "-c:v", "ffv1", "ref_several.mkv")
+    base.ffmpeg("-i", "a.mp4", "-t", "0.4", "-c:v", "ffv1", "ref_second.mkv")
+    Path("first.mkv").write_bytes(b"old")
+    base.convert("-y", *i("a.mp4", "b.mp4"), "-filter_complex", graph, "first.mkv", "-t", "0.4", "-map", "0:v", "second.mkv")
+    base.same_video("first of two", "first.mkv", "ref_several.mkv")
+    base.same_video("second of two", "second.mkv", "ref_second.mkv")
+    print("PASS a graph next to a second output", flush=True)
 
 
 def pictures():
@@ -309,4 +344,4 @@ def main(tests):
 
 
 if __name__ == "__main__":
-    main((branches, overlays, stills, containers, cuts, sounds, refusals, pictures))
+    main((branches, overlays, stills, containers, cuts, sounds, outputs, several, refusals, pictures))
