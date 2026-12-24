@@ -1,6 +1,6 @@
 namespace avcquant
 
-/// A coded picture: the slice without its NAL unit header, and what references need.
+/// A coded picture: its slices, each after its length in four bytes, and what references need.
 struct DeepShot {
     data: Vec<u8>
     pixels: Vec<u8>
@@ -8,10 +8,18 @@ struct DeepShot {
     frame: DeepFrame
 }
 
+/// Some macroblock rows of a picture, coded as one slice and not deblocked yet.
+struct DeepSlice {
+    /// Without its NAL unit header.
+    data: Vec<u8>
+    pixels: Vec<u8>
+    infos: Vec<DeepInfo>
+}
+
 /// The slice header (7.3.3), up to the first bin.
-fn DeepSpec.header(s: DeepSpec, t: DeepTask, base: i64, reorder: bool) -> Vec<u8> {
+fn DeepSpec.header(s: DeepSpec, t: DeepTask, first: u64, base: i64, reorder: bool) -> Vec<u8> {
     let b = Bits.empty()
-    b.ue(0)
+    b.ue(first)
     b.ue(if t.slice == KEY { 7 } else if t.slice == PREDICTED { 5 } else { 6 })
     b.ue(0)
     b.put(t.frame_num % (1 << FRAME_BITS), FRAME_BITS)
@@ -50,38 +58,64 @@ fn DeepSpec.header(s: DeepSpec, t: DeepTask, base: i64, reorder: bool) -> Vec<u8
     b.data
 }
 
-/// Codes a picture as one slice.
-fn DeepSpec.shoot(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], base: i64, reorder: bool) -> DeepShot fails { Error } {
-    let count = s.cols * s.rows
-    let area = s.w * s.h
+/// Codes the macroblock rows from `top` up to `end` as one slice. Nothing in it depends on the rest
+/// of the picture, so the rows are laid out as if they were a picture of their own.
+fn DeepSpec.shoot(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], top: u64, end: u64, base: i64, reorder: bool) -> DeepSlice fails { Error } {
+    let count = s.cols * (end - top)
+    let h = (end - top) * 16
+    let area = s.w * h
     let cur: Vec<u8> = Vec.filled(area + area / 2, 0)
     let infos: Vec<DeepInfo> = Vec.filled(count, DEEP_NOTHING)
     let writer = DeepWriter.new(deep_states(t.qp, t.slice == KEY), area / 8 + 64)
     let k = DeepTools.new(t.qp, writer.states, true)
     let qp = t.qp
     let delta = false
-    for at in 0..count {
-        let mx = at % s.cols
-        let my = at / s.cols
+    for i in 0..count {
+        let mx = i % s.cols
+        let row = i / s.cols
+        let at = top * s.cols + i
+        k.trellis = true
         if k.qp != t.qps[at] { k = DeepTools.new(t.qps[at], writer.states, true) } else { k.states = writer.states }
         let p = DeepSpot {
-            mx, my, src: deep_load(t.source, s.w, s.h, mx, my)
-            near: DeepNear.new(infos, at, s.cols, t.slice, t.counts, qp, delta, s.high)
-            edges: DeepEdges.new(cur, s.w, s.h, mx, my), starts: [(0, 0); 2]
+            mx, my: top + row, src: deep_load(t.source, s.w, s.h, mx, top + row)
+            near: DeepNear.new(infos, i, s.cols, t.slice, t.counts, qp, delta, s.high)
+            edges: DeepEdges.new(cur, s.w, h, mx, row), starts: [(0, 0); 2]
         }
         let c = if t.slice == KEY {
             if s.intra(p, k, 1 << 40) is .Some(v) { v } else { fail Error { reason: "no way to code a macroblock" } }
-        } else { s.inter(t, dpb, p, k, at) }
+        } else { s.inter(t, dpb, p, mut k, at) }
         let info = deep_macroblock(mut writer, p.near, c)
         delta = info.qp != qp
         qp = info.qp
-        infos[at] = info
-        deep_store(mut cur, s.w, s.h, mx, my, c.rec)
-        if at + 1 < count { writer.proceed() }
+        infos[i] = info
+        deep_store(mut cur, s.w, h, mx, row, c.rec)
+        if i + 1 < count { writer.proceed() }
     }
     writer.finish()
-    let data = s.header(t, base, reorder)
+    let data = s.header(t, top * s.cols, base, reorder)
     data.push_bytes(writer.out)
+    DeepSlice { data, pixels: cur, infos }
+}
+
+/// Joins the slices of a picture, given from top to bottom, and deblocks it as a whole.
+fn DeepSpec.develop(s: DeepSpec, t: DeepTask, slices: [DeepSlice]) -> DeepShot fails { Error } {
+    let count = s.cols * s.rows
+    let cur = Vec.with_capacity<u8>(s.w * s.h * 3 / 2)
+    for i in slices { cur.push_bytes(i.pixels[0..i.pixels.len() / 3 * 2]) }
+    for plane in 4u64..6 {
+        for i in slices {
+            let sixth = i.pixels.len() / 6
+            cur.push_bytes(i.pixels[plane * sixth..(plane + 1) * sixth])
+        }
+    }
+    let infos = Vec.with_capacity<DeepInfo>(count)
+    let data: Vec<u8> = []
+    for i in slices {
+        for m in i.infos { infos.push(m) }
+        let unit = nal(if t.slice == KEY { 0x65 } else if t.kept { 0x61 } else { 0x01 }, i.data)
+        for shift in [24u64, 16, 8, 0] { data.push((unit.len() >> shift).to_u8()) }
+        data.push_bytes(unit)
+    }
     try { deblock.filter(mut cur, s.w, s.h, s.outline(t, infos), 0, 0, 0)? }
     catch { deblock.Error { reason } => fail Error { reason } }
     let motion = Vec.with_capacity<DeepMove>(count)
