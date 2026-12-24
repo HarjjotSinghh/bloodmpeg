@@ -633,6 +633,10 @@ def audio_filters():
     subprocess.run([sys.executable, suites / "audio_filters.py", binary], check=True)
 
 
+def audio_dynamics():
+    subprocess.run([sys.executable, suites / "audio_dynamics.py", binary], check=True)
+
+
 def timing_filters():
     subprocess.run([sys.executable, suites / "timing_filters.py", binary], check=True)
 
@@ -685,6 +689,7 @@ with tempfile.TemporaryDirectory() as tmp:
     mkv_codecs()
     audio_formats()
     audio_filters()
+    audio_dynamics()
     timing_filters()
     h264_encode()
     images()
