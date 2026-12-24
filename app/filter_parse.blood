@@ -1,0 +1,196 @@
+namespace app
+
+// Turns the options of one geometry filter into a resolved `Filter` and the picture size it
+// produces. Expressions are evaluated here, once, so frames only see plain numbers.
+
+/// What a filter does to the pipeline: the operation, if any, and the size that follows it.
+struct Step { op: Option<Filter>, dst: Geometry }
+
+priv fn size_vars(src: Geometry) -> Vars {
+    let v = Vars.new()
+    for name in ["iw", "in_w"] { v.set(name, src.w.to_f64()) }
+    for name in ["ih", "in_h"] { v.set(name, src.h.to_f64()) }
+    v.set("a", src.w.to_f64() / src.h.to_f64())
+    v.set("sar", 1.0)
+    v.set("dar", src.w.to_f64() / src.h.to_f64())
+    v.set("hsub", 2.0)
+    v.set("vsub", 2.0)
+    v
+}
+
+priv fn round_div(a: i64, b: i64) -> i64 { (2 * a + b) / (2 * b) }
+
+priv fn whole(v: f64) -> i64 { std.f64.trunc(v).to_i64() }
+
+priv fn is_literal(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !(b >= 48 && b <= 57) && !(i == 0 && b == 45) { return false }
+    }
+    true
+}
+
+/// Evaluates the width and height expressions. `ow` and `oh` may refer to each other: the
+/// height is evaluated first without them, then the width, then the height again.
+priv fn dimension_pair(wtext: str, htext: str, mut vars: Vars) -> (f64, f64) fails { Problem } {
+    let first: f64 = try { evaluate(htext, vars)? } catch { _ => 0.0 }
+    vars.set("oh", first)
+    vars.set("out_h", first)
+    let w = evaluate(wtext, vars)?
+    vars.set("ow", w)
+    vars.set("out_w", w)
+    let h = evaluate(htext, vars)?
+    vars.set("oh", h)
+    vars.set("out_h", h)
+    (w, h)
+}
+
+priv fn aspect_mode(text: str) -> u64 fails { Problem } {
+    if text == "disable" || text == "0" { return 0 }
+    if text == "decrease" || text == "1" { return 1 }
+    if text == "increase" || text == "2" { return 2 }
+    fail Problem { message: "force_original_aspect_ratio must be disable, decrease or increase" }
+}
+
+priv fn checked_size(w: i64, h: i64) -> Geometry fails { Problem } {
+    if w < 1 || h < 1 || w > 4096 || h > 4096 {
+        fail Problem { message: "output size ${w}x$h is outside 16..4096" }
+    }
+    geometry(w.to_u64(), h.to_u64())?
+}
+
+/// `scale=w:h:flags` with expressions, `-1`/`-n` for an aspect-preserving side, and
+/// `force_original_aspect_ratio` with `force_divisible_by`. Sizes must come out even.
+fn parse_scale(text: str, src: Geometry) -> Step fails { Problem } {
+    let keys = ["w|width", "h|height", "flags", "size|s", "force_original_aspect_ratio",
+        "force_divisible_by", "eval"]
+    let args = parse_args("scale", text, keys)?
+    let wtext = args.text("w", "iw")
+    let htext = args.text("h", "ih")
+    if args.get("size") is .Some(size) {
+        let wh = size.split("x")
+        if wh.len() != 2 { fail Problem { message: "scale size must look like 320x240" } }
+        wtext = wh[0].clone()
+        htext = wh[1].clone()
+    }
+    if args.text("eval", "init") != "init" { fail Problem { message: "scale eval=frame is not supported" } }
+    let kernel = scale_kernel(args.text("flags", "bicubic"))?
+    let mode = aspect_mode(args.text("force_original_aspect_ratio", "disable"))?
+    let divisible = number(args.text("force_divisible_by", "1"))?.to_i64()
+    if divisible < 1 || divisible > 256 { fail Problem { message: "force_divisible_by must be 1..256" } }
+    let pair = dimension_pair(wtext, htext, mut size_vars(src))?
+    let w = whole(pair.0)
+    let h = whole(pair.1)
+    let sw = src.w.to_i64()
+    let sh = src.h.to_i64()
+    if w == 0 { w = sw }
+    if h == 0 { h = sh }
+    let nw: i64 = if w < -1 { -w } else { 1 }
+    let nh: i64 = if h < -1 { -h } else { 1 }
+    if w < 0 && h < 0 { w = sw; h = sh }
+    else if w < 0 { w = round_div(h * sw, sh * nw) * nw }
+    else if h < 0 { h = round_div(w * sh, sw * nh) * nh }
+    if mode != 0 {
+        let tw = round_div(h * sw, sh)
+        let th = round_div(w * sh, sw)
+        if mode == 1 { w = std.num.min(tw, w); h = std.num.min(th, h) }
+        else { w = std.num.max(tw, w); h = std.num.max(th, h) }
+        if divisible > 1 {
+            if mode == 1 { w = round_div(w, divisible) * divisible; h = round_div(h, divisible) * divisible }
+            else { w = (w + divisible - 1) / divisible * divisible; h = (h + divisible - 1) / divisible * divisible }
+        }
+    }
+    let size = checked_size(w, h)?
+    Step { op: .Some(.Scale { size, kernel }), dst: size }
+}
+
+/// `crop=w:h:x:y`. Sizes round down to even. A written-out offset must be even and inside the
+/// frame; a computed one, such as the centred default, is clipped and rounded down like FFmpeg's.
+fn parse_crop(text: str, src: Geometry) -> Step fails { Problem } {
+    let args = parse_args("crop", text, ["w|out_w", "h|out_h", "x", "y", "keep_aspect", "exact"])?
+    if args.get("keep_aspect") is .Some(_) || args.get("exact") is .Some(_) {
+        fail Problem { message: "crop keep_aspect and exact are not supported" }
+    }
+    let vars = size_vars(src)
+    let pair = dimension_pair(args.text("w", "iw"), args.text("h", "ih"), mut vars)?
+    let w = whole(pair.0)
+    let h = whole(pair.1)
+    if w <= 0 { w = src.w.to_i64() }
+    if h <= 0 { h = src.h.to_i64() }
+    w = w - w % 2
+    h = h - h % 2
+    if w > src.w.to_i64() || h > src.h.to_i64() || w < 16 || h < 16 {
+        fail Problem { message: "crop size ${w}x$h must be 16 or more and fit inside the frame" }
+    }
+    let xtext = args.text("x", "(iw-ow)/2")
+    let ytext = args.text("y", "(ih-oh)/2")
+    vars.set("x", 0.0)
+    let x = whole(evaluate(xtext, vars)?)
+    vars.set("x", x.to_f64())
+    let y = whole(evaluate(ytext, vars)?)
+    let room_x = src.w.to_i64() - w
+    let room_y = src.h.to_i64() - h
+    if is_literal(xtext) && (x < 0 || x > room_x || x % 2 != 0) || is_literal(ytext) && (y < 0 || y > room_y || y % 2 != 0) {
+        fail Problem { message: "crop must fit inside the frame and use even offsets" }
+    }
+    x = std.num.clamp(x, 0, room_x)
+    y = std.num.clamp(y, 0, room_y)
+    x = x - x % 2
+    y = y - y % 2
+    let size = Geometry { w: w.to_u64(), h: h.to_u64() }
+    Step { op: .Some(.Crop { x: x.to_u64(), y: y.to_u64(), size }), dst: size }
+}
+
+/// `pad=w:h:x:y:color`. `x` and `y` of -1 centre the picture. The padded size and the position
+/// round down to even. The padded area must contain the input.
+fn parse_pad(text: str, src: Geometry) -> Step fails { Problem } {
+    let args = parse_args("pad", text, ["width|w", "height|h", "x", "y", "color", "eval", "aspect"])?
+    if args.get("aspect") is .Some(_) { fail Problem { message: "pad aspect is not supported" } }
+    if args.text("eval", "init") != "init" { fail Problem { message: "pad eval=frame is not supported" } }
+    let color = parse_color(args.text("color", "black"))?
+    let vars = size_vars(src)
+    let pair = dimension_pair(args.text("width", "iw"), args.text("height", "ih"), mut vars)?
+    let w = whole(pair.0)
+    let h = whole(pair.1)
+    if w <= 0 { w = src.w.to_i64() }
+    if h <= 0 { h = src.h.to_i64() }
+    w = w - w % 2
+    h = h - h % 2
+    vars.set("x", 0.0)
+    vars.set("y", 0.0)
+    let x = whole(evaluate(args.text("x", "0"), vars)?)
+    vars.set("x", x.to_f64())
+    let y = whole(evaluate(args.text("y", "0"), vars)?)
+    vars.set("y", y.to_f64())
+    if x < 0 { x = (w - src.w.to_i64()) / 2 }
+    if y < 0 { y = (h - src.h.to_i64()) / 2 }
+    x = x - x % 2
+    y = y - y % 2
+    if w < src.w.to_i64() || h < src.h.to_i64() || x + src.w.to_i64() > w || y + src.h.to_i64() > h {
+        fail Problem { message: "pad: the input area does not fit inside the padded area" }
+    }
+    let size = checked_size(w, h)?
+    Step { op: .Some(.Pad { x: x.to_u64(), y: y.to_u64(), size, y_: color.y, u: color.u, v: color.v }), dst: size }
+}
+
+/// `transpose=dir:passthrough`. `dir` is 0..3 or a name.
+fn parse_transpose(text: str, src: Geometry) -> Step fails { Problem } {
+    let args = parse_args("transpose", text, ["dir", "passthrough"])?
+    let name = args.text("dir", "cclock_flip")
+    let dir: u64 = if name == "cclock_flip" || name == "0" { 0 }
+        else if name == "clock" || name == "1" { 1 }
+        else if name == "cclock" || name == "2" { 2 }
+        else if name == "clock_flip" || name == "3" { 3 }
+        else { fail Problem { message: "transpose dir must be 0..3, cclock_flip, clock, cclock or clock_flip" } }
+    let pass = args.text("passthrough", "none")
+    if pass != "none" && pass != "portrait" && pass != "landscape" {
+        fail Problem { message: "transpose passthrough must be none, portrait or landscape" }
+    }
+    if (pass == "landscape" && src.w >= src.h) || (pass == "portrait" && src.w <= src.h) {
+        return Step { op: .None, dst: src }
+    }
+    let size = Geometry { w: src.h, h: src.w }
+    Step { op: .Some(.Transpose(dir)), dst: size }
+}
