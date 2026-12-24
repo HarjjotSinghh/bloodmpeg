@@ -48,6 +48,9 @@ fn scale_kernel(flags: str) -> u64 fails { Problem } {
     (kernel ?? SCALE_BICUBIC) | extra
 }
 
+/// The kernel for the luma plane of a picture scaled with `kernel`.
+priv fn scale_luma(kernel: u64) -> u64 { if kernel % 16 == SCALE_BICUBLIN { kernel - SCALE_BICUBLIN + SCALE_BICUBIC } else { kernel } }
+
 /// The kernel for the chroma planes of a picture scaled with `kernel`.
 fn scale_tint(kernel: u64) -> u64 { if kernel % 16 == SCALE_BICUBLIN { kernel - SCALE_BICUBLIN + SCALE_BILINEAR } else { kernel } }
 
@@ -56,9 +59,10 @@ fn scale_tint(kernel: u64) -> u64 { if kernel % 16 == SCALE_BICUBLIN { kernel - 
 const SITE_CENTRE: i64 = 128
 const SITE_LEFT: i64 = 64
 
-// `size` taps for each output sample, from input sample `first` on, all inside the input.
-// `wide` is swscale's own count, which goes past inputs smaller than that.
-priv struct Taps { size: u64, wide: i64, first: Vec<u64>, coef: Vec<i32> }
+// `size` taps for each output sample, from input sample `first` on, all inside the input, in
+// `coef` with zeros after them up to `room`. `wide` is swscale's own count, which goes past inputs
+// smaller than that.
+priv struct Taps { size: u64, room: u64, wide: i64, first: Vec<u64>, coef: Vec<i16> }
 
 // Taps before they are cut and normalised: `size` for each output sample from `pos` on, which may
 // lie outside the input. A weight of 1 is `one`.
@@ -228,17 +232,19 @@ priv fn taps_inside(mut row: Vec<i64>, start: i64, src: i64) -> i64 {
 priv fn rounded(a: i64, b: i64) -> i64 { if a >= 0 { (a + (b >> 1)) / b } else { (a - (b >> 1)) / b } }
 
 /// Taps from `src` samples at `from` to `dst` samples at `to`. They come in groups of `group`, and
-/// each group of taps adds up to `one`, the rounding of each tap going into the next.
-priv fn Taps.new(kernel: u64, src: u64, dst: u64, one: i64, group: i64, from: i64, to: i64) -> Taps {
+/// each group of taps adds up to `one`, the rounding of each tap going into the next. Rows take
+/// their taps in blocks of `block`, unless there are few of them.
+priv fn Taps.new(kernel: u64, src: u64, dst: u64, one: i64, group: i64, block: u64, from: i64, to: i64) -> Taps {
     let raw = RawTaps.new(kernel % 16, src, dst, from, to)
     let need = raw.trim()
     let wide = if group == 2 && need == 1 { 1 } else { (need + group - 1) / group * group }
     let size = std.num.min(wide.to_u64(), src)
     let keep = if kernel & SCALE_BITEXACT != 0 { need } else { std.num.min(wide, raw.size) }
-    let t = Taps { size, wide, first: Vec.with_capacity<u64>(dst), coef: Vec.with_capacity<i32>(dst * size) }
+    let room = if block == 1 || size == 1 || size == 4 || size == 8 { size } else { (size + block - 1) / block * block }
+    let t = Taps { size, room, wide, first: Vec.with_capacity<u64>(dst), coef: Vec.with_capacity<i16>(dst * room) }
+    let row = Vec.filled<i64>(wide.to_u64(), 0)
     for i in 0..dst {
-        let row = Vec.filled<i64>(wide.to_u64(), 0)
-        for j in 0..keep.to_u64() { row[j] = raw.coef[i * raw.size.to_u64() + j] }
+        for j in 0..row.len() { row[j] = if j < keep.to_u64() { raw.coef[i * raw.size.to_u64() + j] } else { 0 } }
         t.first.push(taps_inside(mut row, raw.pos[i], src.to_i64()).to_u64())
         let sum: i64 = 0
         for v in row { sum += v }
@@ -249,116 +255,199 @@ priv fn Taps.new(kernel: u64, src: u64, dst: u64, one: i64, group: i64, from: i6
             let v = row[j] + over
             let tap = rounded(v, sum)
             over = v - tap * sum
-            t.coef.push(tap.to_i32())
+            t.coef.push(std.num.clamp(tap, -32768, 32767).to_i16())
         }
+        for _ in size..room { t.coef.push(0) }
     }
     t
 }
 
 /// The nearest of `src` samples for each of `dst`.
-priv fn scale_nearest(src: u64, dst: u64, from: i64, to: i64) -> Vec<u64> {
-    [std.num.clamp(p, 0, src.to_i64() - 1).to_u64() for p in RawTaps.new(SCALE_NEIGHBOR, src, dst, from, to).pos]
+priv fn Taps.nearest(src: u64, dst: u64, from: i64, to: i64) -> Taps {
+    let last = src.to_i64() - 1
+    let first = [std.num.clamp(p, 0, last).to_u64() for p in RawTaps.new(SCALE_NEIGHBOR, src, dst, from, to).pos]
+    Taps { size: 1, room: 1, wide: 1, first, coef: [] }
 }
 
-/// Scales a luma plane, or any plane with its samples in the centre of what they cover, before and after.
-fn scale_plane(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, mut out: Vec<u8>) {
-    let luma = if kernel % 16 == SCALE_BICUBLIN { kernel - SCALE_BICUBLIN + SCALE_BICUBIC } else { kernel }
-    scale_sited(src, base, sw, sh, dw, dh, luma, SITE_CENTRE, SITE_CENTRE, 2, mut out)
-}
+/// The taps that take a plane of one size to another. They are the same for every picture, so a
+/// stream makes them once. The last `exact` rows take the exact column pass, and `start` rounds
+/// the quick one.
+struct ScalePlane { sw: u64, sh: u64, near: bool, h: Taps, v: Taps, exact: u64, start: i16 }
 
-/// Scales a plane whose samples sit at `from` in a row to one where they sit at `to`. The last
-/// `tail` rows take the exact column pass: two rows of luma, or the chroma row that goes with them.
-fn scale_sited(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, from: i64, to: i64, tail: u64, mut out: Vec<u8>) {
+/// For a plane whose samples sit at `from` in a row and are to sit at `to`. The last `tail` rows
+/// take the exact column pass: two rows of luma, or the chroma row that goes with them.
+fn ScalePlane.new(sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, from: i64, to: i64, tail: u64) -> ScalePlane {
     if kernel % 16 == SCALE_NEIGHBOR {
-        let cols = scale_nearest(sw, dw, from, to)
-        for line in scale_nearest(sh, dh, SITE_CENTRE, SITE_CENTRE) {
-            let row = base + line * sw
-            if sw == dw && from == to { out.push_bytes(src[row..row + sw]); continue }
-            for x in cols { out.push(src[row + x]) }
-        }
-        return
+        let h = Taps.nearest(sw, dw, from, to)
+        return ScalePlane { sw, sh, near: true, h, v: Taps.nearest(sh, dh, SITE_CENTRE, SITE_CENTRE), exact: 0, start: 0 }
     }
-    let h = Taps.new(kernel, sw, dw, 16384, 4, from, to)
-    let v = Taps.new(kernel, sh, dh, 4096, 2, SITE_CENTRE, SITE_CENTRE)
-    let mid = Vec.filled<i32>(sh * dw, 0)
-    for y in 0..sh { scale_row(src[base + y * sw..base + y * sw + sw], h, mut mid[y * dw..y * dw + dw]) }
-    let exact = if kernel & SCALE_ACCURATE != 0 { dh } else { tail }
-    scale_columns(mid, v, dw, exact, (64 + (v.wide.to_i32() - 1) * 8) >> 4, mut out)
+    let h = Taps.new(kernel, sw, dw, 16384, 4, SCALE_BLOCK, from, to)
+    let v = Taps.new(kernel, sh, dh, 4096, 2, 1, SITE_CENTRE, SITE_CENTRE)
+    let start = ((64 + (v.wide - 1) * 8) >> 4).to_i16()
+    ScalePlane { sw, sh, near: false, h, v, exact: if kernel & SCALE_ACCURATE != 0 { dh } else { tail }, start }
 }
 
+/// Scales the plane that starts at `base` of `src` and appends the result to `out`.
+fn ScalePlane.run(p: ScalePlane, src: [u8], base: u64, mut out: Vec<u8>) {
+    let plane = src[base..base + p.sw * p.sh]
+    if p.near { p.pick(plane, mut out); return }
+    let w = p.h.first.len()
+    // The rows after the first pass, of which a column needs `v.size` at a time. Row r is in
+    // place r % v.size. The first row that a column needs never moves up.
+    let size = p.v.size
+    let held = Vec.filled<i16>(size * w, 0)
+    let made: u64 = 0
+    let from = Vec.filled<u8>(p.sw + SCALE_BLOCK, 0)
+    let line = Vec.filled<u8>(w, 0)
+    let sums = Vec.filled<i16>(w, 0)
+    let full = Vec.filled<i32>(w, 0)
+    let rows = p.v.first.len()
+    for y in 0..rows {
+        let top = p.v.first[y]
+        made = std.num.max(made, top)
+        while made < top + size {
+            let _ = std.slice.copy_from(mut from.slice_mut(0, p.sw), plane[made * p.sw..made * p.sw + p.sw])
+            let at = made % size * w
+            scale_row(from, p.h, mut held[at..at + w])
+            made += 1
+        }
+        if p.v.wide == 1 {
+            let at = top % size * w
+            scale_single(held[at..at + w], mut line)
+        } else if y + p.exact < rows {
+            for x in 0..w { sums[x] = p.start }
+            for i in 0..size {
+                let at = (top + i) % size * w
+                let c = p.v.coef[y * size + i]
+                if c != 0 { scale_quick(held[at..at + w], c, mut sums) }
+            }
+            scale_quick_end(sums, mut line)
+        } else {
+            for x in 0..w { full[x] = 64 << 12 }
+            for i in 0..size {
+                let at = (top + i) % size * w
+                scale_exact(held[at..at + w], p.v.coef[y * size + i].to_i32(), mut full)
+            }
+            scale_exact_end(full, mut line)
+        }
+        out.push_bytes(line)
+    }
+}
+
+/// Takes the nearest sample for each output sample.
+priv fn ScalePlane.pick(p: ScalePlane, plane: [u8], mut out: Vec<u8>) {
+    for line in p.v.first {
+        let row = plane[line * p.sw..line * p.sw + p.sw]
+        for x in p.h.first { out.push(row[x]) }
+    }
+}
+
+// Taps that are not 1, 4 or 8 for a sample come in blocks of this many.
+priv const SCALE_BLOCK: u64 = 16
+
+/// The first pass over a row. `src` goes at least `SCALE_BLOCK` samples past the end of the row.
 @overflow(wrap)
-priv fn scale_row(src: [u8], t: Taps, mut to: [i32]) {
+priv fn scale_row(src: [u8], t: Taps, mut to: [i16]) {
     let first = t.first[0..to.len()]
-    if t.size == 1 {
-        for x in 0..to.len() { to[x] = src[first[x]].to_i32() << 7 }
+    if t.room == 1 {
+        for x in 0..to.len() { to[x] = src[first[x]].to_i16() << 7 }
         return
     }
-    if t.size == 4 {
+    if t.room == 4 {
         for x in 0..to.len() {
             let from = src[first[x]..first[x] + 4]
             let c = t.coef[x * 4..x * 4 + 4]
-            let sum = from[0].to_i32() * c[0] + from[1].to_i32() * c[1] + from[2].to_i32() * c[2] + from[3].to_i32() * c[3]
-            to[x] = std.num.min(sum >> 7, 32767)
+            let sum = from[0].to_i32() * c[0].to_i32() + from[1].to_i32() * c[1].to_i32()
+                + from[2].to_i32() * c[2].to_i32() + from[3].to_i32() * c[3].to_i32()
+            to[x] = std.num.min(sum >> 7, 32767).to_i16()
+        }
+        return
+    }
+    if t.room == 8 {
+        for x in 0..to.len() {
+            let from = src[first[x]..first[x] + 8]
+            let c = t.coef[x * 8..x * 8 + 8]
+            let sum = from[0].to_i32() * c[0].to_i32() + from[1].to_i32() * c[1].to_i32()
+                + from[2].to_i32() * c[2].to_i32() + from[3].to_i32() * c[3].to_i32()
+                + from[4].to_i32() * c[4].to_i32() + from[5].to_i32() * c[5].to_i32()
+                + from[6].to_i32() * c[6].to_i32() + from[7].to_i32() * c[7].to_i32()
+            to[x] = std.num.min(sum >> 7, 32767).to_i16()
         }
         return
     }
     for x in 0..to.len() {
-        let from = src[first[x]..first[x] + t.size]
-        let c = t.coef[x * t.size..x * t.size + t.size]
         let sum: i32 = 0
-        for i in 0..c.len() { sum += from[i].to_i32() * c[i] }
-        to[x] = std.num.min(sum >> 7, 32767)
+        for b in 0..t.room / SCALE_BLOCK {
+            let from = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(src, first[x] + b * SCALE_BLOCK))
+            let c = std.simd.i16x16.load_slice(t.coef, x * t.room + b * SCALE_BLOCK)
+            sum += std.simd.i32x8.reduce_add(std.simd.i16x16.madd(from, c))
+        }
+        to[x] = std.num.min(sum >> 7, 32767).to_i16()
     }
 }
 
-/// The column pass over rows of `w` samples. `start` rounds the quick form, and the last `exact`
-/// rows take the exact one.
+/// A row that the column pass leaves as it is.
+priv fn scale_single(row: [i16], mut line: [u8]) {
+    for x in 0..std.num.min(row.len(), line.len()) { line[x] = std.num.clamp((row[x].to_i32() + 64) >> 7, 0, 255).to_u8() }
+}
+
+/// Adds a row with weight `c` in the quick form. The weights of a column add up to 4096, so the
+/// sums stay far below 32768.
 @overflow(wrap)
-fn scale_columns(mid: [i32], v: Taps, w: u64, exact: u64, start: i32, mut out: Vec<u8>) {
-    let line = Vec.filled<u8>(w, 0)
-    let sums = Vec.filled<i32>(w, 0)
-    let rows = v.first.len()
-    for y in 0..rows {
-        let top = v.first[y] * w
-        if v.wide == 1 {
-            let row = mid[top..top + w]
-            for x in 0..w { line[x] = std.num.clamp((row[x] + 64) >> 7, 0, 255).to_u8() }
-            out.push_bytes(line)
-            continue
-        }
-        let quick = y + exact < rows
-        let first = if quick { start } else { 64 << 12 }
-        for x in 0..w { sums[x] = first }
-        for i in 0..v.size {
-            let c = v.coef[y * v.size + i]
-            if c == 0 { continue }
-            let row = mid[top + i * w..top + i * w + w]
-            if quick { for x in 0..w { sums[x] += (row[x] * c) >> 16 } } else { for x in 0..w { sums[x] += row[x] * c } }
-        }
-        let shift: i32 = if quick { 3 } else { 19 }
-        for x in 0..w { line[x] = std.num.clamp(sums[x] >> shift, 0, 255).to_u8() }
-        out.push_bytes(line)
-    }
+priv fn scale_quick(row: [i16], c: i16, mut sums: [i16]) {
+    let k = c.to_i32()
+    for x in 0..std.num.min(row.len(), sums.len()) { sums[x] += ((row[x].to_i32() * k) >> 16).to_i16() }
+}
+
+priv fn scale_quick_end(sums: [i16], mut line: [u8]) {
+    for x in 0..std.num.min(sums.len(), line.len()) { line[x] = std.num.clamp(sums[x] >> 3, 0, 255).to_u8() }
+}
+
+/// Adds a row with weight `c` in the exact form.
+@overflow(wrap)
+priv fn scale_exact(row: [i16], c: i32, mut sums: [i32]) {
+    for x in 0..std.num.min(row.len(), sums.len()) { sums[x] += row[x].to_i32() * c }
+}
+
+priv fn scale_exact_end(sums: [i32], mut line: [u8]) {
+    for x in 0..std.num.min(sums.len(), line.len()) { line[x] = std.num.clamp(sums[x] >> 19, 0, 255).to_u8() }
+}
+
+/// Scales a luma plane, or any plane with its samples in the centre of what they cover, before and after.
+fn scale_plane(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, mut out: Vec<u8>) {
+    ScalePlane.new(sw, sh, dw, dh, scale_luma(kernel), SITE_CENTRE, SITE_CENTRE, 2).run(src, base, mut out)
+}
+
+/// Scales one plane once. See `ScalePlane.new` for the sites and the tail.
+fn scale_sited(src: [u8], base: u64, sw: u64, sh: u64, dw: u64, dh: u64, kernel: u64, from: i64, to: i64, tail: u64, mut out: Vec<u8>) {
+    ScalePlane.new(sw, sh, dw, dh, kernel, from, to, tail).run(src, base, mut out)
 }
 
 /// Stretches a chroma plane to twice its rows, `rows` in all, as swscale does on the way from 4:2:0
 /// to packed 4:2:2. That path rounds a little less than the planar one.
 fn scale_tall(src: [u8], w: u64, h: u64, rows: u64, mut out: Vec<u8>) {
-    let mid = Vec.with_capacity<i32>(w * h)
-    for v in src { mid.push(v.to_i32() * 128) }
-    scale_columns(mid, Taps.new(SCALE_BICUBIC, h, rows, 4096, 2, SITE_CENTRE, SITE_CENTRE), w, 2, 4, mut out)
+    let p = ScalePlane.new(w, h, w, rows, SCALE_BICUBIC, SITE_CENTRE, SITE_CENTRE, 2)
+    p.start = 4
+    p.run(src, 0, mut out)
 }
 
-/// Scales one frame from `input` to `output` with `kernel`. Both are even sizes. `site` is where
-/// the chroma samples sit, before and after.
-fn scale_frame(src: [u8], input: Geometry, output: Geometry, kernel: u64, site: i64) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(output.bytes())
-    scale_plane(src, 0, input.w, input.h, output.w, output.h, kernel, mut out)
-    let base = input.w * input.h
-    let cw = input.w / 2
-    let ch = input.h / 2
-    for plane in 0..2 {
-        scale_sited(src, base + plane * cw * ch, cw, ch, output.w / 2, output.h / 2, scale_tint(kernel), site, site, 1, mut out)
-    }
+/// The taps for all planes of a picture.
+struct ScaleFrame { input: Geometry, output: Geometry, luma: ScalePlane, tint: ScalePlane }
+
+/// From `input` to `output` with `kernel`. Both are even sizes. `site` is where the chroma samples
+/// sit, before and after.
+fn ScaleFrame.new(input: Geometry, output: Geometry, kernel: u64, site: i64) -> ScaleFrame {
+    let luma = ScalePlane.new(input.w, input.h, output.w, output.h, scale_luma(kernel), SITE_CENTRE, SITE_CENTRE, 2)
+    let tint = ScalePlane.new(input.w / 2, input.h / 2, output.w / 2, output.h / 2, scale_tint(kernel), site, site, 1)
+    ScaleFrame { input, output, luma, tint }
+}
+
+/// Scales one 4:2:0 picture.
+fn ScaleFrame.run(f: ScaleFrame, src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(f.output.bytes())
+    f.luma.run(src, 0, mut out)
+    let base = f.input.w * f.input.h
+    f.tint.run(src, base, mut out)
+    f.tint.run(src, base + base / 4, mut out)
     out
 }
