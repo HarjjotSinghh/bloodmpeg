@@ -1,0 +1,219 @@
+namespace app
+
+// iTunes-style metadata for MP4 and M4A files that bmpeg wrote. The tags go in
+// a `udta` box at the end of `moov`, so media data behind it moves by its size.
+
+const TAG_KEYS: str = "title, artist, album, album_artist, composer, genre, date, comment, copyright, description, synopsis, lyrics, grouping, encoder, show, episode_id, network, track, disc or compilation"
+
+// Three letters stand for an atom whose first byte is 0xA9.
+priv fn tag_atom(key: str) -> str {
+    match key {
+        "title" => "nam",
+        "artist" => "ART",
+        "album" => "alb",
+        "composer" => "wrt",
+        "genre" => "gen",
+        "date" => "day",
+        "comment" => "cmt",
+        "lyrics" => "lyr",
+        "grouping" => "grp",
+        "encoder" => "too",
+        "album_artist" => "aART",
+        "copyright" => "cprt",
+        "description" => "desc",
+        "synopsis" => "ldes",
+        "show" => "tvsh",
+        "episode_id" => "tven",
+        "network" => "tvnn",
+        "track" => "trkn",
+        "disc" => "disk",
+        "compilation" => "cpil",
+        _ => ""
+    }
+}
+
+@derive(Copy)
+priv struct TagBox { at: u64, body: u64, end: u64 }
+
+priv fn tag_u32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() << 24 | d[at + 1].to_u64() << 16 | d[at + 2].to_u64() << 8 | d[at + 3].to_u64()
+}
+
+priv fn tag_is(d: [u8], b: TagBox, kind: str) -> bool {
+    std.bytes.cmp(d[b.at + 4..b.at + 8], kind[..]) == .Equal
+}
+
+// The box at `at`, which must fit in front of `limit`.
+priv fn tag_box(d: [u8], at: u64, limit: u64) -> TagBox fails { Problem } {
+    if limit - at < 8 { fail Problem { message: "metadata: truncated MP4 box" } }
+    let size = tag_u32(d, at)
+    let body = at + 8
+    if size == 1 {
+        if limit - at < 16 { fail Problem { message: "metadata: truncated MP4 box" } }
+        if tag_u32(d, at + 8) != 0 { fail Problem { message: "metadata: MP4 box is too large" } }
+        size = tag_u32(d, at + 12)
+        body = at + 16
+    } else if size == 0 { size = limit - at }
+    if size < body - at || size > limit - at { fail Problem { message: "metadata: invalid MP4 box size" } }
+    TagBox { at, body, end: at + size }
+}
+
+// Finds chunk offset tables below `moov` and moves the entries behind it.
+priv fn tag_shift(mut d: Vec<u8>, from: u64, end: u64, moov: TagBox, grow: u64) fails { Problem } {
+    let at = from
+    while at < end {
+        let b = tag_box(d, at, end)?
+        if tag_is(d, b, "udta") || tag_is(d, b, "meta") { fail Problem { message: "metadata: file already has tags" } }
+        let wide = tag_is(d, b, "co64")
+        if tag_is(d, b, "trak") || tag_is(d, b, "mdia") || tag_is(d, b, "minf") || tag_is(d, b, "stbl") {
+            tag_shift(mut d, b.body, b.end, moov, grow)?
+        } else if wide || tag_is(d, b, "stco") {
+            let width: u64 = if wide { 8 } else { 4 }
+            if b.end - b.body < 8 || tag_u32(d, b.body + 4) != (b.end - b.body - 8) / width ||
+                (b.end - b.body) % width != 0 {
+                fail Problem { message: "metadata: invalid chunk offset table" }
+            }
+            let entry = b.body + 8
+            while entry < b.end {
+                // Files stay below 4 GiB, so the upper half of a wide offset is zero.
+                if wide && tag_u32(d, entry) != 0 { fail Problem { message: "metadata: invalid chunk offset" } }
+                let low = entry + width - 4
+                let offset = tag_u32(d, low)
+                if offset >= d.len() || (offset >= moov.at && offset < moov.end) {
+                    fail Problem { message: "metadata: invalid chunk offset" }
+                }
+                if offset >= moov.end {
+                    if offset + grow > 0xFFFFFFFF { fail Problem { message: "metadata: file is too large" } }
+                    d.put_u32_be(low, (offset + grow).to_u32())
+                }
+                entry += width
+            }
+        }
+        at = b.end
+    }
+}
+
+priv fn tag_open(mut o: Vec<u8>, kind: str) -> u64 {
+    let at = o.len()
+    o.push_u32_be(0)
+    if kind.len() == 3 { o.push(0xA9) }
+    o.push_bytes(std.bytes.of_str(kind))
+    at
+}
+
+priv fn tag_close(mut o: Vec<u8>, at: u64) {
+    let size = (o.len() - at).to_u32()
+    o.put_u32_be(at, size)
+}
+
+// "3" or "3/12" as two 16-bit numbers. A missing total is 0.
+priv fn tag_pair(mut o: Vec<u8>, key: str, value: str) fails { Problem } {
+    let parts = value.split("/")
+    if parts.len() > 2 { fail Problem { message: "metadata: expected $key=N or $key=N/TOTAL" } }
+    for i in 0..2 {
+        let n: u64 = if i < parts.len() { number(parts[i])? } else { 0 }
+        if n > 65535 { fail Problem { message: "metadata: $key exceeds 65535" } }
+        o.push((n >> 8).to_u8())
+        o.push((n & 255).to_u8())
+    }
+}
+
+priv fn tag_item(mut o: Vec<u8>, key: str, value: str) fails { Problem } {
+    let item = tag_open(mut o, tag_atom(key))
+    let data = tag_open(mut o, "data")
+    // The value type: 0 for binary, 1 for UTF-8, 21 for an integer. Then no locale.
+    o.push_u32_be(if key == "track" || key == "disc" { 0 } else if key == "compilation" { 21 } else { 1 })
+    o.push_u32_be(0)
+    if key == "track" || key == "disc" {
+        o.push(0)
+        o.push(0)
+        tag_pair(mut o, key, value)?
+        // Only the track number is padded to eight bytes.
+        if key == "track" { o.push(0); o.push(0) }
+    } else if key == "compilation" {
+        if value != "0" && value != "1" { fail Problem { message: "metadata: expected compilation=0 or 1" } }
+        o.push(if value == "1" { 1 } else { 0 })
+    } else {
+        o.push_bytes(std.bytes.of_str(value))
+    }
+    tag_close(mut o, data)
+    tag_close(mut o, item)
+}
+
+// Checks every tag and builds the `udta` box, or nothing when no value is left.
+// A later value replaces an earlier one, and an empty value removes the tag.
+priv fn tag_list(tags: [str]) -> Vec<u8> fails { Problem } {
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    for tag in tags {
+        let mark = tag.find("=") ?? tag.len()
+        if mark == 0 || mark == tag.len() { fail Problem { message: "metadata: expected KEY=VALUE" } }
+        let key = tag[..mark].clone()
+        let value = tag[mark + 1..].clone()
+        if tag_atom(key).is_empty() { fail Problem { message: "metadata: unsupported key $key, expected $TAG_KEYS" } }
+        if value.contains("\0") { fail Problem { message: "metadata: $key contains a zero byte" } }
+        let seen = false
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                values[i] = value.clone()
+                seen = true
+            }
+        }
+        if !seen {
+            keys.push(key)
+            values.push(value)
+        }
+    }
+    let o: Vec<u8> = []
+    let udta = tag_open(mut o, "udta")
+    let meta = tag_open(mut o, "meta")
+    o.push_u32_be(0)
+    let hdlr = tag_open(mut o, "hdlr")
+    o.push_u32_be(0)
+    o.push_u32_be(0)
+    o.push_bytes(std.bytes.of_str("mdirappl"))
+    for _ in 0..9 { o.push(0) }
+    tag_close(mut o, hdlr)
+    let ilst = tag_open(mut o, "ilst")
+    let empty = o.len()
+    for i in 0..keys.len() {
+        if !values[i].is_empty() { tag_item(mut o, keys[i], values[i])? }
+    }
+    if o.len() == empty { return [] }
+    tag_close(mut o, ilst)
+    tag_close(mut o, meta)
+    tag_close(mut o, udta)
+    o
+}
+
+// Adds `key=value` tags to a whole MP4 or M4A file, or to the header of a
+// fragmented one. Fragments address their samples from their own start.
+fn write_tags(move data: Vec<u8>, tags: [str]) -> Vec<u8> fails { Problem } {
+    let udta = tag_list(tags)?
+    if udta.is_empty() { return move data }
+    let grow = udta.len()
+    if data.len() + grow > 0xFFFFFFFF { fail Problem { message: "metadata: file is too large" } }
+    let found: Option<TagBox> = .None
+    let at: u64 = 0
+    while at < data.len() {
+        let b = tag_box(data, at, data.len())?
+        if at == 0 && !tag_is(data, b, "ftyp") { fail Problem { message: "metadata requires MP4 or M4A" } }
+        if tag_is(data, b, "moov") {
+            if found.is_some() { fail Problem { message: "metadata: more than one moov box" } }
+            // `tag_close` below needs the ordinary 32-bit size field.
+            if b.body - b.at != 8 || tag_u32(data, b.at) == 0 { fail Problem { message: "metadata: unsupported moov box" } }
+            found = .Some(b)
+        }
+        // Its absolute offsets would need a rewrite. bmpeg does not write one.
+        if tag_is(data, b, "mfra") { fail Problem { message: "metadata: unsupported fragment index" } }
+        at = b.end
+    }
+    let .Some(moov) = found else { fail Problem { message: "metadata: missing moov box" } }
+    tag_shift(mut data, moov.body, moov.end, moov, grow)?
+    data.put_u32_be(moov.at, (moov.end - moov.at + grow).to_u32())
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + grow)
+    out.push_bytes(data[..moov.end])
+    out.push_bytes(udta)
+    out.push_bytes(data[moov.end..])
+    out
+}

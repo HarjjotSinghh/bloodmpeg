@@ -1,0 +1,167 @@
+namespace app
+
+/// What `probe` prints for a path, or its failure message.
+priv fn probe_path(path: str) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let failure = try {
+            probe(path)?
+            ""
+        } catch {
+            Problem { message } => message,
+            std.sys.IoError { kind, .. } => "$kind"
+        }
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        if failure.is_empty() { return text }
+        assert text.is_empty()
+        failure
+    }
+}
+
+priv fn probed(name: str, data: [u8]) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("probe")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join(name)?
+    std.sys.Fs.write(path, std.slice.to_vec(data))?
+    probe_path(path)?
+}
+
+priv fn probe_expect(text: str, wanted: [str]) {
+    for w in wanted {
+        // Comparing text shows both sides when it fails.
+        if !text.contains(w) { assert text == w }
+    }
+}
+
+priv fn probe_silence(rate: u64, channels: u64, samples: u64) -> Vec<u8> fails { sound.Error } {
+    sound.pcm_to_wav(Vec.from_fn<u8>(samples * channels * 2, { _ => 0 }), rate.to_u32(), channels.to_u8())?
+}
+
+priv fn probe_quiet_aac(rate: u64, channels: u64, samples: u64) -> mp4read.Audio fails { sound.Error, aacenc.Error } {
+    aacenc.encode(sound.wav_pcm(probe_silence(rate, channels, samples)?)?.bytes, rate, channels, 32000 * channels)?
+}
+
+priv fn probe_grey(w: u64, h: u64) -> Vec<u8> { Vec.from_fn<u8>(w * h * 3 / 2, { _ => 128 }) }
+
+test "probe describes WAV and FLAC" {
+    provide { std.sys.Host } {
+        let wav = probe_silence(48000, 2, 72000)?
+        let text = probed("a.wav", wav)?
+        probe_expect(text, ["\"codec_name\": \"pcm_s16le\"", "\"sample_rate\": \"48000\"", "\"channels\": 2",
+            "\"channel_layout\": \"stereo\"", "\"duration\": \"1.500000\"", "\"bit_rate\": \"1536000\"",
+            "\"format_name\": \"wav\"", "\"size\": \"288044\"", "\"nb_streams\": 1"])
+        let flac = sound.to_flac(probe_silence(44100, 1, 22050)?)?
+        probe_expect(probed("a.flac", flac)?, ["\"codec_name\": \"flac\"", "\"sample_rate\": \"44100\"",
+            "\"channel_layout\": \"mono\"", "\"bits_per_raw_sample\": \"16\"", "\"duration\": \"0.500000\""])
+        // Zero in the 36-bit sample count means unknown, not empty.
+        flac[21] = flac[21] & 0xF0
+        for i in 22..26 { flac[i] = 0 }
+        assert !probed("a.flac", flac)?.contains("duration")
+    }
+}
+
+test "probe counts Y4M frames" {
+    provide { std.sys.Host } {
+        let data = std.bytes.Bytes.new()
+        data.push_str("YUV4MPEG2 W32 H16 F30000:1001 Ip C420jpeg\n")
+        for _ in 0..30 {
+            data.push_str("FRAME\n")
+            data.push_bytes(probe_grey(32, 16))
+        }
+        let whole = data.into_vec()
+        probe_expect(probed("a.y4m", whole)?, ["\"codec_name\": \"rawvideo\"", "\"width\": 32", "\"height\": 16",
+            "\"display_aspect_ratio\": \"2:1\"", "\"r_frame_rate\": \"30000/1001\"", "\"nb_frames\": \"30\"",
+            "\"duration\": \"1.001000\"", "\"format_name\": \"yuv4mpegpipe\""])
+        assert probed("a.y4m", whole[..whole.len() - 1])? == "truncated Y4M frame"
+    }
+}
+
+test "probe describes MP4 with and without audio, and M4A" {
+    provide { std.sys.Host } {
+        let e = avcquant.Encoder.new(32, 16, 28)?
+        let packets: Vec<Vec<u8>> = []
+        let times: Vec<u64> = []
+        for i in 0..24u64 {
+            packets.push(e.encode(probe_grey(32, 16))?)
+            times.push((i * 1001000 / 24 + 500) / 1000)
+        }
+        let config = e.configuration()
+        let audio = probe_quiet_aac(48000, 2, 48000)?
+        let both = mp4write.mux(32, 16, config, packets, times, 41708333, .Some(audio.clone()))?
+        let text = probed("a.mp4", both)?
+        probe_expect(text, ["\"codec_name\": \"h264\"", "\"width\": 32", "\"height\": 16", "\"nb_frames\": \"24\"",
+            "\"r_frame_rate\": \"24000/1001\"", "\"avg_frame_rate\": \"24000/1001\"", "\"duration\": \"1.001000\"",
+            "\"level\": ${config[3]}", "\"has_b_frames\": 0", "\"index\": 1", "\"codec_name\": \"aac\"",
+            "\"profile\": \"LC\"", "\"sample_rate\": \"48000\"", "\"nb_streams\": 2", "\"duration\": \"1.000000\""])
+        let alone = mp4write.mux(32, 16, config, packets, times, 41708333, .None)?
+        probe_expect(probed("a.mp4", alone)?, ["\"nb_streams\": 1", "\"codec_type\": \"video\""])
+        let m4a = probed("a.m4a", mp4write.audio_only(audio)?)?
+        probe_expect(m4a, ["\"nb_streams\": 1", "\"index\": 0", "\"codec_type\": \"audio\"", "\"duration\": \"1.000000\""])
+        assert !m4a.contains("video")
+    }
+}
+
+test "probe describes FFV1 with AAC in Matroska" {
+    provide { std.sys.Host } {
+        let enc = ffv1.Encoder.new(ffv1.Size { width: 32, height: 16 }, ffv1.EncoderOptions {})?
+        let packets: Vec<Vec<u8>> = []
+        for _ in 0..5 { packets.push(enc.encode(probe_grey(32, 16))?) }
+        let a = probe_quiet_aac(44100, 1, 8820)?
+        let track = mkvwrite.Audio { config: a.config.clone(), rate: a.rate, channels: a.channels,
+            packets: a.packets.clone(), times_ms: a.times_ms.clone(), delay_ns: a.delay_ns, padding_ns: a.padding_ns }
+        let data = mkvwrite.mux_audio(32, 16, enc.configuration(), packets, [0, 40, 80, 120, 160], 40000000, track)?
+        probe_expect(probed("a.mkv", data)?, ["\"codec_name\": \"ffv1\"", "\"pix_fmt\": \"yuv420p\"",
+            "\"r_frame_rate\": \"25/1\"", "\"duration\": \"0.200000\"", "\"nb_frames\": \"5\"",
+            "\"codec_name\": \"aac\"", "\"sample_rate\": \"44100\"", "\"format_name\": \"matroska,webm\""])
+        // The container is recognised by its bytes, not its name.
+        probe_expect(probed("a.mp4", data)?, ["\"format_name\": \"matroska,webm\""])
+        assert probed("a.mkv", data[..data.len() - 3])?.starts_with("Matroska byte ")
+    }
+}
+
+test "probe describes ADTS and counts untrimmed packets" {
+    provide { std.sys.Host } {
+        let a = probe_quiet_aac(48000, 1, 4800)?
+        let n = a.packets.len()
+        probe_expect(probed("a.aac", mp4read.write_adts(a)?)?, ["\"format_name\": \"aac\"", "\"nb_frames\": \"$n\"",
+            "\"channels\": 1", "\"duration\": \"${probe_seconds(n * 1024 * 1000000 / 48000)}\""])
+    }
+}
+
+test "probe refuses other files and prints nothing" {
+    provide { std.sys.Host } {
+        let unknown = "unrecognised file, expected MP4, MKV, Y4M, WAV, FLAC or ADTS AAC"
+        assert probed("a.mp4", [])? == unknown
+        assert probed("a.mp4", b"hello there, world")? == unknown
+        assert probed("a.flac", b"fLaC\x00\x00\x00\x22")? == "FLAC: truncated stream information"
+        assert probed("a.wav", b"RIFF\x04\x00\x00\x00WAVE")?.starts_with("WAV: ")
+        assert probed("a.aac", b"\xFF\xF1\x00")?.starts_with("ADTS byte ")
+        assert probed("a.mp4", b"\x00\x00\x00\x08ftyp")?.starts_with("MP4 byte ")
+        let dir = std.r#test.TempDir.with_prefix("probe")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert probe_path(dir.path())? == "expected a regular file"
+        assert probe_path(dir.join("none")?)? == "${std.sys.IoKind.NotFound}"
+    }
+}
+
+test "file names are escaped" {
+    provide { std.sys.Host } {
+        probe_expect(probed("a \"b\"\n.wav", probe_silence(8000, 1, 8)?)?, ["a \\\"b\\\"\\n.wav\""])
+    }
+}
+
+test "frame rates survive rounding and uneven times" {
+    assert probe_fraction(probe_rate(33366666)) == "30000/1001" && probe_fraction(probe_rate(33366667)) == "30000/1001"
+    assert probe_fraction(probe_rate(33333333)) == "30/1" && probe_fraction(probe_rate(16683333)) == "60000/1001"
+    assert probe_fraction(probe_rate(80000000)) == "25/2" && probe_fraction(probe_rate(0)) == "0/1"
+    assert probe_fraction(probe_rate(2000000000)) == "1/2"
+    let uneven = probe_video(0, 32, 16, .None, 100000000, 4, [500, 600, 700, 1200])
+    assert uneven.start_us == 500000 && uneven.length_us == 800000
+    assert uneven.json.contains("\"r_frame_rate\":\"10/1\"") && uneven.json.contains("\"avg_frame_rate\":\"5/1\"")
+    let b = probe_video(0, 32, 16, .Some([1, 77, 0, 30]), 40000000, 4, [0, 120, 40, 80])
+    assert b.length_us == 160000 && b.json.contains("\"has_b_frames\":1") && b.json.contains("\"Main\"")
+    let pyramid = probe_video(0, 32, 16, .Some([1, 100, 0, 30]), 40000000, 4, [0, 160, 80, 40])
+    assert pyramid.json.contains("\"has_b_frames\":2") && pyramid.json.contains("\"High\"")
+    let gap = probe_aac(0, mp4read.Audio { config: [], rate: 48000, channels: 1, packets: [[1], [2]],
+        times_ms: [0, 1000], delay_ns: 0, padding_ns: 0 })
+    assert gap.length_us == 1021333
+}

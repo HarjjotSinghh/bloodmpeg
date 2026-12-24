@@ -46,12 +46,14 @@ priv struct Chunk {
     at: u64
 }
 
-/// Everything about a track except its samples.
+/// Everything about a track except the bytes of its samples.
 priv struct Track {
     id: u64
     scale: u64
     /// Decode duration of each sample.
     deltas: Vec<u64>
+    /// Bytes in each sample.
+    sizes: Vec<u64>
     /// How long after its decode time each sample shows. Empty means that all are zero.
     shifts: Vec<u64>
     /// Ticks of nothing before the track starts.
@@ -292,17 +294,30 @@ priv fn audio_ticks(times: [u64], rate: u64) -> Vec<u64> fails { Error } {
 priv fn video_track(width: u64, height: u64, config: [u8], packets: [Vec<u8>], times_ms: [u64], frame_ns: u64) -> Track
     fails { Error }
 {
+    let t = timed_video(width, height, config, packets.len(), times_ms, frame_ns)?
+    let prefix = (config[4] & 3).to_u64() + 1
+    for p in packets { add_frame(mut t, p, prefix)? }
+    t
+}
+
+/// Checks the next frame of a track from `timed_video` and notes its size and whether it is a key.
+priv fn add_frame(mut t: Track, packet: [u8], prefix: u64) -> () fails { Error } {
+    let key = is_key(packet, prefix)?
+    check(packet.len() <= MAX_32, "frame is too large")?
+    t.sizes.push(packet.len())
+    if key { t.keys.push(t.sizes.len()) } else { t.all_keys = false }
+}
+
+/// A video track of `n` frames that lacks their sizes and keys. `add_frame` fills them in.
+priv fn timed_video(width: u64, height: u64, config: [u8], n: u64, times_ms: [u64], frame_ns: u64) -> Track
+    fails { Error }
+{
     check(width > 0 && width <= 65535 && height > 0 && height <= 65535, "bad video size")?
     check_video_config(config)?
-    let n = packets.len()
     check(n > 0, "no frames")?
     check(times_ms.len() == n, "need one time for each frame")?
     check(n <= MAX_32, "too many frames")?
     check(frame_ns > 0 && frame_ns <= MAX_FRAME_NS, "bad frame duration")?
-
-    let keys: Vec<u64> = []
-    let prefix = (config[4] & 3).to_u64() + 1
-    for i in 0..n { if is_key(packets[i], prefix)? { keys.push(i + 1) } }
 
     // Sort by time, and remember which frame each time belongs to.
     let order: Vec<u64> = []
@@ -341,12 +356,13 @@ priv fn video_track(width: u64, height: u64, config: [u8], packets: [Vec<u8>], t
         id: 1,
         scale,
         deltas,
+        sizes: [],
         shifts,
         wait: start,
         from,
         length: offsets[n - 1] + step,
-        all_keys: keys.len() == n,
-        keys,
+        keys: [],
+        all_keys: true,
         width,
         height,
         entry: video_entry(width, height, config),
@@ -373,6 +389,7 @@ priv fn audio_track(a: mp4read.Audio, id: u64) -> Track fails { Error } {
         id,
         scale: a.rate,
         deltas,
+        sizes: [p.len() for p in a.packets],
         shifts: [],
         wait: 0,
         from,
@@ -584,7 +601,8 @@ priv fn put_roll(mut o: Vec<u8>, packets: u64) {
     close(mut o, sbgp)
 }
 
-priv fn put_track(mut o: Vec<u8>, t: Track, packets: [Vec<u8>], movie_scale: u64, base: u64) {
+/// `long` makes room for chunks past 2 GiB.
+priv fn put_track(mut o: Vec<u8>, t: Track, movie_scale: u64, base: u64, long: bool) {
     let video = t.width > 0
     let trak = open(mut o, "trak")
     // Enabled, and part of the movie.
@@ -657,14 +675,14 @@ priv fn put_track(mut o: Vec<u8>, t: Track, packets: [Vec<u8>], movie_scale: u64
     close(mut o, stsc)
     let stsz = open_full(mut o, "stsz", 0, 0)
     put(mut o, 0, 4)
-    put(mut o, packets.len(), 4)
-    for p in packets { put(mut o, p.len(), 4) }
+    put(mut o, t.sizes.len(), 4)
+    for size in t.sizes { put(mut o, size, 4) }
     close(mut o, stsz)
-    let stco = open_full(mut o, "stco", 0, 0)
+    let offsets = open_full(mut o, if long { "co64" } else { "stco" }, 0, 0)
     put(mut o, t.chunks.len(), 4)
-    for c in t.chunks { put(mut o, base + c.at, 4) }
-    close(mut o, stco)
-    if !video { put_roll(mut o, packets.len()) }
+    for c in t.chunks { put(mut o, base + c.at, if long { 8 } else { 4 }) }
+    close(mut o, offsets)
+    if !video { put_roll(mut o, t.sizes.len()) }
     close(mut o, stbl)
     close(mut o, minf)
     close(mut o, mdia)
@@ -672,7 +690,12 @@ priv fn put_track(mut o: Vec<u8>, t: Track, packets: [Vec<u8>], movie_scale: u64
 }
 
 /// Everything in front of the media data, which starts at `base`.
-priv fn put_head(mut o: Vec<u8>, tracks: [Track], first: [Vec<u8>], second: [Vec<u8>], movie_scale: u64, base: u64) {
+priv fn put_head(mut o: Vec<u8>, tracks: [Track], base: u64, long: bool) {
+    // Edits are stored in ticks of the movie clock. Audio lengths are exact when it is a multiple of
+    // the sample rate, and the wait before the video is exact when it is no coarser than the video's.
+    let last = tracks[tracks.len() - 1].scale
+    let movie_scale = (tracks[0].scale + last - 1) / last * last
+
     let ftyp = open(mut o, "ftyp")
     o.push_bytes(std.bytes.of_str(if tracks[0].width > 0 { "isom" } else { "M4A " }))
     put(mut o, 512, 4)
@@ -691,23 +714,23 @@ priv fn put_head(mut o: Vec<u8>, tracks: [Track], first: [Vec<u8>], second: [Vec
     for _ in 0..3 { put(mut o, 0, 8) }
     put(mut o, tracks.len() + 1, 4)
     close(mut o, mvhd)
-    put_track(mut o, tracks[0], first, movie_scale, base)
-    if tracks.len() > 1 { put_track(mut o, tracks[1], second, movie_scale, base) }
+    for t in tracks { put_track(mut o, t, movie_scale, base, long) }
     close(mut o, moov)
 }
 
-/// Puts the tracks together. `first` and `second` are the samples of each.
-priv fn write_file(move tracks: Vec<Track>, first: [Vec<u8>], second: [Vec<u8>]) -> Vec<u8> fails { Error } {
-    // Edits are stored in ticks of the movie clock. Audio lengths are exact when it is a multiple of
-    // the sample rate, and the wait before the video is exact when it is no coarser than the video's.
-    let last = tracks[tracks.len() - 1].scale
-    let movie_scale = (tracks[0].scale + last - 1) / last * last
+/// The order of all chunks in the media data.
+priv struct Layout {
+    chunks: Vec<Chunk>
+    /// The number of the track that each chunk belongs to.
+    sources: Vec<u64>
+    /// Bytes in all chunks together.
+    size: u64
+}
 
-    // Take turns by half seconds, video first.
-    let order: Vec<Chunk> = []
-    let sources: Vec<u64> = []
+/// Decides where each chunk goes. The tracks take turns by half seconds, the first one first.
+priv fn lay_out(mut tracks: Vec<Track>) -> Layout {
+    let plan = Layout { chunks: [], sources: [], size: 0 }
     let next: Vec<u64> = [0, 0]
-    let size: u64 = 0
     loop {
         let pick: Option<u64> = .None
         for t in 0..tracks.len() {
@@ -717,26 +740,48 @@ priv fn write_file(move tracks: Vec<Track>, first: [Vec<u8>], second: [Vec<u8>])
         }
         let .Some(t) = pick else { break }
         let c = tracks[t].chunks[next[t]]
-        tracks[t].chunks[next[t]].at = size
+        tracks[t].chunks[next[t]].at = plan.size
         next[t] += 1
-        order.push(c)
-        sources.push(t)
-        for i in c.first..c.first + c.count { size += if t == 0 { first[i].len() } else { second[i].len() } }
-        check(size <= MAX_32, "file is too large")?
+        plan.chunks.push(c)
+        plan.sources.push(t)
+        for i in c.first..c.first + c.count { plan.size += tracks[t].sizes[i] }
     }
+    plan
+}
 
+/// Everything in front of the first sample, with the header of the mdat box. A file of more than
+/// `limit` bytes gets 64-bit sizes and offsets.
+priv fn file_head(tracks: [Track], size: u64, limit: u64) -> Vec<u8> {
     // The offsets have a fixed width, so a trial run tells where the media data will start.
     let trial: Vec<u8> = []
-    put_head(mut trial, tracks, first, second, movie_scale, 0)
+    put_head(mut trial, tracks, 0, false)
     let base = trial.len() + 8
-    check(base + size <= MAX_32, "file is too large")?
-    let o: Vec<u8> = Vec.with_capacity<u8>(base + size)
-    put_head(mut o, tracks, first, second, movie_scale, base)
-    put(mut o, size + 8, 4)
+    let long = base + size > limit
+    if long {
+        trial = []
+        put_head(mut trial, tracks, 0, true)
+        base = trial.len() + 16
+    }
+    let o: Vec<u8> = Vec.with_capacity<u8>(base)
+    put_head(mut o, tracks, base, long)
+    // A size of one says that the real one follows the name.
+    put(mut o, if long { 1 } else { size + 8 }, 4)
     o.push_bytes(std.bytes.of_str("mdat"))
-    for k in 0..order.len() {
-        let c = order[k]
-        for i in c.first..c.first + c.count { o.push_bytes(if sources[k] == 0 { first[i].view_of() } else { second[i].view_of() }) }
+    if long { put(mut o, size + 16, 8) }
+    o
+}
+
+/// Puts the tracks together in memory. `first` and `second` are the samples of each.
+priv fn write_file(move tracks: Vec<Track>, first: [Vec<u8>], second: [Vec<u8>]) -> Vec<u8> fails { Error } {
+    let plan = lay_out(mut tracks)
+    check(plan.size <= MAX_32, "file is too large")?
+    let head = file_head(tracks, plan.size, MAX_32)
+    check(head.len() + plan.size <= MAX_32, "file is too large")?
+    let o: Vec<u8> = Vec.with_capacity<u8>(head.len() + plan.size)
+    o.push_bytes(head)
+    for k in 0..plan.chunks.len() {
+        let c = plan.chunks[k]
+        for i in c.first..c.first + c.count { o.push_bytes(if plan.sources[k] == 0 { first[i].view_of() } else { second[i].view_of() }) }
     }
     o
 }

@@ -1,0 +1,376 @@
+namespace app
+
+const HLS_PACKET: u64 = 188
+const HLS_MAX_PLAYLIST: u64 = 1024 * 1024
+const HLS_MAX_SEGMENT: u64 = 64 * 1024 * 1024
+const HLS_MAX_SEGMENTS: u64 = 10000
+/// Playlists above version 7 may use variables or leave segments out.
+const HLS_MAX_VERSION: u64 = 7
+const HLS_PIDS: u64 = 8192
+const HLS_NO_PID: u64 = 8191
+/// Clock samples are 33-bit counts of 1/90000 second. A longer step than an hour is a break.
+const HLS_CLOCK_MASK: u64 = 0x1FFFFFFFF
+const HLS_MAX_STEP: u64 = 3600 * 90000
+
+/// Tags that change what a segment holds, or that belong to a live or a multivariant playlist.
+/// Other unknown tags have to be ignored (RFC 8216 section 6.3.1).
+const HLS_REFUSED: [str; 19] = [
+    "MAP", "BYTERANGE", "DISCONTINUITY", "DISCONTINUITY-SEQUENCE", "GAP", "I-FRAMES-ONLY", "SESSION-KEY",
+    "STREAM-INF", "I-FRAME-STREAM-INF", "MEDIA", "SESSION-DATA", "CONTENT-STEERING", "DEFINE", "SKIP",
+    "PART", "PART-INF", "PRELOAD-HINT", "RENDITION-REPORT", "SERVER-CONTROL",
+]
+
+fn hls_need(ok: bool, message: str) -> () fails { Problem } {
+    if !ok { fail Problem { message: message.clone() } }
+}
+
+/// Downloads a finished HLS playlist and joins its segments into one transport stream.
+fn playlist(url: str) -> Vec<u8> needs { netinput.Native } fails { Problem } {
+    let folder = playlist_folder(url)?
+    let names = playlist_segments(download(url, HLS_MAX_PLAYLIST)?)?
+    let join = TsJoin.new()
+    for name in names {
+        let data = download("$folder$name", join.room()?)?
+        try { join.add(data)? } catch {
+            Problem { message } => fail Problem { message: "HLS segment $name: $message" }
+        }
+    }
+    join.finish()
+}
+
+/// `netinput` follows no redirect, so the answer comes from the origin in the URL.
+priv fn download(url: str, limit: u64) -> Vec<u8> needs { netinput.Native } fails { Problem } {
+    try { netinput.fetch_within(url, limit, netinput.MAX_MS)? } catch {
+        netinput.Error { reason } => fail Problem { message: "$url: $reason" }
+    }
+}
+
+/// The URL up to the last slash of its path. Segment names are added to it, so they keep its origin.
+fn playlist_folder(url: str) -> str fails { Problem } {
+    hls_need(netinput.is_url(url), "HLS input needs an http or https URL")?
+    let start: u64 = if url.byte(4) == ':' { 7 } else { 8 }
+    hls_need(url.len() <= 2048, "HLS URL is too long")?
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        hls_need(c > ' ' && c < 127 && c != '\\' && c != '#', "HLS URL has an unsafe character")?
+    }
+    let host_end = start
+    while host_end < url.len() && url.byte(host_end) != '/' && url.byte(host_end) != '?' {
+        hls_need(url.byte(host_end) != '@', "HLS URL must not hold credentials")?
+        host_end += 1
+    }
+    hls_need(host_end > start, "HLS URL has no host")?
+    let cut = host_end
+    let i = host_end
+    while i < url.len() && url.byte(i) != '?' {
+        if url.byte(i) == '/' { cut = i }
+        i += 1
+    }
+    "${url[0..cut]}/"
+}
+
+/// Only a plain file name beside the playlist will do: no folder, query, escape or hidden file.
+fn hls_segment_file(name: str) -> bool {
+    if name.len() > 255 || !name.ends_with(".ts") || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '-'
+        if !plain { return false }
+    }
+    true
+}
+
+priv fn refused(tag: str) -> bool {
+    for other in HLS_REFUSED { if other == tag { return true } }
+    false
+}
+
+/// Whether the text is a positive decimal number, as `9` or `9.009`.
+priv fn is_duration(text: str) -> bool {
+    let digits: u64 = 0
+    let dots: u64 = 0
+    let positive = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' {
+            if digits == 0 { return false }
+            dots += 1
+        } else if c >= '0' && c <= '9' {
+            digits += 1
+            if c != '0' { positive = true }
+        } else { return false }
+    }
+    positive && dots <= 1 && text.len() <= 32 && !text.ends_with(".")
+}
+
+/// The segment names of a playlist that has ended.
+fn playlist_segments(data: [u8]) -> Vec<str> fails { Problem } {
+    for b in data { hls_need(b >= 32 && b != 127 || b == 9 || b == 10 || b == 13, "HLS playlist is not plain text")? }
+    let text = try { std.text.from_utf8_slice(data)? } catch {
+        std.Malformed { .. } => fail Problem { message: "HLS playlist is not UTF-8" }
+    }
+    let names = Vec.new<str>()
+    let known = Set.new<str>()
+    let once = Set.new<str>()
+    let timed = false
+    let first = true
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        hls_need(!line.contains("\r"), "HLS playlist has a stray carriage return")?
+        if first {
+            hls_need(line == "#EXTM3U", "expected an HLS playlist")?
+            first = false
+            continue
+        }
+        if line.is_empty() { continue }
+        if !line.starts_with("#") {
+            hls_need(timed, "HLS segment has no EXTINF duration")?
+            hls_need(hls_segment_file(line), "HLS segment must be a plain .ts file name beside the playlist")?
+            hls_need(names.len() < HLS_MAX_SEGMENTS, "HLS playlist has more than 10000 segments")?
+            hls_need(known.insert(line.clone()), "HLS playlist repeats segment $line")?
+            names.push(line)
+            timed = false
+            continue
+        }
+        if line.starts_with("#EXTINF:") {
+            hls_need(!timed, "HLS EXTINF has no segment")?
+            let comma = line.find(",") ?? line.len()
+            hls_need(is_duration(line[8..comma]), "invalid HLS EXTINF duration")?
+            timed = true
+            continue
+        }
+        hls_need(line != "#EXTM3U", "HLS playlist has two headers")?
+        if !line.starts_with("#EXT-X-") { continue }
+        let colon = line.find(":") ?? line.len()
+        let tag = line[7..colon].clone()
+        let value = if colon == line.len() { "" } else { line[colon + 1..line.len()].clone() }
+        hls_need(!refused(tag), "HLS EXT-X-$tag is not supported")?
+        if tag == "KEY" {
+            hls_need(value == "METHOD=NONE", "encrypted HLS is not supported")?
+        } else if tag == "VERSION" || tag == "TARGETDURATION" || tag == "MEDIA-SEQUENCE" {
+            hls_need(once.insert(tag.clone()), "HLS playlist repeats EXT-X-$tag")?
+            let n = number(value)?
+            hls_need(tag != "VERSION" || n >= 1 && n <= HLS_MAX_VERSION, "unsupported HLS version $value")?
+            hls_need(tag != "TARGETDURATION" || n > 0, "invalid HLS target duration")?
+        } else if tag == "PLAYLIST-TYPE" {
+            hls_need(once.insert(tag.clone()), "HLS playlist repeats EXT-X-PLAYLIST-TYPE")?
+            hls_need(value == "VOD" || value == "EVENT", "unknown HLS playlist type")?
+        } else if tag == "ENDLIST" {
+            hls_need(value.is_empty() && once.insert(tag.clone()), "invalid HLS EXT-X-ENDLIST")?
+        }
+    }
+    hls_need(!timed, "HLS EXTINF has no segment")?
+    hls_need(once.contains("TARGETDURATION"), "HLS playlist has no target duration")?
+    hls_need(once.contains("ENDLIST"), "live HLS is not supported, the playlist has not ended")?
+    hls_need(!names.is_empty(), "HLS playlist has no segments")?
+    names
+}
+
+/// What the packets of one PID are counted by.
+@derive(Copy)
+struct TsCounter {
+    /// The last count written. None before the first packet.
+    last: Option<u8> = .None
+    /// Added to the counts of the current segment.
+    shift: u8 = 0
+    /// The number of the last segment with this PID.
+    segment: u64 = 0
+    /// The last packet was sent twice, which may happen once.
+    repeated: bool = false
+}
+
+struct TsJoin {
+    out: Vec<u8>
+    counters: Vec<TsCounter>
+    /// Stream type by PID, 0 for a PID that is not in the program.
+    kinds: Vec<u8>
+    /// PID of the program map, 0 before the program association.
+    map: u64
+    /// PID of the clock, then type and PID of each stream.
+    layout: Vec<u64>
+    clock: Option<u64>
+    segment: u64
+}
+
+fn TsJoin.new() -> TsJoin {
+    TsJoin {
+        out: [], counters: Vec.from_fn<TsCounter>(HLS_PIDS, { _ => TsCounter {} }), kinds: Vec.from_fn<u8>(HLS_PIDS, { _ => 0u8 }),
+        map: 0, layout: [], clock: .None, segment: 0
+    }
+}
+
+fn TsJoin.finish(move j: TsJoin) -> Vec<u8> { j.out }
+
+/// The most bytes that the next segment may have.
+fn TsJoin.room(j: TsJoin) -> u64 fails { Problem } {
+    hls_need(j.out.len() < LIMIT, "HLS input exceeds 256 MiB")?
+    std.num.min(LIMIT - j.out.len(), HLS_MAX_SEGMENT)
+}
+
+/// Checks a segment and appends it. Only the packet counts change, so that they run on from the
+/// segment before. A muxer may start them again in each file, and a player would see lost packets.
+fn TsJoin.add(mut j: TsJoin, data: [u8]) fails { Problem } {
+    hls_need(!data.is_empty() && data.len() % HLS_PACKET == 0, "not whole MPEG-TS packets")?
+    hls_need(data.len() <= j.room()?, "too large")?
+    let base = j.out.len()
+    j.out.push_bytes(data)
+    j.segment += 1
+    let associated = false
+    let mapped = false
+    let media = false
+    for i in 0..data.len() / HLS_PACKET {
+        let d = data[i * HLS_PACKET..(i + 1) * HLS_PACKET]
+        hls_need(d[0] == 0x47, "MPEG-TS packet lacks its sync byte")?
+        hls_need(d[1] & 0x80 == 0, "MPEG-TS packet is marked as damaged")?
+        hls_need(d[3] >> 6 == 0, "encrypted MPEG-TS is not supported")?
+        let pid = (d[1] & 31).to_u64() * 256 + d[2].to_u64()
+        if pid == HLS_NO_PID { continue }
+        let filled = d[3] & 0x10 != 0
+        let at: u64 = 4
+        let broken = false
+        if d[3] & 0x20 != 0 {
+            let size = d[4].to_u64()
+            hls_need(if filled { size <= 182 } else { size == 183 }, "bad MPEG-TS adaptation field")?
+            at = 5 + size
+            if size > 0 {
+                broken = d[5] & 0x80 != 0
+                if d[5] & 0x10 != 0 {
+                    hls_need(size >= 7, "bad MPEG-TS adaptation field")?
+                    if !j.layout.is_empty() && pid == j.layout[0] { check_clock(mut j, d)? }
+                }
+            }
+        } else { hls_need(filled, "MPEG-TS packet has no content")? }
+        let count = next_count(mut j, pid, d[3] & 15, filled, broken)?
+        j.out[base + i * HLS_PACKET + 3] = (d[3] & 0xF0) | count
+        if !filled { continue }
+        let starts = d[1] & 0x40 != 0
+        let body = d[at..HLS_PACKET]
+        if pid == 0 {
+            if starts && read_association(mut j, body)? { associated = true }
+        } else if pid == j.map {
+            if starts && read_map(mut j, body)? { mapped = true }
+        } else if j.kinds[pid] != 0 {
+            media = true
+            if starts && is_media(j.kinds[pid]) {
+                hls_need(body.len() >= 3 && body[0] == 0 && body[1] == 0 && body[2] == 1, "bad MPEG-TS stream packet")?
+            }
+        } else {
+            // PIDs below 32 hold tables about the network and the service.
+            hls_need(!j.layout.is_empty() || pid < 32, "MPEG-TS media comes before its program tables")?
+        }
+    }
+    hls_need(associated && mapped, "MPEG-TS program tables are missing")?
+    hls_need(media, "MPEG-TS has no media packets")?
+}
+
+/// Video and audio types that travel in packets with a start code. Others may hold sections.
+priv fn is_media(kind: u8) -> bool {
+    kind >= 1 && kind <= 4 || kind == 0x0F || kind == 0x11 || kind == 0x1B || kind == 0x24 || kind == 0x81 || kind == 0x87
+}
+
+/// The count to write for a packet. Only a packet with content moves it on.
+priv fn next_count(mut j: TsJoin, pid: u64, count: u8, filled: bool, broken: bool) -> u8 fails { Problem } {
+    let c = j.counters[pid]
+    let result = (count + c.shift) & 15
+    if c.last is .Some(last) {
+        let expected = if filled { (last + 1) & 15 } else { last }
+        if c.segment != j.segment {
+            c.shift = (expected + 16 - count) & 15
+            result = expected
+            c.repeated = false
+        } else if result == expected {
+            if filled { c.repeated = false }
+        } else if !broken {
+            hls_need(filled && result == last && !c.repeated, "MPEG-TS packets are missing")?
+            c.repeated = true
+        }
+    }
+    c.last = .Some(result)
+    c.segment = j.segment
+    j.counters[pid] = c
+    result
+}
+
+/// A clock that goes back or leaps would need a discontinuity tag in the playlist.
+priv fn check_clock(mut j: TsJoin, d: [u8]) fails { Problem } {
+    let time: u64 = 0
+    for b in d[6..10] { time = (time << 8) | b.to_u64() }
+    time = (time << 1) | (d[10] >> 7).to_u64()
+    if j.clock is .Some(last) {
+        hls_need((time + HLS_CLOCK_MASK + 1 - last) & HLS_CLOCK_MASK <= HLS_MAX_STEP, "MPEG-TS clock is discontinuous")?
+    }
+    j.clock = .Some(time)
+}
+
+/// The content of the table `id` in a packet, without header and checksum. Empty if the packet
+/// starts another table or one that is not in force yet.
+priv fn section(body: [u8], id: u8) -> Vec<u8> fails { Problem } {
+    let at = body[0].to_u64() + 1
+    hls_need(at + 3 <= body.len(), "bad MPEG-TS table")?
+    if body[at] != id { return [] }
+    let size = (body[at + 1] & 15).to_u64() * 256 + body[at + 2].to_u64()
+    hls_need(body[at + 1] & 0x80 != 0 && size >= 9, "bad MPEG-TS table")?
+    hls_need(size <= body.len() - at - 3, "MPEG-TS table spans packets, which is not supported")?
+    let table = body[at..at + 3 + size].to_vec()
+    let crc: u64 = 0xFFFFFFFF
+    for b in table {
+        crc ^= b.to_u64() << 24
+        for _ in 0..8 { crc = if crc >> 31 == 1 { ((crc << 1) ^ 0x104C11DB7) & 0xFFFFFFFF } else { crc << 1 } }
+    }
+    hls_need(crc == 0, "MPEG-TS table has a bad checksum")?
+    if table[5] & 1 == 0 { return [] }
+    hls_need(table[6] == 0 && table[7] == 0, "MPEG-TS table has several sections")?
+    table[8..table.len() - 4].to_vec()
+}
+
+fn ts_table_pid(d: [u8], at: u64) -> u64 { (d[at] & 31).to_u64() * 256 + d[at + 1].to_u64() }
+
+/// Finds the only program. Answers whether the packet held the table.
+priv fn read_association(mut j: TsJoin, body: [u8]) -> bool fails { Problem } {
+    let d = section(body, 0)?
+    if d.is_empty() { return false }
+    hls_need(d.len() % 4 == 0, "bad MPEG-TS table")?
+    let map: u64 = 0
+    for i in 0..d.len() / 4 {
+        // Program 0 names the network table.
+        if d[i * 4] == 0 && d[i * 4 + 1] == 0 { continue }
+        hls_need(map == 0, "MPEG-TS with several programs is not supported")?
+        map = ts_table_pid(d, i * 4 + 2)
+        hls_need(map >= 16 && map < HLS_NO_PID, "bad MPEG-TS table")?
+    }
+    hls_need(map != 0, "MPEG-TS has no program")?
+    hls_need(j.map == 0 || j.map == map, "MPEG-TS program changes between segments")?
+    j.map = map
+    true
+}
+
+/// Reads the streams of the program, which have to be the same in every segment.
+priv fn read_map(mut j: TsJoin, body: [u8]) -> bool fails { Problem } {
+    let d = section(body, 2)?
+    if d.is_empty() { return false }
+    hls_need(d.len() >= 4, "bad MPEG-TS table")?
+    let layout: Vec<u64> = [ts_table_pid(d, 0)]
+    let p = 4 + (d[2] & 15).to_u64() * 256 + d[3].to_u64()
+    while p < d.len() {
+        hls_need(d.len() - p >= 5, "bad MPEG-TS table")?
+        let kind = d[p]
+        let pid = ts_table_pid(d, p + 1)
+        // Apple's types for streams with encrypted samples.
+        hls_need(kind != 0xDB && kind != 0xCF && kind != 0xC1 && kind != 0xC2, "encrypted MPEG-TS is not supported")?
+        hls_need(kind != 0 && pid >= 16 && pid < HLS_NO_PID && pid != j.map, "bad MPEG-TS table")?
+        layout.push(kind.to_u64())
+        layout.push(pid)
+        p += 5 + (d[p + 3] & 15).to_u64() * 256 + d[p + 4].to_u64()
+    }
+    hls_need(p == d.len() && layout.len() > 1, "bad MPEG-TS table")?
+    if j.layout.is_empty() {
+        for i in 0..layout.len() / 2 {
+            let pid = layout[i * 2 + 2]
+            hls_need(j.kinds[pid] == 0, "bad MPEG-TS table")?
+            j.kinds[pid] = layout[i * 2 + 1].to_u8()
+        }
+        j.layout = move layout
+    } else { hls_need(j.layout == layout, "MPEG-TS streams change between segments")? }
+    true
+}

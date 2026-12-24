@@ -1,0 +1,226 @@
+namespace mp4read_tests
+
+const GIB: u64 = 1024 * 1024 * 1024
+
+/// What `parse` says about a file, including where. "accepted" stands for no complaint.
+fn parsed(d: [u8]) -> (str, u64) {
+    try { let _ = mp4read.parse(d)?; ("accepted", 0) } catch { mp4read.Error { at, reason } => (reason, at) }
+}
+
+/// The same from `open_index` and then from reading every packet.
+fn indexed(path: str) -> (str, u64) needs { std.sys.Fs } {
+    try {
+        let idx = mp4read.open_index(path)?
+        for i in 0..idx.packets.len() { let _ = idx.packet(i)? }
+        ("accepted", 0)
+    } catch {
+        mp4read.Error { at, reason } => (reason, at),
+        std.sys.IoError { .. } => ("i/o error", 0),
+    }
+}
+
+/// The index of the file at `path` holds everything that `parse` finds in `d`.
+fn same_movie(path: str, d: [u8]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, mp4read.Error } {
+    let idx = mp4read.open_index(path)?
+    let m = mp4read.parse(d)?
+    assert idx.width == m.width
+    assert idx.height == m.height
+    assert idx.config == m.config
+    assert idx.times_ms == m.times_ms
+    assert idx.frame_ns == m.frame_ns
+    assert idx.packets.len() == m.packets.len()
+    // Packets can be read in any order.
+    for k in 0..m.packets.len() {
+        let i = m.packets.len() - 1 - k
+        assert idx.packets[i].size == m.packets[i].len()
+        assert std.bytes.eq(idx.packet(i)?, m.packets[i])
+    }
+    assert idx.audio.is_some() == m.audio.is_some()
+    if idx.audio is .Some(a) {
+        if m.audio is .Some(b) {
+            assert a.config == b.config
+            assert a.rate == b.rate
+            assert a.channels == b.channels
+            assert a.packets == b.packets
+            assert a.times_ms == b.times_ms
+            assert a.delay_ns == b.delay_ns
+            assert a.padding_ns == b.padding_ns
+        }
+    }
+}
+
+/// Writes `d` with a hole in its media data: the data, then nothing, then the data again `gap` bytes
+/// after the first copy, then the moov box. FFmpeg's empty free box makes way for a 64-bit size, so
+/// chunk offsets into the first copy stay right.
+fn spread(path: str, d: [u8], gap: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let media = payload(d, "mdat")
+    let moov = payload(d, "moov") - 8
+    assert payload(d, "free") + 8 == media
+    assert media < moov && moov - media <= gap
+    let head = std.slice.to_vec(d[0..media - 16])
+    head.push_u32_be(1)
+    head.push_bytes(b"mdat")
+    head.push_u64_be(16 + gap + moov - media)
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, head)?
+    let _ = std.sys.Fs.write_at(fd, media, d[media..moov])?
+    let _ = std.sys.Fs.write_at(fd, media + gap, d[media..d.len()])?
+}
+
+test "an index says what parse says" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for options in ["-bf 2", "-bf 2 -movflags +faststart", "-af aformat=channel_layouts=5.1(side)"] {
+            let d = both(dir, 25, options)?
+            same_movie("$dir/made.mp4", d)?
+        }
+        let silent = encode(dir, 24, "$BASELINE -g 10")?
+        same_movie("$dir/made.mp4", silent)?
+        // The last box may leave its size out.
+        let open_end = with(silent, "moov", 0, be32(silent, payload(silent, "moov")))
+        put32(mut open_end, payload(silent, "moov") - 8, 0)
+        std.sys.Fs.write("$dir/open.mp4", open_end)?
+        same_movie("$dir/open.mp4", silent)?
+    }
+}
+
+test "media data past 256 MiB and past 4 GiB with the moov box at the end" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        // The first video chunk stays in front of the hole. The others and all audio go behind it.
+        let d = both(dir, 75, "-bf 2")?
+        let gap = 300 * 1024 * 1024
+        let far = d.clone()
+        let video = payload(d, "stco")
+        let sound = last(d, "stco")
+        assert be32(d, video + 4) > 1
+        for c in 1..be32(d, video + 4) { put32(mut far, video + 8 + c * 4, be32(d, video + 8 + c * 4) + gap) }
+        for c in 0..be32(d, sound + 4) { put32(mut far, sound + 8 + c * 4, be32(d, sound + 8 + c * 4) + gap) }
+        spread("$dir/far.mp4", far, gap)?
+        assert std.sys.Fs.stat("$dir/far.mp4")?.len > gap
+        same_movie("$dir/far.mp4", d)?
+
+        let alone = encode(dir, 75, "$BASELINE -g 10")?
+        let from = payload(alone, "stco")
+        let words: Vec<u64> = [0, be32(alone, from + 4)]
+        for c in 0..be32(alone, from + 4) {
+            words.push(5 * GIB / 0x100000000)
+            words.push(be32(alone, from + 8 + c * 4) + 5 * GIB % 0x100000000)
+        }
+        spread("$dir/farther.mp4", swap(alone, "stco", "co64", words), 5 * GIB)?
+        same_movie("$dir/farther.mp4", alone)?
+        assert mp4read.open_index("$dir/farther.mp4")?.packets[0].at > 5 * GIB
+    }
+}
+
+test "an index refuses what parse refuses" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let back = both(dir, 5, "-bf 2")?
+        let front = both(dir, 5, "-bf 2 -movflags +faststart")?
+        provide { std.sys.MemFs } {
+            for d in [back, front] {
+                let media = payload(d, "mdat")
+                let moov = payload(d, "moov") - 8
+                let size = be32(d, moov)
+                // Headers, tables and the start of the media data, where NAL unit lengths are.
+                let spots: Vec<u64> = []
+                for i in 0..d.len() {
+                    if i < media + 64 && i + 32 > media || i < 48 || i >= moov && i < moov + size { spots.push(i) }
+                }
+                for i in spots {
+                    for value in [0u8, 1, 255] {
+                        if d[i] == value { continue }
+                        let e = d.clone()
+                        e[i] = value
+                        std.sys.Fs.write("/e.mp4", e)?
+                        assert indexed("/e.mp4") == parsed(e)
+                    }
+                }
+                let n: u64 = 0
+                while n < d.len() {
+                    let cut = std.slice.to_vec(d[0..n])
+                    std.sys.Fs.write("/e.mp4", cut)?
+                    assert indexed("/e.mp4") == parsed(cut)
+                    n += 7
+                }
+            }
+        }
+    }
+}
+
+test "an index has limits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let path = "$dir/e.mp4"
+        assert indexed(path).0 == "i/o error"
+        assert indexed(dir).0 == "not a regular file"
+
+        let d = both(dir, 25, "-bf 2")?
+        let mib: u64 = 1024 * 1024
+        spread(path, with(d, "stsz", 12, 64 * mib), GIB)?
+        let _ = mp4read.open_index(path)?
+        spread(path, with(d, "stsz", 12, 64 * mib + 1), GIB)?
+        assert indexed(path) == ("frame is too large", be32(d, payload(d, "stco") + 8))
+        // 47 audio packets or more.
+        let loud = d.clone()
+        for i in 0..be32(d, last(d, "stsz") + 8) { put32(mut loud, last(d, "stsz") + 12 + i * 4, 6 * mib) }
+        spread(path, loud, GIB)?
+        assert indexed(path).0 == "too much audio"
+        std.sys.Fs.write(path, with(d, "stsz", 8, 1000001))?
+        assert indexed(path).0 == "too many frames"
+
+        let start = std.slice.to_vec(d[0..payload(d, "ftyp") - 8 + be32(d, 0)])
+        let many = start.clone()
+        for _ in 0..10000 { many.push_bytes(b"\x00\x00\x00\x08free") }
+        std.sys.Fs.write(path, many)?
+        assert indexed(path) == ("too many boxes", start.len() + 9999 * 8)
+        let wide = start.clone()
+        wide.push_u32_be((64 * mib + 1).to_u32())
+        wide.push_bytes(b"moov")
+        std.sys.Fs.write(path, wide)?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, start.len() + 64 * mib + 1)?
+        assert indexed(path) == ("moov box is too large", start.len())
+    }
+}
+
+fn packet_reason(idx: mp4read.Index, i: u64) -> str needs { std.sys.Fs } {
+    try { let _ = idx.packet(i)?; "accepted" } catch {
+        mp4read.Error { reason, .. } => reason,
+        std.sys.IoError { .. } => "i/o error",
+    }
+}
+
+test "packets come only from the file that was indexed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mp4read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let path = "$dir/made.mp4"
+        let d = encode(dir, 5, BASELINE)?
+        let idx = mp4read.open_index(path)?
+        assert packet_reason(idx, 4) == "accepted"
+        assert packet_reason(idx, 5) == "no such packet"
+        // The same bytes in another file, then a file that lost its end.
+        std.sys.Fs.write("$dir/other.mp4", d)?
+        std.sys.Fs.rename("$dir/other.mp4", path)?
+        assert packet_reason(idx, 0) == "file changed after it was opened"
+        let again = mp4read.open_index(path)?
+        assert packet_reason(again, 0) == "accepted"
+        std.sys.Fs.write(path, std.slice.to_vec(d[0..d.len() - 1]))?
+        assert packet_reason(again, 0) == "file changed after it was opened"
+        std.sys.Fs.remove(path)?
+        assert packet_reason(again, 0) == "i/o error"
+    }
+}

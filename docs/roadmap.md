@@ -4,19 +4,19 @@
 
 ## What you can use today
 
-`bmpeg` can decode, filter and re-encode short H.264 MP4s, copy compressed tracks, convert AAC-LC, WAV and FLAC, and write HLS segments. It supports a [specific subset](guide.md#compatibility-and-limits) of streams, timestamps and command options. Test with copies of trusted clips.
+Inspect and trim H.264 MP4 recordings, copy large MP4s, filter or resample audio, and combine video branches. Optional libraries add MP3, Opus, VP9 and AV1 support. The [user guide](guide.md) lists examples, dependencies and limits.
 
-## Next milestone: cut a long recording
+## Next milestone
 
-1. **Read MP4 incrementally.** Process a file larger than 256 MiB with memory bounded by the active sample and reorder buffers. Test a second, longer input and compare peak memory.
-2. **Inspect before converting.** Report tracks, codecs, dimensions, rates, start times and duration in machine-readable form. Compare the results with `ffprobe`.
-3. **Seek and trim.** Add `-ss` and `-t`. Start decoding at the preceding keyframe, discard frames before the cut and trim the matching audio. Document keyframe limits for stream copy. Compare decoded frames and audio boundaries against FFmpeg on B-frame and variable-rate inputs.
-
-After that, prioritize MP3 input, resampling, WebM with VP9 and Opus, HEVC input and network HLS. Broader work includes subtitles, metadata, complex filter graphs, more platforms, performance and robustness with untrusted inputs. These are proposals, with no release dates attached.
+1. Extend keyframe seeking to more input formats and support large MP4 cuts without re-encoding.
+2. Stream AAC packets and regular file output to bound memory as recordings grow. Extend indexed reading to MKV.
+3. Mux Opus with VP9 in WebM and check audio sync after cuts.
+4. Add HEVC and AV1 encoding and broaden the decoder fixtures.
+5. Read live HLS and combine video from separate inputs.
 
 ## How to read the dashboard
 
-[The workflow list](workflows.json) defines a small set of user tasks. A filled dot means the task maps to a named test group invoked by the [CLI suite](../tests/e2e.py). The VideoToolbox group requires a suitable Mac and explicit opt-in. Empty dots mark proposed work. The list can grow. Each task counts once regardless of effort.
+[The workflow list](workflows.json) defines a small set of user tasks. A filled dot means the task maps to a named test group invoked by the [CLI suite](../tests/e2e.py). The extra codec, hardware and large payload tests are opt-in. The default suite also checks large offsets using sparse files. Empty dots mark proposed work. The list can grow. Each task counts once regardless of effort.
 
 The other counters measure Blood test declarations, named CLI groups including negative tests, and filters advertised in CLI help. [CI results](https://github.com/HarjjotSinghh/bloodmpeg/actions/workflows/ci.yml) tell you whether the tests passed. Test counts alone say nothing about output quality or full FFmpeg compatibility.
 

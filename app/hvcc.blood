@@ -1,0 +1,373 @@
+namespace app
+
+// HEVC from regular MP4 files. mp4read only accepts H.264, so this finds an hvc1 or hev1 track and
+// rewrites its length-prefixed NAL units as an Annex B stream in decode order. Audio is not read.
+
+/// A constant frame rate HEVC stream whose first picture is shown at time zero.
+struct HevcInput { bytes: Vec<u8>, rate: ProbeRatio }
+
+const HEVC_MAX_FRAMES: u64 = 100000
+/// Larger clock values are refused so that sums cannot overflow.
+const HEVC_MAX_TICKS: u64 = 0x20000000000000
+/// Where the boxes start in a visual sample entry.
+const HEVC_ENTRY: u64 = 78
+
+/// A box, with its payload in `start..end`. The whole file is a box of kind 0.
+@derive(Copy)
+priv struct HevcBox { kind: u64, at: u64, start: u64, end: u64 }
+
+priv struct HevcTrack { moov: HevcBox, trak: HevcBox, mdia: HevcBox, stbl: HevcBox, entry: HevcBox, videos: u64 }
+
+priv struct HevcConfig {
+    /// The size of the length in front of each NAL unit.
+    prefix: u64
+    /// VPS, SPS, PPS, then any prefix SEI, in Annex B form.
+    sets: Vec<u8>
+    /// One bit each for VPS, SPS and PPS.
+    seen: u64
+}
+
+priv fn hevc_bad(at: u64, reason: str) -> Problem { Problem { message: "HEVC MP4 byte $at: $reason" } }
+
+/// A big-endian number of `size` bytes, `offset` bytes into the payload.
+priv fn hevc_field(d: [u8], a: HevcBox, offset: u64, size: u64) -> u64 fails { Problem } {
+    if a.end - a.start < offset + size { fail hevc_bad(a.at, "short box") }
+    let from = a.start + offset
+    let v: u64 = 0
+    for i in from..from + size { v = (v << 8) | d[i].to_u64() }
+    v
+}
+
+priv fn hevc_tag(name: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 { v = v * 256 + name.byte(i).to_u64() }
+    v
+}
+
+priv fn hevc_box(d: [u8], at: u64, parent: HevcBox) -> HevcBox fails { Problem } {
+    let room = HevcBox { kind: 0, at, start: at, end: parent.end }
+    let size = hevc_field(d, room, 0, 4)?
+    let kind = hevc_field(d, room, 4, 4)?
+    let head: u64 = 8
+    if size == 1 {
+        size = hevc_field(d, room, 8, 8)?
+        head = 16
+    } else if size == 0 && parent.kind == 0 { size = parent.end - at }
+    if size < head || size > parent.end - at { fail hevc_bad(at, "bad box size") }
+    HevcBox { kind, at, start: at + head, end: at + size }
+}
+
+/// The only `name` box in `parent`, whose first `skip` payload bytes are not boxes.
+priv fn hevc_find(d: [u8], parent: HevcBox, skip: u64, name: str) -> Option<HevcBox> fails { Problem } {
+    let _ = hevc_field(d, parent, skip, 0)?
+    let found: Option<HevcBox> = .None
+    let at = parent.start + skip
+    // QuickTime may end a list with four zero bytes, which is too short for a box.
+    while parent.end - at >= 8 {
+        let a = hevc_box(d, at, parent)?
+        if a.kind == hevc_tag(name) {
+            if found.is_some() { fail hevc_bad(at, "more than one $name box") }
+            found = .Some(a)
+        }
+        at = a.end
+    }
+    found
+}
+
+priv fn hevc_need(d: [u8], parent: HevcBox, name: str) -> HevcBox fails { Problem } {
+    let .Some(a) = hevc_find(d, parent, 0, name)? else { fail hevc_bad(parent.at, "no $name box") }
+    a
+}
+
+/// Whether a versioned box uses its version 1 layout.
+priv fn hevc_wide(d: [u8], a: HevcBox) -> bool fails { Problem } {
+    let version = hevc_field(d, a, 0, 1)?
+    if version > 1 { fail hevc_bad(a.at, "unknown box version") }
+    version == 1
+}
+
+/// Row count of a version 0 table whose rows start `head` bytes in, right after the count.
+priv fn hevc_rows(d: [u8], a: HevcBox, head: u64, width: u64) -> u64 fails { Problem } {
+    if hevc_field(d, a, 0, 1)? != 0 { fail hevc_bad(a.at, "unknown table version") }
+    let n = hevc_field(d, a, head - 4, 4)?
+    if a.end - a.start - head != n * width { fail hevc_bad(a.at, "bad table size") }
+    n
+}
+
+/// Ticks per second from an mvhd or mdhd box.
+priv fn hevc_scale(d: [u8], a: HevcBox) -> u64 fails { Problem } {
+    let scale = hevc_field(d, a, if hevc_wide(d, a)? { 20 } else { 12 }, 4)?
+    if scale == 0 { fail hevc_bad(a.at, "bad timescale") }
+    scale
+}
+
+/// Looks for a video track with an hvc1 or hev1 sample description.
+priv fn hevc_track(d: [u8]) -> Option<HevcTrack> fails { Problem } {
+    let file = HevcBox { kind: 0, at: 0, start: 0, end: d.len() }
+    if d.len() < 8 || hevc_field(d, file, 4, 4)? != hevc_tag("ftyp") { return .None }
+    let moov = hevc_need(d, file, "moov")?
+    let found: Option<HevcTrack> = .None
+    let videos: u64 = 0
+    let at = moov.start
+    while moov.end - at >= 8 {
+        let trak = hevc_box(d, at, moov)?
+        at = trak.end
+        if trak.kind != hevc_tag("trak") { continue }
+        let mdia = hevc_need(d, trak, "mdia")?
+        if hevc_field(d, hevc_need(d, mdia, "hdlr")?, 8, 4)? != hevc_tag("vide") { continue }
+        videos += 1
+        let stbl = hevc_need(d, hevc_need(d, mdia, "minf")?, "stbl")?
+        let stsd = hevc_need(d, stbl, "stsd")?
+        if hevc_field(d, stsd, 4, 4)? == 0 { continue }
+        let entry = hevc_box(d, stsd.start + 8, stsd)?
+        if entry.kind == hevc_tag("hvc1") || entry.kind == hevc_tag("hev1") {
+            found = .Some(HevcTrack { moov, trak, mdia, stbl, entry, videos: 0 })
+        }
+    }
+    let .Some(track) = found.take() else { return .None }
+    track.videos = videos
+    .Some(track)
+}
+
+/// Refuses anything that would make the coded pictures differ from what a player shows.
+priv fn hevc_check_picture(d: [u8], track: HevcTrack) fails { Problem } {
+    let tkhd = hevc_need(d, track.trak, "tkhd")?
+    let from: u64 = if hevc_wide(d, tkhd)? { 52 } else { 40 }
+    for i in 0..9 {
+        let want: u64 = if i == 8 { 0x40000000 } else if i == 0 || i == 4 { 0x10000 } else { 0 }
+        if hevc_field(d, tkhd, from + i * 4, 4)? != want { fail hevc_bad(tkhd.at, "rotated or transformed video") }
+    }
+    let entry = track.entry
+    if hevc_find(d, entry, HEVC_ENTRY, "clap")?.is_some() { fail hevc_bad(entry.at, "cropped video") }
+    if hevc_find(d, entry, HEVC_ENTRY, "pasp")? is .Some(pasp) {
+        let across = hevc_field(d, pasp, 0, 4)?
+        if across == 0 || across != hevc_field(d, pasp, 4, 4)? { fail hevc_bad(pasp.at, "pixels are not square") }
+    }
+}
+
+priv fn hevc_put(mut out: Vec<u8>, nal: [u8]) {
+    out.push_bytes([0, 0, 0, 1])
+    out.push_bytes(nal)
+}
+
+/// The bit in `HevcConfig.seen` for a NAL unit type, or zero.
+priv fn hevc_set_bit(kind: u64) -> u64 {
+    if kind == 32 { 1 } else if kind == 33 { 2 } else if kind == 34 { 4 } else { 0 }
+}
+
+/// Reads the hvcC box. Its arrays may come in any order, but a decoder needs VPS, SPS, PPS.
+/// x265 also leaves an SEI message here, which FFmpeg keeps.
+priv fn hevc_config(d: [u8], hvcc: HevcBox) -> HevcConfig fails { Problem } {
+    let at = hvcc.at
+    // Some old muxers wrote 0 here for the same layout.
+    if hevc_field(d, hvcc, 0, 1)? > 1 { fail hevc_bad(at, "unknown hvcC version") }
+    let prefix = (hevc_field(d, hvcc, 21, 1)? & 3) + 1
+    if prefix == 3 { fail hevc_bad(at, "bad NAL length size") }
+    let arrays = hevc_field(d, hvcc, 22, 1)?
+    let sets: Vec<u8> = []
+    let seen: u64 = 0
+    for want in [32u64, 33, 34, 39] {
+        let p: u64 = 23
+        for _ in 0..arrays {
+            let kind = hevc_field(d, hvcc, p, 1)? & 63
+            let count = hevc_field(d, hvcc, p + 1, 2)?
+            p += 3
+            for _ in 0..count {
+                let size = hevc_field(d, hvcc, p, 2)?
+                let _ = hevc_field(d, hvcc, p + 2, size)?
+                if size < 3 || (hevc_field(d, hvcc, p + 2, 1)? >> 1) & 63 != kind {
+                    fail hevc_bad(at, "bad parameter set")
+                }
+                if kind == want {
+                    let from = hvcc.start + p + 2
+                    hevc_put(mut sets, d[from..from + size])
+                    seen = seen | hevc_set_bit(kind)
+                }
+                p += 2 + size
+            }
+        }
+    }
+    HevcConfig { prefix, sets, seen }
+}
+
+/// Appends one sample. The first one gets the parameter sets, after its delimiter if it has one.
+priv fn hevc_sample(d: [u8], at: u64, end: u64, first: bool, mut config: HevcConfig, mut out: Vec<u8>) fails { Problem } {
+    let sample = HevcBox { kind: 0, at, start: at, end }
+    let waiting = first
+    let p: u64 = 0
+    while p < end - at {
+        let size = hevc_field(d, sample, p, config.prefix)?
+        p += config.prefix
+        if size > end - at - p { fail hevc_bad(at + p, "NAL unit runs past its frame") }
+        if size < 2 { fail hevc_bad(at + p, "empty NAL unit") }
+        let from = at + p
+        if d[from] >= 128 { fail hevc_bad(from, "bad NAL unit") }
+        let kind = (d[from].to_u64() >> 1) & 63
+        if waiting && kind != 35 {
+            out.push_bytes(config.sets)
+            waiting = false
+        }
+        if first { config.seen = config.seen | hevc_set_bit(kind) }
+        hevc_put(mut out, d[from..from + size])
+        p += size
+    }
+    if out.len() > LIMIT { fail hevc_bad(at, "HEVC stream exceeds 256 MiB") }
+}
+
+/// All samples as one stream, and how many there are.
+priv fn hevc_samples(d: [u8], stbl: HevcBox, mdat: HevcBox, mut config: HevcConfig) -> (Vec<u8>, u64) fails { Problem } {
+    let stsz = hevc_need(d, stbl, "stsz")?
+    let same = hevc_field(d, stsz, 4, 4)?
+    let frames = hevc_field(d, stsz, 8, 4)?
+    if frames == 0 { fail hevc_bad(stsz.at, "track has no frames") }
+    if frames > HEVC_MAX_FRAMES { fail hevc_bad(stsz.at, "too many frames") }
+    let _ = hevc_rows(d, stsz, 12, if same == 0 { 4 } else { 0 })?
+
+    let width: u64 = 4
+    let table = hevc_find(d, stbl, 0, "stco")?
+    if hevc_find(d, stbl, 0, "co64")? is .Some(long) {
+        if table.is_some() { fail hevc_bad(long.at, "both stco and co64") }
+        width = 8
+        table = .Some(long)
+    }
+    let .Some(offsets) = table else { fail hevc_bad(stbl.at, "no chunk offsets") }
+    let chunks = hevc_rows(d, offsets, 8, width)?
+    let stsc = hevc_need(d, stbl, "stsc")?
+    let runs = hevc_rows(d, stsc, 8, 12)?
+    if runs == 0 || hevc_field(d, stsc, 8, 4)? != 1 { fail hevc_bad(stsc.at, "bad chunk map") }
+
+    let out: Vec<u8> = []
+    let done: u64 = 0
+    let run: u64 = 0
+    // Samples may not share bytes, so together they fit in the media data.
+    let left = mdat.end - mdat.start
+    for c in 0..chunks {
+        if run + 1 < runs && hevc_field(d, stsc, 20 + run * 12, 4)? == c + 1 { run += 1 }
+        let count = hevc_field(d, stsc, 12 + run * 12, 4)?
+        if count == 0 || hevc_field(d, stsc, 16 + run * 12, 4)? != 1 { fail hevc_bad(stsc.at, "bad chunk map") }
+        if count > frames - done { fail hevc_bad(stsc.at, "chunks hold too many frames") }
+        let at = hevc_field(d, offsets, 8 + c * width, width)?
+        if at < mdat.start || at > mdat.end { fail hevc_bad(offsets.at, "chunk outside the media data") }
+        for _ in 0..count {
+            let size = if same != 0 { same } else { hevc_field(d, stsz, 12 + done * 4, 4)? }
+            if size == 0 { fail hevc_bad(stsz.at, "empty frame") }
+            if size > mdat.end - at { fail hevc_bad(at, "frame outside the media data") }
+            if size > left { fail hevc_bad(at, "frames overlap") }
+            left -= size
+            hevc_sample(d, at, at + size, done == 0, mut config, mut out)?
+            at += size
+            done += 1
+        }
+    }
+    if run + 1 != runs { fail hevc_bad(stsc.at, "bad chunk map") }
+    if done != frames { fail hevc_bad(stsc.at, "chunks hold too few frames") }
+    (out, frames)
+}
+
+/// Presentation times in track ticks before the edit list, sorted, and the last frame's duration.
+priv fn hevc_times(d: [u8], stbl: HevcBox, frames: u64) -> (Vec<u64>, u64) fails { Problem } {
+    let stts = hevc_need(d, stbl, "stts")?
+    // Offsets can be negative, so every time is moved up by this much and back down below.
+    let bias: u64 = 0x80000000
+    let times: Vec<u64> = []
+    let now = bias
+    let last: u64 = 0
+    for i in 0..hevc_rows(d, stts, 8, 8)? {
+        let count = hevc_field(d, stts, 8 + i * 8, 4)?
+        let delta = hevc_field(d, stts, 12 + i * 8, 4)?
+        if count > frames - times.len() { fail hevc_bad(stts.at, "more times than frames") }
+        for _ in 0..count {
+            times.push(now)
+            now += delta
+            last = delta
+        }
+    }
+    if times.len() != frames { fail hevc_bad(stts.at, "fewer times than frames") }
+    if hevc_find(d, stbl, 0, "ctts")? is .Some(ctts) {
+        let signed = hevc_wide(d, ctts)?
+        let n = hevc_field(d, ctts, 4, 4)?
+        if ctts.end - ctts.start != 8 + n * 8 { fail hevc_bad(ctts.at, "bad table size") }
+        let at: u64 = 0
+        for i in 0..n {
+            let count = hevc_field(d, ctts, 8 + i * 8, 4)?
+            let offset = hevc_field(d, ctts, 12 + i * 8, 4)?
+            if count > frames - at { fail hevc_bad(ctts.at, "more offsets than frames") }
+            // Many muxers write negative offsets in version 0 boxes too, but those are ambiguous.
+            if !signed && offset >= bias { fail hevc_bad(ctts.at, "bad frame offset") }
+            for _ in 0..count {
+                times[at] = if offset >= bias { times[at] - (0x100000000 - offset) } else { times[at] + offset }
+                at += 1
+            }
+        }
+        if at != frames { fail hevc_bad(ctts.at, "fewer offsets than frames") }
+    }
+    times.sort_u64()
+    if times[0] < bias { fail hevc_bad(stbl.at, "frame before the start of the track") }
+    for i in 0..frames { times[i] -= bias }
+    (times, last)
+}
+
+/// The track tick that plays first and the length of the edit in movie ticks, zero for no limit.
+priv fn hevc_edit(d: [u8], trak: HevcBox) -> (u64, u64) fails { Problem } {
+    let .Some(edts) = hevc_find(d, trak, 0, "edts")? else { return (0, 0) }
+    let .Some(elst) = hevc_find(d, edts, 0, "elst")? else { return (0, 0) }
+    let size: u64 = if hevc_wide(d, elst)? { 8 } else { 4 }
+    let n = hevc_field(d, elst, 4, 4)?
+    if n == 0 { return (0, 0) }
+    let start = hevc_field(d, elst, 8 + size, size)?
+    if start == (if size == 8 { std.u64.MAX } else { 0xFFFFFFFF }) { fail hevc_bad(elst.at, "video starts late") }
+    if n > 1 { fail hevc_bad(elst.at, "more than one edit") }
+    if start > HEVC_MAX_TICKS { fail hevc_bad(elst.at, "bad edit start") }
+    if hevc_field(d, elst, 8 + size * 2, 4)? != 0x10000 { fail hevc_bad(elst.at, "edit changes the speed") }
+    (start, hevc_field(d, elst, 8, size)?)
+}
+
+/// The whole number of frames per second. The stream carries no times of its own, so every frame
+/// has to be shown, evenly spaced and starting at zero.
+priv fn hevc_rate(d: [u8], track: HevcTrack, frames: u64) -> ProbeRatio fails { Problem } {
+    let scale = hevc_scale(d, hevc_need(d, track.mdia, "mdhd")?)?
+    let (times, last) = hevc_times(d, track.stbl, frames)?
+    let (start, length) = hevc_edit(d, track.trak)?
+    let at = track.stbl.at
+    if times[0] < start { fail hevc_bad(at, "edit cuts off frames") }
+    if times[0] > start { fail hevc_bad(at, "video does not start at zero") }
+    let step = if frames > 1 { times[1] - times[0] } else { last }
+    if step == 0 { fail hevc_bad(at, "bad frame duration") }
+    for i in 1..frames {
+        if times[i] - times[i - 1] != step { fail hevc_bad(at, "variable frame rate") }
+    }
+    if length != 0 {
+        // The last frame has to start before the edit ends. Whole seconds first avoids overflow.
+        let movie_scale = hevc_scale(d, hevc_need(d, track.moov, "mvhd")?)?
+        let shown = times[frames - 1] - start
+        let a = shown / scale
+        let b = length / movie_scale
+        if a > b || (a == b && (shown % scale) * movie_scale >= (length % movie_scale) * scale) {
+            fail hevc_bad(at, "edit cuts off frames")
+        }
+    }
+    probe_ratio(scale, step)
+}
+
+/// The HEVC track of a regular MP4 file, or `.None` if there is none, so that the other readers
+/// can take the file or say what is wrong with it. A file that does hold HEVC but cannot be
+/// converted faithfully is a `Problem`.
+fn hevc_mp4(data: [u8]) -> Option<HevcInput> fails { Problem } {
+    let found = try { hevc_track(data)? } catch { Problem { .. } => .None }
+    let .Some(track) = found else { return .None }
+    let entry = track.entry
+    if track.videos > 1 { fail hevc_bad(track.trak.at, "more than one video track") }
+    if hevc_find(data, track.moov, 0, "mvex")?.is_some() { fail hevc_bad(track.moov.at, "fragmented file") }
+    if hevc_field(data, hevc_need(data, track.stbl, "stsd")?, 4, 4)? != 1 {
+        fail hevc_bad(entry.at, "need one sample description")
+    }
+    hevc_check_picture(data, track)?
+    let .Some(hvcc) = hevc_find(data, entry, HEVC_ENTRY, "hvcC")? else { fail hevc_bad(entry.at, "no hvcC box") }
+    let config = hevc_config(data, hvcc)?
+    let mdat = hevc_need(data, HevcBox { kind: 0, at: 0, start: 0, end: data.len() }, "mdat")?
+    let (bytes, frames) = hevc_samples(data, track.stbl, mdat, mut config)?
+    // hev1 may keep its parameter sets in the first frame instead of the hvcC box.
+    if config.seen != 7 { fail hevc_bad(hvcc.at, "no VPS, SPS or PPS before the first frame") }
+    let rate = hevc_rate(data, track, frames)?
+    .Some(HevcInput { bytes, rate })
+}

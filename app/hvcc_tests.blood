@@ -1,0 +1,137 @@
+namespace app
+
+// FFmpeg makes the fixtures and the reference streams. The converter itself never runs it.
+
+priv fn hevc_ffmpeg(dir: str, args: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.in_dir(mut cmd, dir)
+    for a in "-v error -nostdin -y $args".split(" ") { std.sys.arg(mut cmd, a) }
+    let out = std.sys.run_bytes(cmd, 1000000)?
+    assert out.stderr == b""
+}
+
+/// Encodes ten frames at 25 fps in one GOP.
+priv fn hevc_make(dir: str, options: str) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
+{
+    hevc_ffmpeg(dir, "-f lavfi -i testsrc2=size=64x64:rate=25 -frames:v 10 -pix_fmt yuv420p -c:v libx265 -x265-params log-level=none $options made.mp4")?
+    std.sys.Fs.read("$dir/made.mp4")?
+}
+
+priv fn hevc_outcome(d: [u8]) -> str {
+    try { if hevc_mp4(d)? is .Some(v) { probe_fraction(v.rate) } else { "none" } }
+    catch { Problem { message } => message }
+}
+
+/// Where the payload of the first box with this name starts.
+priv fn hevc_inside(d: [u8], name: str) -> u64 { std.bytes.find(d, 0, d.len(), std.bytes.of_str(name)) + 4 }
+
+priv fn hevc_with(d: [u8], at: u64, value: u8) -> Vec<u8> {
+    let out = std.slice.to_vec(d)
+    out[at] = value
+    out
+}
+
+priv fn hevc_patch(d: [u8], name: str, offset: u64, value: u8) -> Vec<u8> {
+    hevc_with(d, hevc_inside(d, name) + offset, value)
+}
+
+test "HEVC MP4 becomes the Annex B stream that FFmpeg extracts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hvcc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        assert hevc_outcome(hevc_make(dir, "-tag:v hvc1 -r 30000/1001")?) == "30000/1001"
+        // B-frames with and without an edit list, none at all, and other box orders.
+        for options in ["-tag:v hvc1", "-tag:v hev1", "-tag:v hvc1 -bf 0", "-tag:v hvc1 -movflags +faststart",
+            "-tag:v hvc1 -movflags +negative_cts_offsets", "-tag:v hvc1 -frames:v 1"] {
+            let data = hevc_make(dir, options)?
+            assert hevc_outcome(data) == "25/1"
+            let .Some(v) = hevc_mp4(data)? else { fail Problem { message: "no HEVC with $options" } }
+            hevc_ffmpeg(dir, "-i made.mp4 -c copy -bsf:v hevc_mp4toannexb -f hevc ref.hevc")?
+            assert std.bytes.eq(v.bytes, std.sys.Fs.read("$dir/ref.hevc")?)
+        }
+    }
+}
+
+test "HEVC beside audio, and over several GOPs, decodes to the same pictures" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hvcc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        hevc_ffmpeg(dir, "-f lavfi -i testsrc2=size=64x64:rate=30 -f lavfi -i sine -t 2 -pix_fmt yuv420p -c:v libx265 -x265-params log-level=none:keyint=12 -tag:v hvc1 -c:a aac made.mp4")?
+        let .Some(v) = hevc_mp4(std.sys.Fs.read("$dir/made.mp4")?)? else { fail Problem { message: "no HEVC" } }
+        assert probe_fraction(v.rate) == "30/1"
+        std.sys.Fs.write("$dir/out.hevc", v.bytes)?
+        hevc_ffmpeg(dir, "-i made.mp4 -map 0:v -f rawvideo want.yuv")?
+        hevc_ffmpeg(dir, "-i out.hevc -f rawvideo got.yuv")?
+        let want = std.sys.Fs.read("$dir/want.yuv")?
+        assert want.len() == 60 * 64 * 64 * 3 / 2
+        assert std.bytes.eq(want, std.sys.Fs.read("$dir/got.yuv")?)
+    }
+}
+
+test "HEVC parameter sets follow the access unit delimiter, once" {
+    let config = HevcConfig { prefix: 2, sets: [0, 0, 0, 1, 64, 1, 9], seen: 0 }
+    let out: Vec<u8> = []
+    let data: Vec<u8> = [0, 3, 70, 1, 80, 0, 3, 38, 1, 7]
+    hevc_sample(data, 0, 10, true, mut config, mut out)?
+    assert out == [0u8, 0, 0, 1, 70, 1, 80, 0, 0, 0, 1, 64, 1, 9, 0, 0, 0, 1, 38, 1, 7]
+    out = []
+    hevc_sample(data, 5, 10, false, mut config, mut out)?
+    assert out == [0u8, 0, 0, 1, 38, 1, 7]
+}
+
+test "files without HEVC are left to the other readers" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hvcc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        hevc_ffmpeg(dir, "-f lavfi -i testsrc2=size=64x64:rate=25 -frames:v 3 -pix_fmt yuv420p -c:v libx264 made.mp4")?
+        let avc = std.sys.Fs.read("$dir/made.mp4")?
+        assert hevc_outcome(avc) == "none"
+        assert hevc_outcome(avc[0..avc.len() / 2]) == "none"
+        hevc_ffmpeg(dir, "-f lavfi -i sine -t 0.2 -c:a aac made.m4a")?
+        assert hevc_outcome(std.sys.Fs.read("$dir/made.m4a")?) == "none"
+    }
+    assert hevc_outcome([]) == "none"
+    assert hevc_outcome(b"not an MP4 file at all") == "none"
+}
+
+test "HEVC that cannot be converted faithfully is refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hvcc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for (options, why) in [
+            ("-tag:v hvc1 -vf select=not(eq(n\\,4)) -fps_mode vfr", "variable frame rate"),
+            ("-tag:v hvc1 -movflags +frag_keyframe+empty_moov", "fragmented file"),
+            ("-tag:v hvc1 -vf setsar=2", "pixels are not square"),
+        ] {
+            let got = hevc_outcome(hevc_make(dir, options)?)
+            assert got.ends_with(why)
+        }
+        let good = hevc_make(dir, "-tag:v hvc1")?
+        let nal = hevc_inside(good, "mdat")
+        for (bad, why) in [
+            (hevc_patch(good, "hvcC", 0, 2), "unknown hvcC version"),
+            (hevc_patch(good, "hvcC", 21, 0x0E), "bad NAL length size"),
+            (hevc_patch(good, "hvcC", 22, 2), "no VPS, SPS or PPS before the first frame"),
+            (hevc_patch(good, "hvcC", 28, 0x42), "bad parameter set"),
+            (hevc_patch(good, "hvcC", 26, 0xFF), "short box"),
+            (hevc_patch(good, "tkhd", 41, 0), "rotated or transformed video"),
+            (hevc_patch(good, "stsd", 7, 2), "need one sample description"),
+            (hevc_patch(good, "stco", 8, 0x7F), "chunk outside the media data"),
+            (hevc_with(good, nal, 0x7F), "NAL unit runs past its frame"),
+            (hevc_with(good, nal + 4, 0xFF), "bad NAL unit"),
+        ] {
+            let got = hevc_outcome(bad)
+            assert got.ends_with(why)
+        }
+        // Any damage has to end in a value or a Problem, never in a trap.
+        for i in hevc_inside(good, "moov")..good.len() {
+            for value in [0u8, 1, 0x7F, 0xFF] { let _ = hevc_outcome(hevc_with(good, i, value)) }
+        }
+        for n in 0..good.len() { let _ = hevc_outcome(good[0..n]) }
+    }
+}

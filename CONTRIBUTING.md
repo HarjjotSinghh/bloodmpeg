@@ -4,14 +4,14 @@ Start with a command you want to run. Check the [guide](docs/guide.md) and [road
 
 ## Build and verify
 
-The tested setup is Apple silicon macOS, Xcode Command Line Tools and [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21). Put `blood` on PATH or unpack the release in `.tools/`. Tests need Python 3, FFmpeg with libx264 and AAC, ffprobe and xxd.
+The tested setup is Apple silicon macOS, Xcode Command Line Tools and [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21). Put `blood` on PATH or unpack the release in `.tools/`. Tests need Python 3, FFmpeg with libx264, libx265 and AAC, ffprobe and xxd.
 
 ```sh
 make test
 make progress-check
 ```
 
-For the optional VideoToolbox test, run `BMPEG_TEST_VT=1 make test` on a Mac with H.264 hardware. CI skips this group.
+For the optional VideoToolbox test, run `BMPEG_TEST_VT=1 make test` on a Mac with H.264 hardware. CI skips this group. See the [test options](docs/guide.md#build-and-test) for additional codec checks and a large MP4 copy with real video packets.
 
 Keep each pull request focused. Add a small regression test for the behavior you change. Generate fixtures locally and compare timing, pixels or samples with a reference when possible. Keep FFmpeg calls in the test harness. Do not commit personal media or build products.
 

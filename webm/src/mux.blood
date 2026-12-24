@@ -1,0 +1,213 @@
+namespace webm
+
+const NS_PER_MS: u64 = 1000000
+
+/// A keyframe opens a new cluster once the current one is this long, and any frame does so at
+/// `CLUSTER_MOST_MS`. Blocks count from their cluster in a signed 16-bit number.
+const CLUSTER_MS: u64 = 1000
+const CLUSTER_MOST_MS: u64 = 5000
+
+/// Seek positions use fixed 8-byte integers so that their size is known before their value.
+const SEEK_ENTRY: u64 = 21
+const SEEK_HEAD: u64 = 68
+
+@derive(Copy)
+priv struct Cluster { first: u64, end: u64, size: u64 }
+
+/// When frame `i` starts, to the nearest millisecond.
+priv fn frame_ms(rate: Rate, i: u64) -> u64 {
+    // At most 10^6 frames times 2^32 times 10^3, which stays below 2^63.
+    (i * rate.den * 1000 + rate.num / 2) / rate.num
+}
+
+priv fn write_webm(v: Video) -> Vec<u8> fails { Error } {
+    check(v.width != 0 && v.height != 0, "bad video size")?
+    let packets: Vec<Vec<u8>> = []
+    let keys: Vec<bool> = []
+    let config: Vec<u8> = []
+    for i in 0..v.packets.len() {
+        let info = plain_info()
+        if v.codec == .Vp9 {
+            info = vp9_frame(v.packets[i])?
+            packets.push(v.packets[i].clone())
+        } else {
+            let unit = av1_unit(v.packets[i])?
+            packets.push(unit.data.clone())
+            info = unit.info
+        }
+        if i == 0 {
+            check_first(v, info)?
+            config = info.config.clone()
+        }
+        keys.push(info.key)
+    }
+
+    let info = std.bytes.Bytes.new()
+    push_uint(mut info, 0x2AD7B1, NS_PER_MS) // TimestampScale: one tick is 1 ms
+    let seconds = packets.len().to_f64() * v.rate.den.to_f64() / v.rate.num.to_f64()
+    push_header(mut info, 0x4489, 8) // Duration in ticks
+    info.push_u64_be((seconds * 1000.0).to_bits())
+    push_text(mut info, 0x4D80, "bloodmpeg")
+    push_text(mut info, 0x5741, "bloodmpeg")
+    let tracks = track_list(v, config)
+    let clusters = plan(packets, keys, v.rate)
+
+    // Every position counts from the start of the segment's payload.
+    let tracks_at = SEEK_HEAD + element_len(4, info.len())
+    let cues_at = tracks_at + element_len(4, tracks.len())
+    let cues = std.bytes.Bytes.new()
+    for c in clusters {
+        if keys[c.first] { push_cue(mut cues, frame_ms(v.rate, c.first), cues_at) }
+        cues_at += element_len(4, c.size)
+    }
+    let size = cues_at + element_len(4, cues.len())
+
+    let out = std.bytes.Bytes.with_capacity(size + 64)
+    push_ebml(mut out)
+    push_header(mut out, 0x18538067, size)
+    push_header(mut out, 0x114D9B74, 3 * SEEK_ENTRY)
+    push_seek(mut out, 0x1549A966, SEEK_HEAD)
+    push_seek(mut out, 0x1654AE6B, tracks_at)
+    push_seek(mut out, 0x1C53BB6B, cues_at)
+    push_binary(mut out, 0x1549A966, info)
+    push_binary(mut out, 0x1654AE6B, tracks)
+    for c in clusters {
+        let start = frame_ms(v.rate, c.first)
+        push_header(mut out, 0x1F43B675, c.size)
+        push_uint(mut out, 0xE7, start)
+        for i in c.first..c.end {
+            push_header(mut out, 0xA3, 4 + packets[i].len()) // SimpleBlock
+            out.push_byte(0x81) // track 1
+            out.push_u16_be((frame_ms(v.rate, i) - start).to_u16())
+            out.push_byte(if keys[i] { 0x80 } else { 0 })
+            out.push_bytes(packets[i])
+        }
+    }
+    push_binary(mut out, 0x1C53BB6B, cues)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn plan(packets: [Vec<u8>], keys: [bool], rate: Rate) -> Vec<Cluster> {
+    let out: Vec<Cluster> = []
+    let first: u64 = 0
+    let size = uint_len(1, 0)
+    for i in 0..packets.len() {
+        let span = frame_ms(rate, i) - frame_ms(rate, first)
+        // A cluster without a keyframe in front has no cue, so the next keyframe leaves it.
+        let split = keys[i] && (span >= CLUSTER_MS || !keys[first])
+        if i > first && (split || span >= CLUSTER_MOST_MS) {
+            out.push(Cluster { first, end: i, size })
+            first = i
+            size = uint_len(1, frame_ms(rate, i))
+        }
+        size += element_len(1, 4 + packets[i].len())
+    }
+    out.push(Cluster { first, end: packets.len(), size })
+    out
+}
+
+priv fn track_list(v: Video, config: [u8]) -> std.bytes.Bytes {
+    let video = std.bytes.Bytes.new()
+    push_uint(mut video, 0xB0, v.width)
+    push_uint(mut video, 0xBA, v.height)
+
+    let entry = std.bytes.Bytes.new()
+    push_uint(mut entry, 0xD7, 1) // TrackNumber
+    push_uint(mut entry, 0x73C5, 1) // TrackUID
+    push_uint(mut entry, 0x83, 1) // TrackType: video
+    push_uint(mut entry, 0x9C, 0) // FlagLacing
+    push_text(mut entry, 0x22B59C, "und") // Language
+    push_uint(mut entry, 0x23E383, (v.rate.den * NS_PER_S + v.rate.num / 2) / v.rate.num) // DefaultDuration
+    push_text(mut entry, 0x86, if v.codec == .Vp9 { "V_VP9" } else { "V_AV1" })
+    push_binary(mut entry, 0x63A2, config) // CodecPrivate
+    push_binary(mut entry, 0xE0, video)
+    let tracks = std.bytes.Bytes.new()
+    push_binary(mut tracks, 0xAE, entry)
+    tracks
+}
+
+priv fn push_ebml(mut out: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.new()
+    push_uint(mut b, 0x4286, 1) // EBMLVersion
+    push_uint(mut b, 0x42F7, 1) // EBMLReadVersion
+    push_uint(mut b, 0x42F2, 4) // EBMLMaxIDLength
+    push_uint(mut b, 0x42F3, 8) // EBMLMaxSizeLength
+    push_text(mut b, 0x4282, "webm")
+    push_uint(mut b, 0x4287, 4) // DocTypeVersion
+    push_uint(mut b, 0x4285, 2) // DocTypeReadVersion
+    push_binary(mut out, 0x1A45DFA3, b)
+}
+
+priv fn push_seek(mut out: std.bytes.Bytes, target: u32, at: u64) {
+    push_header(mut out, 0x4DBB, SEEK_ENTRY - 3)
+    push_header(mut out, 0x53AB, 4)
+    out.push_u32_be(target)
+    push_header(mut out, 0x53AC, 8)
+    out.push_u64_be(at)
+}
+
+priv fn push_cue(mut cues: std.bytes.Bytes, time_ms: u64, cluster_at: u64) {
+    let place = std.bytes.Bytes.new()
+    push_uint(mut place, 0xF7, 1) // CueTrack
+    push_uint(mut place, 0xF1, cluster_at) // CueClusterPosition
+    let point = std.bytes.Bytes.new()
+    push_uint(mut point, 0xB3, time_ms)
+    push_binary(mut point, 0xB7, place)
+    push_binary(mut cues, 0xBB, point)
+}
+
+/// Writes an element ID, whose length marker is already part of `id`, and the payload size.
+priv fn push_header(mut out: std.bytes.Bytes, id: u32, size: u64) {
+    push_be(mut out, id.to_u64(), be_len(id.to_u64()))
+    let n = size_len(size)
+    push_be(mut out, size | (1u64 << (7 * n)), n)
+}
+
+priv fn push_uint(mut out: std.bytes.Bytes, id: u32, v: u64) {
+    push_header(mut out, id, be_len(v))
+    push_be(mut out, v, be_len(v))
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, id: u32, s: str) {
+    push_header(mut out, id, s.len())
+    out.push_str(s)
+}
+
+priv fn push_binary(mut out: std.bytes.Bytes, id: u32, data: [u8]) {
+    push_header(mut out, id, data.len())
+    out.push_bytes(data)
+}
+
+/// Writes the low `n` bytes of `v`, most significant first.
+priv fn push_be(mut out: std.bytes.Bytes, v: u64, n: u64) {
+    for i in 0..n {
+        out.push_byte(((v >> (8 * (n - 1 - i))) & 0xFF).to_u8())
+    }
+}
+
+/// Bytes needed for `v`, at least one.
+priv fn be_len(v: u64) -> u64 {
+    let n: u64 = 1
+    while n < 8 && (v >> (8 * n)) != 0 {
+        n += 1
+    }
+    n
+}
+
+/// Bytes needed for an element size. All-ones means "unknown size", so it moves up a length.
+priv fn size_len(size: u64) -> u64 {
+    let n: u64 = 1
+    while n < 8 && size >= (1u64 << (7 * n)) - 1 {
+        n += 1
+    }
+    n
+}
+
+/// Full length of an element with an `id_len`-byte ID and a `size`-byte payload.
+priv fn element_len(id_len: u64, size: u64) -> u64 {
+    id_len + size_len(size) + size
+}
+
+priv fn uint_len(id_len: u64, v: u64) -> u64 {
+    element_len(id_len, be_len(v))
+}

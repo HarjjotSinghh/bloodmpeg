@@ -1,0 +1,312 @@
+namespace app
+
+const GRAPH_STEPS: u64 = 64
+
+/// `Each` runs one single-input filter. The others combine finished pictures.
+@derive(Copy)
+enum GraphOp { Each { op: Filter, src: Geometry }, HStack, VStack, Overlay { x: i64, y: i64 } }
+
+/// Slot 0 is the source frame and step `i` writes slot `i + 1`.
+struct GraphStep { op: GraphOp, inputs: Vec<u64>, dst: Geometry }
+
+/// A checked filter graph with one video input and one video output. `label` is the output's
+/// name for `-map`, or empty when the output is unlabeled. Plan once, then apply to every frame.
+struct Graph { steps: Vec<GraphStep>, sizes: Vec<Geometry>, output: u64, label: str, dst: Geometry }
+
+// A filter as written. Links inside a chain use names with '[', which a user label cannot contain.
+priv struct GraphNode { text: str, inputs: Vec<str>, outputs: Vec<str> }
+
+priv struct GraphPad { name: str, slot: u64, used: bool }
+
+priv fn graph_source(label: str) -> bool { label == "0" || label == "0:v" || label == "0:v:0" }
+
+// Reads consecutive `[label]` groups from `at` and returns the offset after them.
+priv fn graph_labels(text: str, at: u64, mut labels: Vec<str>) -> u64 fails { Problem } {
+    let i = at
+    while i < text.len() {
+        if text.byte(i) == 32 { i += 1; continue }
+        if text.byte(i) != 91 { break }
+        let end = i + 1
+        while end < text.len() && text.byte(end) != 93 {
+            if text.byte(end) == 91 { fail Problem { message: "invalid link label in '$text'" } }
+            end += 1
+        }
+        if end == text.len() || end == i + 1 { fail Problem { message: "invalid link label in '$text'" } }
+        labels.push(text[i + 1..end].clone())
+        i = end + 1
+    }
+    i
+}
+
+// The number of inputs or outputs, written as `name`, `name=N` or `name=KEY=N`.
+priv fn graph_count(text: str, name: str, key: str) -> u64 fails { Problem } {
+    if text == name { return 2 }
+    let fields = text.split("=")
+    if fields.len() > 3 || (fields.len() == 3 && (key.is_empty() || fields[1] != key)) {
+        fail Problem { message: "invalid filter '$text'" }
+    }
+    let count = number(fields[fields.len() - 1])?
+    if count < 2 || count > 16 { fail Problem { message: "$name needs a count between 2 and 16" } }
+    count
+}
+
+priv fn graph_offset(text: str) -> i64 fails { Problem } {
+    let negative = text.starts_with("-")
+    let size = number(if negative { text[1..text.len()].clone() } else { text.clone() })?
+    if size > 4096 || size % 2 != 0 { fail Problem { message: "overlay offsets must be even and within 4096" } }
+    if negative { 0 - size.to_i64() } else { size.to_i64() }
+}
+
+// Reads `overlay`, `overlay=X:Y` and `overlay=x=X:y=Y`.
+priv fn graph_overlay(text: str) -> GraphOp fails { Problem } {
+    let x: i64 = 0
+    let y: i64 = 0
+    if text == "overlay" { return .Overlay { x, y } }
+    let options = text[8..text.len()].clone()
+    let parts = options.split(":")
+    if parts.len() > 2 { fail Problem { message: "expected overlay=X:Y" } }
+    let seen_x = false
+    let seen_y = false
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        let vertical = i == 1
+        if part.starts_with("x=") || part.starts_with("y=") {
+            vertical = part.starts_with("y=")
+            part = part[2..part.len()].clone()
+        }
+        if (vertical && seen_y) || (!vertical && seen_x) { fail Problem { message: "expected overlay=X:Y" } }
+        if vertical { y = graph_offset(part)?; seen_y = true } else { x = graph_offset(part)?; seen_x = true }
+    }
+    .Overlay { x, y }
+}
+
+priv fn graph_name(text: str) -> str { text.split("=")[0].clone() }
+
+priv fn graph_parse(spec: str) -> Vec<GraphNode> fails { Problem } {
+    let nodes: Vec<GraphNode> = []
+    let chains = spec.split(";")
+    for c in 0..chains.len() {
+        // Unlabeled outputs of the previous filter, which feed the next one in the chain.
+        let open: Vec<str> = []
+        let items = chains[c].split(",")
+        for f in 0..items.len() {
+            if nodes.len() >= GRAPH_STEPS { fail Problem { message: "at most $GRAPH_STEPS filters in a graph" } }
+            let item = items[f].trim().clone()
+            let inputs: Vec<str> = []
+            let start = graph_labels(item, 0, mut inputs)?
+            let end = start
+            while end < item.len() && item.byte(end) != 91 { end += 1 }
+            let text = item[start..end].trim().clone()
+            if text.is_empty() { fail Problem { message: "missing filter in graph" } }
+            let outputs: Vec<str> = []
+            if graph_labels(item, end, mut outputs)? != item.len() {
+                fail Problem { message: "unexpected text after link label in '$item'" }
+            }
+
+            let name = graph_name(text)
+            let wanted: u64 = 1
+            let made: u64 = 1
+            if name == "split" { made = graph_count(text, "split", "outputs")? }
+            else if name == "hstack" || name == "vstack" { wanted = graph_count(text, name, "inputs")? }
+            else if name == "overlay" { wanted = 2 }
+
+            for link in open { inputs.push(link.clone()) }
+            // One missing input takes the source video, as `-vf` style chains expect.
+            if inputs.len() + 1 == wanted { inputs.push("[in") }
+            if inputs.len() != wanted {
+                fail Problem { message: "'$text' needs $wanted inputs, got ${inputs.len()}" }
+            }
+            if outputs.len() > made { fail Problem { message: "'$text' has only $made outputs" } }
+            open = []
+            while outputs.len() < made {
+                let link = "[$c.$f.${outputs.len()}"
+                outputs.push(link.clone())
+                open.push(link)
+            }
+            nodes.push(GraphNode { text, inputs, outputs })
+        }
+    }
+    nodes
+}
+
+// Adds the steps of one filter and returns the slot that holds its result.
+priv fn graph_node(text: str, inputs: Vec<u64>, mut steps: Vec<GraphStep>, mut sizes: Vec<Geometry>) -> u64
+    fails { Problem } {
+    let first = sizes[inputs[0]]
+    let name = graph_name(text)
+    if name == "split" { return inputs[0] }
+    if name == "overlay" {
+        steps.push(GraphStep { op: graph_overlay(text)?, inputs: inputs.clone(), dst: first })
+        sizes.push(first)
+        return sizes.len() - 1
+    }
+    if name == "hstack" || name == "vstack" {
+        let across = name == "hstack"
+        let w: u64 = 0
+        let h: u64 = 0
+        for slot in inputs {
+            let g = sizes[slot]
+            if across && g.h != first.h { fail Problem { message: "hstack inputs must have the same height" } }
+            if !across && g.w != first.w { fail Problem { message: "vstack inputs must have the same width" } }
+            if across { w += g.w; h = g.h } else { w = g.w; h += g.h }
+        }
+        let dst = geometry(w, h)?
+        steps.push(GraphStep { op: if across { .HStack } else { .VStack }, inputs: inputs.clone(), dst })
+        sizes.push(dst)
+        return sizes.len() - 1
+    }
+    let single = plan(text, first)?
+    let slot = inputs[0]
+    for op in single.filters {
+        steps.push(GraphStep { op: .Each { op, src: first }, inputs: [slot], dst: single.dst })
+        sizes.push(single.dst)
+        slot = sizes.len() - 1
+    }
+    slot
+}
+
+/// Parses and checks a `-filter_complex` graph. Links may be used before they are defined.
+fn graph_plan(spec: str, src: Geometry) -> Graph fails { Problem } {
+    let nodes = graph_parse(spec)?
+    let pads: Vec<GraphPad> = []
+    let steps: Vec<GraphStep> = []
+    let sizes: Vec<Geometry> = [src]
+    let names: Vec<str> = []
+    let implicit = false
+    for node in nodes {
+        for label in node.outputs {
+            if graph_source(label) { fail Problem { message: "output label [$label] names the input" } }
+            for other in names { if other == label { fail Problem { message: "link label [$label] is defined twice" } } }
+            names.push(label.clone())
+        }
+        for label in node.inputs {
+            if label == "[in" {
+                if implicit { fail Problem { message: "only one filter input may be unlabeled" } }
+                implicit = true
+            }
+        }
+    }
+
+    let done = Vec.filled<bool>(nodes.len(), false)
+    let left = nodes.len()
+    while left > 0 {
+        let before = left
+        for n in 0..nodes.len() {
+            if done[n] { continue }
+            let slots: Vec<u64> = []
+            let found: Vec<u64> = []
+            for label in nodes[n].inputs {
+                if label == "[in" || graph_source(label) { slots.push(0); continue }
+                for p in 0..pads.len() {
+                    if pads[p].name == label { slots.push(pads[p].slot); found.push(p) }
+                }
+            }
+            if slots.len() != nodes[n].inputs.len() { continue }
+            for p in found {
+                if pads[p].used { fail Problem { message: "link label [${pads[p].name}] is used twice, add split" } }
+                pads[p].used = true
+            }
+            let slot = graph_node(nodes[n].text, slots, mut steps, mut sizes)?
+            for label in nodes[n].outputs { pads.push(GraphPad { name: label.clone(), slot, used: false }) }
+            done[n] = true
+            left -= 1
+        }
+        if left == before {
+            for n in 0..nodes.len() {
+                if done[n] { continue }
+                for label in nodes[n].inputs {
+                    let known = label == "[in" || graph_source(label)
+                    for name in names { if name == label { known = true } }
+                    if !known { fail Problem { message: "link label [$label] is not defined" } }
+                }
+            }
+            fail Problem { message: "filter graph has a cycle" }
+        }
+    }
+
+    let open: u64 = 0
+    let output: u64 = 0
+    let label = ""
+    for pad in pads {
+        if pad.used { continue }
+        open += 1
+        output = pad.slot
+        label = if pad.name.starts_with("[") { "" } else { pad.name.clone() }
+    }
+    if open != 1 { fail Problem { message: "filter graph must leave exactly one output, got $open" } }
+    let dst = sizes[output]
+    Graph { steps, sizes, output, label, dst }
+}
+
+priv fn graph_stack(frames: Vec<Vec<u8>>, step: GraphStep, sizes: Vec<Geometry>, across: bool) -> Vec<u8> {
+    let result = Vec.with_capacity<u8>(step.dst.bytes())
+    for plane in 0..3 {
+        let sub: u64 = if plane == 0 { 1 } else { 2 }
+        // Side by side joins one row of every input at a time. Stacking joins whole planes.
+        let rounds = if across { step.dst.h / sub } else { 1 }
+        for y in 0..rounds {
+            for slot in step.inputs {
+                let g = sizes[slot]
+                let width = g.w / sub
+                let base = graph_plane(g, plane)
+                let from = base + y * width
+                let count = if across { width } else { width * (g.h / sub) }
+                for i in from..from + count { result.push(frames[slot][i]) }
+            }
+        }
+    }
+    result
+}
+
+// Offset of plane 0, 1 or 2 in a planar 4:2:0 frame.
+priv fn graph_plane(g: Geometry, plane: u64) -> u64 {
+    if plane == 0 { 0 } else { g.w * g.h + (plane - 1) * (g.w * g.h / 4) }
+}
+
+// Draws the opaque `top` picture over `below`. Parts outside the main picture are cut off.
+priv fn graph_draw(below: [u8], main: Geometry, top: [u8], over: Geometry, x: i64, y: i64) -> Vec<u8> {
+    let result = below.to_vec()
+    for plane in 0..3 {
+        let sub: u64 = if plane == 0 { 1 } else { 2 }
+        let half = sub.to_i64()
+        let mw = main.w / sub
+        let mh = main.h / sub
+        let ow = over.w / sub
+        let to = graph_plane(main, plane)
+        let from = graph_plane(over, plane)
+        for row in 0..over.h / sub {
+            let dy = row.to_i64() + y / half
+            if dy < 0 || dy >= mh.to_i64() { continue }
+            for col in 0..ow {
+                let dx = col.to_i64() + x / half
+                if dx < 0 || dx >= mw.to_i64() { continue }
+                result[to + dy.to_u64() * mw + dx.to_u64()] = top[from + row * ow + col]
+            }
+        }
+    }
+    result
+}
+
+/// Filters one planar 4:2:0 frame. Intermediate pictures are freed after their last use.
+fn graph_apply(move pixels: Vec<u8>, graph: Graph) -> Vec<u8> fails { Problem } {
+    if pixels.len() != graph.sizes[0].bytes() { fail Problem { message: "invalid frame length" } }
+    let last = Vec.filled<u64>(graph.sizes.len(), 0)
+    for i in 0..graph.steps.len() {
+        for slot in graph.steps[i].inputs { last[slot] = i }
+    }
+    last[graph.output] = graph.steps.len()
+    let frames: Vec<Vec<u8>> = [move pixels]
+    for i in 0..graph.steps.len() {
+        let step = graph.steps[i]
+        let made = match step.op {
+            .Each { op, src } => transform(frames[step.inputs[0]], src, step.dst, op),
+            .HStack => graph_stack(frames, step, graph.sizes, true),
+            .VStack => graph_stack(frames, step, graph.sizes, false),
+            .Overlay { x, y } => graph_draw(frames[step.inputs[0]], step.dst,
+                                          frames[step.inputs[1]], graph.sizes[step.inputs[1]], x, y),
+        }
+        frames.push(move made)
+        for slot in step.inputs { if last[slot] == i { frames[slot] = [] } }
+    }
+    std.mem.replace(mut frames[graph.output], [])
+}

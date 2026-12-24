@@ -1,0 +1,315 @@
+namespace app
+
+const AUDIO_FILTERS: u64 = 16
+
+@derive(Copy)
+enum Curve { Tri, Qsin, Hsin, Qua, Cub, Squ, Exp, Log, Par, Ipar }
+
+// Lengths and offsets are in microseconds or in samples per channel. Time wins when both are given.
+@derive(Copy)
+struct Fade { out: bool, start: u64, count: u64, start_us: u64, length_us: u64, curve: Curve }
+
+@derive(Copy)
+enum PassWidth { Q, Hertz, Kilohertz }
+
+@derive(Copy)
+struct Pass { high: bool, frequency: f64, unit: PassWidth, width: f64, poles: u64 }
+
+@derive(Copy)
+enum AudioFilter { Volume(f64), Fade(Fade), Reverse, Pass(Pass) }
+
+@derive(Copy)
+struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+priv fn bad_audio<T>(message: str) -> T fails { Problem } { fail Problem { message: message.clone() } }
+
+// Decimal digits with an optional fraction. No sign, exponent, inf or nan.
+priv fn plain_decimal(text: str) -> bool {
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 46 { dots += 1 }
+        else if c >= 48 && c <= 57 { digits += 1 }
+        else { return false }
+    }
+    digits > 0 && digits <= 18 && dots <= 1
+}
+
+priv fn decimal(name: str, text: str) -> f64 fails { Problem } {
+    if !plain_decimal(text) { fail Problem { message: "$name: invalid number '$text'" } }
+    try { std.num.parse_f64(text)? } catch { _ => fail Problem { message: "$name: invalid number '$text'" } }
+}
+
+priv fn volume_gain(text: str) -> f64 fails { Problem } {
+    let db = text.ends_with("dB")
+    let body = if db { text[0..text.len() - 2].clone() } else { text.clone() }
+    let negative = body.starts_with("-")
+    if negative || body.starts_with("+") { body = body[1..body.len()].clone() }
+    let size = decimal("volume", body)?
+    let value = if negative { -size } else { size }
+    let gain = if db { std.f64.pow(10.0, value / 20.0) } else { value }
+    if gain > 1000000.0 || gain < -1000000.0 { fail Problem { message: "volume: gain '$text' is too large" } }
+    gain
+}
+
+// Seconds with an optional s, ms or us suffix, as whole microseconds. Extra digits are dropped.
+priv fn microseconds(name: str, text: str) -> u64 fails { Problem } {
+    let suffix: u64 = if text.ends_with("ms") || text.ends_with("us") { 2 } else if text.ends_with("s") { 1 } else { 0 }
+    let unit: u64 = if text.ends_with("us") { 1 } else if text.ends_with("ms") { 1000 } else { 1000000 }
+    let body = text[0..text.len() - suffix].clone()
+    let parts = body.split(".")
+    if !plain_decimal(body) || parts[0].is_empty() || parts[0].len() > 9 {
+        fail Problem { message: "afade: invalid $name '$text'" }
+    }
+    let total = number(parts[0])? * unit
+    if parts.len() == 2 {
+        let scale = unit
+        for i in 0..parts[1].len() {
+            scale /= 10
+            total += (parts[1].byte(i) - 48).to_u64() * scale
+        }
+    }
+    // One day keeps every later sample computation far inside 64 bits.
+    if total > 86400000000 { fail Problem { message: "afade: $name '$text' exceeds 24 hours" } }
+    total
+}
+
+priv fn fade_curve(text: str) -> Curve fails { Problem } {
+    let names = ["tri", "qsin", "hsin", "qua", "cub", "squ", "exp", "log", "par", "ipar"]
+    let curves: Vec<Curve> = [.Tri, .Qsin, .Hsin, .Qua, .Cub, .Squ, .Exp, .Log, .Par, .Ipar]
+    for i in 0..names.len() { if text == names[i] { return curves[i] } }
+    fail Problem { message: "afade: unsupported curve '$text'" }
+}
+
+// Long name first, then its aliases. The order is the positional order.
+priv fn audio_options(name: str) -> Vec<str> {
+    if name == "volume" { return ["volume", "precision"] }
+    if name == "afade" {
+        return ["type t", "start_sample ss", "nb_samples ns", "start_time st", "duration d", "curve c"]
+    }
+    if name == "areverse" { return [] }
+    ["frequency f", "width_type t", "width w", "poles p"]
+}
+
+// Resolves `a:b:key=value` into one slot per option. Unset slots are empty.
+priv fn audio_values(name: str, body: str) -> Vec<str> fails { Problem } {
+    let options = audio_options(name)
+    let values: Vec<str> = ["" for _ in 0..options.len()]
+    if body.is_empty() { return values }
+    let named = false
+    let items = body.split(":")
+    for i in 0..items.len() {
+        let pair = items[i].split("=")
+        if pair.len() > 2 { fail Problem { message: "$name: invalid option '${items[i]}'" } }
+        let slot = options.len()
+        if pair.len() == 2 {
+            named = true
+            for j in 0..options.len() { if options[j].split(" ").contains(pair[0]) { slot = j } }
+        } else {
+            if named { fail Problem { message: "$name: positional value '${items[i]}' after a named option" } }
+            if i < options.len() { slot = i }
+        }
+        if slot == options.len() { fail Problem { message: "$name: unsupported option '${items[i]}'" } }
+        let value = pair[pair.len() - 1].clone()
+        if value.is_empty() { fail Problem { message: "$name: empty value in '$body'" } }
+        if !values[slot].is_empty() { fail Problem { message: "$name: repeated option '${items[i]}'" } }
+        values[slot] = value
+    }
+    values
+}
+
+priv fn fade_filter(v: Vec<str>) -> Fade fails { Problem } {
+    let out = v[0] == "out"
+    if !out && !v[0].is_empty() && v[0] != "in" { fail Problem { message: "afade: expected type in or out" } }
+    let start = if v[1].is_empty() { 0u64 } else { number(v[1])? }
+    let count = if v[2].is_empty() { 44100u64 } else { number(v[2])? }
+    if count == 0 || count > 1000000000000 || start > 1000000000000 {
+        fail Problem { message: "afade: sample position out of range" }
+    }
+    let start_us = if v[3].is_empty() { 0u64 } else { microseconds("start_time", v[3])? }
+    let length_us = if v[4].is_empty() { 0u64 } else { microseconds("duration", v[4])? }
+    if !v[4].is_empty() && length_us == 0 { fail Problem { message: "afade: duration must be positive" } }
+    Fade { out, start, count, start_us, length_us, curve: if v[5].is_empty() { .Tri } else { fade_curve(v[5])? } }
+}
+
+priv fn pass_filter(name: str, v: Vec<str>) -> Pass fails { Problem } {
+    let high = name == "highpass"
+    let frequency = if v[0].is_empty() { if high { 3000.0 } else { 500.0 } } else { decimal(name, v[0])? }
+    let unit: PassWidth = .Q
+    if v[1] == "h" { unit = .Hertz }
+    else if v[1] == "k" { unit = .Kilohertz }
+    else if !v[1].is_empty() && v[1] != "q" {
+        fail Problem { message: "$name: unsupported width_type '${v[1]}', expected q, h or k" }
+    }
+    let width = if v[2].is_empty() { 0.707 } else { decimal(name, v[2])? }
+    let poles = if v[3].is_empty() { 2u64 } else { number(v[3])? }
+    if poles < 1 || poles > 2 { fail Problem { message: "$name: poles must be 1 or 2" } }
+    if frequency < 1.0 { fail Problem { message: "$name: frequency must be at least 1 Hz" } }
+    if width < 0.001 || width > 99999.0 { fail Problem { message: "$name: width out of range" } }
+    Pass { high, frequency, unit, width, poles }
+}
+
+/// Parses an `-af` chain without looking at any audio, so callers can reject it early.
+fn audio_plan(spec: str) -> Vec<AudioFilter> fails { Problem } {
+    let plan = Vec.new<AudioFilter>()
+    if spec.is_empty() { return plan }
+    for item in spec.split(",") {
+        if plan.len() >= AUDIO_FILTERS { fail Problem { message: "at most $AUDIO_FILTERS audio filters" } }
+        let text = item.trim().clone()
+        let cut = if text.contains("=") { text.split("=")[0].len() } else { text.len() }
+        let name = text[0..cut].clone()
+        if name != "volume" && name != "afade" && name != "areverse" && name != "highpass" && name != "lowpass" {
+            fail Problem { message: "unknown audio filter '$name'" }
+        }
+        if cut + 1 == text.len() { fail Problem { message: "$name: missing options after '='" } }
+        let v = audio_values(name, if cut < text.len() { text[cut + 1..text.len()].clone() } else { "" })?
+        if name == "volume" {
+            if !v[1].is_empty() && v[1] != "float" { fail Problem { message: "volume: only precision=float is supported" } }
+            plan.push(.Volume(if v[0].is_empty() { 1.0 } else { volume_gain(v[0])? }))
+        }
+        else if name == "afade" { plan.push(.Fade(fade_filter(v)?)) }
+        else if name == "areverse" { plan.push(.Reverse) }
+        else { plan.push(.Pass(pass_filter(name, v)?)) }
+    }
+    plan
+}
+
+priv fn fade_level(curve: Curve, position: f64) -> f64 {
+    let x = std.f64.clamp(position, 0.0, 1.0)
+    match curve {
+        .Tri => x,
+        .Qsin => std.f64.sin(x * std.f64.HALF_PI),
+        .Hsin => (1.0 - std.f64.cos(x * 2.0 * std.f64.HALF_PI)) / 2.0,
+        .Qua => x * x,
+        .Cub => x * x * x,
+        .Squ => std.f64.sqrt(x),
+        // Both reach -100 dB at the silent end.
+        .Exp => std.f64.exp(-11.512925464970229 * (1.0 - x)),
+        .Log => if x <= 0.00001 { 0.0 } else { std.f64.clamp(1.0 + 0.2 * std.f64.log10(x), 0.0, 1.0) },
+        .Par => 1.0 - std.f64.sqrt(1.0 - x),
+        .Ipar => 1.0 - (1.0 - x) * (1.0 - x),
+    }
+}
+
+// Second-order sections from the bilinear transform (RBJ audio EQ cookbook).
+priv fn biquad(p: Pass, rate: u64) -> Biquad fails { Problem } {
+    let hz = rate.to_f64()
+    let label = if p.high { "highpass" } else { "lowpass" }
+    if p.frequency * 2.0 >= hz { fail Problem { message: "$label: frequency must be below half of $rate Hz" } }
+    let w = 4.0 * std.f64.HALF_PI * p.frequency / hz
+    if p.poles == 1 {
+        let a1 = -std.f64.exp(-w)
+        if p.high {
+            let b0 = (1.0 - a1) / 2.0
+            return Biquad { b0, b1: -b0, b2: 0.0, a1, a2: 0.0 }
+        }
+        return Biquad { b0: 1.0 + a1, b1: 0.0, b2: 0.0, a1, a2: 0.0 }
+    }
+    let q = match p.unit {
+        .Q => p.width,
+        .Hertz => p.frequency / p.width,
+        .Kilohertz => p.frequency / (p.width * 1000.0),
+    }
+    let alpha = std.f64.sin(w) / (2.0 * q)
+    let c = std.f64.cos(w)
+    let a0 = 1.0 + alpha
+    let edge = if p.high { (1.0 + c) / a0 } else { (1.0 - c) / a0 }
+    Biquad { b0: edge / 2.0, b1: if p.high { -edge } else { edge }, b2: edge / 2.0,
+        a1: -2.0 * c / a0, a2: (1.0 - alpha) / a0 }
+}
+
+// Samples use the 16-bit scale in both modes. Integer mode stores what an s16 filter would.
+@inline
+priv fn store(value: f64, whole: bool) -> f32 {
+    if !whole { return value.to_f32() }
+    std.f64.trunc(std.f64.clamp(value, -32768.0, 32767.0)).to_f32()
+}
+
+priv fn run_fade(mut samples: Vec<f32>, f: Fade, rate: u64, channels: u64, whole: bool) fails { Problem } {
+    let start = if f.start_us > 0 { (f.start_us * rate + 500000) / 1000000 } else { f.start }
+    let count = if f.length_us > 0 { (f.length_us * rate + 500000) / 1000000 } else { f.count }
+    if count == 0 { fail Problem { message: "afade: duration is shorter than one sample" } }
+    for i in 0..samples.len() / channels {
+        let after = i.to_f64() - start.to_f64()
+        let position = if f.out { count.to_f64() - after } else { after }
+        // Full level leaves the samples alone.
+        if position >= count.to_f64() { continue }
+        let gain = if position < 0.0 { 0.0 } else { fade_level(f.curve, position / count.to_f64()) }
+        for c in 0..channels {
+            let at = i * channels + c
+            samples[at] = store(samples[at].to_f64() * gain, whole)
+        }
+    }
+}
+
+priv fn run_pass(mut samples: Vec<f32>, q: Biquad, channels: u64, whole: bool) {
+    let frames = samples.len() / channels
+    for c in 0..channels {
+        let x1 = 0.0
+        let x2 = 0.0
+        let y1 = 0.0
+        let y2 = 0.0
+        for i in 0..frames {
+            let at = i * channels + c
+            let x = samples[at].to_f64()
+            let y = q.b0 * x + q.b1 * x1 + q.b2 * x2 - q.a1 * y1 - q.a2 * y2
+            x2 = x1
+            x1 = x
+            y2 = y1
+            // Flush a decayed tail to zero before it turns into slow subnormals.
+            y1 = if std.f64.abs(y) < 1.0e-30 { 0.0 } else { y }
+            samples[at] = store(y, whole)
+        }
+    }
+}
+
+priv fn run_reverse(mut samples: Vec<f32>, channels: u64) {
+    let frames = samples.len() / channels
+    for i in 0..frames / 2 {
+        for c in 0..channels {
+            let a = i * channels + c
+            let b = (frames - 1 - i) * channels + c
+            let kept = samples[a]
+            samples[a] = samples[b]
+            samples[b] = kept
+        }
+    }
+}
+
+/// Applies an FFmpeg-style `-af` chain to a mono or stereo PCM16 WAV file and answers a canonical WAV.
+/// Filters store 16-bit samples. In a chain with a volume, everything from the first volume, highpass
+/// or lowpass onward runs in 32-bit float instead. FFmpeg's format negotiation gives the same split.
+fn audio_filters(wav: [u8], spec: str) -> Vec<u8> fails { Problem } {
+    let plan = audio_plan(spec)?
+    let pcm = try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "PCM input: $e" } }
+    if pcm.bytes.len() > LIMIT - 44 { fail Problem { message: "PCM input exceeds 256 MiB" } }
+    let count = pcm.bytes.len() / 2
+    let samples = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let word = pcm.bytes[2 * i].to_i64() | (pcm.bytes[2 * i + 1].to_i64() << 8)
+        samples.push((if word >= 32768 { word - 65536 } else { word }).to_f32())
+    }
+    let float = false
+    for step in plan { if step is .Volume(_) { float = true } }
+    let whole = true
+    for step in plan {
+        if float && !(step is .Fade(_)) && !(step is .Reverse) { whole = false }
+        match step {
+            .Volume(gain) => {
+                let g = gain.to_f32()
+                for i in 0..count { samples[i] = samples[i] * g }
+            }
+            .Fade(f) => run_fade(mut samples, f, pcm.rate, pcm.channels, whole)?,
+            .Reverse => run_reverse(mut samples, pcm.channels),
+            .Pass(p) => run_pass(mut samples, biquad(p, pcm.rate)?, pcm.channels, whole),
+        }
+    }
+    let out = Vec.with_capacity<u8>(count * 2)
+    for s in samples {
+        let v = std.f64.clamp(std.f64.round_ties_even(s.to_f64()), -32768.0, 32767.0).to_i64()
+        out.push_u16_le((if v < 0 { v + 65536 } else { v }).to_u16())
+    }
+    try { sound.pcm_to_wav(out, pcm.rate.to_u32(), pcm.channels.to_u8())? }
+        catch { e => fail Problem { message: "PCM output: $e" } }
+}

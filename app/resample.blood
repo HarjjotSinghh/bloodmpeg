@@ -1,0 +1,178 @@
+namespace app
+
+// Windowed-sinc conversion between PCM16 sample rates. The kernel spans 128
+// samples of the slower rate. Its stopband, about 96 dB down, starts at that
+// rate's Nyquist frequency, and its passband is flat to 90% of it.
+const RESAMPLE_MIN: u64 = 1000
+const RESAMPLE_MAX: u64 = 384000
+const KERNEL_HALF: u64 = 64
+const KERNEL_CUTOFF: f64 = 0.952
+const KERNEL_BETA: f64 = 9.62
+// Ratios whose exact table would hold more coefficients interpolate between phases.
+const KERNEL_EXACT_MAX: u64 = 262144
+const KERNEL_STEPS: u64 = 1024
+// Input frames unpacked at a time, so memory use does not grow with the track.
+const RESAMPLE_SPAN: u64 = 16384
+
+// Row `p` holds the taps for an output lying p / phases past an input frame.
+priv struct Kernel {
+    taps: u64
+    phases: u64
+    exact: bool
+    rows: Vec<f32>
+}
+
+priv fn common_divisor(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+// Modified Bessel function of order zero, by its power series.
+priv fn bessel(x: f64) -> f64 {
+    let sum = 1.0f64
+    let term = 1.0f64
+    let k = 1.0f64
+    while term > sum * 1.0e-12 {
+        term = term * (x / (2.0 * k)) * (x / (2.0 * k))
+        sum += term
+        k += 1.0
+    }
+    sum
+}
+
+// `t` is a distance in samples of the slower rate. `peak` is bessel(KERNEL_BETA).
+priv fn kernel_at(t: f64, peak: f64) -> f64 {
+    let u = t / KERNEL_HALF.to_f64()
+    if u.abs() >= 1.0 { return 0.0 }
+    let window = bessel(KERNEL_BETA * std.f64.sqrt(1.0 - u * u)) / peak
+    let angle = std.f64.PI * KERNEL_CUTOFF * t
+    if angle.abs() < 1.0e-9 { window } else { window * std.f64.sin(angle) / angle }
+}
+
+// `up` / `down` is the output rate over the input rate in lowest terms.
+priv fn Kernel.new(up: u64, down: u64) -> Kernel {
+    let slow = std.num.max(up, down)
+    // Rounded up to whole SIMD steps on each side.
+    let half = (KERNEL_HALF * slow + 8 * up - 1) / (8 * up) * 8
+    let taps = 2 * half
+    let exact = up <= KERNEL_EXACT_MAX / taps
+    // A kernel stretched for downsampling changes more slowly between phases.
+    let phases = if exact { up } else { (KERNEL_STEPS * up + slow - 1) / slow }
+    let count = if exact { phases } else { phases + 1 }
+    let scale = up.to_f64() / slow.to_f64()
+    let peak = bessel(KERNEL_BETA)
+    let rows = Vec.with_capacity<f32>(count * taps)
+    let row = Vec.with_capacity<f64>(taps)
+    for p in 0..count {
+        let shift = p.to_f64() / phases.to_f64() + (half - 1).to_f64()
+        row.clear()
+        let sum = 0.0f64
+        for k in 0..taps {
+            let v = kernel_at((k.to_f64() - shift) * scale, peak)
+            row.push(v)
+            sum += v
+        }
+        // Unit gain in every phase keeps a constant level free of ripple.
+        for k in 0..taps { rows.push((row[k] / sum).to_f32()) }
+    }
+    Kernel { taps, phases, exact, rows: move rows }
+}
+
+// The slices have equal lengths, a multiple of 16.
+priv fn dot(a: [f32], b: [f32]) -> f32 {
+    let x = std.simd.f32x8.splat(0.0)
+    let y = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < a.len() {
+        x = std.simd.f32x8.add(x, std.simd.f32x8.mul(
+            std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i)))
+        y = std.simd.f32x8.add(y, std.simd.f32x8.mul(
+            std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8)))
+        i += 16
+    }
+    std.simd.f32x8.reduce_add(std.simd.f32x8.add(x, y))
+}
+
+// `rest` / `up` is the output's position past the input frame, below 1.
+priv fn Kernel.apply(k: Kernel, window: [f32], rest: u64, up: u64) -> f32 {
+    if k.exact { return dot(window, k.rows.view_of()[rest * k.taps..(rest + 1) * k.taps]) }
+    let row = rest * k.phases / up
+    let part = (rest * k.phases % up).to_f64() / up.to_f64()
+    let at = row * k.taps
+    let near = dot(window, k.rows.view_of()[at..at + k.taps])
+    let far = dot(window, k.rows.view_of()[at + k.taps..at + 2 * k.taps])
+    near + (far - near) * part.to_f32()
+}
+
+// Refills `into` with one channel, starting `lead` frames before `first`.
+// Frames outside the track are silent.
+priv fn unpack(mut into: Vec<f32>, pcm: sound.Pcm, channel: u64, first: u64, lead: u64, count: u64) {
+    into.clear()
+    let frames = pcm.bytes.len() / (2 * pcm.channels)
+    let bytes: [u8] = pcm.bytes
+    for i in first..first + count {
+        if i < lead || i - lead >= frames {
+            into.push(0.0)
+        } else {
+            let at = ((i - lead) * pcm.channels + channel) * 2
+            let word = bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+            into.push(word.to_i16().to_f32())
+        }
+    }
+}
+
+priv fn pcm16(v: f32) -> u16 {
+    std.f64.round(std.num.clamp(v.to_f64(), -32768.0, 32767.0)).to_i16().to_u16()
+}
+
+/// Converts a mono or stereo PCM16 WAV file to `rate` Hz. The result keeps the
+/// channels, the start time and, to the nearest output frame, the duration.
+/// Input already at `rate` keeps its samples exactly.
+fn resample(wav: [u8], rate: u64) -> Vec<u8> fails { Problem } {
+    if rate < RESAMPLE_MIN || rate > RESAMPLE_MAX {
+        fail Problem { message: "output sample rate must be $RESAMPLE_MIN to $RESAMPLE_MAX Hz" }
+    }
+    let pcm = try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "PCM input: $e" } }
+    if pcm.rate == rate { return resampled_wav(pcm.bytes, rate, pcm.channels)? }
+    let shared = common_divisor(rate, pcm.rate)
+    let up = rate / shared
+    let down = pcm.rate / shared
+    let align = 2 * pcm.channels
+    let count = std.num.max(1, (pcm.bytes.len() / align * up + down / 2) / down)
+    if count > (LIMIT - 44) / align { fail Problem { message: "resampled PCM exceeds 256 MiB" } }
+
+    let kernel = Kernel.new(up, down)
+    let lead = kernel.taps / 2 - 1
+    let size = RESAMPLE_SPAN + kernel.taps
+    let left = Vec.with_capacity<f32>(size)
+    let right = Vec.with_capacity<f32>(size)
+    let out = Vec.with_capacity<u8>(count * align)
+    // Buffers cover outputs at input frames `first` to `first + RESAMPLE_SPAN`.
+    let first: u64 = 0
+    for n in 0..count {
+        let frame = n * down / up
+        let rest = n * down % up
+        if n == 0 || frame - first > RESAMPLE_SPAN {
+            first = frame
+            unpack(mut left, pcm, 0, first, lead, size)
+            if pcm.channels == 2 { unpack(mut right, pcm, 1, first, lead, size) }
+        }
+        let at = frame - first
+        out.push_u16_le(pcm16(kernel.apply(left.view_of()[at..at + kernel.taps], rest, up)))
+        if pcm.channels == 2 {
+            out.push_u16_le(pcm16(kernel.apply(right.view_of()[at..at + kernel.taps], rest, up)))
+        }
+    }
+    resampled_wav(out, rate, pcm.channels)?
+}
+
+priv fn resampled_wav(pcm: [u8], rate: u64, channels: u64) -> Vec<u8> fails { Problem } {
+    try { sound.pcm_to_wav(pcm, rate.to_u32(), channels.to_u8())? }
+    catch { e => fail Problem { message: "PCM output: $e" } }
+}

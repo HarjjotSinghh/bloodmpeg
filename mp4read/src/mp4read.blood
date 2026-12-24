@@ -1,6 +1,7 @@
 /// Reads ordinary (not fragmented) MP4 files that hold one H.264 video track in Baseline, Main or
 /// High profile and at most one AAC-LC audio track. Everything else is refused.
 ///
+/// `parse` takes a file held in memory. `open_index` reads one from disk and leaves the video there.
 /// `extract_audio` takes only the AAC-LC track and does not care what the other tracks hold.
 /// `read_adts` and `write_adts` handle AAC-LC on its own in an .aac file.
 namespace mp4read
@@ -96,6 +97,34 @@ priv struct Edit {
     /// In movie ticks. Zero means no limit.
     length: u64
 }
+
+/// Where one packet lies in the file, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub at: u64
+    pub size: u64
+}
+
+/// What the parsers need to know about a file. Tables are read from a buffer that holds the moov
+/// box, which is either the whole file or that box alone.
+priv struct Source {
+    /// In the buffer.
+    moov: Atom
+    /// In the file.
+    mdat: Atom
+    /// The movie clock's ticks per second.
+    scale: u64
+    /// Where the buffer starts in the file.
+    base: u64
+}
+
+/// Turns a file offset into an offset from `base`. It wraps around when the media data comes before
+/// the buffer, and `in_file` undoes that.
+@overflow(wrap)
+priv fn in_buffer(at: u64, base: u64) -> u64 { at - base }
+
+@overflow(wrap)
+priv fn in_file(e: Error, base: u64) -> Error { Error { at: e.at + base, reason: e.reason.clone() } }
 
 /// A big-endian number of `size` bytes, `offset` bytes into the atom's payload.
 priv fn field(d: [u8], a: Atom, offset: u64, size: u64) -> u64 fails { Error } {
@@ -331,8 +360,8 @@ priv fn show_times(d: [u8], stbl: Atom, move ticks: Vec<u64>, edit: Edit, movie_
     ticks
 }
 
-/// One video sample, which must be a run of whole NAL units.
-priv fn access_unit(d: [u8], at: u64, end: u64, prefix: u64) -> Vec<u8> fails { Error } {
+/// A video sample must be a run of whole NAL units. `prefix` is the size of a NAL unit's length.
+priv fn check_unit(d: [u8], at: u64, end: u64, prefix: u64) fails { Error } {
     let sample = Atom { kind: 0, at, start: at, end }
     let p: u64 = 0
     while p < end - at {
@@ -341,14 +370,12 @@ priv fn access_unit(d: [u8], at: u64, end: u64, prefix: u64) -> Vec<u8> fails { 
         p += prefix + size
         if p > end - at { fail Error { at, reason: "NAL unit runs past its frame" } }
     }
-    std.slice.to_vec(d[at..end])
 }
 
-/// All samples of a track. `prefix` is the size of a NAL unit's length, or zero for audio. No two
-/// samples in the file may share bytes, so `left` counts down what the mdat box can still hold.
-priv fn read_packets(d: [u8], stbl: Atom, mdat: Atom, prefix: u64, limit: u64, mut left: u64) -> Vec<Vec<u8>>
-    fails { Error }
-{
+/// Where the samples of a track are. No two samples in the file may share bytes, so `left` counts
+/// down what the mdat box can still hold.
+priv fn locate(d: [u8], stbl: Atom, source: Source, limit: u64, mut left: u64) -> Vec<Span> fails { Error } {
+    let mdat = source.mdat
     let stsz = need(d, stbl, "stsz")?
     let same = field(d, stsz, 4, 4)?
     let frames = field(d, stsz, 8, 4)?
@@ -369,7 +396,7 @@ priv fn read_packets(d: [u8], stbl: Atom, mdat: Atom, prefix: u64, limit: u64, m
     let runs = rows(d, stsc, 8, 12)?
     if runs == 0 || field(d, stsc, 8, 4)? != 1 { fail Error { at: stsc.at, reason: "bad chunk map" } }
 
-    let packets: Vec<Vec<u8>> = []
+    let packets: Vec<Span> = []
     let run: u64 = 0
     for c in 0..chunks {
         if run + 1 < runs && field(d, stsc, 20 + run * 12, 4)? == c + 1 { run += 1 }
@@ -383,16 +410,25 @@ priv fn read_packets(d: [u8], stbl: Atom, mdat: Atom, prefix: u64, limit: u64, m
         for k in 0..per_chunk {
             let size = if same != 0 { same } else { field(d, stsz, 12 + packets.len() * 4, 4)? }
             if size == 0 { fail Error { at: stsz.at, reason: "empty frame" } }
-            if size > mdat.end - at { fail Error { at, reason: "frame outside the media data" } }
-            if size > left { fail Error { at, reason: "frames overlap" } }
+            if size > mdat.end - at {
+                fail Error { at: in_buffer(at, source.base), reason: "frame outside the media data" }
+            }
+            if size > left { fail Error { at: in_buffer(at, source.base), reason: "frames overlap" } }
             left -= size
-            packets.push(if prefix == 0 { std.slice.to_vec(d[at..at + size]) } else { access_unit(d, at, at + size, prefix)? })
+            packets.push(Span { at, size })
             at += size
         }
     }
     // A run that never started has a chunk number that is out of order or past the end.
     if run + 1 != runs { fail Error { at: stsc.at, reason: "bad chunk map" } }
     if packets.len() != frames { fail Error { at: stsc.at, reason: "chunks hold too few frames" } }
+    packets
+}
+
+/// Copies packets out of a file held in memory.
+priv fn copy_packets(d: [u8], spans: [Span]) -> Vec<Vec<u8>> {
+    let packets: Vec<Vec<u8>> = []
+    for s in spans { packets.push(std.slice.to_vec(d[s.at..s.at + s.size])) }
     packets
 }
 
@@ -505,7 +541,9 @@ priv fn description(d: [u8], stbl: Atom) -> Atom fails { Error } {
     atom(d, stsd.start + 8, stsd)?
 }
 
-priv fn read_audio(d: [u8], trak: Atom, moov: Atom, mdat: Atom, movie_scale: u64, mut left: u64) -> Audio fails { Error } {
+/// An audio track without its packets, and where those are.
+priv fn read_audio(d: [u8], trak: Atom, source: Source, mut left: u64) -> (Audio, Vec<Span>) fails { Error } {
+    let movie_scale = source.scale
     let mdia = need(d, trak, "mdia")?
     let stbl = need(d, need(d, mdia, "minf")?, "stbl")?
     let entry = description(d, stbl)?
@@ -520,7 +558,7 @@ priv fn read_audio(d: [u8], trak: Atom, moov: Atom, mdat: Atom, movie_scale: u64
 
     let edit = read_edit(d, trak, movie_scale, rate)?
     if edit.wait != 0 { fail Error { at: edit.at, reason: "audio starts late" } }
-    let packets = read_packets(d, stbl, mdat, 0, MAX_SOUNDS, mut left)?
+    let packets = locate(d, stbl, source, MAX_SOUNDS, mut left)?
     let clock = read_clock(d, need(d, stbl, "stts")?, packets.len())?
     let last = clock.ticks[packets.len() - 1]
     // The last packet is cut short by its own duration, by the edit, or by both.
@@ -540,33 +578,37 @@ priv fn read_audio(d: [u8], trak: Atom, moov: Atom, mdat: Atom, movie_scale: u64
         config: std.slice.to_vec(d[asc.start..asc.end]),
         rate,
         channels,
-        packets,
+        packets: [],
         times_ms,
         delay_ns: (edit.start * 1000000000 + rate / 2) / rate,
         padding_ns: ((last + AAC_FRAME - end) * 1000000000 + rate / 2) / rate,
     }
-    if edit.start != 0 || edit.length != 0 { return audio }
-    let found = try { read_gapless(d, moov)? } catch { Error { .. } => .None }
-    let .Some((start, end, kept)) = found else { return audio }
-    let total = audio.packets.len() * AAC_FRAME
-    if kept == 0 || kept > total || start + end != total - kept { return audio }
-    if end >= AAC_FRAME { fail Error { at: moov.at, reason: "gapless tag cuts off audio packets" } }
+    if edit.start != 0 || edit.length != 0 { return (audio, packets) }
+    let found = try { read_gapless(d, source.moov)? } catch { Error { .. } => .None }
+    let .Some((start, end, kept)) = found else { return (audio, packets) }
+    let total = packets.len() * AAC_FRAME
+    if kept == 0 || kept > total || start + end != total - kept { return (audio, packets) }
+    if end >= AAC_FRAME { fail Error { at: source.moov.at, reason: "gapless tag cuts off audio packets" } }
     audio.delay_ns = (start * 1000000000 + audio.rate / 2) / audio.rate
     audio.padding_ns = (end * 1000000000 + audio.rate / 2) / audio.rate
-    audio
+    (audio, packets)
 }
 
-/// The moov and mdat boxes of a file that is not fragmented, and the ticks per second of its clock.
-priv fn open(data: [u8]) -> (Atom, Atom, u64) fails { Error } {
+/// Refuses a fragmented file.
+priv fn check_whole(d: [u8], moov: Atom) fails { Error } {
+    if find(d, moov, 0, "mvex")?.is_some() { fail Error { at: moov.at, reason: "fragmented file" } }
+}
+
+/// The parts of a file held in memory.
+priv fn open(data: [u8]) -> Source fails { Error } {
     let file = Atom { kind: 0, at: 0, start: 0, end: data.len() }
     if data.len() < 8 || field(data, file, 4, 4)? != tag("ftyp") {
         fail Error { at: 0, reason: "not an MP4 file" }
     }
     let moov = need(data, file, "moov")?
-    if find(data, moov, 0, "mvex")?.is_some() { fail Error { at: moov.at, reason: "fragmented file" } }
+    check_whole(data, moov)?
     let mdat = need(data, file, "mdat")?
-    let movie_scale = timescale(data, need(data, moov, "mvhd")?)?
-    (moov, mdat, movie_scale)
+    Source { moov, mdat, scale: timescale(data, need(data, moov, "mvhd")?)?, base: 0 }
 }
 
 /// What a track holds, such as "vide" or "soun".
@@ -585,7 +627,27 @@ pub fn video_only(data: [u8]) -> Movie fails { Error } {
 }
 
 priv fn read_movie(data: [u8], keep_audio: bool) -> Movie fails { Error } {
-    let (moov, mdat, movie_scale) = open(data)?
+    let (movie, video, sound) = read_tracks(data, open(data)?, keep_audio, MAX_FRAMES)?
+    let prefix = prefix_size(movie.config)
+    for s in video { check_unit(data, s.at, s.at + s.size, prefix)? }
+    let Movie { width, height, config, times_ms, frame_ns, audio, .. } = move movie
+    let filled: Option<Audio> = .None
+    if move audio is .Some(track) {
+        track.packets = copy_packets(data, sound)
+        filled = .Some(move track)
+    }
+    Movie { width, height, config, packets: copy_packets(data, video), times_ms, frame_ns, audio: move filled }
+}
+
+/// How many bytes the length of a NAL unit takes.
+priv fn prefix_size(config: [u8]) -> u64 { (config[4] & 3).to_u64() + 1 }
+
+/// A movie without its packets, then where those of the video and of the audio are.
+priv fn read_tracks(data: [u8], source: Source, keep_audio: bool, limit: u64) -> (Movie, Vec<Span>, Vec<Span>)
+    fails { Error }
+{
+    let moov = source.moov
+    let movie_scale = source.scale
     let video: Option<Atom> = .None
     let sound: Option<Atom> = .None
     let at = moov.start
@@ -627,8 +689,8 @@ priv fn read_movie(data: [u8], keep_audio: bool) -> Movie fails { Error } {
     let .Some(avcc) = find(data, entry, 78, "avcC")? else { fail Error { at: entry.at, reason: "no avcC box" } }
     let config = read_config(data, avcc)?
 
-    let left = mdat.end - mdat.start
-    let packets = read_packets(data, stbl, mdat, (config[4] & 3).to_u64() + 1, MAX_FRAMES, mut left)?
+    let left = source.mdat.end - source.mdat.start
+    let packets = locate(data, stbl, source, limit, mut left)?
     let stts = need(data, stbl, "stts")?
     let Clock { ticks, nominal, .. } = read_clock(data, stts, packets.len())?
     let frame_ns = nominal * 1000000000 / scale
@@ -636,8 +698,13 @@ priv fn read_movie(data: [u8], keep_audio: bool) -> Movie fails { Error } {
     let edit = read_edit(data, trak, movie_scale, scale)?
     let times_ms = show_times(data, stbl, move ticks, edit, movie_scale, scale)?
     let audio: Option<Audio> = .None
-    if sound is .Some(track) { audio = .Some(read_audio(data, track, moov, mdat, movie_scale, mut left)?) }
-    Movie { width, height, config, packets, times_ms, frame_ns, audio }
+    let sounds: Vec<Span> = []
+    if sound is .Some(track) {
+        let (found, spans) = read_audio(data, track, source, mut left)?
+        audio = .Some(found)
+        sounds = spans
+    }
+    (Movie { width, height, config, packets: [], times_ms, frame_ns, audio }, packets, sounds)
 }
 
 /// Up to 16 hexadecimal digits of the atom's payload.
@@ -679,7 +746,8 @@ priv fn read_gapless(d: [u8], moov: Atom) -> Option<(u64, u64, u64)> fails { Err
 /// Without an edit list, the start and end to drop come from an iTunSMPB tag if there is one. A tag
 /// that does not add up to the length of the track is ignored.
 pub fn extract_audio(data: [u8]) -> Audio fails { Error } {
-    let (moov, mdat, movie_scale) = open(data)?
+    let source = open(data)?
+    let moov = source.moov
     let sound: Option<Atom> = .None
     let at = moov.start
     while at < moov.end {
@@ -690,8 +758,10 @@ pub fn extract_audio(data: [u8]) -> Audio fails { Error } {
         sound = .Some(a)
     }
     let .Some(track) = sound else { fail Error { at: moov.at, reason: "no audio track" } }
-    let left = mdat.end - mdat.start
-    read_audio(data, track, moov, mdat, movie_scale, mut left)?
+    let left = source.mdat.end - source.mdat.start
+    let (audio, spans) = read_audio(data, track, source, mut left)?
+    audio.packets = copy_packets(data, spans)
+    audio
 }
 
 /// Reads a whole .aac file held in memory: ADTS frames of AAC-LC with one packet in each, back to
