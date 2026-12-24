@@ -697,6 +697,14 @@ def ass_subtitles():
     subprocess.run([sys.executable, suites / "ass_subtitles.py", binary], check=True)
 
 
+def cli_options():
+    subprocess.run([sys.executable, suites / "cli_options.py", binary], check=True)
+
+
+def ffprobe_output():
+    subprocess.run([sys.executable, suites / "ffprobe_output.py", binary], check=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -753,6 +761,8 @@ with tempfile.TemporaryDirectory() as tmp:
     prores()
     draw_text()
     ass_subtitles()
+    cli_options()
+    ffprobe_output()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()

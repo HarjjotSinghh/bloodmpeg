@@ -52,6 +52,13 @@ def video(path):
     return [float(f["pts_time"]) for f in json.loads(out)["frames"]]
 
 
+def pictures(path):
+    """How many pictures decode. AVI does not store shown times, so `video` cannot read them."""
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+                                   "-show_entries", "stream=nb_read_frames", "-of", "json", path], timeout=300)
+    return int(json.loads(out)["streams"][0]["nb_read_frames"])
+
+
 def sound(path):
     """Seconds of decoded sound."""
     out = ffmpeg("-i", path, "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000", "-")
@@ -132,6 +139,24 @@ same("vframes", ["-ss", "1", "-i", "av.mp4", "-vframes", "7"])
 same("frames_an", ["-i", "av.mp4", "-frames:v", "12", "-an"], audio=False)
 same("shortest", ["-i", "av.mp4", "-i", "short.m4a", "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-shortest"], slack=0.05)
 same("shortest_v", ["-t", "1", "-i", "av.mp4", "-i", "a.wav", "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-shortest"], slack=0.05)
+
+# AVI gets its sound after the pictures, and 10-bit HEVC goes to Y4M without an encoder. AVI takes no
+# copied B pictures.
+ffmpeg("-i", "av.mp4", "-c:v", "libx264", "-bf", "0", "-c:a", "copy", "flat.mp4")
+for name, args in [("frames", ["-i", "av.mp4", "-frames:v", "10"]),
+                   ("copied", ["-i", "flat.mp4", "-c:v", "copy", "-frames:v", "10"]),
+                   ("shortest", ["-i", "av.mp4", "-i", "short.m4a", "-map", "0:v", "-map", "1:a", "-shortest"])]:
+    for coding in ["pcm_s16le", "mp3"]:
+        out = f"{name}_{coding}.avi"
+        ok(*args, "-c:a", coding, out)
+        ffmpeg(*args, "-c:a", coding, "ref_" + out)
+        assert pictures(out) == pictures("ref_" + out), (out, pictures(out), pictures("ref_" + out))
+        assert abs(sound(out) - sound("ref_" + out)) <= 0.06, (out, sound(out), sound("ref_" + out))
+ffmpeg("-f", "lavfi", "-i", "testsrc2=s=192x128:r=25:d=1", "-pix_fmt", "yuv420p10le", "-c:v", "libx265",
+       "-x265-params", "log-level=error", "deep.mp4")
+ok("-i", "deep.mp4", "-frames:v", "7", "deep.y4m")
+assert ffmpeg("-i", "deep.y4m", "-f", "md5", "-") == ffmpeg("-i", "deep.mp4", "-frames:v", "7", "-f", "md5", "-")
+
 ok("-i", "av.mp4", "-c", "copy", "-frames:v", "10", "cf.mp4")
 ffmpeg("-i", "av.mp4", "-c", "copy", "-frames:v", "10", "cf_ref.mp4")
 assert video("cf.mp4") == video("cf_ref.mp4")
