@@ -10,6 +10,7 @@ the decoded pixels of both outputs are compared. Damaged and unsupported input m
 import hashlib
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -126,9 +127,9 @@ def pixels(path):
 
 # ---------------------------------------------------------------- fixtures
 
-def make(work, name, *, bframes, audio, pix="yuv420p", rate="25", frames=40, keyint=12, tag=None, extra=""):
+def make(work, name, *, bframes, audio, pix="yuv420p", rate="25", frames=40, keyint=12, tag=None, extra="", size="160x96"):
     path = work / name
-    args = ["-f", "lavfi", "-i", f"testsrc2=size=160x96:rate={rate}"]
+    args = ["-f", "lavfi", "-i", f"testsrc2=size={size}:rate={rate}"]
     if audio:
         args += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"]
     args += ["-frames:v", str(frames), "-c:v", "libx265", "-pix_fmt", pix,
@@ -245,6 +246,8 @@ def check_stream_copy(work, source, label):
     for kind in (32, 33, 34):
         assert mine_sets[kind] == ref_sets[kind], f"parameter sets of type {kind} differ"
     assert pixels(out) == pixels(source)
+    shape = [[probe(p)[0][k] for k in ("width", "height")] for p in (out, ref)]
+    assert shape[0] == shape[1], ("picture sizes differ", shape)
     command("ffprobe", "-v", "error", str(out))
     return stream
 
@@ -278,6 +281,34 @@ def check_vps_rate(work, stream):
     mine, theirs = [p["duration"] for p in probe(out)[1]], [p["duration"] for p in probe(ref)[1]]
     assert close(mine, theirs), (mine[:3], theirs[:3])
     assert abs(theirs[0] - Fraction(1, 30)) < Fraction(1, 10000), "fixture does not have the rate in its VPS"
+
+
+def check_mutations(work, source, count=60, seed=20261224):
+    """Damaged files are copied or refused. They never crash the tool or leave an output behind."""
+    dice = random.Random(seed)
+    data = source.read_bytes()
+    env = {"PATH": "/nonexistent"}
+    path, out = work / f"mutated{source.suffix}", work / "mutated.out.mp4"
+    # An MP4 file is damaged in its tables, which are at its end, and a raw stream anywhere.
+    start = data.index(b"moov") if source.suffix == ".mp4" else 0
+    refused = 0
+    for n in range(count):
+        broken = bytearray(data)
+        for _ in range(dice.randint(1, 4)):
+            broken[dice.randrange(start, len(broken))] = dice.randrange(256)
+        if n % 5 == 0:
+            del broken[dice.randrange(start, len(broken)):]
+        path.write_bytes(broken)
+        out.unlink(missing_ok=True)
+        result = subprocess.run([binary, "-i", str(path), "-c", "copy", str(out)], env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        if result.returncode == 0:
+            assert out.exists(), f"mutation {n}: no output"
+            continue
+        refused += 1
+        assert result.returncode == 1 and b"bmpeg:" in result.stderr, (n, result.returncode, result.stderr[-300:])
+        assert not out.exists(), f"mutation {n}: output exists after a refusal"
+    assert 0 < refused < count, f"{refused} of {count} files refused, so one outcome was never seen"
 
 
 def rotation(path):
@@ -411,6 +442,9 @@ def tests(work):
     ntsc = make(work, "ntsc.mp4", bframes=2, audio=False, rate="30000/1001")
     hvc1 = make(work, "hvc1.mp4", bframes=2, audio=True, tag="hvc1")
     hev1 = make(work, "hev1.mp4", bframes=2, audio=False, tag="hev1")
+    # Cropping, colour and pixel shape in the SPS, and parameter sets before every key frame.
+    rich = make(work, "rich.mp4", bframes=3, audio=False, size="150x90",
+                extra=":colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited:sar=4:repeat-headers=1:aud=1")
     assert hevc_entry(hvc1)[0] == "hvc1" and hevc_entry(hev1)[0] == "hev1"
     assert any(p["pts"] != p["dts"] for p in probe(ordered)[1]), "fixture has no B-frames"
 
@@ -444,6 +478,9 @@ def tests(work):
         ffprobe_ok(out)
 
     yield "Annex B copy with a separate audio file", stream_with_audio
+    yield "Annex B copy with cropping, colour and repeated headers", lambda: stream("s_rich", rich)
+    yield "Annex B mutations", lambda: check_mutations(work, streams["s_bframes"])
+    yield "MP4 mutations", lambda: check_mutations(work, ordered)
     yield "Annex B copy with units after the last picture", lambda: check_trailing_units(work, streams["s_bframes"], ordered)
     yield "Annex B copy with the rate in the VPS", lambda: check_vps_rate(work, streams["s_plain"])
     yield "refusals", lambda: check_refusals(work, ordered, hvc1, streams["s_bframes"])
