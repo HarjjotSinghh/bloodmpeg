@@ -34,15 +34,30 @@ struct Picture {
     lambda2: i64
     /// Reconstruction, packed planar, before deblocking until the picture is complete.
     cur: Vec<u8>
-    /// The picture before, after deblocking.
+    /// The picture before, after deblocking. For a B picture, the later of its two references.
     reference: Vec<u8>
+    /// The reference before `reference`, after deblocking. Only B pictures read it.
+    older: Vec<u8>
+    /// Scratch space as large as a picture, for the second prediction of a bi-predicted block.
+    scratch: Vec<u8>
     search: Planes
+    /// The search planes of `reference`, made for B pictures and then kept for the next P picture.
+    later: Planes
+    later_valid: bool
     /// Coefficient counts of the 4x4 blocks of Y, U and V.
     counts: [Vec<u8>; 3]
     /// Intra_4x4 modes. Other macroblocks have 2, which is also what they predict.
     modes: Vec<u8>
     motion: Vec<Motion>
     info: Vec<deblock.Info>
+    /// B pictures: the motion of every 4x4 block, `cols * 4` to a row, and the same for the
+    /// picture that was coded last among the references, the one direct prediction looks at.
+    grid: Vec<interpred.Pair>
+    column: Vec<interpred.Pair>
+    /// Picture order counts of the B picture and its two references.
+    poc: i64
+    poc0: i64
+    poc1: i64
     /// P_Skip macroblocks not written yet.
     skipped: u64
     /// Quantized levels of the macroblock: 16 scan-order values for each luma block, or 15 when
@@ -60,12 +75,14 @@ fn Picture.new(cols: u64, rows: u64, qp: i64) -> Picture {
     let size = cols * rows * 384
     let p = Picture {
         cols, rows, qp, base: qp, prev: qp, offsets: Vec.filled(cols * rows, 0), lambda: 1, lambda2: 1
-        cur: Vec.filled(size, 0), reference: Vec.filled(size, 0)
+        cur: Vec.filled(size, 0), reference: Vec.filled(size, 0), older: Vec.filled(size, 0), scratch: Vec.filled(size, 0)
         search: Planes { whole: [], right: [], down: [], both: [], stride: 0 }
+        later: Planes { whole: [], right: [], down: [], both: [], stride: 0 }, later_valid: false
         counts: [Vec.filled(blocks, 0), Vec.filled(blocks / 4, 0), Vec.filled(blocks / 4, 0)]
         modes: Vec.filled(blocks, 2)
         motion: Vec.filled(cols * rows, Motion { inter: false, x: 0, y: 0 })
         info: Vec.filled(blocks, deblock.Info { intra: true, nonzero: true, qp, mvx: 0, mvy: 0 })
+        grid: Vec.filled(blocks, unused_pair()), column: Vec.filled(blocks, unused_pair()), poc: 0, poc0: 0, poc1: 0
         skipped: 0
         luma: [0; 256], luma_dc: [0; 16], chroma_dc: [0; 8], chroma: [0; 120], clipped: false
     }
@@ -88,7 +105,11 @@ fn Picture.set_qp(mut p: Picture, qp: i64) {
 fn Picture.prepare(mut p: Picture, key: bool) {
     let w = p.cols * 16
     let h = p.rows * 16
-    if !key { p.search = planes(p.reference[0..w * h], w, h) }
+    if key { return }
+    // A B picture before this one made the planes of the same reference.
+    if p.later_valid { std.mem.swap(mut p.search, mut p.later) }
+    else { p.search = planes(p.reference[0..w * h], w, h) }
+    p.later_valid = false
 }
 
 /// Writes the macroblocks of one picture. Gives up after the row in which `b` passes `limit` bits.
@@ -112,13 +133,16 @@ fn Picture.complete(mut p: Picture) fails { Error } {
     try { deblock.filter(mut p.cur, p.cols * 16, p.rows * 16, p.info, 0, 0, 0)? }
     catch { deblock.Error { reason } => fail Error { reason } }
     std.mem.swap(mut p.cur, mut p.reference)
+    // The reference before is kept for the B pictures that may follow.
+    std.mem.swap(mut p.cur, mut p.older)
+    p.later_valid = false
 }
 
 /// How a macroblock is predicted.
 @derive(Copy, Eq)
 enum Kind { Small, Large, Inter }
 
-priv fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64, key: bool) fails { Error } {
+fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64, key: bool) fails { Error } {
     let x = mx * 16
     let y = my * 16
     let index = my * p.cols + mx
@@ -127,7 +151,7 @@ priv fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, m
     let before = p.prev
     p.clipped = false
     p.set_qp(std.num.clamp(p.base + p.offsets[index], 0, 51))
-    for i in 0..16 { p.modes[(my * 4 + i / 4) * p.cols * 4 + mx * 4 + i % 4] = 2 }
+    p.forget_modes(mx, my)
 
     let kind = Kind.Large
     let limit: i64 = 1 << 40
@@ -157,19 +181,10 @@ priv fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, m
     // A good inter prediction is not worth comparing with intra.
     let large: u64 = 2
     if key || limit > 256 + 32 * p.lambda {
-        let extra = if key { 1i64 } else { 7 }
-        let (mode, cost) = p.best_large(source, x, y)?
+        let (k, mode, cost) = p.try_intra(source, mx, my, kind, limit, if key { 1i64 } else { 7 })?
+        kind = k
         large = mode
-        cost += p.lambda * (extra + 4)
-        if cost < limit {
-            limit = cost
-            kind = .Large
-        }
-        if p.small(source, x, y, limit, p.lambda * (extra + 6))? { kind = .Small }
-        else {
-            // The attempt left its modes behind.
-            for i in 0..16 { p.modes[(my * 4 + i / 4) * p.cols * 4 + mx * 4 + i % 4] = 2 }
-        }
+        limit = cost
     }
 
     let motion = Motion { inter: false, x: 0, y: 0 }
@@ -188,13 +203,9 @@ priv fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, m
             return
         }
     } else {
-        if kind == .Large {
-            p.predict(0, x, y, 16, large)?
-            p.large_residual(source, x, y)
-        }
-        chroma_mode = p.best_chroma(source, x / 2, y / 2)?
-        let quant = Quant { qp: chroma_qp(p.qp), round: 21 }
-        pattern = p.luma_pattern(kind == .Large) + 16 * p.chroma_residual(source, x / 2, y / 2, quant, false)?
+        let (pt, cm) = p.intra_residual(source, mx, my, kind, large)?
+        pattern = pt
+        chroma_mode = cm
     }
     p.motion[index] = motion
 
@@ -207,25 +218,8 @@ priv fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, m
         b.ue(0) // P_L0_16x16
         b.se(vector.x - pred.x)
         b.se(vector.y - pred.y)
-    } else if kind == .Large {
-        b.ue(extra + 1 + large + 4 * (pattern / 16) + (if pattern % 16 != 0 { 12 } else { 0 }))
-        b.ue(chroma_mode)
-    } else {
-        b.ue(extra)
-        for i in 0..16 { p.write_mode(mut b, (my * 4 + by(i)) * p.cols * 4 + mx * 4 + bx(i)) }
-        b.ue(chroma_mode)
-    }
-    if kind != .Large {
-        let table = if kind == .Inter { INTER_PATTERN } else { INTRA_PATTERN }
-        let code: u64 = 0
-        while table[code] != pattern { code += 1 }
-        b.ue(code)
-    }
-    if pattern != 0 || kind == .Large {
-        b.se(p.qp - p.prev)
-        p.prev = p.qp
-    } else { p.set_qp(p.prev) }
-    p.write_residual(mut b, mx, my, pattern, kind == .Large)?
+    } else { p.write_intra(mut b, mx, my, extra, kind, large, pattern, chroma_mode) }
+    p.body(mut b, mx, my, kind, pattern)?
 
     if p.clipped || b.pos - start > MAX_MB_BITS {
         b.rewind(start)
@@ -238,8 +232,74 @@ priv fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, m
     p.record(mx, my, kind != .Inter, motion)
 }
 
+/// Intra_4x4 modes of a macroblock go back to DC, which is also what its neighbours predict from it.
+fn Picture.forget_modes(mut p: Picture, mx: u64, my: u64) {
+    for i in 0..16 { p.modes[(my * 4 + i / 4) * p.cols * 4 + mx * 4 + i % 4] = 2 }
+}
+
+/// Prices Intra_16x16 and then Intra_4x4 against `limit`, the price of the best choice so far, and
+/// returns the kind to use, the Intra_16x16 mode and the new limit. `extra` is the length of the
+/// macroblock type code, about. The Intra_4x4 modes are in place when that wins.
+fn Picture.try_intra(mut p: Picture, source: [u8], mx: u64, my: u64, kind: Kind, limit: i64, extra: i64) -> (Kind, u64, i64) fails { Error } {
+    let x = mx * 16
+    let y = my * 16
+    let chosen = kind
+    let bound = limit
+    let (mode, cost) = p.best_large(source, x, y)?
+    cost += p.lambda * (extra + 4)
+    if cost < bound {
+        bound = cost
+        chosen = .Large
+    }
+    if p.small(source, x, y, bound, p.lambda * (extra + 6))? { chosen = .Small }
+    else { p.forget_modes(mx, my) } // The attempt left its modes behind.
+    (chosen, mode, bound)
+}
+
+/// Predicts and codes the residual of an intra macroblock. Returns its coded block pattern and
+/// chroma prediction mode.
+fn Picture.intra_residual(mut p: Picture, source: [u8], mx: u64, my: u64, kind: Kind, large: u64) -> (u64, u64) fails { Error } {
+    let x = mx * 16
+    let y = my * 16
+    if kind == .Large {
+        p.predict(0, x, y, 16, large)?
+        p.large_residual(source, x, y)
+    }
+    let chroma_mode = p.best_chroma(source, x / 2, y / 2)?
+    let quant = Quant { qp: chroma_qp(p.qp), round: 21 }
+    let pattern = p.luma_pattern(kind == .Large) + 16 * p.chroma_residual(source, x / 2, y / 2, quant, false)?
+    (pattern, chroma_mode)
+}
+
+/// Writes the type of an intra macroblock, which counts from `extra` in the table of the slice
+/// type, then its prediction modes.
+fn Picture.write_intra(p: Picture, mut b: Bits, mx: u64, my: u64, extra: u64, kind: Kind, large: u64, pattern: u64, chroma_mode: u64) {
+    if kind == .Large {
+        b.ue(extra + 1 + large + 4 * (pattern / 16) + (if pattern % 16 != 0 { 12 } else { 0 }))
+    } else {
+        b.ue(extra)
+        for i in 0..16 { p.write_mode(mut b, (my * 4 + by(i)) * p.cols * 4 + mx * 4 + bx(i)) }
+    }
+    b.ue(chroma_mode)
+}
+
+/// Writes the coded block pattern, the QP change and the residual of a macroblock.
+fn Picture.body(mut p: Picture, mut b: Bits, mx: u64, my: u64, kind: Kind, pattern: u64) fails { Error } {
+    if kind != .Large {
+        let table = if kind == .Inter { INTER_PATTERN } else { INTRA_PATTERN }
+        let code: u64 = 0
+        while table[code] != pattern { code += 1 }
+        b.ue(code)
+    }
+    if pattern != 0 || kind == .Large {
+        b.se(p.qp - p.prev)
+        p.prev = p.qp
+    } else { p.set_qp(p.prev) }
+    p.write_residual(mut b, mx, my, pattern, kind == .Large)?
+}
+
 /// Codes a macroblock as raw samples, which is exact and never too long.
-priv fn Picture.pcm(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64) {
+fn Picture.pcm(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64) {
     while b.pos % 8 != 0 { b.put(0, 1) }
     let w = p.cols * 16
     let area = w * p.rows * 16
@@ -265,19 +325,22 @@ priv fn Picture.pcm(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64)
 }
 
 /// Saves what deblocking needs. The counts must be up to date, except in skipped macroblocks.
-priv fn Picture.record(mut p: Picture, mx: u64, my: u64, intra: bool, m: Motion) {
-    let coded = intra || p.skipped == 0
-    if !coded {
-        for c in 0..3 {
-            let n: u64 = if c == 0 { 4 } else { 2 }
-            for i in 0..n * n { p.counts[c][(my * n + i / n) * p.cols * n + mx * n + i % n] = 0 }
-        }
-    }
+fn Picture.record(mut p: Picture, mx: u64, my: u64, intra: bool, m: Motion) {
+    p.settle_counts(mx, my, intra)
     for i in 0..16 {
         let at = (my * 4 + i / 4) * p.cols * 4 + mx * 4 + i % 4
         p.info[at] = deblock.Info {
             intra, nonzero: p.counts[0][at] != 0, qp: p.qp, mvx: m.x, mvy: m.y
         }
+    }
+}
+
+/// A skipped macroblock has no coefficients, whatever the macroblock before it left behind.
+fn Picture.settle_counts(mut p: Picture, mx: u64, my: u64, intra: bool) {
+    if intra || p.skipped == 0 { return }
+    for c in 0..3 {
+        let n: u64 = if c == 0 { 4 } else { 2 }
+        for i in 0..n * n { p.counts[c][(my * n + i / n) * p.cols * n + mx * n + i % n] = 0 }
     }
 }
 
@@ -293,7 +356,7 @@ fn Picture.predict(mut p: Picture, c: u64, x: u64, y: u64, size: u64, mode: u64)
     catch { intrapred.Error { reason } => fail Error { reason } }
 }
 
-priv fn Picture.compensate(mut p: Picture, x: u64, y: u64, m: Motion) fails { Error } {
+fn Picture.compensate(mut p: Picture, x: u64, y: u64, m: Motion) fails { Error } {
     let v = interpred.Vector { idx: 0, x: m.x, y: m.y }
     for i in 0..16 {
         try { interpred.compensate(mut p.cur, p.reference, p.cols * 16, p.rows * 16, x + i % 4 * 4, y + i / 4 * 4, v)? }
@@ -301,7 +364,8 @@ priv fn Picture.compensate(mut p: Picture, x: u64, y: u64, m: Motion) fails { Er
     }
 }
 
-priv fn Picture.find(p: Picture, source: [u8], mx: u64, my: u64, pred: Motion, still: Motion) -> (Motion, i64) {
+/// The search of one macroblock: its source samples, the limits on its vector and the cost of bits.
+fn Picture.searcher(p: Picture, source: [u8], mx: u64, my: u64, pred: Motion) -> Search {
     let w = p.cols * 16
     let block: [u8; 256] = [0; 256]
     for i in 0..256 { block[i] = source[(my * 16 + i / 16) * w + mx * 16 + i % 16] }
@@ -310,11 +374,15 @@ priv fn Picture.find(p: Picture, source: [u8], mx: u64, my: u64, pred: Motion, s
     let right = ((p.cols - 1) * 64).to_i64() - x
     let bottom = ((p.rows - 1) * 64).to_i64() - y
     // Every level that `level_for` picks allows 256 rows and 2048 columns.
-    let s = Search {
+    Search {
         block, x, y, pred, lambda: p.lambda
         low_x: std.num.max(-x - REACH * 4, -8188), high_x: std.num.min(right + REACH * 4, 8188)
         low_y: std.num.max(-y - REACH * 4, -1020), high_y: std.num.min(bottom + REACH * 4, 1020)
     }
+}
+
+fn Picture.find(p: Picture, source: [u8], mx: u64, my: u64, pred: Motion, still: Motion) -> (Motion, i64) {
+    let s = p.searcher(source, mx, my, pred)
     let starts: Vec<Motion> = [pred, still]
     let at = my * p.cols + mx
     if mx > 0 { starts.push(p.motion[at - 1]) }

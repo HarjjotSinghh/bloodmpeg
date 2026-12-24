@@ -8,12 +8,38 @@ namespace avcquant
 pub struct Error { pub reason: str }
 
 const FRAME_BITS: u64 = 8
+/// Bits of the picture order count in each slice header of a stream with B pictures.
+const POC_BITS: u64 = 8
 /// Pictures from one IDR picture to the next unless `set_gop` changes it.
 const KEY_INTERVAL: u64 = 120
 /// The PPS's QP when every picture has its own.
 const MIDDLE_QP: i64 = 26
 /// How much lower a key picture's QP is than a predicted picture's at the same rate factor.
 const KEY_OFFSET: i64 = 3
+/// How much higher a B picture's QP is than a predicted picture's.
+const B_OFFSET: i64 = 2
+/// Most B pictures between two anchor pictures.
+const MOST_BFRAMES: u64 = 3
+
+// Kinds of pictures.
+const KEY: u64 = 0
+const PREDICTED: u64 = 1
+const BETWEEN: u64 = 2
+
+/// A coded picture and the time of the source picture it came from, in the caller's units.
+pub struct Coded {
+    /// One access unit of one NAL unit with a 4-byte length.
+    pub data: Vec<u8>
+    pub time: i64
+}
+
+/// A source picture that waits for the anchor picture after it.
+struct Held {
+    source: Vec<u8>
+    time: i64
+    /// Position in display order since the last IDR picture.
+    index: u64
+}
 
 pub struct Encoder {
     width: u64
@@ -37,6 +63,16 @@ pub struct Encoder {
     aq: u64
     rate: Rate
     pic: Picture
+    level: u64
+    /// B pictures between anchor pictures, and the pictures waiting for their anchor.
+    bframes: u64
+    pending: Vec<Held>
+    /// Pictures taken since the last IDR picture, `frame_num` of the last reference picture, and
+    /// the picture order counts of the last two.
+    count: u64
+    refnum: u64
+    poc_ref: i64
+    poc_old: i64
 }
 
 priv fn check_size(width: u64, height: u64) fails { Error } {
@@ -53,8 +89,9 @@ pub fn Encoder.new(width: u64, height: u64, qp: u64) -> Encoder fails { Error } 
     let q = qp.to_i64()
     Encoder {
         width, height, w: cols * 16, h: rows * 16, qp: q
-        config: avcc(width, height, cols, rows, level_for(cols, rows), q)
+        config: avcc(width, height, cols, rows, level_for(cols, rows), q, false)
         since: 0, keys: 0, gop: KEY_INTERVAL, adaptive: false, crf: -1, aq: 0, rate: Rate.new(1, 1), pic: Picture.new(cols, rows, q)
+        level: level_for(cols, rows), bframes: 0, pending: [], count: 0, refnum: 0, poc_ref: 0, poc_old: 0
     }
 }
 
@@ -74,9 +111,10 @@ pub fn Encoder.with_bitrate(width: u64, height: u64, bitrate: u64, frame_ns: u64
     let level = level_at(cols, rows, cols * rows * 1000000000 / frame_ns, bitrate)
     Encoder {
         width, height, w: cols * 16, h: rows * 16, qp: MIDDLE_QP
-        config: avcc(width, height, cols, rows, level, MIDDLE_QP)
+        config: avcc(width, height, cols, rows, level, MIDDLE_QP, false)
         since: 0, keys: 0, gop: KEY_INTERVAL, adaptive: true, crf: -1, aq: 0, rate: Rate.new(bitrate, frame_ns)
         pic: Picture.new(cols, rows, MIDDLE_QP)
+        level, bframes: 0, pending: [], count: 0, refnum: 0, poc_ref: 0, poc_old: 0
     }
 }
 
@@ -125,59 +163,140 @@ priv fn pad(pixels: [u8], width: u64, height: u64, w: u64, h: u64) -> Vec<u8> {
     out
 }
 
+/// Sets the number of B pictures between anchor pictures, from 0 to 3. B pictures turn the stream
+/// into Main profile with reordered output, so pictures come out later than they go in, and
+/// `finish` must end the stream. They need a constant quantizer or rate factor. Call it before the
+/// first picture.
+pub fn Encoder.set_bframes(mut e: Encoder, frames: u64) fails { Error } {
+    if frames > MOST_BFRAMES { fail Error { reason: "H.264 B pictures between anchors must be from 0 to 3" } }
+    if frames > 0 && e.adaptive { fail Error { reason: "H.264 B pictures need a constant quantizer or rate factor" } }
+    if e.count > 0 { fail Error { reason: "H.264 B pictures must be set before the first picture" } }
+    e.bframes = frames
+    e.config = avcc(e.width, e.height, e.w / 16, e.h / 16, e.level, e.qp, frames > 0)
+}
+
 /// Writes the header of a slice that is a whole picture.
-priv fn Encoder.slice(e: Encoder, mut b: Bits, key: bool, qp: i64) {
+priv fn Encoder.slice(e: Encoder, mut b: Bits, kind: u64, qp: i64, frame_num: u64, poc: i64) {
     b.ue(0) // first macroblock
-    b.ue(if key { 7 } else { 5 }) // every slice of the picture is I, or P
+    b.ue(if kind == KEY { 7 } else if kind == PREDICTED { 5 } else { 6 }) // every slice of the picture is I, P or B
     b.ue(0) // PPS number
-    b.put(e.since % (1u64 << FRAME_BITS), FRAME_BITS)
-    if key {
-        b.ue(e.keys % 2) // neighbouring IDR pictures need different numbers
-        b.put(0, 2) // not a long-term reference
-    } else {
-        b.put(0, 3) // one reference, in its default place, with sliding window marking
+    b.put(frame_num, FRAME_BITS)
+    if kind == KEY { b.ue(e.keys % 2) } // neighbouring IDR pictures need different numbers
+    if e.bframes > 0 { b.put(poc.to_u64() % (1u64 << POC_BITS), POC_BITS) }
+    if kind == BETWEEN { b.put(1, 1) } // spatial direct prediction
+    if kind != KEY {
+        b.put(0, 1) // one reference in each list, in its default place
+        b.put(0, 1)
+        if kind == BETWEEN { b.put(0, 1) }
     }
+    if kind == KEY { b.put(0, 2) } // not a long-term reference
+    else if kind == PREDICTED { b.put(0, 1) } // sliding window marking
     b.se(qp - e.qp)
 }
 
-/// Encodes the next picture, packed planar YUV 4:2:0. Returns one access unit of one NAL unit with
-/// a 4-byte length: type 5 for a picture that decoding can start at, otherwise type 1.
-pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> fails { Error } {
-    if pixels.len() != e.width * e.height * 3 / 2 {
-        fail Error { reason: "picture size does not match the H.264 encoder" }
-    }
-    // A failure does not count the picture, so a key picture that failed is tried again as one.
-    let key = e.since == 0 || e.since >= e.gop
-    if key { e.since = 0 }
-    let source = pad(pixels, e.width, e.height, e.w, e.h)
-    let plan = if e.adaptive { e.rate.plan(source, e.pic.cols, e.pic.rows, e.since, e.gop) }
-        else if e.crf >= 0 { Plan.fixed(std.num.max(e.crf - (if key { KEY_OFFSET } else { 0 }), 0)) }
-        else { Plan.fixed(e.qp) }
-    if e.crf >= 0 { e.pic.offsets = aq_offsets(source, e.pic.cols, e.pic.rows, e.aq) }
-    e.pic.prepare(key)
-    let b = Bits { data: Vec.with_capacity(e.w * e.h / 8), pos: 0 }
-    e.slice(mut b, key, plan.qp)
-    if !e.adaptive { let _ = e.pic.code(mut b, source, key, plan.qp, 1 << 62)? }
-    else {
-        // A picture far over its budget is coded again.
-        for attempt in 0..3 {
-            let limit: u64 = if attempt < 2 && plan.qp < MAX_QP { (plan.most * 1.3).to_u64() } else { 1 << 62 }
-            let rows = e.pic.code(mut b, source, key, plan.qp, limit)?
-            if rows == e.pic.rows { break }
-            plan = e.rate.again(plan, b.pos.to_f64() * e.pic.rows.to_f64() / rows.to_f64())
-            b.rewind(0)
-            e.slice(mut b, key, plan.qp)
-        }
-        e.rate.learn(plan, b.pos, key)
-    }
-    e.pic.complete()?
-    b.finish()
-    e.since += 1
-    if key { e.keys += 1 }
+/// The QP that the plan of a picture starts from.
+priv fn Encoder.quantizer(e: Encoder, kind: u64) -> i64 {
+    let base = if e.crf >= 0 { e.crf } else { e.qp }
+    let q = if kind == KEY && e.crf >= 0 { base - KEY_OFFSET } else if kind == BETWEEN { base + B_OFFSET } else { base }
+    std.num.clamp(q, 0, 51)
+}
 
-    let unit = nal(if key { 0x65 } else { 0x61 }, b.data)
+/// Codes one picture of a kind and returns its access unit.
+priv fn Encoder.picture(mut e: Encoder, source: [u8], kind: u64, poc: i64) -> Vec<u8> fails { Error } {
+    let key = kind == KEY
+    if key { e.since = 0 }
+    let frame_num: u64 = if key { 0 } else { (e.refnum + 1) % (1u64 << FRAME_BITS) }
+    let plan = if e.adaptive { e.rate.plan(source, e.pic.cols, e.pic.rows, e.since, e.gop) }
+        else { Plan.fixed(e.quantizer(kind)) }
+    if e.crf >= 0 { e.pic.offsets = aq_offsets(source, e.pic.cols, e.pic.rows, e.aq) }
+    let b = Bits { data: Vec.with_capacity(e.w * e.h / 8), pos: 0 }
+    if kind == BETWEEN {
+        e.slice(mut b, kind, plan.qp, frame_num, poc)
+        e.pic.code_b(mut b, source, plan.qp, poc, e.poc_old, e.poc_ref)?
+        e.pic.complete_b()?
+    } else {
+        e.pic.prepare(key)
+        e.slice(mut b, kind, plan.qp, frame_num, poc)
+        if !e.adaptive { let _ = e.pic.code(mut b, source, key, plan.qp, 1 << 62)? }
+        else {
+            // A picture far over its budget is coded again.
+            for attempt in 0..3 {
+                let limit: u64 = if attempt < 2 && plan.qp < MAX_QP { (plan.most * 1.3).to_u64() } else { 1 << 62 }
+                let rows = e.pic.code(mut b, source, key, plan.qp, limit)?
+                if rows == e.pic.rows { break }
+                plan = e.rate.again(plan, b.pos.to_f64() * e.pic.rows.to_f64() / rows.to_f64())
+                b.rewind(0)
+                e.slice(mut b, kind, plan.qp, frame_num, poc)
+            }
+            e.rate.learn(plan, b.pos, key)
+        }
+        e.pic.complete()?
+        e.since += 1
+        if key { e.keys += 1 }
+        e.refnum = frame_num
+        e.poc_old = e.poc_ref
+        e.poc_ref = poc
+    }
+    b.finish()
+
+    let unit = nal(if key { 0x65 } else if kind == PREDICTED { 0x61 } else { 0x01 }, b.data)
     let out = Vec.with_capacity<u8>(unit.len() + 4)
     for shift in [24u64, 16, 8, 0] { out.push((unit.len() >> shift & 0xFF).to_u8()) }
     out.push_bytes(unit)
     out
+}
+
+/// Codes the waiting pictures: the last as an anchor, then the others between the anchors.
+priv fn Encoder.flush(mut e: Encoder, mut out: Vec<Coded>) fails { Error } {
+    let n = e.pending.len()
+    if n == 0 { return }
+    let last = e.pending[n - 1].source.clone()
+    let data = e.picture(last, PREDICTED, (e.pending[n - 1].index * 2).to_i64())?
+    out.push(Coded { data, time: e.pending[n - 1].time })
+    for i in 0..n - 1 {
+        let source = e.pending[i].source.clone()
+        let data = e.picture(source, BETWEEN, (e.pending[i].index * 2).to_i64())?
+        out.push(Coded { data, time: e.pending[i].time })
+    }
+    e.pending.truncate(0)
+}
+
+/// Takes the next picture, packed planar YUV 4:2:0, which belongs to the time `time`. Returns the
+/// access units that are ready, in decoding order, each with the time of its picture: none, one
+/// or several, because anchors are coded ahead of the B pictures before them. NAL type 5 means that
+/// decoding can start there, otherwise it is type 1.
+pub fn Encoder.push(mut e: Encoder, pixels: [u8], time: i64) -> Vec<Coded> fails { Error } {
+    if pixels.len() != e.width * e.height * 3 / 2 {
+        fail Error { reason: "picture size does not match the H.264 encoder" }
+    }
+    let out: Vec<Coded> = []
+    let source = pad(pixels, e.width, e.height, e.w, e.h)
+    // A failure does not count the picture, so a key picture that failed is tried again as one.
+    if e.count == 0 || e.count >= e.gop {
+        e.flush(mut out)?
+        let data = e.picture(source, KEY, 0)?
+        out.push(Coded { data, time })
+        e.count = 1
+    } else {
+        e.pending.push(Held { source, time, index: e.count })
+        e.count += 1
+        if e.pending.len() > e.bframes { e.flush(mut out)? }
+    }
+    out
+}
+
+/// Codes the pictures still waiting for an anchor.
+pub fn Encoder.finish(mut e: Encoder) -> Vec<Coded> fails { Error } {
+    let out: Vec<Coded> = []
+    e.flush(mut out)?
+    out
+}
+
+/// Encodes the next picture, packed planar YUV 4:2:0, without B pictures. Returns one access unit of
+/// one NAL unit with a 4-byte length: type 5 for a picture that decoding can start at, otherwise
+/// type 1.
+pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> fails { Error } {
+    if e.bframes > 0 { fail Error { reason: "an H.264 encoder with B pictures needs push" } }
+    let out = e.push(pixels, 0)?
+    out[0].data.clone()
 }
