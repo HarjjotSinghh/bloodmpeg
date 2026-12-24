@@ -6,7 +6,7 @@ The software H.264 and AAC-LC codecs, container handling and streaming logic are
 
 ## Build and test
 
-Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) with a working native toolchain. Tested on macOS arm64 with Xcode Command Line Tools. Make uses the local compiler if present, otherwise it looks for `blood` on PATH. The first build needs access to the two packages pinned in the workspace lockfile.
+Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) with a working native toolchain. Tested on macOS arm64 with Xcode Command Line Tools. Make uses the local compiler if present, otherwise it looks for `blood` on PATH. Make runs `blood pkg fetch` before checking the code. The first build needs network access to download the two packages pinned in the workspace lockfile.
 
 ```sh
 make build

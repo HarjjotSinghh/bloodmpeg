@@ -3,6 +3,7 @@ BIN := out/bmpeg
 
 .PHONY: build test
 build:
+	"$(BLOOD)" pkg fetch
 	"$(BLOOD)" check
 	mkdir -p out
 	"$(BLOOD)" build --frozen app.main --release -o $(BIN)
