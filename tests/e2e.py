@@ -645,6 +645,14 @@ def images():
     subprocess.run([sys.executable, suites / "images.py", binary], check=True)
 
 
+def draw_text():
+    subprocess.run([sys.executable, suites / "draw_text.py", binary], check=True)
+
+
+def ass_subtitles():
+    subprocess.run([sys.executable, suites / "ass_subtitles.py", binary], check=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -688,6 +696,8 @@ with tempfile.TemporaryDirectory() as tmp:
     timing_filters()
     h264_encode()
     images()
+    draw_text()
+    ass_subtitles()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()
