@@ -194,14 +194,15 @@ def biquad_cases():
 def resample_cases():
     wide = work / "smooth.wav"
     write_wav(wide, 2, 44100, smooth(2, 44100, 2.0))
+    narrow = work / "narrow.wav"
+    write_wav(narrow, 1, 22050, smooth(1, 22050, 1.5))
     cases = [(wide, "aresample=22050"), (wide, "aresample=osr=48000"), (wide, "aresample=16000"),
              (wide, "aresample=96000"), (wide, "atrim=start=0.1,aresample=32000"),
-             (work / "m22.wav", "aresample=8000"),
+             (narrow, "aresample=8000"),
              # Samples above full scale and between two 16-bit steps survive a change of rate in a float chain.
              (wide, "volume=4,aresample=48000,volume=0.25"), (wide, "bass=g=20,aresample=48000,volume=0.1"), (wide, "volume=0.002,aresample=48000,volume=300")]
     for source, spec in cases:
-        # The mono fixture has noise up to its Nyquist frequency; only its frame count is checked.
-        compare("resample", source, spec, minimum_snr=50 if source == wide else -200)
+        compare("resample", source, spec, minimum_snr=75)
     compare("resample", wide, "aresample=44100")
     # -ar and -ac after a chain that ends in float clip last.
     after = [("volume=3", "-ar", "16000"), ("volume=3", "-ac", "1"), ("volume=3", "-ar", "48000", "-ac", "1"),
@@ -261,6 +262,7 @@ def silence_cases():
         (stereo, "silencedetect=n=-20dB:d=0", []),
         (stereo, "atrim=start=0.7,silencedetect=n=-20dB:d=0.0005", []),
     ]
+    silent = []
     for source, spec, before in cases:
         want = subprocess.run(["ffmpeg", "-nostdin", "-v", "info", "-y", *before, "-i", str(source), "-af", spec,
                                str(work / "sd_ffmpeg.wav")], capture_output=True, timeout=120,
@@ -270,6 +272,10 @@ def silence_cases():
         got = bmpeg(*before, "-i", str(source), "-af", spec, str(work / "sd_bmpeg.wav"))
         assert silence_lines(got.stderr) == silence_lines(want.stderr), (
             spec, silence_lines(got.stderr), silence_lines(want.stderr))
+        if not silence_lines(want.stderr):
+            silent.append(spec)
+    # Two outputs without any line are equal too, so every case but the default one has to report something.
+    assert silent == ["silencedetect"], silent
     print(f"ok {len(cases)} silencedetect report cases")
     return len(cases)
 
@@ -322,12 +328,7 @@ def refusals():
     for spec, name in cases:
         message = refuse("refusal", stereo, spec)
         print(f"  {spec}: {message.strip()}")
-        if name in ("loudnorm", "atempo", "acompressor", "dynaudnorm"):
-            assert name in message, (spec, message)
-        if name == "no audio samples":
-            assert name in message, (spec, message)
-        if name == "aresample":
-            assert "aresample" in message, (spec, message)
+        assert name in message, (spec, message)
     print(f"ok {len(cases)} refusals")
     return len(cases)
 
