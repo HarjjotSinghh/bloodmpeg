@@ -74,7 +74,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | hue, gblur, unsharp, lutyuv | done | `timing_filters.py` | Exact on yuv420p |
 | drawtext, subtitles | missing | | |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |
-| loudnorm, atempo, acompressor, dynaudnorm | missing | | |
+| loudnorm, atempo, acompressor, dynaudnorm, agate, alimiter | done | `audio_dynamics.py` | Within 1 step of FFmpeg. loudnorm away from 192 kHz is within 0.1 LU |
+| silenceremove, aecho, channelmap, volumedetect, ebur128 | done | `audio_dynamics.py` | |
 
 ## Command line
 
@@ -91,4 +92,4 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 ## Needs a person
 
 1. Apple-only paths (VideoToolbox decoding and encoding) have not been checked since the move to Linux.
-2. Nothing has been pushed. The branches are local until someone approves a push.
+2. `devbox/swarm` is pushed after each merge that passes the full suite. Merging it to `main` and any release need approval.
