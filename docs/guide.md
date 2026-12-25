@@ -197,9 +197,11 @@ Graphs take 1 to 16 inputs. An input is an MP4, MOV, MKV or MPEG-TS video, a PNG
 bmpeg -i main.mp4 -i logo.png -filter_complex "[0:v][1:v]overlay=W-w-10:H-h-10:enable='between(t,1,4)'" logo.mp4
 bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=1:offset=4[v];[0:a][1:a]acrossfade=d=1[a]" -map "[v]" -map "[a]" faded.mp4
 bmpeg -i one.mp4 -i music.wav -filter_complex "[0:v]hflip[v];[0:a][1:a]amix=inputs=2:duration=first[a]" -map "[v]" -map "[a]" scored.mp4
+bmpeg -i silent.mp4 -f lavfi -i anullsrc=r=48000:cl=stereo -shortest -c:v copy -c:a aac quiet.mp4
+bmpeg -f lavfi -i testsrc2=s=640x360:d=5 -f lavfi -i sine=440:r=48000:d=5 -c:a aac test.mp4
 ```
 
-Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. There are no sound sources. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
+Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. The sound sources `sine` and `anullsrc` work in the same two places. bmpeg writes their sound to a temporary WAV file next to the output and removes it afterwards. A source without `d` needs `-t`, `-to` or `-shortest`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 ### Encode and remux
 
