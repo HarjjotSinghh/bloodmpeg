@@ -179,6 +179,69 @@ def bit_rate(work):
         assert 0.85 * rate <= got <= 1.15 * rate, (rate, got)
 
 
+def least_fill(path, peak, size, rate):
+    """What is left at worst in the buffer of a decoder that starts at nine tenths, in bits."""
+    fill = least = 0.9 * size
+    for p in json.loads(command("ffprobe", "-v", "error", "-of", "json", "-show_packets", path))["packets"]:
+        least = min(least, fill - int(p["size"]) * 8)
+        fill = min(fill - int(p["size"]) * 8 + peak / float(rate), size)
+    return least
+
+
+def buffer_limits(work):
+    """-maxrate and -bufsize hold for every picture, across scene cuts and noise."""
+    source = Source(work, "limits", "320x180", 120, filters="noise=alls=20:allf=t:enable='gt(n,50)',hue=h='90*floor(n/40)'")
+    for name, options, peak, size in (
+            ("factor", ("-crf", "16", "-maxrate", "600k", "-bufsize", "600k"), 600e3, 600e3),
+            ("small", ("-crf", "20", "-maxrate", "400k", "-bufsize", "100k", "-preset", "ultrafast"), 400e3, 100e3),
+            ("average", ("-b:v", "400k", "-maxrate", "600k", "-bufsize", "400k"), 600e3, 400e3),
+            ("constant", ("-b:v", "500k", "-bufsize", "250k", "-preset", "fast"), 500e3, 250e3)):
+        out = check(work, source, f"limits_{name}.hevc", *options, floor=15.0)
+        least = least_fill(out, peak, size, source.rate)
+        assert least >= 0, (name, least)
+        got = out.stat().st_size * 8 / (source.frames / float(source.rate))
+        assert got >= 0.5 * peak, f"{name} uses only {got:.0f} of {peak:.0f} bits per second"
+    # A limit that is never reached changes nothing.
+    free = check(work, source, "limits_none.hevc", "-crf", "30", floor=15.0).read_bytes()
+    wide = check(work, source, "limits_wide.hevc", "-crf", "30", "-maxrate", "12M", "-bufsize", "12M", "-level", "5", floor=15.0).read_bytes()
+    assert abs(len(free) - len(wide)) < 16, (len(free), len(wide))
+
+
+def two_passes(work):
+    """The second pass meets the rate with an even quality, and refuses a log that is not its own."""
+    source = Source(work, "passes", "320x180", 150, filters="noise=alls=20:allf=t:enable='gt(n,50)',hue=h='90*floor(n/40)'")
+    log = work / "passes"
+    first = check(work, source, "pass_1.hevc", "-b:v", "500k", "-pass", "1", "-passlogfile", log, floor=15.0)
+    assert Path(f"{log}-0.log").exists(), "no log"
+    second = check(work, source, "pass_2.hevc", "-b:v", "500k", "-pass", "2", "-passlogfile", log, floor=15.0)
+    rates = [p.stat().st_size * 8 / (source.frames / float(source.rate)) / 1000 for p in (first, second)]
+    assert 0.95 * 500 <= rates[1] <= 1.05 * 500, rates
+    held = check(work, source, "pass_2_held.hevc", "-b:v", "500k", "-maxrate", "800k", "-bufsize", "800k",
+                 "-pass", "2", "-passlogfile", log, floor=15.0)
+    assert least_fill(held, 800e3, 800e3, source.rate) >= 0
+    other = Source(work, "passes_other", "160x96", 5)
+    longer = Source(work, "passes_longer", "320x180", 151)
+    options = ("-c:v", "libx265", "-b:v", "500k", "-pass", "2")
+    broken = work / "broken"
+    Path(f"{broken}-0.log").write_text("no log\n")
+    for path, prefix in ((other.path, log), (longer.path, log), (source.path, broken), (source.path, work / "missing")):
+        out = work / "pass_refused.mp4"
+        bmpeg("-i", path, *options, "-passlogfile", prefix, out, reject=True)
+        assert not out.exists(), "an output exists"
+
+
+def levels_and_tunes(work, source):
+    for name, value in (("3", 90), ("4.1", 123), ("51", 153), ("6.2", 186)):
+        assert probe(check(work, source, "level.mp4", "-level", name))[0]["level"] == value, name
+    quality = {}
+    for tune in ("", "psnr", "ssim", "zerolatency"):
+        out = check(work, source, "tune.mp4", *(("-tune", tune) if tune else ()))
+        quality[tune] = out.read_bytes()
+        times = [p["pts"] for p in probe(out)[1]]
+        assert tune != "zerolatency" or times == sorted(times), "B pictures without latency"
+    assert quality[""] == quality["ssim"] != quality["psnr"], "the tunes have the wrong effect"
+
+
 def same_times(work, source, suffix, *options, slack=Fraction(0)):
     """Display times, durations and the entry are those of FFmpeg with libx265."""
     out = check(work, source, f"times{suffix}", *options)
@@ -293,6 +356,10 @@ def refusals(work, source):
         ("profile", y4m, (*codec, "-profile:v", "main10"), "mp4"), ("tune", y4m, (*codec, "-tune", "grain"), "mp4"),
         ("x265 parameters", y4m, (*codec, "-x265-params", "ref=4"), "mp4"),
         ("largest rate", y4m, (*codec, "-maxrate", "1M"), "mp4"), ("two passes", y4m, (*codec, "-pass", "1"), "mp4"),
+        ("buffer alone", y4m, (*codec, "-bufsize", "1M"), "mp4"), ("level", y4m, (*codec, "-level", "7"), "mp4"),
+        ("low level", y4m, (*codec, "-level", "1"), "mp4"),
+        ("tiny buffer", y4m, (*codec, "-maxrate", "1M", "-bufsize", "10k"), "mp4"),
+        ("buffer and quantizer", y4m, (*codec, "-qp", "20", "-maxrate", "1M", "-bufsize", "1M"), "mp4"),
         ("repeated option", y4m, (*codec, "-crf", "20", "-crf", "21"), "mp4"),
         ("WebM", y4m, codec, "webm"), ("AVI", y4m, codec, "avi"), ("IVF", y4m, codec, "ivf"),
         ("cut input", cut, codec, "mp4"), ("cut input, bare", cut, codec, "hevc"),
@@ -320,6 +387,9 @@ def tests(work):
     yield "noise, flat pictures and cuts", lambda: noise(work)
     yield "key pictures and rows of B pictures", lambda: key_pictures(work, plain)
     yield "bit rate", lambda: bit_rate(work)
+    yield "buffer limits", lambda: buffer_limits(work)
+    yield "two passes", lambda: two_passes(work)
+    yield "levels and tunes", lambda: levels_and_tunes(work, plain)
     yield "containers", lambda: containers(work, {
         "25": plain, "ntsc": Source(work, "ntsc", "176x144", 40, "30000/1001"), "60": Source(work, "60", "176x144", 40, "60")})
     yield "sound", lambda: sound(work, plain)
