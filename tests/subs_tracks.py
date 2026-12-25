@@ -227,6 +227,14 @@ def test_windows(tmp):
 
 # ---------------------------------------------------------------- from films
 
+def test_copy_between_mp4_and_mov(tmp):
+    d = files(tmp)
+    for a, b in (("mp4", "mp4"), ("mp4", "mov"), ("mov", "mov"), ("mov", "mp4")):
+        both(d, f"{a}-{b}.{b}", "-i", with_subs(d, a), "-map", "0", "-c", "copy")
+        both(d, f"{a}-{b}-one.{b}", "-i", with_subs(d, a), "-map", "0:v", "-map", "0:s:1", "-c", "copy")
+        both(d, f"{a}-{b}-none.{b}", "-i", with_subs(d, a), "-c", "copy")
+
+
 def test_mp4_into_mkv(tmp):
     d = files(tmp)
     for codec in ("srt", "ass", "webvtt"):
