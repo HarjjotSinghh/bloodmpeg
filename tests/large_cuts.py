@@ -647,10 +647,16 @@ def matroska(_):
             kept = {h for _, h, _ in expected}
             wanted_pixels = b"".join(pictures[i * size:(i + 1) * size] for i, (_, h, _) in enumerate(whole) if h in kept)
             assert pixels(target) == wanted_pixels, (label, name, "decodes to other pictures")
-    # Nothing in the range, and a file with no video frames in the range, leave nothing behind.
+    # With -ss after the input and past the end there is nothing in the range, and nothing is left behind.
+    # Before the input, FFmpeg starts at the last frame there is.
+    ffmpeg("-ss", "5", "-i", "src.mkv", "-c", "copy", "ffmpeg.mkv")
+    theirs = mkv_packets("ffmpeg.mkv")
+    assert theirs == [(0, whole[-1][1], True)], theirs
     for name, path in inputs.items():
-        text = refusal(*cut_args(path, "5", None, f"mkv-refused-{name}.mkv", before=name != "small"))
+        text = refusal(*cut_args(path, "5", None, f"mkv-refused-{name}.mkv", before=False))
         assert "no video frames in the requested range" in text, (name, text)
+        accept(*cut_args(path, "5", None, f"mkv-last-{name}.mkv", before=True))
+        assert mkv_packets(f"mkv-last-{name}.mkv") == theirs, name
     code, text, peak = measured(*cut_args(inputs["4GiB"], "1.2", "0.4", "mkv-memory.mkv"))
     assert code == 0 and peak <= MEMORY_CEILING, (code, text, peak / MIB)
     print(f"PASS {len(MKV_CUTS)} cuts of FFV1 Matroska files over 256 MiB and over 4 GiB: same frames and times as FFmpeg's "
