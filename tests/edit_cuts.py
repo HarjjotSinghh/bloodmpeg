@@ -112,11 +112,13 @@ def check_end_refused(work, src):
     assert isinstance(got, str) and "cannot end at" in got, got
 
 
-def check_streaming_refused(work, src):
-    """Streamed output has no edit list, so a start between keyframes is refused with a message."""
-    out = work / "stream.mp4"
-    mov.bmpeg("-ss", "1.3", "-i", str(src), "-c", "copy", "-movflags", "frag_keyframe+empty_moov", str(out), reject=True)
-    assert not out.exists()
+def check_streaming(work, src):
+    """Streamed output that starts between keyframes shows the pictures of FFmpeg at the same times."""
+    out, ref = work / "stream.mp4", work / "stream.ref.mp4"
+    flags = ["-ss", "1.3", "-i", str(src), "-c", "copy", "-movflags", "frag_keyframe+empty_moov"]
+    bmpeg(*flags, str(out))
+    ffmpeg(*flags, str(ref))
+    assert probe(out)[1] == probe(ref)[1], (probe(out)[1][:3], probe(ref)[1][:3])
 
 
 def check_reencode(work, src, ss, t):
@@ -165,7 +167,7 @@ def tests(work):
     yield "hidden frames show before zero", lambda: check_hidden(work, ordered)
     for ss in ["1.3", "2"]:
         yield f"B-frames, encoded again, -ss {ss}", (lambda s=ss: check_reencode(work, ordered, s, "1"))
-    yield "streamed output is refused", lambda: check_streaming_refused(work, ordered)
+    yield "streamed output", lambda: check_streaming(work, ordered)
 
 
 def main():
