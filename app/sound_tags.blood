@@ -1,0 +1,557 @@
+namespace app
+
+// Sound files keep the tags ahead of the packets. Only the header changes, even on a stream copy.
+
+/// Match keys without regard to case, keeping the spelling of custom keys. Empty values are deletions.
+priv fn stag_set(m: MadeExtras) -> TagSet fails { Problem } {
+    let set = TagSet { keys: m.keys.clone(), values: m.values.clone() }
+    for item in m.user {
+        let (key, value) = tag_split(item)?
+        let lower = sub_lower(key)
+        let name = key.clone()
+        for old in set.keys { if sub_lower(old) == lower { name = old.clone(); break } }
+        set.put(name, value)
+    }
+    set
+}
+
+priv fn stag_frame(key: str) -> str {
+    match sub_lower(key) {
+        "album" => "TALB", "composer" => "TCOM", "genre" => "TCON", "copyright" => "TCOP",
+        "encoded_by" => "TENC", "title" => "TIT2", "language" => "TLAN", "artist" => "TPE1",
+        "album_artist" => "TPE2", "performer" => "TPE3", "disc" => "TPOS", "publisher" => "TPUB",
+        "track" => "TRCK", "encoder" => "TSSE", "lyrics" => "USLT", "compilation" => "TCMP",
+        "date" => "TDRC", "creation_time" => "TDEN", "album-sort" => "TSOA", "artist-sort" => "TSOP",
+        "title-sort" => "TSOT", "disc_subtitle" => "TSST", "grouping" => "TIT1", "comment" => "COMM",
+        _ => "TXXX",
+    }
+}
+
+priv fn stag_sync(mut out: Vec<u8>, n: u64) fails { Problem } {
+    if n > 0x0FFFFFFF { fail Problem { message: "ID3 tag exceeds 28 bits" } }
+    for i in 0..4u64 { out.push((n >> (21 - 7 * i) & 127).to_u8()) }
+}
+
+priv fn stag_put(mut out: Vec<u8>, name: str, part: [u8]) fails { Problem } {
+    out.push_bytes(std.bytes.of_str(name))
+    stag_sync(mut out, part.len())?
+    out.push_u16_be(0)
+    out.push_bytes(part)
+}
+
+priv fn stag_text(mut out: Vec<u8>, key: str, value: str) fails { Problem } {
+    if value.is_empty() { return }
+    let name = stag_frame(key)
+    let body: Vec<u8> = [3]
+    if name == "TXXX" { body.push_bytes(std.bytes.of_str(key)); body.push(0) }
+    if name == "COMM" || name == "USLT" { body.push_bytes(b"und"); body.push(0) }
+    body.push_bytes(std.bytes.of_str(value))
+    body.push(0)
+    stag_put(mut out, name, body)?
+}
+
+/// ID3v2.4. Chapter offsets are unknown, so only their times count.
+fn stag_id3(m: MadeExtras) -> Vec<u8> fails { Problem } {
+    let set = stag_set(m)?
+    let body: Vec<u8> = []
+    for i in 0..set.keys.len() { stag_text(mut body, set.keys[i], set.values[i])? }
+    for i in 0..m.chapters.len() {
+        let c = m.chapters[i]
+        let ch = std.bytes.of_str("ch$i")
+        ch.push(0)
+        if cut_ms(c.end_ns) > 0xFFFFFFFF || cut_ms(c.start_ns) > 0xFFFFFFFF { fail Problem { message: "chapter exceeds ID3 time range" } }
+        ch.push_u32_be(cut_ms(c.start_ns).to_u32())
+        ch.push_u32_be(cut_ms(c.end_ns).to_u32())
+        ch.push_u32_be(0xFFFFFFFF)
+        ch.push_u32_be(0xFFFFFFFF)
+        stag_text(mut ch, "title", c.title)?
+        stag_put(mut body, "CHAP", ch)?
+    }
+    if body.is_empty() { return [] }
+    let out: Vec<u8> = [73, 68, 51, 4, 0, 0]
+    stag_sync(mut out, body.len())?
+    out.push_bytes(body)
+    out
+}
+
+/// Vorbis comments, shared by FLAC and both Ogg codecs.
+fn stag_lines(m: MadeExtras) -> Vec<str> fails { Problem } {
+    let set = stag_set(m)?
+    let lines: Vec<str> = []
+    for i in 0..set.keys.len() {
+        if set.values[i].is_empty() { continue }
+        let name = match sub_lower(set.keys[i]) {
+            "album_artist" => "ALBUMARTIST", "track" => "TRACKNUMBER", "disc" => "DISCNUMBER",
+            "disc_subtitle" => "DISCSUBTITLE", "comment" => "DESCRIPTION", _ => set.keys[i].clone(),
+        }
+        lines.push("$name=${set.values[i]}")
+    }
+    for i in 0..m.chapters.len() {
+        let name = "CHAPTER${sub_pad(i, 3)}"
+        let c = m.chapters[i]
+        lines.push("$name=${sub_clock(cut_ms(c.start_ns), ".")}")
+        if !c.title.is_empty() { lines.push("${name}NAME=${c.title}") }
+    }
+    lines
+}
+
+fn stag_comments(lines: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(5)
+    out.push_bytes(b"bmpeg")
+    out.push_u32_le(lines.len().to_u32())
+    for line in lines {
+        out.push_u32_le(line.len().to_u32())
+        out.push_bytes(std.bytes.of_str(line))
+    }
+    out
+}
+
+// The probe's text decoders run on individual metadata blocks. Skip sample data, even in large WAVs.
+const STAG_LIMIT: u64 = 16 * 1024 * 1024
+
+priv fn stag_read(fd: std.os.Fd, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, n, mut bytes)?
+    bytes.into_vec()
+}
+
+/// Extract CHAP and lyrics, which the text-only probe skips.
+priv fn stag_frames(mut m: MadeExtras, d: [u8], mut fields: Vec<FfpField>) {
+    if d.len() < 10 || (d[3] != 4 && d[3] != 3) || d[5] & 0xC0 != 0 { return }
+    let at: u64 = 10
+    while at + 10 <= d.len() && d[at] != 0 {
+        let n = if d[3] == 4 { ffp_id3_size(d, at + 4) } else { ffp_be(d, at + 4, 4) }
+        let id = ffp_text(d[at..at + 4])
+        at += 10
+        if n > d.len() - at { return }
+        let b = d[at..at + n]
+        at += n
+        if id == "USLT" && n > 4 && b[0] <= 3 {
+            let (_, next) = ffp_id3_text(b, b[0], 4)
+            let (text, _) = ffp_id3_text(b, b[0], next)
+            ffp_put_tag(mut fields, "lyrics", text)
+        }
+        if id != "CHAP" { continue }
+        let p: u64 = 0
+        while p < n && b[p] != 0 { p += 1 }
+        if p + 17 > n { continue }
+        let start = ffp_be(b, p + 1, 4)
+        let end = ffp_be(b, p + 5, 4)
+        let nested: Vec<FfpField> = []
+        ffp_id3_walk(b[p + 17..], d[3] == 4, 0, mut nested)
+        let title = ""
+        for f in nested { if f.key == "title" { title = f.value.clone() } }
+        if end >= start { m.chapters.push(MadeChapter { start_ns: start * 1000000, end_ns: end * 1000000, title }) }
+    }
+}
+
+/// Read at most one comments block or ID3 tag. A bad size never becomes a slice boundary.
+priv fn stag_blocks(mut m: MadeExtras, fd: std.os.Fd, head: [u8], mut fields: Vec<FfpField>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if raw_tag(head, 0, "ID3") && head.len() >= 10 {
+        let n = 10 + ffp_id3_size(head, 6)
+        if n > STAG_LIMIT { return }
+        let tag = stag_read(fd, 0, n)?
+        let _ = ffp_id3(tag, mut fields)
+        stag_frames(mut m, tag, mut fields)
+        // FFmpeg subtracts the demuxer's start time from chapters. Gapless MP3 starts after
+        // the encoder delay and the 529 samples of the synthesis filter.
+        if !m.chapters.is_empty() {
+            let frame = stag_read(fd, n, 4096)?
+            if ffp_mp3(frame, 0) is .Some(h) {
+                if ffp_xing(frame, 0, h) is .Some(x) {
+                    if x.front != 0 || x.back != 0 {
+                        let delay = (x.front + FFP_MP3_DELAY) * 1000000000 / h.rate
+                        for c in mut m.chapters {
+                            c.start_ns -= std.num.min(c.start_ns, delay)
+                            c.end_ns -= std.num.min(c.end_ns, delay)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    let wav = raw_tag(head, 0, "RIFF")
+    let at: u64 = if wav { 12 } else { 4 }
+    for _ in 0..4096 {
+        let h = stag_read(fd, at, 8)?
+        if h.len() < 8 { return }
+        if wav {
+            let size = ffp_le32(h, 4)
+            if raw_tag(h, 0, "LIST") && size <= STAG_LIMIT {
+                let b = stag_read(fd, at + 8, size)?
+                if raw_tag(b, 0, "INFO") { ffp_wav_info(b, mut fields); return }
+            }
+            at += 8 + size + size % 2
+        } else {
+            let size = ffp_be(h, 1, 3)
+            if h[0] & 127 == 4 { ffp_comments(stag_read(fd, at + 4, size)?, mut fields); return }
+            if h[0] >= 128 { return }
+            at += 4 + size
+        }
+    }
+}
+
+priv fn stag_fields(mut m: MadeExtras, fields: [FfpField]) {
+    for f in fields {
+        let key = match f.key { "TCMP" => "compilation", "TSST" | "DISCSUBTITLE" => "disc_subtitle", _ => f.key.clone() }
+        if sub_lower(key) != "encoder" { m.put(key, f.value) }
+    }
+}
+
+fn stag_source(mut m: MadeExtras, path: str, head: [u8], o: Options) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let fields: Vec<FfpField> = []
+    if raw_tag(head, 0, "OggS") {
+        stag_ogg_read(fd, mut fields)?
+        stag_chapters(mut m, fd, mut fields)?
+        // FFmpeg copies Ogg stream tags to another stream, never to the global dictionary.
+        if o.format != "ogg" && o.format != "opus" { fields = [] }
+    } else { stag_blocks(mut m, fd, head, mut fields)? }
+    if !m.chapters.is_empty() && o.trim() {
+        let (from, until) = made_part(o)
+        let kept: Vec<MadeChapter> = []
+        for c in m.chapters {
+            if c.start_ns >= until || c.end_ns <= from { continue }
+            kept.push(MadeChapter { start_ns: std.num.max(from, c.start_ns) - from,
+                end_ns: std.num.min(until, c.end_ns) - from, title: c.title.clone() })
+        }
+        m.chapters = move kept
+    }
+    stag_fields(mut m, fields)
+}
+
+/// BareInput handles MP4 and MKV. For raw sound the same switches apply after reading the headers.
+fn stag_prepare(o: Options, args: [str]) -> MadeExtras needs { std.sys.Fs } {
+    let tags = true
+    let chapters = true
+    for i in 1..args.len() {
+        if args[i] != "-1" { continue }
+        if args[i - 1] == "-map_metadata" { tags = false }
+        if args[i - 1] == "-map_chapters" { chapters = false }
+    }
+    if tags && chapters && o.metadata.is_empty() && !o.trim() && raw_same(o) { return MadeExtras {} }
+    let m = made_from(o.input, o)
+    if o.format == "ogg" || o.format == "opus" {
+        let lang = m.sound.language.clone()
+        if !lang.is_empty() && !(lang == "und" && o.input.ends_with(".mkv")) { m.put("language", lang) }
+        let handler = m.sound.name.clone()
+        if !handler.is_empty() { m.put("handler_name", handler) }
+    }
+    if !tags {
+        m.keys = []
+        m.values = []
+        for c in mut m.chapters { c.title = "" }
+    }
+    if !chapters { m.chapters = [] }
+    m.user = o.metadata.clone()
+    m
+}
+
+// FLAC uses a 24-bit block size. Preserve a speaker mask in the encoder's existing comment.
+priv fn stag_block(comments: [u8], mask: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = comments.len() + mask.len()
+    out.push_u32_be((0x84000000 | n).to_u32())
+    out.push_bytes(comments)
+    if !mask.is_empty() {
+        let count = ffp_le32(comments, 9) + 1
+        for i in 0..4u64 { out[13 + i] = (count >> (8 * i) & 255).to_u8() }
+        out.push_bytes(mask)
+    }
+    out
+}
+
+priv fn stag_flac_comments(m: MadeExtras) -> Vec<u8> fails { Problem } {
+    let tags = MadeExtras { keys: m.keys.clone(), values: m.values.clone(), user: m.user.clone() }
+    let comments = stag_comments(stag_lines(tags)?)
+    if comments.len() + 128 > 0xFFFFFF { fail Problem { message: "FLAC comments exceed 24 bits" } }
+    comments
+}
+
+priv fn stag_mask(d: [u8]) -> Vec<u8> {
+    let at = 8 + ffp_le32(d, 0)
+    let count = ffp_le32(d, at - 4)
+    for _ in 0..count {
+        let n = ffp_le32(d, at)
+        if at + 4 + n > d.len() { break }
+        if n <= 124 && raw_tag(d[at + 4..at + 4 + n], 0, "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=") {
+            return d[at..at + 4 + n].to_vec()
+        }
+        at += 4 + n
+    }
+    []
+}
+
+/// Keep unrelated metadata blocks, including seek tables and pictures. Audio offsets are relative
+/// to the first frame, so they survive a change in the length of the header.
+priv fn stag_flac(d: [u8], m: MadeExtras) -> (Vec<u8>, u64) fails { Problem } {
+    let bad = Problem { message: "FLAC: damaged metadata" }
+    if d.len() < 42 || !raw_tag(d, 0, "fLaC") || d[4] & 127 != 0 || ffp_be(d, 5, 3) != 34 { fail bad }
+    let head = d[..42].to_vec()
+    head[4] = 0
+    let last = d[4] >= 128
+    let at: u64 = 42
+    let mask: Vec<u8> = []
+    while !last {
+        if at + 4 > d.len() { fail bad }
+        last = d[at] >= 128
+        let end = at + 4 + ffp_be(d, at + 1, 3)
+        if end > d.len() { fail bad }
+        let kind = d[at] & 127
+        if kind == 4 { mask = stag_mask(d[at + 4..end]) }
+        else if kind != 1 { head.push(kind); head.push_bytes(d[at + 1..end]) }
+        at = end
+    }
+    head.push_bytes(stag_block(stag_flac_comments(m)?, mask))
+    (head, at)
+}
+
+/// FlacSink writes a blank STREAMINFO (and optionally one speaker mask) before the first frame,
+/// then fills in STREAMINFO with write_at. Intercept just those two writes for both streaming paths.
+layer std.sys.Fs.StagFlac(comments: Vec<u8>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() >= 42 && bytes[0] == 0 && std.sys.Fs.stat_fd(fd)?.len == 0 {
+            std.sys.Fs.write_all(fd, bytes[..42])?
+            let mask = if bytes.len() > 46 { stag_mask(bytes[46..]) } else { [] }
+            std.sys.Fs.write_all(fd, stag_block(comments, mask))?
+        } else { std.sys.Fs.write_all(fd, bytes)? }
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at == 0 && bytes.len() == 42 && raw_tag(bytes, 0, "fLaC") {
+            let head = bytes.to_vec()
+            head[4] = 0
+            return std.sys.Fs.write_at(fd, at, head)?
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// The sink counts only what it wrote itself, excluding the comment inserted by StagFlac.
+fn stag_size(o: Options, size: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if o.format == "flac" && o.made.on { return std.sys.Fs.stat(o.output)?.len }
+    size
+}
+
+/// Hand the streaming converter its normal options. The layer adds the comments in the header.
+fn stag_long(o: Options) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if o.format != "flac" || !o.made.on || (o.made.keys.is_empty() && o.made.chapters.is_empty() && o.metadata.is_empty()) {
+        return long_audio(o)?
+    }
+    let comments = stag_flac_comments(o.made)?
+    let job = Options { metadata: [], ..o.clone() }
+    provide { std.sys.Fs.StagFlac(comments) } { long_audio(job)? }
+}
+
+fn stag_format(format: str) -> bool { format == "mp3" || format == "flac" || format == "ogg" || format == "opus" }
+
+/// Write the new header and the remaining bytes separately, without allocating another file.
+fn stag_write(mut data: Vec<u8>, o: Options) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let head: Vec<u8> = []
+    let at: u64 = 0
+    if o.made.on && o.format == "mp3" {
+        head = stag_id3(o.made)?
+        while at + 10 <= data.len() && raw_tag(data, at, "ID3") {
+            at += 10 + ffp_id3_size(data, at + 6) + (if data[at + 5] & 16 != 0 { 10 } else { 0 })
+        }
+        if at > data.len() { fail Problem { message: "truncated ID3 tag" } }
+    } else if o.made.on && o.format == "flac" && (!o.made.keys.is_empty() || !o.made.chapters.is_empty() || !o.metadata.is_empty() || o.audio == "copy") {
+        let (new_head, skip) = stag_flac(data, o.made)?
+        head = new_head
+        at = skip
+    }
+    if o.made.on && (o.format == "ogg" || o.format == "opus") {
+        let (new_head, skip) = stag_ogg(mut data, o.made)?
+        head = new_head
+        at = skip
+    }
+    if o.to_pipe() { std.sys.Stdio.write_out(head)?; std.sys.Stdio.write_out(data[at..])?; return }
+    let path = o.output
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, head)?
+        std.sys.Fs.write_all(fd, data[at..])?
+    } catch {
+        std.sys.IoError { path: place, kind } => {
+            let regular = try { std.sys.Fs.stat_fd(fd)?.kind is .File } catch { std.sys.IoError { .. } => false }
+            if regular { remove_quiet(path) }
+            fail std.sys.IoError { path: place, kind }
+        }
+    }
+    std.sys.Stdio.eprintln("wrote $path (${head.len() + data.len() - at} bytes)")
+}
+
+// Ogg keeps its tags on the stream. The two codecs share lacing, but only Vorbis has a setup packet.
+priv struct StagHeaders {
+    packets: Vec<Vec<u8>> = []
+    partial: Vec<u8> = []
+    serial: u32 = 0
+    opus: bool = false
+}
+
+priv fn stag_page(d: [u8], at: u64) -> u64 fails { Problem } {
+    let bad = Problem { message: "Ogg: damaged page" }
+    if at + 27 > d.len() || !raw_tag(d, at, "OggS") || d[at + 4] != 0 { fail bad }
+    let body = at + 27 + d[at + 26].to_u64()
+    if body > d.len() { fail bad }
+    let end = body
+    for n in d[at + 27..body] { end += n.to_u64() }
+    if end > d.len() { fail bad }
+    end
+}
+
+/// The last header ends its page. Keep all audio pages intact, including their granule positions.
+priv fn StagHeaders.take(mut h: StagHeaders, page: [u8]) -> bool fails { Problem } {
+    let serial = ffp_le32(page, 14).to_u32()
+    if h.packets.is_empty() { h.serial = serial }
+    if serial != h.serial { fail Problem { message: "Ogg: multiple streams" } }
+    let body = 27 + page[26].to_u64()
+    let at = body
+    for i in 27..body {
+        let n = page[i].to_u64()
+        h.partial.push_bytes(page[at..at + n])
+        at += n
+        if n == 255 { continue }
+        let packet = std.mem.replace(mut h.partial, [])
+        if h.packets.is_empty() {
+            h.opus = raw_tag(packet, 0, "OpusHead")
+            if !h.opus && !raw_tag(packet, 0, "\u{1}vorbis") { fail Problem { message: "Ogg: unknown sound header" } }
+        } else if h.packets.len() == 1 && !raw_tag(packet, 0, if h.opus { "OpusTags" } else { "\u{3}vorbis" }) {
+            fail Problem { message: "Ogg: missing comments" }
+        }
+        h.packets.push(move packet)
+        if h.packets.len() == (if h.opus { 2 } else { 3 }) {
+            if i + 1 != body { fail Problem { message: "Ogg: audio on a header page" } }
+            return true
+        }
+    }
+    false
+}
+
+priv fn stag_ogg_read(fd: std.os.Fd, mut fields: Vec<FfpField>) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let headers = StagHeaders {}
+    let at: u64 = 0
+    while at < STAG_LIMIT {
+        let chunk = stag_read(fd, at, 65307)?
+        let end = stag_page(chunk, 0)?
+        if headers.take(chunk[..end])? {
+            let skip: u64 = if headers.opus { 8 } else { 7 }
+            ffp_comments(headers.packets[1][skip..], mut fields)
+            return
+        }
+        at += end
+    }
+    fail Problem { message: "Ogg headers exceed 16 MiB" }
+}
+
+/// In Opus the end of the last chapter comes from the final granule, in 48 kHz samples.
+priv fn stag_end(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = std.sys.Fs.stat_fd(fd)?.len
+    let d = stag_read(fd, n - std.num.min(n, 65307), 65307)?
+    for i in 0..d.len() {
+        if i + 27 > d.len() || !raw_tag(d, i, "OggS") || d[i + 5] & 4 == 0 { continue }
+        let end = try { stag_page(d, i)? } catch { Problem { .. } => 0 }
+        if end != d.len() { continue }
+        let ticks = ffp_le32(d, i + 6) | (ffp_le32(d, i + 10) << 32)
+        if ticks < 48000000000000 { return ((ticks + 24) / 48) * 1000000 }
+    }
+    0
+}
+
+priv fn stag_digits(key: str) -> bool {
+    for i in 7..10 { if key.byte(i) < 48 || key.byte(i) > 57 { return false } }
+    true
+}
+
+/// Split CHAPTERnnn and CHAPTERnnnNAME from the ordinary stream tags so either can be dropped.
+priv fn stag_chapters(mut m: MadeExtras, fd: std.os.Fd, mut fields: Vec<FfpField>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in fields {
+        if f.key.len() != 10 || !f.key.starts_with("CHAPTER") { continue }
+        if !stag_digits(f.key) { continue }
+        let start = try { time_ns(f.value)? } catch { Problem { .. } => continue }
+        let title = ""
+        for pair in fields { if pair.key == "${f.key}NAME" { title = pair.value.clone(); break } }
+        let n = m.chapters.len()
+        if n != 0 {
+            if start < m.chapters[n - 1].start_ns { continue }
+            m.chapters[n - 1].end_ns = start
+        }
+        m.chapters.push(MadeChapter { start_ns: start, end_ns: start, title })
+    }
+    let count = m.chapters.len()
+    if count == 0 { return }
+    let end = stag_end(fd)?
+    if end > m.chapters[count - 1].start_ns { m.chapters[count - 1].end_ns = end }
+    for f in mut fields {
+        if f.key.starts_with("CHAPTER") && (f.key.len() == 10 || (f.key.len() == 14 && f.key.ends_with("NAME"))) && stag_digits(f.key) {
+            f.value = ""
+        }
+    }
+}
+
+priv fn stag_le(mut d: Vec<u8>, at: u64, n: u32) {
+    for i in 0..4u64 { d[at + i] = (n >> (8 * i).to_u32() & 255).to_u8() }
+}
+
+/// Repaginate only the headers. If their page count changed, renumber and checksum the tail in place.
+fn stag_ogg(mut d: Vec<u8>, m: MadeExtras) -> (Vec<u8>, u64) fails { Problem } {
+    let headers = StagHeaders {}
+    let at: u64 = 0
+    while true {
+        let end = stag_page(d, at)?
+        if end > STAG_LIMIT { fail Problem { message: "Ogg headers exceed 16 MiB" } }
+        let done = headers.take(d[at..end])?
+        at = end
+        if done { break }
+    }
+    let lines = stag_lines(m)?
+    let comment = if headers.opus { std.bytes.of_str("OpusTags") } else { vorbisenc.comment_header("bmpeg", lines) }
+    if headers.opus { comment.push_bytes(stag_comments(lines)) }
+    let setup: Vec<u8> = if headers.opus { [] } else { headers.packets[2].clone() }
+    let (head, sequence) = stag_pages(headers.serial, headers.packets[0], comment, setup)
+    let table = enc_ogg_table()
+    let pos = at
+    while pos < d.len() {
+        let end = stag_page(d, pos)?
+        if ffp_le32(d, pos + 14) != headers.serial.to_u64() { fail Problem { message: "Ogg: multiple streams" } }
+        if ffp_le32(d, pos + 18) != sequence.to_u64() {
+            stag_le(mut d, pos + 18, sequence)
+            stag_le(mut d, pos + 22, 0)
+            let crc = enc_ogg_sum(table, d[pos..end])
+            stag_le(mut d, pos + 22, crc)
+        }
+        sequence += 1
+        pos = end
+    }
+    (head, at)
+}
+
+/// Vorbis uses enc_call before ordinary option parsing. Pass the merged list to its header writer.
+fn stag_vorbis(args: [str]) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if args.len() < 3 { return .None }
+    let output = args[args.len() - 1]
+    if !output.ends_with(".ogg") && !output.ends_with(".oga") && !enc_among(args, "-f") { return .None }
+    let .Some(job) = enc_job(args)? else { return .None }
+    if job.format != "ogg" { return .None }
+    let first = job.inputs[0]
+    let o = Options { input: first[first.len() - 1].clone(), format: "ogg", metadata: job.metadata.clone() }
+    let m = stag_prepare(o, std.os.args())
+    m.chapters = []
+    let lines = stag_lines(m)?
+    let next: Vec<str> = []
+    let at: u64 = 0
+    while at + 1 < args.len() {
+        if args[at] == "-metadata" { at += 2; continue }
+        let width: u64 = if cli_flag(args[at]) { 1 } else { 2 }
+        for k in at..at + width { next.push(args[k].clone()) }
+        at += width
+    }
+    for line in lines { next.push("-metadata"); next.push(line.clone()) }
+    next.push(job.output.clone())
+    .Some(move next)
+}
