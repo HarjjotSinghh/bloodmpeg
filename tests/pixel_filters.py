@@ -161,22 +161,23 @@ def steadied():
 
 
 def ranges():
-    """Compared with the samples that FFmpeg writes without a container: it marks an FFV1 file as full
-    range, which bmpeg does not do, and turns the samples of a marked file back to limited range.
+    """An FFV1 file gets limited range at the end of the graph, unless the options ask for full range.
     On processors other than x86 the two that change the size may be 1 away: see SCALED in graphs.py."""
     cases = [("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
              ("narrow", "scale=320:192:in_range=pc:out_range=tv:flags=bilinear")]
     bad = []
     for name, spec in cases:
-        want = base.ffmpeg("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", "-fps_mode", "passthrough",
-                           "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
-        base.convert("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", "-c:v", "ffv1", f"out_{name}.mkv")
-        base.differ_times(name, base.times(f"out_{name}.mkv"), base.times("a.mp4"))
-        got, most = base.pixels(f"out_{name}.mkv"), 0 if graphs.SAME_ROUNDING or name == "wide_same" else 1
-        if len(got) != len(want) or any(abs(x - y) > most for x, y in zip(got, want)):
-            bad.append(name)
+        for full in ([], ["-color_range", "pc"]):
+            args = ["-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", "-c:v", "ffv1", *full]
+            base.ffmpeg(*args, f"ff_{name}.mkv")
+            base.convert(*args, f"out_{name}.mkv")
+            base.differ_times(name, base.times(f"out_{name}.mkv"), base.times("a.mp4"))
+            got, want = base.pixels(f"out_{name}.mkv"), base.pixels(f"ff_{name}.mkv")
+            most = 0 if graphs.SAME_ROUNDING or name == "wide_same" else 1
+            if len(got) != len(want) or any(abs(x - y) > most for x, y in zip(got, want)):
+                bad.append(name + "".join(full))
     assert not bad, f"{bad} differ from FFmpeg"
-    print(f"PASS {len(cases)} graphs: scale from one range to another", flush=True)
+    print(f"PASS {2 * len(cases)} graphs: scale from one range to another", flush=True)
 
 
 def refusals():
