@@ -1,0 +1,485 @@
+/// Jobs with subtitle tracks: from a file of subtitles, a Matroska file or an MP4 or MOV file into
+/// MP4, MOV and Matroska next to pictures and sound, and out of those into a file of subtitles.
+///
+/// Pictures and sound are made first, by the job that would make them alone, in a file next to the
+/// output. The subtitles then join them in a stream copy, so nothing here depends on the size of a film.
+///
+/// Limits: subtitles come after the pictures and the sound whatever the order of `-map` says, and MP4
+/// files with subtitles cannot be fragmented.
+namespace app
+
+/// An input as far as its subtitles go. At most one of the three is there.
+struct SubsSource {
+    mkv: Vec<mkvread.Mkv> = []
+    film: Vec<mp4read.TrackFile> = []
+    text: Option<SubsText> = .None
+}
+
+/// Subtitle track `track` of input `input`, both counted from 0.
+@derive(Copy)
+struct SubsPick { input: u64, track: u64 }
+
+/// What `-metadata:s:s` adds to a track besides the fields of `SubsText`.
+priv struct SubsTag { track: u64, name: str, value: str }
+
+// ---- inputs ----
+
+/// "mkv" or "mp4" by the first bytes of a file, or empty.
+priv fn subs_sniff(path: str) -> str needs { std.sys.Fs } {
+    if !carry_exists(path) { return "" }
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_at(fd, 0, 12, mut head)?
+    } catch { std.sys.IoError { .. } => return "" }
+    let d = head.view_of()
+    if d.len() >= 4 && std.bytes.eq(d[0..4], b"\x1a\x45\xdf\xa3") { return "mkv" }
+    if d.len() < 8 { return "" }
+    for name in ["ftyp", "moov", "mdat", "free", "skip", "wide"] { if std.bytes.eq(d[4..8], std.bytes.of_str(name)) { return "mp4" } }
+    ""
+}
+
+/// Opens an input. A file of another kind has no subtitles.
+fn subs_open(path: str) -> SubsSource needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if subs_is_text(path) { return SubsSource { text: .Some(subs_read_file(load(path)?)?) } }
+    let kind = subs_sniff(path)
+    if kind == "mkv" { return SubsSource { mkv: [mkv_open(path)?] } }
+    if kind != "mp4" { return SubsSource {} }
+    let film = try { mp4read.open_tracks(path)? } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+        std.sys.IoError { path: file, kind: why } => fail std.sys.IoError { path: file, kind: why }
+    }
+    SubsSource { film: [move film] }
+}
+
+/// Where the subtitle tracks are in the list of the file.
+priv fn SubsSource.places(s: SubsSource) -> Vec<u64> {
+    if s.text.is_some() { return [0] }
+    if !s.mkv.is_empty() { return [i for i in 0..s.mkv[0].tracks.len() if s.mkv[0].tracks[i].kind == 17] }
+    if s.film.is_empty() { return [] }
+    [i for i in 0..s.film[0].others.len() if !std.bytes.eq(s.film[0].others[i].handler, b"tmcd")]
+}
+
+/// Whether subtitle track `n` is text that can turn into another codec.
+priv fn SubsSource.known(s: SubsSource, n: u64) -> bool {
+    if s.text.is_some() { return true }
+    let i = s.places()[n]
+    if !s.mkv.is_empty() { return subs_is_known(subs_codec_mkv(s.mkv[0].tracks[i].codec)) }
+    let kind = s.film[0].others[i].kind.clone()
+    std.bytes.eq(kind, b"tx3g") || std.bytes.eq(kind, b"text")
+}
+
+/// Whether there is nothing in the file but subtitles.
+priv fn SubsSource.bare(s: SubsSource) -> bool {
+    if s.text.is_some() { return true }
+    if s.places().is_empty() { return false }
+    if s.mkv.is_empty() { return s.film[0].tracks.is_empty() }
+    for t in s.mkv[0].tracks { if t.kind != 17 { return false } }
+    true
+}
+
+/// Reads subtitle track `n`.
+priv fn SubsSource.read(s: SubsSource, n: u64) -> SubsText needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if s.text is .Some(t) { return t.clone() }
+    let i = s.places()[n]
+    if !s.mkv.is_empty() { return subs_read_mkv(s.mkv[0], i)? }
+    subs_read_mp4(s.film, i)?
+}
+
+// ---- which jobs ----
+
+/// Whether every `-c:s` says to copy.
+priv fn SubsJob.copies(job: SubsJob) -> bool {
+    for c in job.codecs { if c.value != "copy" { return false } }
+    job.copy || !job.codecs.is_empty()
+}
+
+/// Whether a map names subtitles alone.
+priv fn SubsJob.maps_subs(job: SubsJob) -> bool {
+    for m in job.maps { if m.sort == 17 { return true } }
+    false
+}
+
+/// Whether a map names everything in an input.
+priv fn SubsJob.maps_all(job: SubsJob) -> bool {
+    for m in job.maps { if m.sort == 0 { return true } }
+    false
+}
+
+/// Whether the command says something about subtitle tracks.
+priv fn SubsJob.asked(job: SubsJob) -> bool {
+    if !job.codecs.is_empty() || !job.tags.is_empty() || !job.flags.is_empty() || job.maps_subs() { return true }
+    for input in job.inputs { if input.text { return true } }
+    false
+}
+
+/// Whether an input has subtitles that can be converted. A file that cannot be read has none here, as the
+/// job that reads its pictures says what is wrong with it.
+priv fn SubsJob.finds(job: SubsJob, sort: str) -> bool needs { std.sys.Fs } {
+    for input in job.inputs {
+        let kind = subs_sniff(input.path)
+        if kind.is_empty() || (!sort.is_empty() && kind != sort) { continue }
+        let s = try { subs_open(input.path)? } catch { _ => continue }
+        for n in 0..s.places().len() { if s.known(n) { return true } }
+    }
+    false
+}
+
+/// Whether a job is for `subs_run`. The jobs that other files do as well stay with them: Matroska copied
+/// to Matroska, a Matroska track copied into a file, and one file of subtitles turned into another.
+priv fn SubsJob.takes(job: SubsJob) -> bool needs { std.sys.Fs } {
+    let one = job.inputs.len() == 1
+    let first = job.inputs[0]
+    if job.format == "srt" || job.format == "vtt" || job.format == "ass" {
+        if first.text && one { return !job.codecs.is_empty() || !job.maps.is_empty() }
+        let kind = subs_sniff(first.path)
+        if kind == "mkv" && one && job.copies() { return false }
+        return !kind.is_empty() || first.text
+    }
+    if job.format.is_empty() { return false }
+    if job.format == "mkv" && one && job.copy_all && job.copies() && job.tags.is_empty() && job.flags.is_empty() {
+        if subs_sniff(first.path) == "mkv" { return false }
+    }
+    if job.asked() { return true }
+    if job.maps_all() { return job.finds(if job.copy_all { "mp4" } else { "" }) }
+    // Matroska gets the subtitles of its input without being asked.
+    job.format == "mkv" && !job.copy_all && job.maps.is_empty() && job.finds("")
+}
+
+/// Makes one output file, with its subtitle tracks. `cli_convert` makes everything else, and never comes
+/// back here: a layer around a call that leads to itself does not compile.
+fn subs_convert(args: Vec<str>) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    if subs_call(args)? { return }
+    cli_convert(args)?
+}
+
+/// Does a job with subtitle tracks. Returns false, and writes nothing, for any other job.
+fn subs_call(args: Vec<str>) -> bool needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let .Some(job) = subs_job(args)? else { return false }
+    for input in job.inputs {
+        if netinput.is_url(input.path) || input.path == "-" || input.path.starts_with("pipe:") || input.path.ends_with(".m3u8") { return false }
+    }
+    if job.no_subs {
+        // Only the options about subtitles have to go.
+        if !job.asked() || job.format.is_empty() || job.format == "srt" || job.format == "vtt" || job.format == "ass" { return false }
+        let .Some(plain) = job.base_args(job.output) else { fail Problem { message: "-sn leaves nothing to write" } }
+        cli_convert(plain)?
+        return true
+    }
+    if !job.takes() { return false }
+    subs_run(mut job)?
+    true
+}
+
+/// Fails for options that a job without pictures and sound has no use for.
+priv fn subs_only(options: [str], known: [str]) fails { Problem } {
+    let i: u64 = 0
+    while i < options.len() {
+        let key = options[i].clone()
+        i += if subs_alone(key) { 1 } else { 2 }
+        let found = false
+        for name in known { if name == key { found = true } }
+        if !found { fail Problem { message: "$key does not go with subtitles alone" } }
+    }
+}
+
+/// Whether an option asks for an MP4 file in fragments.
+priv fn subs_fragments(key: str, value: str) -> bool { key == "-movflags" && (value.contains("frag") || value.contains("empty_moov")) }
+
+/// Makes the pictures and the sound with the options `words`, which end with the output.
+priv fn subs_film(words: [str]) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    for i in 1..words.len() {
+        if subs_fragments(words[i - 1], words[i]) { fail Problem { message: "a fragmented file cannot hold subtitles" } }
+    }
+    let last = words.len() - 1
+    let all: Vec<str> = [w.clone() for w in words[0..last]]
+    all.push("-sn")
+    all.push(words[last].clone())
+    subs_quiet(all)?
+}
+
+// Without messages, as the file is not the one that was asked for.
+priv fn subs_quiet(args: Vec<str>) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    provide { std.sys.Stdio.CliQuiet } { cli_convert(args)? }
+}
+
+/// Leaves out `-map N` for a Matroska file with at most one track of each kind, because it chooses what is
+/// chosen without it. The copy from Matroska into MP4 does not know such a map.
+priv fn subs_unmapped(move words: Vec<str>, sources: [SubsSource]) -> Vec<str> {
+    let at: Option<u64> = .None
+    let maps: u64 = 0
+    for i in 0..words.len() {
+        if words[i] != "-map" { continue }
+        maps += 1
+        if i + 1 < words.len() && !words[i + 1].contains(":") { at = .Some(i) }
+    }
+    let .Some(place) = at else { return words }
+    let films: u64 = 0
+    let single = true
+    for s in sources {
+        if s.bare() { continue }
+        films += 1
+        if s.mkv.is_empty() { single = false; continue }
+        for sort in [1u64, 2] {
+            let count: u64 = 0
+            for t in s.mkv[0].tracks { if t.kind == sort { count += 1 } }
+            if count > 1 { single = false }
+        }
+    }
+    if maps != 1 || films != 1 || !single { return words }
+    [words[i].clone() for i in 0..words.len() if i != place && i != place + 1]
+}
+
+priv fn subs_run(mut job: SubsJob) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let o = Options { input: job.inputs[0].path.clone(), output: job.output.clone() }
+    let is_file = job.format == "srt" || job.format == "vtt" || job.format == "ass"
+    if !is_file && o.to_pipe() { fail Problem { message: "a film with subtitles cannot be written to a pipe" } }
+    carry_free(o)?
+    let sources: Vec<SubsSource> = []
+    for i in 0..job.inputs.len() {
+        if job.inputs[i].text { subs_only(job.inputs[i].before, ["-ss", "-t", "-to", "-f"])? }
+        let s = subs_open(job.inputs[i].path)?
+        if s.bare() { job.inputs[i].text = true }
+        sources.push(move s)
+    }
+    // Everything about the subtitles is known to be right before the pictures take their time.
+    let extra: Vec<SubsTag> = []
+    let tracks = subs_tracks(job, sources, mut extra)?
+    if is_file {
+        subs_only(job.rest, ["-ss", "-t", "-to", "-f", "-c", "-codec", "-vn", "-an", "-metadata"])?
+        if tracks.is_empty() { fail Problem { message: "no subtitle track" } }
+        if tracks.len() > 1 { fail Problem { message: "a subtitle file holds one track, choose it with -map 0:s:N" } }
+        subs_put_file(o, tracks[0].file()?)?
+        return
+    }
+    let middle = carry_temp(o, job.format)?
+    if job.base_args(middle) is .Some(words) {
+        defer carry_remove(middle)
+        subs_film(if job.format == "mkv" { words } else { subs_unmapped(move words, sources) })?
+        if job.format == "mkv" { subs_put_mkv(job, middle, tracks, extra)? } else { subs_put_mp4(job, middle, tracks)? }
+    } else {
+        subs_only(job.rest, ["-ss", "-t", "-to", "-f", "-c", "-codec", "-vn", "-an", "-metadata", "-movflags", "-shortest"])?
+        if tracks.is_empty() { fail Problem { message: "no subtitle track" } }
+        if job.format == "mkv" { subs_put_mkv(job, "", tracks, extra)? } else { subs_put_mp4(job, "", tracks)? }
+    }
+    carry_said(o)?
+}
+
+// ---- tracks of the output ----
+
+/// The tracks that the maps name in their order, or the first one that can be converted. FFmpeg puts
+/// subtitles into MP4 and MOV without a map only when `-c:s` is given.
+priv fn subs_choose(job: SubsJob, sources: [SubsSource]) -> Vec<SubsPick> fails { Problem } {
+    let picks: Vec<SubsPick> = []
+    if job.maps.is_empty() {
+        if (job.format == "mp4" || job.format == "mov") && job.codecs.is_empty() { return picks }
+        for input in 0..sources.len() {
+            for track in 0..sources[input].places().len() { if sources[input].known(track) { return [SubsPick { input, track }] } }
+        }
+        return picks
+    }
+    for m in job.maps {
+        if m.sort == 1 || m.sort == 2 { continue }
+        if m.input >= sources.len() { fail Problem { message: "-map ${m.said} names an input that is not there" } }
+        let count = sources[m.input].places().len()
+        let found = false
+        for track in 0..count {
+            if (m.number ?? track) != track { continue }
+            picks.push(SubsPick { input: m.input, track })
+            found = true
+        }
+        if !found && !m.optional && m.sort == 17 { fail Problem { message: "-map ${m.said} matches no subtitle track" } }
+    }
+    picks
+}
+
+/// Reads, cuts and converts the chosen tracks, and gives them their languages, names and flags.
+priv fn subs_tracks(job: SubsJob, sources: [SubsSource], mut extra: Vec<SubsTag>) -> Vec<SubsText> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let out: Vec<SubsText> = []
+    let whole = subs_window(job.start_ns, job.length_ns)?
+    for p in subs_choose(job, sources)? {
+        let n = out.len()
+        let t = sources[p.input].read(p.track)?
+        t.cut(subs_window(job.inputs[p.input].start_ns, job.inputs[p.input].length_ns)?)
+        t.cut(whole)
+        subs_recode(mut t, job.codec(n), job.format)?
+        subs_name(mut t, job, n, mut extra)?
+        if subs_value(job.flags, n, "") is .Some(said) { subs_flags(mut t, said)? }
+        out.push(move t)
+    }
+    if job.flags.is_empty() {
+        let sorts: Vec<u64> = [17 for _ in out]
+        let flags: Vec<bool> = [t.main for t in out]
+        let main = carry_main(sorts, flags)
+        for i in 0..out.len() { out[i].main = main[i] }
+    }
+    out
+}
+
+/// Brings a track into the codec that `-c:s` names, or the usual one of the output.
+priv fn subs_recode(mut t: SubsText, codec: str, format: str) fails { Problem } {
+    let mp4 = format == "mp4" || format == "mov"
+    // Without a change of codec the names and the settings of the cues stay, which other codecs lack.
+    if codec != "copy" && !(codec.is_empty() && format == "vtt" && t.codec == "webvtt") {
+        let name = codec.clone()
+        if name.is_empty() {
+            if mp4 { fail Problem { message: "subtitles in MP4 and MOV need -c:s mov_text" } }
+            name = if format == "vtt" { "webvtt" } else if format == "mkv" { "ass" } else { format.clone() }
+        }
+        let .Some(target) = subs_encoder(name) else { fail Problem { message: "unknown subtitle codec $name" } }
+        t.turn(target)?
+    }
+    let fits = if mp4 { t.codec == "mov_text" } else if format == "mkv" { t.codec != "mov_text" }
+        else if format == "vtt" { t.codec == "webvtt" } else { t.codec == format }
+    if !fits { fail Problem { message: "subtitle codec ${t.codec} does not fit into $format" } }
+}
+
+/// The name of a Matroska tag: small letters of ASCII become capitals.
+priv fn subs_upper(name: str) -> str {
+    let big: Vec<u8> = [if b >= 97 && b <= 122 { b - 32 } else { b } for b in std.bytes.of_str(name)]
+    std.text.from_utf8_slice(big) ?? name.clone()
+}
+
+/// Applies `-metadata:s:s`.
+priv fn subs_name(mut t: SubsText, job: SubsJob, n: u64, mut extra: Vec<SubsTag>) fails { Problem } {
+    let mp4 = job.format == "mp4" || job.format == "mov"
+    for one in job.tags {
+        if (one.track ?? n) != n { continue }
+        if one.key == "language" {
+            t.language = carry_language(one.value)
+            if t.language.is_empty() && !one.value.is_empty() && one.value != "und" { fail Problem { message: "language ${one.value} is not a code of three small letters" } }
+        } else if one.key == "title" { t.title = one.value.clone() }
+        else if one.key == "handler_name" && mp4 { t.name = one.value.clone() }
+        else if job.format == "mkv" { extra.push(SubsTag { track: n, name: subs_upper(one.key), value: one.value.clone() }) }
+        else { fail Problem { message: "metadata ${one.key} has no place in a subtitle track" } }
+    }
+    if mp4 && t.name.is_empty() { t.name = "SubtitleHandler" }
+}
+
+/// Applies `-disposition:s`: `default` and `forced`, joined by `+`, or `0` for neither.
+priv fn subs_flags(mut t: SubsText, said: str) fails { Problem } {
+    t.main = false
+    t.forced = false
+    if said == "0" { return }
+    for word in said.split("+") {
+        if word == "default" { t.main = true } else if word == "forced" { t.forced = true }
+        else { fail Problem { message: "disposition $said is not supported for subtitles" } }
+    }
+}
+
+// ---- output ----
+
+/// Writes a whole file of subtitles, or standard output.
+fn subs_put_file(o: Options, out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if o.to_pipe() { std.sys.Stdio.write_out(out.view_of())?; return }
+    let sink = CarrySink.open(o.output, false)?
+    errdefer carry_remove(o.output)
+    defer CarrySink.close(move sink)
+    sink.push(out.view_of())?
+    sink.flush()?
+    carry_said(o)?
+}
+
+/// Copies the film at `base`, if there is one, and the tracks into a new MP4 or MOV.
+priv fn subs_put_mp4(job: SubsJob, base: str, tracks: [SubsText]) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let quicktime = job.format == "mov"
+    try {
+        let files: Vec<mp4read.TrackFile> = []
+        let picks: Vec<mp4write.CopyPick> = []
+        let user: Vec<str> = []
+        if base.is_empty() {
+            for i in 1u64..std.num.max(1, job.rest.len()) { if job.rest[i - 1] == "-metadata" { user.push(job.rest[i].clone()) } }
+        } else {
+            files.push(mp4read.open_tracks(base)?)
+            for i in 0..files[0].tracks.len() { if !files[0].tracks[i].spans.is_empty() { picks.push(mp4write.copy_pick(files, 0, i)?) } }
+        }
+        for t in tracks {
+            files.push(t.held()?)
+            picks.push(mp4write.copy_pick(files, files.len() - 1, 0)?)
+        }
+        let kept = mp4write.copy_cut(mut files, picks, 0, 0, .None)?
+        if !base.is_empty() { copy_timecode(mut files, mut kept)? }
+        let extra = carry_extras(files[0], user, TagPlan { quicktime, cover: true, from_ns: 0, until_ns: 0 })?
+        let _ = mp4write.copy_tracks(files, kept, mp4write.CopyForm { quicktime, sound_only: false, extra }, job.output)?
+    } catch {
+        mp4write.Error { reason } => fail Problem { message: "MP4: $reason" },
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+        Problem { message } => fail Problem { message },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+priv fn subs_track_mkv(t: SubsText) -> mkvwrite.TrackInfo {
+    let codec = if t.codec == "srt" { "S_TEXT/UTF8" } else if t.codec == "ass" { "S_TEXT/ASS" } else if t.codec == "webvtt" { "D_WEBVTT/SUBTITLES" } else { t.codec.clone() }
+    mkvwrite.TrackInfo {
+        kind: 17, codec, private: t.private.clone(), width: 0, height: 0, rate: 0, channels: 0, bit_depth: 0, default_ns: 0,
+        delay_ns: 0, preroll_ns: 0, language: if t.language.is_empty() { "und" } else { t.language.clone() }, name: t.title.clone(),
+        main: t.main, forced: t.forced,
+    }
+}
+
+/// Packet `k` as a Matroska block. A WebVTT cue starts with a line for its name and one for its
+/// settings, as FFmpeg writes it.
+priv fn subs_block_mkv(t: SubsText, k: u64) -> Vec<u8> {
+    let p = t.packets[k]
+    if t.codec != "webvtt" { return p.data.clone() }
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str("${p.id}\n${p.tail}\n"))
+    out.push_bytes(p.data)
+    out
+}
+
+/// Copies the film at `base`, if there is one, and the tracks into a new Matroska file.
+priv fn subs_put_mkv(job: SubsJob, base: str, tracks: [SubsText], extra: [SubsTag]) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let films: Vec<mkvread.Mkv> = []
+    let infos: Vec<mkvwrite.TrackInfo> = []
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    let sources: Vec<MkvSource> = []
+    let end_ms: u64 = 0
+    let extras = mkvwrite.Extras.none()
+    if !base.is_empty() {
+        let m = mkv_open(base)?
+        let all = [i for i in 0..m.tracks.len()]
+        for i in all {
+            let t = m.tracks[i]
+            infos.push(mkv_track_info(t, t.main))
+            for k in 0..t.frames.len() {
+                let time = mkv_ms(t.frames[k].time_ns)
+                frames.push(mkv_frame(m, i, k, i, time)?)
+                sources.push(MkvSource { track: i, frame: k })
+                end_ms = std.num.max(end_ms, time + mkv_ms(mkv_length(t, k)))
+            }
+        }
+        extras = mkv_extras(m, all, 0, 0, 0xFFFFFFFFFFFFFFFF, false)
+        extras.files = mkv_files(m)?
+        films.push(move m)
+    }
+    let first = infos.len()
+    for n in 0..tracks.len() {
+        let t = tracks[n]
+        infos.push(subs_track_mkv(t))
+        for k in 0..t.packets.len() {
+            let p = t.packets[k]
+            if p.data.is_empty() { continue }
+            let (time, end) = (sub_ms(p.start), sub_ms(p.end))
+            // Pictures say themselves when they go away.
+            let length = if end == time && !subs_is_known(t.codec) { 0 } else { std.num.max(1, end - time) }
+            frames.push(mkvwrite.FrameInfo { track: first + n, time_ms: time, len: subs_block_mkv(t, k).len(), key: true, discard_ns: 0, duration_ms: length })
+            sources.push(MkvSource { track: first + n, frame: k })
+            end_ms = std.num.max(end_ms, end)
+        }
+    }
+    for one in extra { extras.tags.push(mkvwrite.Tag { track: .Some(first + one.track), name: one.name.clone(), value: one.value.clone() }) }
+    try {
+        mkvwrite.stream_tracks_with(job.output, infos, frames, end_ms.to_f64(), extras, { i => {
+            let s = sources[i]
+            if s.track >= first { .Ok(subs_block_mkv(tracks[s.track - first], s.frame)) } else { mkv_read(films[0], s) }
+        } })?
+    } catch {
+        mkvwrite.TrackError { reason } => fail Problem { message: "Matroska muxer: $reason" },
+        mkvwrite.InputError { reason } => fail Problem { message: reason },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        e => fail Problem { message: "Matroska muxer: $e" }
+    }
+}
