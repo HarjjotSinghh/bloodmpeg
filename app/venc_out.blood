@@ -1,0 +1,376 @@
+namespace app
+
+// Output of the encoders of `venc_options.blood`. The usual MP4 job reads, filters and times the
+// pictures; its sink hands them to a `VencSink` instead of the H.264 encoder. With AAC sound that job
+// writes the whole file. Other sound is converted on its own, like for a WAV or MP3 file, and put
+// beside the pictures in a second step, as `old_avi` does it.
+
+/// Most bytes of encoded pictures. ProRes needs much more than the 256 MiB of the other codecs.
+const VENC_LIMIT: u64 = 1 << 30
+const VENC_PICTURES: u64 = 1000000
+
+enum VencCoder {
+    Off
+    ProRes(proresenc.Encoder)
+    Mpeg4(mpeg4enc.Encoder)
+    Mpeg2(mpeg2enc.Encoder)
+}
+
+/// Collects the encoded pictures of one output.
+struct VencSink {
+    on: bool = false
+    opts: VencOpts = VencOpts {}
+    /// The chroma samples have to move from the left luma sample to the middle, where MPEG-1 has them.
+    centre: bool = false
+    coder: VencCoder = VencCoder.Off
+    movie: VencMovie = VencMovie { tag: "", width: 0, height: 0, frame_ns: 0 }
+    /// When each picture given to the encoder is shown.
+    shown: Vec<u64> = []
+    used: u64 = 0
+}
+
+priv fn venc_prores_error(e: proresenc.Error) -> Problem { Problem { message: "ProRes: ${e.reason}" } }
+
+priv fn venc_mpeg_error(e: mpeg2enc.Error) -> Problem { Problem { message: "MPEG video: ${e.reason}" } }
+
+/// The name of the codec in MP4 and MOV files.
+fn venc_tag(v: VencOpts) -> str {
+    match v.codec {
+        .ProRes => proresenc.tag(v.profile),
+        .Mpeg4 => "mp4v",
+        .Mpeg1 => "mp1v",
+        _ => "mp2v"
+    }
+}
+
+/// Prepares the encoder for pictures of `size`. `fields` is 0 for progressive ProRes frames, and 1 or
+/// 2 when the top or the bottom field comes first.
+fn venc_start(o: Options, size: Geometry, frame_ns: u64, fields: u64) -> VencSink fails { Problem } {
+    let v = o.venc
+    if !v.on { return VencSink {} }
+    let movie = VencMovie { tag: venc_tag(v), width: size.w, height: size.h, frame_ns, colour: v.colour }
+    let coder: VencCoder = match v.codec {
+        .ProRes => {
+            let set = proresenc.Settings { profile: v.profile, width: size.w, height: size.h, fields,
+                primaries: v.colour.primaries, transfer: v.colour.transfer, matrix: v.colour.matrix }
+            if v.vendor.len() == 4 {
+                let letters = std.bytes.of_str(v.vendor)
+                for i in 0u64..4 { set.vendor[i] = letters[i] }
+            }
+            .ProRes(try { proresenc.Encoder.new(set)? } catch { e => fail venc_prores_error(e) })
+        },
+        .Mpeg4 => {
+            let set = mpeg4enc.Settings { width: size.w, height: size.h, frame_ns, quality: v.quality, bits: v.vb, most: v.most, buffer: v.buffer,
+                group: v.gop ?? 12, between: v.bframes, inband: v.file == "avi" }
+            let made = try { mpeg4enc.Encoder.new(set)? } catch { e => fail venc_mpeg_error(e) }
+            movie.head = made.header()
+            .Mpeg4(move made)
+        },
+        _ => {
+            let set = mpeg2enc.Settings { one: v.codec is .Mpeg1, width: size.w, height: size.h, frame_ns, quality: v.quality, bits: v.vb, most: v.most,
+                buffer: v.buffer, group: v.gop ?? 12, between: v.bframes }
+            .Mpeg2(try { mpeg2enc.Encoder.new(set)? } catch { e => fail venc_mpeg_error(e) })
+        }
+    }
+    let centre = v.codec is .Mpeg1 && film_named(o.input)
+    VencSink { on: true, opts: v.clone(), centre, coder: move coder, movie: move movie }
+}
+
+fn venc_sink(o: Options, size: Geometry, frame_ns: u64) -> VencSink fails { Problem } {
+    venc_start(o, size, frame_ns, 0)?
+}
+
+/// Keeps one encoded picture.
+priv fn VencSink.keep(mut s: VencSink, move data: Vec<u8>, stamp: u64, key: bool) fails { Problem } {
+    s.used += data.len()
+    old_refuse(s.used > VENC_LIMIT, "encoded packets exceed 1 GiB")?
+    s.movie.packets.push(move data)
+    s.movie.stamps.push(stamp)
+    s.movie.keys.push(key)
+}
+
+/// Moves the chroma samples of a picture from the left to the middle, as FFmpeg does for MPEG-1.
+fn venc_centre(frame: [u8], w: u64, h: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let planes = std.tasks.par_map_dynamic([0u64, 1], 1, |n| {
+        let out = Vec.with_capacity<u8>(w * h / 4)
+        scale_sited(frame, w * h + n * (w * h / 4), w / 2, h / 2, w / 2, h / 2, SCALE_BICUBIC, SITE_LEFT, SITE_CENTRE, 1, mut out)
+        out
+    })
+    let out = Vec.with_capacity<u8>(frame.len())
+    out.push_bytes(frame[..w * h])
+    for p in planes { out.push_bytes(p) }
+    out
+}
+
+/// Encodes one picture of 8-bit 4:2:0 samples that is shown `stamp` nanoseconds into the output.
+fn VencSink.push(mut s: VencSink, frame: [u8], stamp: u64) needs { std.tasks.Tasks } fails { Problem } {
+    old_refuse(s.shown.len() >= VENC_PICTURES, "too many frames")?
+    if s.coder is .ProRes(_) {
+        let planes = try { proresenc.from_small(frame, s.movie.width, s.movie.height)? } catch { e => fail venc_prores_error(e) }
+        s.push_deep(planes, stamp)?
+        return
+    }
+    s.shown.push(stamp)
+    let coder = std.mem.replace(mut s.coder, VencCoder.Off)
+    match move coder {
+        .Mpeg4(e) => {
+            let made = try { e.push(frame)? } catch { e => fail venc_mpeg_error(e) }
+            s.coder = .Mpeg4(move e)
+            for p in move made { s.keep_shown(p.data, p.order, p.key)? }
+        },
+        .Mpeg2(e) => {
+            let moved = if s.centre { venc_centre(frame, s.movie.width, s.movie.height) } else { frame.to_vec() }
+            let made = try { e.push(moved)? } catch { e => fail venc_mpeg_error(e) }
+            s.coder = .Mpeg2(move e)
+            for p in move made { s.keep_shown(p.data, p.order, p.key)? }
+        },
+        _ => {}
+    }
+}
+
+/// Keeps the packet of the picture that came in as number `order`.
+priv fn VencSink.keep_shown(mut s: VencSink, data: [u8], order: u64, key: bool) fails { Problem } {
+    let stamp = s.shown[order]
+    s.keep(data.to_vec(), stamp, key)?
+}
+
+/// Encodes the pictures that wait for a later one.
+priv fn VencSink.flush(mut s: VencSink) needs { std.tasks.Tasks } fails { Problem } {
+    let coder = std.mem.replace(mut s.coder, VencCoder.Off)
+    match move coder {
+        .Mpeg4(e) => { for p in e.finish() { s.keep_shown(p.data, p.order, p.key)? } },
+        .Mpeg2(e) => { for p in e.finish() { s.keep_shown(p.data, p.order, p.key)? } },
+        _ => {}
+    }
+}
+
+/// Encodes one picture of 10-bit 4:2:2 samples as ProRes.
+fn VencSink.push_deep(mut s: VencSink, planes: proresenc.Planes, stamp: u64) needs { std.tasks.Tasks } fails { Problem } {
+    s.shown.push(stamp)
+    let coder = std.mem.replace(mut s.coder, VencCoder.Off)
+    match move coder {
+        .ProRes(e) => {
+            let made = try { e.encode(planes)? } catch { e => fail venc_prores_error(e) }
+            s.coder = .ProRes(move e)
+            s.keep(move made, stamp, true)?
+        },
+        _ => fail Problem { message: "10-bit pictures need ProRes video" }
+    }
+}
+
+/// The finished file, or the packed movie when the sound comes later.
+fn VencSink.finish(mut s: VencSink, frame_ns: u64, move audio: Option<mp4read.Audio>) -> Vec<u8> needs { std.tasks.Tasks } fails { Problem } {
+    s.flush()?
+    let movie = std.mem.replace(mut s.movie, VencMovie { tag: "", width: 0, height: 0, frame_ns: 0 })
+    old_refuse(movie.packets.is_empty(), "no video frames")?
+    movie.frame_ns = frame_ns
+    if s.opts.split { return venc_pack(movie) }
+    let sound: VencSound = if move audio is .Some(a) { .Aac(move a) } else { .Silent }
+    venc_file(s.opts, move movie, move sound)?
+}
+
+// The movie on its way out of the MP4 job, which gives bytes.
+
+priv fn venc_pack(m: VencMovie) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity(m.packets.len() * 24 + 1024)
+    for n in [m.width, m.height, m.frame_ns, m.head.len(), m.packets.len()] { o.push_u64_le(n) }
+    o.push_bytes([m.colour.primaries, m.colour.transfer, m.colour.matrix])
+    o.push_bytes(std.bytes.of_str(m.tag))
+    while o.len() < 48 { o.push(0) }
+    o.push_bytes(m.head)
+    for i in 0..m.packets.len() {
+        o.push_u64_le(m.stamps[i])
+        o.push_u64_le(m.packets[i].len() * 2 + (if m.keys[i] { 1 } else { 0 }))
+        o.push_bytes(m.packets[i])
+    }
+    o
+}
+
+priv fn venc_u64(d: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(d, at).to_u64() | std.bytes.load_u32_le(d, at + 4).to_u64() << 32
+}
+
+priv fn venc_unpack(d: [u8], tag: str) -> VencMovie {
+    let m = VencMovie { tag: tag.clone(), width: venc_u64(d, 0), height: venc_u64(d, 8), frame_ns: venc_u64(d, 16),
+        colour: VencColour { primaries: d[40], transfer: d[41], matrix: d[42] } }
+    let at = 48 + venc_u64(d, 24)
+    m.head = d[48..at].to_vec()
+    for _ in 0u64..venc_u64(d, 32) {
+        let size = venc_u64(d, at + 8)
+        m.stamps.push(venc_u64(d, at))
+        m.keys.push(size & 1 == 1)
+        m.packets.push(d[at + 16..at + 16 + size / 2].to_vec())
+        at += 16 + size / 2
+    }
+    m
+}
+
+/// The code whose name FFmpeg shows as `name`, or 2 for unknown.
+priv fn venc_code(name: str, shown: fn(u64) -> str) -> u8 {
+    for i in 0u64..23 { if !name.is_empty() && shown(i) == name { return i.to_u8() } }
+    2
+}
+
+/// The colours that the input says it has. An input that cannot be read this way has unknown ones.
+priv fn venc_colour(path: str) -> VencColour needs { std.sys.Fs } {
+    if netinput.is_url(path) { return VencColour {} }
+    let file = try { ffp_open(path, std.sys.Fs.stat(path)?.len)? } catch {
+        Problem { .. } => return VencColour {},
+        std.sys.IoError { .. } => return VencColour {}
+    }
+    for s in file.streams {
+        if s.kind != "video" { continue }
+        return VencColour {
+            primaries: venc_code(s.primaries, ffp_primaries),
+            transfer: venc_code(s.transfer, ffp_transfer),
+            matrix: venc_code(s.space, ffp_space)
+        }
+    }
+    VencColour {}
+}
+
+/// 16-bit samples as 24-bit ones. The sound of compressed codecs comes with 16 bits.
+priv fn venc_widen(pcm: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pcm.len() / 2 * 3)
+    for i in 0..pcm.len() / 2 { out.push_bytes([0, pcm[i * 2], pcm[i * 2 + 1]]) }
+    out
+}
+
+/// The samples of a WAV file at 16 or 24 bits.
+priv fn venc_pcm(wav: [u8], bits: u64) -> VencPcm fails { Problem } {
+    if bits == 16 {
+        let pcm = try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "WAV: $e" } }
+        return VencPcm { channels: pcm.channels, rate: pcm.rate, bits, bytes: std.mem.take(mut pcm.bytes) }
+    }
+    let wide = try { sound.wide_from_wav(wav)? } catch { e => fail Problem { message: "WAV: $e" } }
+    if wide.coding is .Int16 { wide = sound.Wide { coding: .Int24, bytes: venc_widen(wide.bytes), ..wide } }
+    old_refuse(!(wide.coding is .Int24), "the sound did not become 24-bit PCM")?
+    VencPcm { channels: wide.channels, rate: wide.rate, bits, bytes: std.mem.take(mut wide.bytes) }
+}
+
+/// Ends the pictures with the sound for `-shortest`, and the sound with the pictures. `-frames:v` has
+/// cut the pictures already.
+priv fn venc_ends(mut m: VencMovie, mut p: VencPcm, shortest: bool) {
+    let block = p.channels * p.bits / 8
+    let samples = p.bytes.len() / block
+    if shortest {
+        let shown = m.stamps.clone()
+        shown.sort()
+        let whole = cli_whole_run(shown, samples * 1000000000 / p.rate)
+        // A B picture that stays needs the later picture that comes before it in the file.
+        let count: u64 = 0
+        for i in 0..m.stamps.len() { if whole > 0 && m.stamps[i] <= shown[whole - 1] { count = i + 1 } }
+        m.packets.truncate(count)
+        m.stamps.truncate(count)
+        m.keys.truncate(count)
+    }
+    let end = m.frame_ns
+    for t in m.stamps { end = std.num.max(end, t + m.frame_ns) }
+    p.bytes.truncate(std.num.min(samples, (end.to_f64() * p.rate.to_f64() / 1000000000.0 + 0.5).to_u64()) * block)
+}
+
+/// Makes the whole file when its sound is not AAC. `.None` leaves the job to the usual code, with the
+/// colours of the input noted for the pictures.
+fn venc_job(mut o: Options) -> Option<Vec<u8>>
+    needs { vtenc.Native, vtdec.Toolbox, vp9.Native, av1.Native, hevc.Native, std.sys.Fs, std.sys.Stdio, mp3.Native, opus.Native, netinput.Native, std.os.Libc, std.tasks.Tasks }
+    fails { Problem, std.sys.IoError } {
+    if !o.venc.on { return .None }
+    o.venc.colour = venc_colour(o.input)
+    if !o.venc.split { return .None }
+    let v = o.venc.clone()
+    // Reading the sound changes the options, so these are kept from before.
+    let (early, shortest) = (o.ends_early(), o.shortest)
+    o.no_audio = true
+    let extra = std.mem.take(mut o.extra)
+    let needed = o.require_audio || !extra.is_empty()
+    o.require_audio = false
+    let none: Vec<u8> = []
+    let movie = venc_unpack(convert(o, mut none, .None)?, venc_tag(v))
+    let picture_only = extra.is_empty() && (o.raw_input() || o.image_input() || o.input.ends_with(".ivf") ||
+        o.input.ends_with(".hevc") || o.input.ends_with(".h265"))
+    if picture_only && needed { fail Problem { message: "no audio track" } }
+    if picture_only { return .Some(venc_file(v, move movie, .Silent)?) }
+    if !extra.is_empty() { o.input = move extra }
+    if v.sound == "pcm_s24le" { o.audio = v.sound.clone() }
+    let wav = try { old_avi_wav(mut o)? } catch {
+        Problem { message } => {
+            // A video without sound is fine unless the sound was asked for.
+            if needed || !old_is_silent(message) { fail Problem { message } }
+            []
+        },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    if wav.is_empty() { return .Some(venc_file(v, move movie, .Silent)?) }
+    let pcm = venc_pcm(wav, if v.sound == "pcm_s24le" { 24 } else { 16 })?
+    if early { venc_ends(mut movie, mut pcm, shortest) }
+    if v.sound != "mp3" { return .Some(venc_file(v, move movie, .Pcm(move pcm))?) }
+    let track = old_mp3_out(old_wav(1, pcm.channels, pcm.rate, 16, pcm.bytes)?, v.ab)?
+    .Some(venc_file(v, move movie, .Mp3(move track))?)
+}
+
+// Sources with 10 bits a sample, which the ordinary path would cut to 8.
+
+/// Whether the pictures of the input can go to the encoder as they are.
+fn venc_plain(o: Options) -> bool {
+    o.venc.on && o.venc.codec is .ProRes && o.spec.is_empty() && o.graph.is_empty()
+}
+
+/// Places a deep picture that is shown at `time` and gives its time in the output.
+priv fn venc_place(mut end: CliEnd, o: Options, time: i64, span: u64) -> Option<u64> {
+    let start = o.start_ns.to_i64()
+    if time < start || (o.duration_ns > 0 && time >= start + o.duration_ns.to_i64()) { return .None }
+    let .Some((stamp, _)) = end.place((time - start).to_u64(), span) else { return .None }
+    .Some(stamp)
+}
+
+/// Encodes ProRes pictures again without going through 8 bits.
+fn venc_from_prores(data: [u8], t: OldTrack, o: Options, move audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Problem } {
+    let end = cli_end(o, audio)
+    let sink = VencSink {}
+    for i in 0..t.units.len() {
+        let u = t.units[i]
+        let time = u.time ?? (i * t.frame_ns).to_i64()
+        let .Some(stamp) = venc_place(mut end, o, time, t.frame_ns) else { continue }
+        let p = old_prores_picture(data[u.at..u.at + u.size])?
+        if !sink.on { sink = venc_start(o, geometry(p.width, p.height)?, t.frame_ns, p.fields)? }
+        old_refuse(p.width != sink.movie.width || p.height != sink.movie.height, "the size of the pictures changes")?
+        sink.push_deep(proresenc.Planes { y: std.mem.take(mut p.y), cb: std.mem.take(mut p.cb), cr: std.mem.take(mut p.cr) }, stamp)?
+    }
+    cli_cut_sound(mut audio, end)?
+    sink.finish(t.frame_ns, move audio)?
+}
+
+/// The samples of a 10-bit HEVC picture as 4:2:2.
+priv fn venc_wide(p: hevcdec.Picture) -> proresenc.Planes fails { Problem } {
+    let bytes: Vec<u8> = Vec.with_capacity(p.size())
+    p.write(mut bytes)
+    let all: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 { all.push(std.bytes.load_u16_le(bytes, i * 2)) }
+    let luma = p.width * p.height
+    let small = (p.width + 1) / 2 * ((p.height + 1) / 2)
+    try { proresenc.from_deep(all[..luma], all[luma..luma + small], all[luma + small..luma + small * 2], p.width, p.height)? }
+    catch { e => fail venc_prores_error(e) }
+}
+
+/// Encodes 10-bit HEVC pictures as ProRes. Call it where `hevc_flow_deep` is called.
+fn venc_from_hevc(flow: HevcFlow, mut pump: HevcPump, move first: hevcdec.Picture, o: Options, move audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Problem } {
+    let end = cli_end(o, audio)
+    let sink = venc_start(o, geometry(first.width, first.height)?, flow.frame_ns, 0)?
+    let next = Option.Some(move first)
+    while next.take() is .Some(p) {
+        let time = pump.time(flow, p.tag)
+        if flow.end_ns == 0 || time < flow.end_ns {
+            if venc_place(mut end, o, time, flow.frame_ns) is .Some(stamp) {
+                old_refuse(p.width != sink.movie.width || p.height != sink.movie.height, "the size of the pictures changes")?
+                sink.push_deep(venc_wide(p)?, stamp)?
+            }
+        }
+        pump.decoder.reuse(move p)
+        if time >= 0 && end.done(std.num.max(time - o.start_ns.to_i64(), 0).to_u64()) { break }
+        next = pump.picture(flow)?
+    }
+    cli_cut_sound(mut audio, end)?
+    sink.finish(flow.frame_ns, move audio)?
+}

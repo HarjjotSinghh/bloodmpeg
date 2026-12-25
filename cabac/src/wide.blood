@@ -1,0 +1,188 @@
+namespace cabac
+
+// Residual blocks outside progressive 8-bit 4:2:0 video: field coded macroblocks, 4:2:2 and 4:4:4
+// chroma, and levels of deeper samples.
+
+/// First contexts of field coded blocks (Table 9-34 and Table 9-40). Levels share the frame contexts.
+const SIGNIFICANT_FIELD: [u64; 6] = [277, 292, 306, 321, 324, 436]
+const LAST_FIELD: [u64; 6] = [338, 353, 367, 382, 385, 451]
+
+/// Table 9-43, significant_coeff_flag in field coded 8x8 blocks.
+const SIGNIFICANT_8X8_FIELD: [u8; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5,
+    6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11,
+    9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9,
+    9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 14, 14, 14, 14, 14,
+]
+
+/// Initial values of coded_block_flag for 8x8 blocks, ctxIdx 1012 to 1015. The contexts of Cb and Cr
+/// start the same way. Pairs are for I slices, then for cabac_init_idc 0 to 2.
+const CODED_8X8: [[i64; 8]; 4] = [
+    [-3, 70, -3, 74, -2, 73, -3, 70],
+    [-8, 93, -9, 92, -12, 104, -8, 93],
+    [-10, 90, -8, 87, -9, 91, -10, 90],
+    [-30, 127, -23, 126, -31, 127, -30, 127],
+]
+
+/// The decoder for one slice of any 8 to 14 bit video. `main` serves every syntax element but the
+/// residual blocks of 4:4:4 chroma, whose contexts (460 to 1011) start like those of luma.
+pub struct Wide {
+    pub main: Reader
+    priv cb: [u8; 460]
+    priv cr: [u8; 460]
+    priv coded8: [u8; 12]
+}
+
+/// Starts a slice, see `start`.
+pub fn start_wide(data: [u8], pos: u64, qp: i64, intra: bool, init: u64) -> Wide fails { Error } {
+    let main = start(data, pos, qp, intra, init)?
+    let column = if intra { 0 } else { init * 2 + 2 }
+    let coded8: [u8; 12] = [0; 12]
+    for i in 0u64..12 { coded8[i] = initial_state(CODED_8X8[i % 4][column], CODED_8X8[i % 4][column + 1], qp) }
+    let states = main.states
+    Wide { main, cb: states, cr: states, coded8 }
+}
+
+/// Which residual block comes next.
+@derive(Copy)
+pub struct Kind {
+    /// The category as in `residual`. The luma categories serve 4:4:4 chroma too.
+    pub cat: u64
+    /// Whose contexts to use: 0 for luma and for 4:2:0 or 4:2:2 chroma, 1 for Cb or 2 for Cr in 4:4:4.
+    pub plane: u64
+    /// The macroblock is field coded, or belongs to a field picture.
+    pub field: bool
+    /// Chroma DC has eight levels, for 4:2:2.
+    pub eight: bool
+    /// An 8x8 block has a coded_block_flag. Only 4:4:4 video has them.
+    pub flagged: bool
+}
+
+/// Reads one block. Nonzero levels go to the front of `levels`, highest scan position first, with their
+/// positions in `places`. The result is how many there are. See `residual` for `flags` and for
+/// what a failure means.
+pub fn wide_residual(mut w: Wide, data: [u8], kind: Kind, flags: Neighbors, mut levels: [i32; 64], mut places: [u8; 64])
+    -> u64 fails { Error } {
+    if kind.cat > 5 || kind.plane > 2 { fail Error { reason: "unsupported residual block category" } }
+    let e = w.main.engine
+    if kind.cat != 5 || kind.flagged {
+        let inc = (if flags.left { 1u64 } else { 0 }) + (if flags.top { 2 } else { 0 })
+        let coded = if kind.cat == 5 { decide(mut e, data, mut w.coded8, kind.plane * 4 + inc)? }
+            else {
+                match kind.plane {
+                    0 => decide(mut e, data, mut w.main.states, CODED[kind.cat] + inc)?,
+                    1 => decide(mut e, data, mut w.cb, CODED[kind.cat] + inc)?,
+                    _ => decide(mut e, data, mut w.cr, CODED[kind.cat] + inc)?,
+                }
+            }
+        if coded == 0 {
+            w.main.engine = e
+            return 0
+        }
+    }
+    let total = match kind.plane {
+        0 => wide_levels(mut e, data, mut w.main.states, kind, mut levels, mut places)?,
+        1 => wide_levels(mut e, data, mut w.cb, kind, mut levels, mut places)?,
+        _ => wide_levels(mut e, data, mut w.cr, kind, mut levels, mut places)?,
+    }
+    w.main.engine = e
+    total
+}
+
+/// Reads the significance map. Positions come out lowest first.
+fn wide_map<B: Bins>(mut b: B, data: [u8], mut states: [u8], kind: Kind, mut at: [u8; 64]) -> u64 fails { Error } {
+    let sig = if kind.field { SIGNIFICANT_FIELD[kind.cat] } else { SIGNIFICANT[kind.cat] }
+    let end = if kind.field { LAST_FIELD[kind.cat] } else { LAST[kind.cat] }
+    let size = if kind.eight { 8 } else { SIZE[kind.cat] }
+    // Chroma DC divides the position by NumC8x8, which is 2 in 4:2:2.
+    let step: u64 = if kind.eight { 2 } else { 1 }
+    let total: u64 = 0
+    for i in 0..size - 1 {
+        let (s, l) = if kind.cat == 5 {
+            ((if kind.field { SIGNIFICANT_8X8_FIELD[i] } else { SIGNIFICANT_8X8[i] }).to_u64(), LAST_8X8[i].to_u64())
+        } else if kind.cat == 3 {
+            (std.num.min(i / step, 2), std.num.min(i / step, 2))
+        } else {
+            (i, i)
+        }
+        if B.decision(mut b, data, mut states, sig + s)? == 1 {
+            at[total & 63] = i.to_u8()
+            total += 1
+            if B.decision(mut b, data, mut states, end + l)? == 1 { return total }
+        }
+    }
+    at[total & 63] = (size - 1).to_u8()
+    total + 1
+}
+
+fn wide_levels<B: Bins>(mut b: B, data: [u8], mut states: [u8], kind: Kind, mut levels: [i32; 64], mut places: [u8; 64])
+    -> u64 fails { Error } {
+    let at: [u8; 64] = [0; 64]
+    let total = wide_map(mut b, data, mut states, kind, mut at)?
+    let base = LEVEL[kind.cat]
+    let first = base + 1
+    let more = base + 5
+    // Chroma DC has one context less for larger levels (9-24).
+    let most = base + (if kind.cat == 3 { 8u64 } else { 9 })
+    for i in 0..total {
+        let magnitude: u64 = 1
+        if B.decision(mut b, data, mut states, first)? == 1 {
+            magnitude = 2
+            while magnitude < 15 && B.decision(mut b, data, mut states, more)? == 1 { magnitude += 1 }
+            if magnitude == 15 { magnitude += wide_suffix(mut b, data)? }
+            first = base
+            more = std.num.min(more + 1, most)
+        } else if first != base {
+            first = std.num.min(first + 1, base + 4)
+        }
+        let level = magnitude.to_i32()
+        levels[i & 63] = if B.equiprobable(mut b, data)? == 1 { -level } else { level }
+        places[i & 63] = at[(total - 1 - i) & 63]
+    }
+    total
+}
+
+/// The Exp-Golomb suffix of a level. Levels of 14-bit video stay below 2^22.
+fn wide_suffix<B: Bins>(mut b: B, data: [u8]) -> u64 fails { Error } {
+    let order: u64 = 0
+    while B.equiprobable(mut b, data)? == 1 {
+        order += 1
+        if order == 23 { fail Error { reason: "malformed residual: level out of range" } }
+    }
+    let rest: u64 = 0
+    for _ in 0..order { rest = rest * 2 + B.equiprobable(mut b, data)? }
+    (1u64 << order) - 1 + rest
+}
+
+/// mb_qp_delta like `delta_qp`, for luma of `depth` bits. Each bit widens the range by 3 on both sides.
+pub fn wide_delta_qp(mut r: Reader, data: [u8], prev_nonzero: bool, depth: u64) -> i64 fails { Error } {
+    let most = 52 + 6 * (std.num.clamp(depth, 8, 14).to_i64() - 8)
+    let ctx: u64 = if prev_nonzero { 61 } else { 60 }
+    let code: i64 = 0
+    while bin(mut r, data, ctx)? == 1 {
+        code += 1
+        if code > most { fail Error { reason: "bad mb_qp_delta" } }
+        ctx = if code == 1 { 62 } else { 63 }
+    }
+    if code == most - 1 { fail Error { reason: "bad mb_qp_delta" } }
+    if code % 2 == 0 { -(code / 2) } else { (code + 1) / 2 }
+}
+
+/// ref_idx like `ref_idx`, for fields, which have up to 32 references in a list.
+pub fn wide_ref_idx(mut r: Reader, data: [u8], ctx_inc: u64) -> u64 fails { Error } {
+    let ctx = 54 + ctx_inc
+    let index: u64 = 0
+    while bin(mut r, data, ctx)? == 1 {
+        index += 1
+        if index > 31 { fail Error { reason: "reference index above 31" } }
+        ctx = if index == 1 { 58 } else { 59 }
+    }
+    index
+}
+
+/// A reader that is not in use, for `start_wide` to replace.
+pub fn idle_wide() -> Wide {
+    let main = idle()
+    let states = main.states
+    Wide { main, cb: states, cr: states, coded8: [0; 12] }
+}

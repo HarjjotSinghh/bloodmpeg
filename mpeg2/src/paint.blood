@@ -1,0 +1,156 @@
+namespace mpeg2
+
+// Rebuilds a coded picture from its slices. Neighbouring slices form a job with macroblock rows of its
+// own, so the jobs run at the same time; the picture is put together from their rows afterwards.
+
+/// Where a slice lies in the bytes of the picture, after its start code, and its macroblock row.
+@derive(Copy)
+struct Span {
+    row: u64
+    start: u64
+    end: u64
+}
+
+/// Slices that are decoded one after the other into rows that no other job writes.
+struct Job {
+    spans: Vec<Span>
+    strip: Strip
+    /// The first macroblock of the job, and the one after its last.
+    from: u64
+    to: u64
+    /// A slice went on into the rows of the next job.
+    spilled: bool
+    failure: Option<str>
+    block: [i16; 64]
+}
+
+fn Job.run(mut j: Job, d: [u8], last: [u8], next: [u8], own: [u8], s: Scene, t: Tables) fails { Error } {
+    for i in 0..j.spans.len() {
+        let p = j.spans[i]
+        let r = decode_slice(d[p.start..p.end], mut j.strip, last, next, own, s, t, mut j.block, p.row)?
+        if i == 0 { j.from = r.from } else { refuse(r.from != j.to, "slices are missing or out of order")? }
+        j.to = r.to
+        j.spilled = r.spilled
+        if r.spilled { return }
+    }
+}
+
+/// Runs all jobs. A job keeps its own failure.
+fn run_jobs(mut jobs: [Job], d: [u8], last: [u8], next: [u8], own: [u8], s: Scene, t: Tables) needs { std.tasks.Tasks } {
+    if jobs.len() == 1 { return run_job(mut jobs[0], d, last, next, own, s, t) }
+    std.tasks.par_for_chunks_mut(mut jobs, 1, |_, mut c| { run_job(mut c[0], d, last, next, own, s, t) })
+}
+
+fn run_job(mut j: Job, d: [u8], last: [u8], next: [u8], own: [u8], s: Scene, t: Tables) {
+    j.spilled = false
+    j.failure = .None
+    j.block = [0; 64]
+    try { j.run(d, last, next, own, s, t)? } catch { Error { reason } => { j.failure = .Some(reason) } }
+}
+
+/// Splits `spans`, of which the rows never go down, into at most `most` jobs of about as many rows each.
+/// The first job begins at row 0 and the last one ends at row `rows`. Keeps the memory of the jobs in
+/// `out` for the new ones.
+fn share_slices(mut out: Vec<Job>, spans: [Span], g: Layout, rows: u64, most: u64) {
+    let height = (rows + most - 1) / most
+    let count: u64 = 0
+    let due: u64 = 0
+    for i in 0..spans.len() {
+        let row = spans[i].row
+        if i == 0 || (row >= due && row != spans[i - 1].row) {
+            if out.len() == count {
+                let strip = Strip { row: 0, layout: g, cells: [] }
+                out.push(Job { spans: [], strip, from: 0, to: 0, spilled: false, failure: .None, block: [0; 64] })
+            }
+            out[count].spans.clear()
+            out[count].strip.row = if i == 0 { 0 } else { row }
+            due = out[count].strip.row + height
+            count += 1
+        }
+        out[count - 1].spans.push(spans[i])
+    }
+    out.truncate(count)
+    for i in 0..count {
+        let end = if i + 1 < count { out[i + 1].strip.row } else { rows }
+        out[i].strip.layout = layout_new(g.columns, end - out[i].strip.row, g.halve)
+    }
+}
+
+/// Makes room for the samples of every job.
+fn open_strips(mut jobs: [Job]) {
+    for i in 0..jobs.len() {
+        let size = jobs[i].strip.layout.size()
+        if jobs[i].strip.cells.len() != size { jobs[i].strip.cells = Vec.filled<u8>(size, 0) }
+    }
+}
+
+/// Copies the rows of a job into the frame, or into every second line of it for a field.
+fn Strip.place_in(p: Strip, mut frame: [u8], g: Layout, structure: u64) {
+    for i in 0u64..3 {
+        let from = p.layout.source(i, WHOLE)
+        let into = g.source(i, structure)
+        let first = into.offset + ((p.row * 16) >> (if i == 0 { 0 } else { g.halve })) * into.stride
+        if structure == WHOLE {
+            let count = from.stride * from.height
+            std.slice.copy_from(mut frame[first..first + count], p.cells[from.offset..from.offset + count])
+            continue
+        }
+        for y in 0..from.height {
+            let at = first + y * into.stride
+            let row = from.offset + y * from.stride
+            std.slice.copy_from(mut frame[at..at + from.width], p.cells[row..row + from.width])
+        }
+    }
+}
+
+fn spilled(jobs: [Job]) -> bool {
+    for i in 0..jobs.len() { if jobs[i].spilled { return true } }
+    false
+}
+
+/// Checks that the slices of the jobs follow each other from the first macroblock to the last.
+fn check_jobs(jobs: [Job], count: u64) fails { Error } {
+    let at: u64 = 0
+    for i in 0..jobs.len() {
+        if jobs[i].failure is .Some(reason) { fail Error { reason: reason.clone() } }
+        refuse(jobs[i].from != at, "slices are missing or out of order")?
+        at = jobs[i].to
+    }
+    refuse(at != count, "slices are missing at the end of a picture")?
+}
+
+/// Decodes the slices of the picture in progress, which lie in `d`, into the current frame.
+fn Decoder.paint(mut v: Decoder, d: [u8]) needs { std.tasks.Tasks } fails { Error } {
+    let s = v.scene
+    let g = s.layout
+    let rows = s.rows()
+    for i in 0..v.spans.len() {
+        refuse(v.spans[i].row >= rows, "a slice lies below the picture")?
+        refuse(i > 0 && v.spans[i].row < v.spans[i - 1].row, "slices are missing or out of order")?
+    }
+    let width = std.tasks.Tasks.width()
+    share_slices(mut v.jobs, v.spans, g, rows, if width < 2 || rows < 4 { 1 } else { std.num.min(width * 2, rows / 2) })
+    v.run_shared(d, s)
+    if spilled(v.jobs) {
+        share_slices(mut v.jobs, v.spans, g, rows, 1)
+        v.run_shared(d, s)
+    }
+    check_jobs(v.jobs, g.columns * rows)?
+}
+
+/// Runs the jobs and puts their rows into the frame. One job for a whole frame writes to it directly.
+fn Decoder.run_shared(mut v: Decoder, d: [u8], s: Scene) needs { std.tasks.Tasks } {
+    let direct = v.jobs.len() == 1 && s.head.structure == WHOLE
+    if direct { std.mem.swap(mut v.jobs[0].strip.cells, mut v.cur) } else { open_strips(mut v.jobs) }
+    // A P picture has one reference, the frame that a B picture has after it.
+    if v.both {
+        run_jobs(mut v.jobs, d, v.last, v.next, v.cur, s, v.tables)
+    } else {
+        run_jobs(mut v.jobs, d, v.next, v.next, v.cur, s, v.tables)
+    }
+    if direct {
+        std.mem.swap(mut v.jobs[0].strip.cells, mut v.cur)
+        return
+    }
+    for i in 0..v.jobs.len() { v.jobs[i].strip.place_in(mut v.cur, s.layout, s.head.structure) }
+}

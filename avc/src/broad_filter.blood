@@ -1,0 +1,312 @@
+namespace avc
+
+// The deblocking filter of the general decoder (8.7). It runs over a whole frame or field once its
+// macroblocks are there. In MBAFF frames a frame macroblock and a field macroblock can meet: then
+// the left edge has a strength for each line, and the top edge of a frame macroblock below a field
+// pair is filtered once for each field.
+
+const BROAD_ALPHA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28, 32, 36,
+    40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226, 255, 255,
+]
+const BROAD_BETA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9, 9,
+    10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+]
+/// How far a sample may move, by strength from 1 to 3 and index from 16.
+const BROAD_CLIP: [[u8; 36]; 3] = [
+    [0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13],
+    [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15, 17],
+    [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25],
+]
+
+/// The limits for one edge and strength.
+@derive(Copy)
+priv struct BroadLimits {
+    /// Strength from 0, which leaves the samples alone, to 4.
+    strength: u8 = 0
+    alpha: i32 = 0
+    beta: i32 = 0
+    clip: i32 = 0
+    /// Luma filtering, which reaches three samples on each side.
+    long: bool = true
+    max: i32 = 255
+}
+
+/// The macroblock being filtered.
+@derive(Copy)
+priv struct BroadSpot {
+    /// Its number, row and column, and whether its lines are those of one field.
+    q: u64
+    row: u64
+    col: u64
+    lined: bool
+    edges: BroadEdges
+}
+
+/// Filters the current frame, or the current field of it.
+fn broad_filter(mut w: BroadWork) {
+    let planes: Vec<Vec<u16>> = std.mem.replace(mut w.frames[w.slot].planes, [])
+    let count = if w.parity == 3 { w.rows * w.cols } else { w.rows / 2 * w.cols }
+    for addr in 0..count {
+        let (row, col) = broad_place(w, addr)
+        let q = row * w.cols + col
+        let edges = w.edges[w.mbs[q].slice]
+        if !edges.on { continue }
+        let spot = BroadSpot { q, row, col, lined: w.parity != 3 || w.mbs[q].field, edges }
+        broad_filter_left(w, mut planes, spot)
+        broad_filter_inner(w, mut planes, spot, false)
+        broad_filter_top(w, mut planes, spot)
+        broad_filter_inner(w, mut planes, spot, true)
+    }
+    w.frames[w.slot].planes = planes
+}
+
+/// Whether the edge towards macroblock `p` is to be filtered.
+priv fn broad_crosses(w: BroadWork, spot: BroadSpot, p: u64) -> bool {
+    spot.edges.across || w.mbs[p].slice == w.mbs[spot.q].slice
+}
+
+/// The three inner edges, `flat` for the horizontal ones.
+priv fn broad_filter_inner(w: BroadWork, mut planes: [Vec<u16>], spot: BroadSpot, flat: bool) {
+    let q = spot.q
+    // Without levels and with one vector there is nothing to filter inside.
+    if w.mbs[q].kind == INTER && w.mbs[q].cbp & 15 == 0 && w.mbs[q].skipped && !w.mbs[q].direct { return }
+    let limit = if spot.lined { 2 } else { 4 }
+    for edge in 1..4u64 {
+        if w.mbs[q].eight && edge % 2 == 1 && !(flat && w.c.chroma == 2) { continue }
+        let strengths: [u8; 4] = [0; 4]
+        for i in 0..4u64 {
+            let (here, there) = if flat { (edge * 4 + i, edge * 4 + i - 4) } else { (i * 4 + edge, i * 4 + edge - 1) }
+            strengths[i] = broad_strength(w, q, there, q, here, 3, false, limit)
+        }
+        if strengths == [0; 4] { continue }
+        if flat { broad_flat_edge(w, mut planes, spot, q, edge, strengths, 0) } else { broad_tall_edge(w, mut planes, spot, q, edge, strengths) }
+    }
+}
+
+priv fn broad_filter_left(w: BroadWork, mut planes: [Vec<u16>], spot: BroadSpot) {
+    if spot.col == 0 { return }
+    let q = spot.q
+    let pair = if w.paired { q - spot.row % 2 * w.cols - 1 } else { q - 1 }
+    if !broad_crosses(w, spot, pair) { return }
+    if w.paired && w.mbs[pair].field != w.mbs[q].field { return broad_filter_mixed(w, mut planes, spot, pair) }
+    let strengths: [u8; 4] = [0; 4]
+    let limit = if spot.lined { 2 } else { 4 }
+    for i in 0..4u64 { strengths[i] = broad_strength(w, q - 1, i * 4 + 3, q, i * 4, 4, false, limit) }
+    if strengths != [0; 4] { broad_tall_edge(w, mut planes, spot, q - 1, 0, strengths) }
+}
+
+/// The left edge between a frame and a field macroblock: each line has its own neighbour.
+priv fn broad_filter_mixed(w: BroadWork, mut planes: [Vec<u16>], spot: BroadSpot, pair: u64) {
+    let low = spot.row % 2
+    let sides: [u64; 16] = [0; 16]
+    let strengths: [u8; 16] = [0; 16]
+    for y in 0..16u64 {
+        let (p, line) = if !spot.lined { (pair + y % 2 * w.cols, (y + low * 16) / 2) } else { (pair + (2 * y + low) / 16 * w.cols, (2 * y + low) % 16) }
+        sides[y] = p
+        strengths[y] = broad_strength(w, p, line / 4 * 4 + 3, spot.q, y / 4 * 4, 4, true, 4)
+    }
+    for p in 0..3u64 {
+        let (base, stride) = broad_base(w, spot.row, spot.col, spot.lined, p)
+        let short = p > 0 && w.c.chroma == 1
+        for k in 0..(if short { 8u64 } else { 16u64 }) {
+            let y = if !short { k } else if spot.lined { 2 * k } else { k / 2 * 4 + k % 2 }
+            let limits = broad_limits(w, spot, sides[y], p, strengths[y])
+            broad_line(mut planes[p], base + k * stride, 1, limits)
+        }
+    }
+}
+
+priv fn broad_filter_top(w: BroadWork, mut planes: [Vec<u16>], spot: BroadSpot) {
+    let q = spot.q
+    let intra: u8 = if spot.lined { 3 } else { 4 }
+    if !w.paired || !spot.lined && spot.row % 2 == 1 {
+        let step = if w.parity == 3 { 1u64 } else { 2u64 }
+        if spot.row >= step { broad_filter_above(w, mut planes, spot, q - step * w.cols, intra, false, 0) }
+        return
+    }
+    if spot.row < 2 { return }
+    let pair = (spot.row / 2 * 2 - 2) * w.cols + spot.col
+    let fields = w.mbs[pair].field
+    if spot.lined {
+        let p = if fields { pair + spot.row % 2 * w.cols } else { pair + w.cols }
+        broad_filter_above(w, mut planes, spot, p, 3, !fields, 0)
+    } else if fields {
+        broad_filter_above(w, mut planes, spot, pair, 3, true, 1)
+        broad_filter_above(w, mut planes, spot, pair + w.cols, 3, true, 2)
+    } else {
+        broad_filter_above(w, mut planes, spot, pair + w.cols, 4, false, 0)
+    }
+}
+
+/// The top edge towards macroblock `p`. `half` is 1 or 2 to filter only the lines of one field.
+priv fn broad_filter_above(w: BroadWork, mut planes: [Vec<u16>], spot: BroadSpot, p: u64, intra: u8, mixed: bool, half: u64) {
+    if !broad_crosses(w, spot, p) { return }
+    let strengths: [u8; 4] = [0; 4]
+    let limit = if spot.lined { 2 } else { 4 }
+    for i in 0..4u64 { strengths[i] = broad_strength(w, p, 12 + i, spot.q, i, intra, mixed, limit) }
+    if strengths != [0; 4] { broad_flat_edge(w, mut planes, spot, p, 0, strengths, half) }
+}
+
+/// Filters a vertical edge in all planes, with a strength for each block row.
+priv fn broad_tall_edge(w: BroadWork, mut planes: [Vec<u16>], spot: BroadSpot, other: u64, edge: u64, strengths: [u8; 4]) {
+    for p in 0..3u64 {
+        let small = p > 0 && w.c.chroma != 3
+        if small && edge % 2 == 1 { continue }
+        let (base, stride) = broad_base(w, spot.row, spot.col, spot.lined, p)
+        let across = if small { edge * 2 } else { edge * 4 }
+        let rows = if p > 0 && w.c.chroma == 1 { 2u64 } else { 4u64 }
+        for i in 0..4u64 {
+            if strengths[i] == 0 { continue }
+            let limits = broad_limits(w, spot, other, p, strengths[i])
+            if limits.alpha == 0 { continue }
+            for k in i * rows..(i + 1) * rows { broad_line(mut planes[p], base + across + k * stride, 1, limits) }
+        }
+    }
+}
+
+/// Filters a horizontal edge in all planes, with a strength for each block column.
+priv fn broad_flat_edge(w: BroadWork, mut planes: [Vec<u16>], spot: BroadSpot, other: u64, edge: u64, strengths: [u8; 4], half: u64) {
+    for p in 0..3u64 {
+        let small = p > 0 && w.c.chroma != 3
+        if small && w.c.chroma == 1 && edge % 2 == 1 { continue }
+        if !small && w.mbs[spot.q].eight && edge % 2 == 1 { continue }
+        let (base, stride) = broad_base(w, spot.row, spot.col, spot.lined, p)
+        if half > 0 {
+            base += (half - 1) * stride
+            stride *= 2
+        }
+        let down = if small && w.c.chroma == 1 { edge * 2 } else { edge * 4 }
+        let wide = if small { 2u64 } else { 4u64 }
+        for i in 0..4u64 {
+            if strengths[i] == 0 { continue }
+            let limits = broad_limits(w, spot, other, p, strengths[i])
+            if limits.alpha == 0 { continue }
+            for k in i * wide..(i + 1) * wide { broad_line(mut planes[p], base + down * stride + k, stride, limits) }
+        }
+    }
+}
+
+/// The strength between block `there` of macroblock `p` and block `here` of macroblock `q`. `limit`
+/// is the difference of vertical vectors that counts, in quarter lines.
+priv fn broad_strength(w: BroadWork, p: u64, there: u64, q: u64, here: u64, intra: u8, mixed: bool, limit: i32) -> u8 {
+    if w.mbs[p].kind != INTER || w.mbs[q].kind != INTER { return intra }
+    if broad_has_levels(w, p, there) || broad_has_levels(w, q, here) { return 2 }
+    if mixed { return 1 }
+    if broad_moves(w.frames[w.slot], p, there, q, here, limit) { 1 } else { 0 }
+}
+
+/// Whether the luma transform block around a 4x4 block has levels.
+priv fn broad_has_levels(w: BroadWork, mb: u64, block: u64) -> bool {
+    if !w.mbs[mb].eight { return w.mbs[mb].counts[block] != 0 }
+    let first = block / 8 * 8 + block % 4 / 2 * 2
+    for i in [first, first + 1, first + 4, first + 5] { if w.mbs[mb].counts[i] != 0 { return true } }
+    false
+}
+
+/// Whether two blocks are predicted from other pictures or with clearly other vectors.
+priv fn broad_moves(f: BroadFrame, p: u64, there: u64, q: u64, here: u64, limit: i32) -> bool {
+    let a = f.keys[p * 4 + there / 8 * 2 + there % 4 / 2]
+    let b = f.keys[q * 4 + here / 8 * 2 + here % 4 / 2]
+    let m = f.mv[p * 16 + there]
+    let n = f.mv[q * 16 + here]
+    let straight = a[0] == b[0] && a[1] == b[1]
+    let crossed = a[0] == b[1] && a[1] == b[0]
+    if !straight && !crossed { return true }
+    if straight && !(broad_apart(a[0], m, 0, n, 0, limit) || broad_apart(a[1], m, 1, n, 1, limit)) { return false }
+    if crossed && !(broad_apart(a[0], m, 0, n, 1, limit) || broad_apart(a[1], m, 1, n, 0, limit)) { return false }
+    true
+}
+
+@inline
+priv fn broad_apart(key: i32, m: [i16; 4], i: u64, n: [i16; 4], j: u64, limit: i32) -> bool {
+    if key < 0 { return false }
+    let x = m[2 * i].to_i32() - n[2 * j].to_i32()
+    let y = m[2 * i + 1].to_i32() - n[2 * j + 1].to_i32()
+    x >= 4 || x <= -4 || y >= limit || y <= -limit
+}
+
+priv fn broad_limits(w: BroadWork, spot: BroadSpot, other: u64, p: u64, strength: u8) -> BroadLimits {
+    let (mine, theirs) = (w.mbs[spot.q].qp, w.mbs[other].qp)
+    if p > 0 {
+        mine = broad_chroma_qp(w, mine, p)
+        theirs = broad_chroma_qp(w, theirs, p)
+    }
+    let qp = (mine + theirs + 1) >> 1
+    let a = std.num.clamp(qp + spot.edges.alpha, 0, 51).to_u64()
+    let b = std.num.clamp(qp + spot.edges.beta, 0, 51).to_u64()
+    let shift = (w.c.depth_luma - 8).to_i32()
+    let clip: i32 = if strength > 0 && strength < 4 && a >= 16 { BROAD_CLIP[strength.to_u64() - 1][a - 16].to_i32() } else { 0 }
+    BroadLimits {
+        strength, alpha: BROAD_ALPHA[a].to_i32() << shift, beta: BROAD_BETA[b].to_i32() << shift, clip: clip << shift
+        long: p == 0 || w.c.chroma == 3, max: (1i32 << w.c.depth_luma.to_i32()) - 1
+    }
+}
+
+/// Filters one line across an edge. `at` is the first sample after it, `step` the way across.
+priv fn broad_line(mut d: [u16], at: u64, step: u64, l: BroadLimits) {
+    if l.strength == 0 { return }
+    let p0 = d[at - step].to_i32()
+    let q0 = d[at].to_i32()
+    let p1 = d[at - 2 * step].to_i32()
+    let q1 = d[at + step].to_i32()
+    if (p0 - q0).abs() >= l.alpha || (p1 - p0).abs() >= l.beta || (q1 - q0).abs() >= l.beta { return }
+    if !l.long {
+        if l.strength == 4 {
+            d[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
+            d[at] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u16()
+        } else {
+            broad_shift(mut d, at, step, l.clip + 1, l.max)
+        }
+        return
+    }
+    let p2 = d[at - 3 * step].to_i32()
+    let q2 = d[at + 2 * step].to_i32()
+    let near_p = (p2 - p0).abs() < l.beta
+    let near_q = (q2 - q0).abs() < l.beta
+    if l.strength < 4 {
+        if near_p { d[at - 2 * step] = (p1 + std.num.clamp((p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1, -l.clip, l.clip)).to_u16() }
+        if near_q { d[at + step] = (q1 + std.num.clamp((q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1, -l.clip, l.clip)).to_u16() }
+        let more = (if near_p { 1 } else { 0 }) + (if near_q { 1 } else { 0 })
+        d[at - step] = broad_shifted(p0, p1, q0, q1, l.clip + more, l.max, false)
+        d[at] = broad_shifted(p0, p1, q0, q1, l.clip + more, l.max, true)
+        return
+    }
+    let flat = (p0 - q0).abs() < (l.alpha >> 2) + 2
+    if flat && near_p {
+        let p3 = d[at - 4 * step].to_i32()
+        d[at - step] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u16()
+        d[at - 2 * step] = ((p2 + p1 + p0 + q0 + 2) >> 2).to_u16()
+        d[at - 3 * step] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+    } else {
+        d[at - step] = ((2 * p1 + p0 + q1 + 2) >> 2).to_u16()
+    }
+    if flat && near_q {
+        let q3 = d[at + 3 * step].to_i32()
+        d[at] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u16()
+        d[at + step] = ((p0 + q0 + q1 + q2 + 2) >> 2).to_u16()
+        d[at + 2 * step] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3).to_u16()
+    } else {
+        d[at] = ((2 * q1 + q0 + p1 + 2) >> 2).to_u16()
+    }
+}
+
+/// Moves the two samples at a chroma edge towards each other, by `clip` at most.
+priv fn broad_shift(mut d: [u16], at: u64, step: u64, clip: i32, max: i32) {
+    let p0 = d[at - step].to_i32()
+    let q0 = d[at].to_i32()
+    let p1 = d[at - 2 * step].to_i32()
+    let q1 = d[at + step].to_i32()
+    d[at - step] = broad_shifted(p0, p1, q0, q1, clip, max, false)
+    d[at] = broad_shifted(p0, p1, q0, q1, clip, max, true)
+}
+
+/// The new value of the last sample before the edge, or of the first one after it.
+@inline
+priv fn broad_shifted(p0: i32, p1: i32, q0: i32, q1: i32, clip: i32, max: i32, after: bool) -> u16 {
+    let delta = std.num.clamp(((q0 - p0) * 4 + p1 - q1 + 4) >> 3, -clip, clip)
+    std.num.clamp(if after { q0 - delta } else { p0 + delta }, 0, max).to_u16()
+}

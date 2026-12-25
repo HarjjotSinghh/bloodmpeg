@@ -1,0 +1,203 @@
+namespace mpeg4
+
+// Reading the macroblocks of several pictures at the same time. I, P and S pictures do not look at
+// the macroblocks of others, and a B picture only at those of the reference after it, which comes
+// first in the stream. So the headers of the next chunks are read one after the other, then the
+// macroblocks of all references on all threads, then those of all B pictures. Painting stays in
+// order. What was read ahead is only a store: a picture that is missing in it is read when its turn
+// comes, with the same result and the same failure.
+
+/// The most pictures to read ahead, whatever the chunks hold.
+const MOST_AHEAD: u64 = 64
+
+/// The macroblocks of a picture, as `paint` takes them, and what they leave for later pictures.
+struct Reading {
+    cells: Vec<Cell>
+    list: Vec<i32>
+    side: Side
+    /// All macroblocks were read without a failure.
+    whole: bool
+}
+
+fn reading_new(columns: u64, rows: u64) -> Reading {
+    Reading { cells: [], list: [], side: side_new(columns, rows), whole: false }
+}
+
+/// A picture to read ahead.
+struct Plan {
+    /// Its body lies in this chunk at `from..to`, and its macroblocks begin at `b`.
+    chunk: u64
+    from: u64
+    to: u64
+    b: mpeg2.Bits
+    scene: Scene
+    /// The number of the picture in the stream.
+    number: u64
+    /// For a B picture: how many references of the same plans come before it.
+    after: u64
+}
+
+/// The pictures that were read ahead, and those of them that have been painted already.
+struct Store {
+    first_plans: Vec<Plan>
+    both_plans: Vec<Plan>
+    firsts: Vec<Reading>
+    boths: Vec<Reading>
+    firsts_used: u64
+    boths_used: u64
+}
+
+fn store_new() -> Store {
+    Store { first_plans: [], both_plans: [], firsts: [], boths: [], firsts_used: 0, boths_used: 0 }
+}
+
+fn Store.clear(mut a: Store) {
+    a.first_plans.clear()
+    a.both_plans.clear()
+    a.firsts_used = 0
+    a.boths_used = 0
+}
+
+/// Starts the macroblocks of a picture at `b`, in the memory of `a`.
+fn Reading.walk(mut a: Reading, b: mpeg2.Bits, s: Scene, packet: u32) -> Walk {
+    a.whole = false
+    let w = Walk {
+        b, mb: 0, packet, scale: s.plane.scale, last: [0; 8], cell: cell_new(0),
+        cells: std.mem.take(mut a.cells), list: std.mem.take(mut a.list)
+    }
+    w.cells.clear()
+    w.list.clear()
+    w
+}
+
+/// Takes back the memory of a picture that has been read.
+fn Reading.finish(mut a: Reading, move w: Walk) {
+    let Walk { cells, list, .. } = move w
+    a.cells = cells
+    a.list = list
+    a.whole = true
+}
+
+/// Reads an I, P or S picture.
+fn Reading.read_first(mut a: Reading, b: mpeg2.Bits, d: [u8], s: Scene, t: Tables) fails { mpeg2.Error } {
+    let w = a.walk(b, s, a.side.used + 1)
+    if t.inter.short { read_short(d, s, t, mut w, mut a.side)? } else { read_picture(d, s, t, mut w, mut a.side)? }
+    a.side.used = w.packet
+    a.finish(move w)
+}
+
+/// Reads a B picture. `side` belongs to the reference after it.
+fn Reading.read_between(mut a: Reading, b: mpeg2.Bits, d: [u8], s: Scene, t: Tables, side: Side) fails { mpeg2.Error } {
+    let w = a.walk(b, s, 1)
+    read_both(d, s, t, mut w, side)?
+    a.finish(move w)
+}
+
+/// Reads the pictures in `chunks`, which the next calls of `decode` must get one by one, on all
+/// threads. Without this call `decode` gives the same frames, only later. The memory in use grows
+/// with the number of pictures in `chunks`.
+pub fn Decoder.ahead(mut v: Decoder, chunks: [Vec<u8>]) needs { std.tasks.Tasks } {
+    v.store.clear()
+    if v.short || v.stream.width == 0 { return }
+    let (stream, maker, clock) = (v.stream, v.maker, v.clock)
+    let (delayed, pictures, repeats) = (v.delayed, v.pictures, v.repeats)
+    let references = v.references()
+    for i in 0..chunks.len() {
+        // A failure shows up again when the chunk is decoded.
+        match try v.survey(chunks[i], i, mut references) {
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+    v.stream = stream
+    v.maker = maker
+    v.clock = clock
+    v.delayed = delayed
+    v.pictures = pictures
+    v.repeats = repeats
+    v.store.read(chunks, v.tables, v.now.side)
+}
+
+/// How many pictures there are to predict from, up to 2.
+fn Decoder.references(v: Decoder) -> u64 {
+    if v.next.is_empty() { 0 } else if v.last.is_empty() { 1 } else { 2 }
+}
+
+/// Reads the headers in a chunk and plans its pictures.
+fn Decoder.survey(mut v: Decoder, d: [u8], chunk: u64, mut references: u64) fails { mpeg2.Error } {
+    let at = mpeg2.next_start(d, 0)
+    while at < d.len() {
+        let to = mpeg2.next_start(d, at + 4)
+        let from = at + 4
+        let code = d[at + 3]
+        at = to
+        if code != PICTURE_CODE {
+            v.header(code, d[from..to])?
+            continue
+        }
+        if v.store.first_plans.len() + v.store.both_plans.len() >= MOST_AHEAD { return }
+        let b = mpeg2.bits_at(0)
+        if move v.begin(mut b, d[from..to], references)? is .Some(scene) {
+            let both = scene.plane.kind == BOTH_PLANE
+            let plan = Plan { chunk, from, to, b, scene, number: v.pictures, after: v.store.first_plans.len() }
+            if both {
+                v.store.both_plans.push(plan)
+            } else {
+                v.store.first_plans.push(plan)
+                references = std.num.min(references + 1, 2)
+            }
+        }
+    }
+}
+
+/// Reads all planned pictures. `side` belongs to the last reference before them.
+fn Store.read(mut a: Store, chunks: [Vec<u8>], t: Tables, side: Side) needs { std.tasks.Tasks } {
+    let (columns, rows) = (side.columns, side.intra.len() / std.num.max(side.columns, 1))
+    let plans = std.mem.take(mut a.first_plans)
+    let firsts = std.mem.take(mut a.firsts)
+    while firsts.len() < plans.len() { firsts.push(reading_new(columns, rows)) }
+    std.tasks.par_for_chunks_mut(mut firsts[0..plans.len()], 1, |i, mut c| {
+        let p = plans[i]
+        match try c[0].read_first(p.b, chunks[p.chunk][p.from..p.to], p.scene, t) {
+            .Ok(_) => {},
+            // The numbers of its packets are lost, so the memory must not be used again.
+            .Err(_) => { c[0] = reading_new(columns, rows) },
+        }
+    })
+    let others = std.mem.take(mut a.both_plans)
+    while a.boths.len() < others.len() { a.boths.push(reading_new(0, 0)) }
+    std.tasks.par_for_chunks_mut(mut a.boths[0..others.len()], 1, |i, mut c| {
+        let p = others[i]
+        let after = if p.after == 0 { side } else { firsts[p.after - 1].side }
+        match try c[0].read_between(p.b, chunks[p.chunk][p.from..p.to], p.scene, t, after) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    })
+    a.first_plans = plans
+    a.both_plans = others
+    a.firsts = firsts
+}
+
+/// Puts picture `number`, of `size` bytes, into `now` if it was read ahead.
+fn Store.take(mut a: Store, number: u64, size: u64, both: bool, mut now: Reading) -> bool {
+    if both {
+        let i = a.boths_used
+        if i >= a.both_plans.len() { return false }
+        let p = a.both_plans[i]
+        if p.number != number || p.to - p.from != size { return false }
+        a.boths_used += 1
+        if !a.boths[i].whole { return false }
+        std.mem.swap(mut now.cells, mut a.boths[i].cells)
+        std.mem.swap(mut now.list, mut a.boths[i].list)
+        return true
+    }
+    let i = a.firsts_used
+    if i >= a.first_plans.len() { return false }
+    let p = a.first_plans[i]
+    if p.number != number || p.to - p.from != size { return false }
+    a.firsts_used += 1
+    if !a.firsts[i].whole { return false }
+    std.mem.swap(mut now, mut a.firsts[i])
+    true
+}

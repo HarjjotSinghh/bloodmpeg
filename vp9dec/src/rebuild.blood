@@ -1,0 +1,252 @@
+namespace vp9dec
+
+// Rebuilding: prediction and residue of the blocks of a row of superblocks. A row works in a buffer of
+// its own that is laid out like the picture, with `LEAD` rows before it, so that rows can be rebuilt
+// by different tasks. Prediction inside a picture needs only the unfiltered row of samples above.
+
+/// What the rows of a frame share while they are rebuilt and filtered.
+struct Plan {
+    shape: Shape
+    /// The stored pictures that the three references are, and how to scale them.
+    refs: [u64; 3] = [0, 0, 0]
+    scales: [Scale; 3] = [Scale {}, Scale {}, Scale {}]
+    /// The largest sample.
+    top: i32
+    lossless: bool
+    deep: bool
+    levels: Levels
+}
+
+/// One row of superblocks at work, and the memory for it.
+struct Row<S> {
+    data: Vec<S>
+    edges: Edges<S>
+    mover: Mover<S>
+    /// The second of two predictions.
+    second: Vec<S>
+    work: Work
+    /// The filter edges of a superblock.
+    marks: Vec<Mark>
+}
+
+fn Row.new<S: Sample + std.Copy + std.Storable>(s: Shape) -> Row<S> {
+    Row {
+        data: Vec.filled<S>((LEAD + 65) * s.step, Sample.cut<S>(0)), edges: Edges.new<S>(), mover: Mover.new<S>()
+        second: Vec.filled<S>(PATCH * 65, Sample.cut<S>(0)), work: Work.new(), marks: Vec.filled<Mark>(64, Mark {})
+    }
+}
+
+/// Which blocks to build: all, only those from other pictures, or only the intra blocks.
+const BUILD_ALL: u8 = 0
+const BUILD_MOVED: u8 = 1
+const BUILD_STILL: u8 = 2
+
+/// Rebuilds the blocks `from` to `to` of a tile column. All lie in this row of superblocks.
+fn Row.build<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, store: [Picture<S>], t: Tile, from: u64, to: u64, which: u8) {
+    for i in from..to {
+        let b = t.blocks[i]
+        if b.inter() {
+            if which == BUILD_STILL { continue }
+            w.move_block(f, p, store, b)
+            if !b.skip { w.residue(f, p, t, b) }
+        } else if which != BUILD_MOVED {
+            w.intra_block(f, p, t, b)
+        }
+    }
+}
+
+/// The part of a block in one plane, in samples of the buffer.
+@derive(Copy)
+struct Part {
+    at: u64
+    stride: u64
+    /// Position in the plane.
+    x: u64
+    y: u64
+    /// Size of the whole block, and of what lies inside the picture's blocks of 8x8.
+    wide: u64
+    high: u64
+    across: u64
+    down: u64
+}
+
+@inline
+priv fn part_of(f: Shared, s: Shape, b: Block, plane: u64) -> Part {
+    let sx = if plane > 0 { s.sx } else { 0 }
+    let sy = if plane > 0 { s.sy } else { 0 }
+    let size = b.size.to_u64()
+    let col = b.col.to_u64()
+    let row = b.row.to_u64()
+    let wide = WIDE[size].to_u64()
+    let high = HIGH[size].to_u64()
+    let stride = s.stride(plane)
+    Part {
+        at: s.origin(plane) + (row % 8 * 8 >> sy) * stride + (col * 8 >> sx), stride
+        x: col * 8 >> sx, y: row * 8 >> sy
+        wide: wide * 8 >> sx, high: high * 8 >> sy
+        across: std.num.min(wide, f.cols - col) * 8 >> sx, down: std.num.min(high, f.rows - row) * 8 >> sy
+    }
+}
+
+/// Predicts and completes the transform blocks of an intra block one after the other.
+priv fn Row.intra_block<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, t: Tile, b: Block) {
+    let end = b.ends.to_u64()
+    let word = b.words.to_u64()
+    for plane in 0u64..3 {
+        let a = part_of(f, p.shape, b, plane)
+        let size = if plane > 0 { b.transform_uv.to_u64() } else { b.transform.to_u64() }
+        let n = 4u64 << size
+        // Samples from the block to the right end of the picture's blocks and to their bottom end.
+        let right = (f.cols * 8 >> if plane > 0 { p.shape.sx } else { 0 }) - a.x
+        let bottom = (f.rows * 8 >> if plane > 0 { p.shape.sy } else { 0 }) - a.y
+        let y: u64 = 0
+        while y < a.down {
+            let x: u64 = 0
+            while x < a.across {
+                let mode = if plane > 0 { b.uv } else { b.mode_at(x / 4, y / 4) }
+                let s = Sides {
+                    above: a.y + y > 0, left: x > 0 || b.col.to_u64() > t.left
+                    across: right - x, down: bottom - y, beyond: x + 4 < a.wide
+                }
+                let at = a.at + y * a.stride + x
+                w.edges.predict(mut w.data, at, a.stride, n, mode, s, (p.top + 1) / 2)
+                if !b.skip {
+                    let long = t.ends[end].to_u64()
+                    end += 1
+                    if long > 0 {
+                        let sine = if plane == 0 && !p.lossless && size < 3 { SINE[mode.to_u64()].to_u64() } else { 0 }
+                        w.work.add(mut w.data[at..], a.stride, size, sine, p.lossless, t.words[word..word + long], p.deep, p.top)
+                        word += long
+                    }
+                }
+                x += n
+            }
+            y += n
+        }
+    }
+}
+
+/// Adds the coefficients of an inter block to its prediction.
+priv fn Row.residue<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, t: Tile, b: Block) {
+    let end = b.ends.to_u64()
+    let word = b.words.to_u64()
+    for plane in 0u64..3 {
+        let a = part_of(f, p.shape, b, plane)
+        let size = if plane > 0 { b.transform_uv.to_u64() } else { b.transform.to_u64() }
+        let n = 4u64 << size
+        let y: u64 = 0
+        while y < a.down {
+            let x: u64 = 0
+            while x < a.across {
+                let long = t.ends[end].to_u64()
+                end += 1
+                if long > 0 {
+                    w.work.add(mut w.data[a.at + y * a.stride + x..], a.stride, size, 0, p.lossless, t.words[word..word + long], p.deep, p.top)
+                    word += long
+                }
+                x += n
+            }
+            y += n
+        }
+    }
+}
+
+/// Predicts an inter block from one or two references.
+priv fn Row.move_block<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, store: [Picture<S>], b: Block) {
+    let count: u64 = if b.pair() { 2 } else { 1 }
+    for k in 0..count {
+        let r = (if k == 0 { b.ref0 } else { b.ref1 }).to_u64() - 1
+        let from = store[p.refs[r]]
+        for plane in 0u64..3 {
+            let a = part_of(f, p.shape, b, plane)
+            if b.size.to_u64() >= SIZE_8 {
+                w.move_part(f, p, from, p.scales[r], plane, a, k, b.mv[k * 4], 0, 0, a.across, a.down, b.filter)
+                continue
+            }
+            // Each 4x4 of the plane has its vector.
+            let i: u64 = 0
+            let y: u64 = 0
+            while y < a.high {
+                let x: u64 = 0
+                while x < a.wide {
+                    let v = small_vector(b, k * 4, plane, p.shape, i, y / 4 * 2 + x / 4)
+                    w.move_part(f, p, from, p.scales[r], plane, a, k, v, x, y, 4, 4, b.filter)
+                    i += 1
+                    x += 4
+                }
+                y += 4
+            }
+        }
+    }
+}
+
+/// The vector of a 4x4 of a block below 8x8. Chroma takes the mean of the vectors it covers. With
+/// chroma halved only across, libvpx takes the vectors after `i` in coding order, and so do all
+/// decoders.
+priv fn small_vector(b: Block, at: u64, plane: u64, s: Shape, i: u64, quarter: u64) -> Mv {
+    if plane == 0 || s.sx + s.sy == 0 { return b.mv[at + quarter] }
+    if s.sx + s.sy == 2 {
+        let row: i32 = 0
+        let col: i32 = 0
+        for k in at..at + 4 {
+            row += b.mv[k].row.to_i32()
+            col += b.mv[k].col.to_i32()
+        }
+        return Mv { row: mean(row, 4), col: mean(col, 4) }
+    }
+    let a = b.mv[at + i]
+    let c = b.mv[at + i + if s.sx == 1 { 1 } else { 2 }]
+    Mv { row: mean(a.row.to_i32() + c.row.to_i32(), 2), col: mean(a.col.to_i32() + c.col.to_i32(), 2) }
+}
+
+/// `v / n`, rounded to the nearest and away from zero.
+priv fn mean(v: i32, n: i32) -> i16 { ((if v < 0 { v - n / 2 } else { v + n / 2 }) / n).to_i16() }
+
+/// Predicts the `wide` by `high` samples at (`x`, `y`) inside the part `a` with the vector `v`.
+priv fn Row.move_part<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, from: Picture<S>, scale: Scale, plane: u64, a: Part, k: u64, v: Mv, x: u64, y: u64, wide: u64, high: u64, kind: u8) {
+    let sx = if plane > 0 { p.shape.sx } else { 0 }
+    let sy = if plane > 0 { p.shape.sy } else { 0 }
+    // Vectors in sixteenths of a sample of this plane.
+    let col = v.col.to_i64() * (2i64 >> sx.to_i64())
+    let row = v.row.to_i64() * (2i64 >> sy.to_i64())
+    let s = if scale.on {
+        far_spot(f, a, plane, scale, sx, sy, col, row, x, y)
+    } else {
+        Spot {
+            plane, x: (a.x + x).to_i64() + (col >> 4), y: (a.y + y).to_i64() + (row >> 4)
+            fx: (col & 15).to_u64(), fy: (row & 15).to_u64()
+        }
+    }
+    let at = a.at + y * a.stride + x
+    if k == 0 {
+        w.mover.predict(mut w.data, at, a.stride, from, s, wide, high, kind.to_u64(), scale, p.top)
+    } else {
+        w.mover.predict(mut w.second, 0, PATCH, from, s, wide, high, kind.to_u64(), scale, p.top)
+        mix(mut w.data, at, a.stride, w.second, wide, high)
+    }
+}
+
+/// The spot in a reference of another size. The position of the block and its vector are scaled one
+/// by one, with the roundings of libvpx: the vector stays near the picture, and the fraction of the
+/// position comes from luma for all planes.
+@cold
+priv fn far_spot(f: Shared, a: Part, plane: u64, s: Scale, sx: u64, sy: u64, col: i64, row: i64, x: u64, y: u64) -> Spot {
+    let luma_x = a.x << sx
+    let luma_y = a.y << sy
+    let c = keep_near(col, a.x, a.wide, f.cols * 8 >> sx)
+    let r = keep_near(row, a.y, a.high, f.rows * 8 >> sy)
+    let qx = (c * s.x >> 14) + (((luma_x + x).to_i64() * 16 * s.x >> 14) & 15)
+    let qy = (r * s.y >> 14) + (((luma_y + y).to_i64() * 16 * s.y >> 14) & 15)
+    Spot {
+        plane, x: ((a.x + x).to_i64() * s.x >> 14) + (qx >> 4), y: ((a.y + y).to_i64() * s.y >> 14) + (qy >> 4)
+        fx: (qx & 15).to_u64(), fy: (qy & 15).to_u64()
+    }
+}
+
+/// Keeps a vector component from pointing further outside the picture than the filter can reach.
+/// `size` is the size of the block and `end` that of the picture, at `at` in it.
+priv fn keep_near(v: i64, at: u64, size: u64, end: u64) -> i64 {
+    let before = 0 - (at + size + 4).to_i64() * 16
+    let after = (end.to_i64() - at.to_i64() - size.to_i64()) * 16 + (size + 4).to_i64() * 16 - 16
+    std.num.clamp(v, before, after)
+}

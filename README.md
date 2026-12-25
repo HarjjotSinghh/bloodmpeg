@@ -6,15 +6,27 @@
 
 **Convert video and audio from the terminal.** `bmpeg` brings familiar FFmpeg commands to [Blood](https://github.com/anomalyco/blood). It runs without FFmpeg installed.
 
-Inspect a clip, cut it down, or save its audio.
-
 ```sh
-bmpeg --probe clip.mp4
-bmpeg -i clip.mp4 -ss 2 -t 5 -vf scale=640:360 small.mp4
+bmpeg -i clip.mov -c copy clip.mkv
+bmpeg -i clip.mp4 -ss 2 -t 5 -vf scale=640:-2 -crf 23 -preset medium small.mp4
+bmpeg -i clip.mp4 -i logo.png -filter_complex "overlay=20:20" out.mp4
 bmpeg -i clip.mp4 -vn audio.wav
+bmpeg -show_streams -of json clip.mp4
 ```
 
-Start with a trusted H.264 MP4 with stereo AAC-LC. Use a fresh output name each time. This prototype supports a [subset of FFmpeg workflows](docs/guide.md#compatibility-and-limits).
+## What works
+
+| Area | Supported today |
+| --- | --- |
+| Containers | MP4, MOV, MKV, MPEG-TS, HLS, AVI, FLV. WebM with optional libraries |
+| Video | H.264 and HEVC decoding and encoding with CRF, presets and B-frames. Theora, VP9 and AV1 decoding. MPEG-1, MPEG-2, MPEG-4, ProRes, Motion JPEG and FFV1 both ways |
+| Audio | AAC, AC-3, ALAC, FLAC, MP2, Vorbis and WAV both ways. HE-AAC and E-AC-3 decoding |
+| Filters | Scaling, overlays, crossfades, text, subtitles, color, speed, mixing and loudness, in chains or in `-filter_complex` graphs |
+| Pictures and text | PNG, JPEG, GIF, BMP and PPM both ways, TIFF and lossless WebP input, and SRT, WebVTT and ASS subtitles |
+
+Optional libraries add MP3, Opus, VP9 and AV1 encoding. On a Mac, VideoToolbox adds hardware H.264 and HEVC.
+
+This is a prototype for trusted files, and it covers part of FFmpeg. H.264 decoding handles progressive 8-bit 4:2:0 only. The [parity list](docs/parity.md) names every tracked feature, its state and the test that proves it. The [guide](docs/guide.md#compatibility-and-limits) lists the limits. An existing output file is never replaced unless you pass `-y`.
 
 ## Short clips vs FFmpeg
 
@@ -22,9 +34,16 @@ Start with a trusted H.264 MP4 with stereo AAC-LC. Use a fresh output name each 
 
 These two-second jobs include startup. [See the checks and raw timings](docs/benchmarks.md) or run `make benchmark` on your machine.
 
-## Build on Apple silicon
+Longer jobs look different. On 720p and 1080p video, FFmpeg decodes about 2 to 6 times faster and x264 encodes 3 to 37 times faster, depending on the preset. Copying MP4 to MKV is still much faster in bmpeg, and encoding five minutes of WAV to AAC or FLAC is level or faster.
 
-Install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and the Xcode Command Line Tools. From the repository root, run
+## Build
+
+bmpeg is tested on Apple silicon Macs and on x86-64 Linux (Debian sid). Install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and a C compiler:
+
+- **macOS:** the Xcode Command Line Tools.
+- **Debian:** `apt install make clang build-essential pkg-config git python3 xxd libcurl4-openssl-dev`
+
+From the repository root, run
 
 ```sh
 make build
@@ -34,6 +53,6 @@ bmpeg --help
 
 See the [user guide](docs/guide.md) for sample clips, optional codecs, streaming and hardware acceleration.
 
-[Roadmap](docs/roadmap.md) · [Download the progress dashboard](https://raw.githubusercontent.com/HarjjotSinghh/bloodmpeg/main/docs/progress.html) · [Contribute](CONTRIBUTING.md) · [Get help](SUPPORT.md)
+[Parity list](docs/parity.md) · [Roadmap](docs/roadmap.md) · [Download the progress dashboard](https://raw.githubusercontent.com/HarjjotSinghh/bloodmpeg/main/docs/progress.html) · [Contribute](CONTRIBUTING.md) · [Get help](SUPPORT.md)
 
 Independent project. [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

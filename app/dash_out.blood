@@ -1,0 +1,409 @@
+/// MPEG-DASH output: a static manifest, and fragmented MP4 segments of its own for every stream.
+///
+/// Limits: the manifest appears when everything is written, so there is no live output. H.264 and HEVC
+/// video, and AAC, MP3, MP2, AC-3 and E-AC-3 sound. Names in the manifest are FFmpeg's. A segment of
+/// sound starts with the first packet at or after the start of the segment of pictures.
+namespace app
+
+/// The options of the DASH writer.
+struct DashOpts {
+    used: bool = false
+    segment_ns: u64 = 5000000000
+    timeline: bool = true
+    single: bool = false
+    single_name: str = ""
+    header: str = "init-stream$$RepresentationID$$.m4s"
+    media: str = "chunk-stream$$RepresentationID$$-$$Number%05d$$.m4s"
+    sets: str = ""
+    /// How many segments are listed at the end, 0 for all, and how many files stay behind them.
+    window: u64 = 0
+    extra: u64 = 5
+}
+
+/// Streams of one source on one clock.
+struct DashPart {
+    plan: CarryPlan
+    from: CarryFrom
+}
+
+const DASH_MAX_CUTS: u64 = 100000
+/// A segment holds no more than this.
+const DASH_MAX_SEGMENT: u64 = 64 << 20
+
+/// Takes an option of the DASH writer. False if it is not one.
+fn dash_option(mut d: DashOpts, key: str, value: str) -> bool fails { Problem } {
+    if key == "-seg_duration" {
+        d.segment_ns = time_ns(value)?
+        if d.segment_ns < 1000000 || d.segment_ns > 3600000000000 { fail Problem { message: "expected -seg_duration from 0.001 to 3600" } }
+    }
+    else if key == "-use_timeline" { d.timeline = dash_switch(key, value)? }
+    else if key == "-single_file" { d.single = dash_switch(key, value)? }
+    else if key == "-single_file_name" { d.single = true; d.single_name = value.clone() }
+    else if key == "-init_seg_name" { d.header = value.replace("$$ext$$", "m4s") }
+    else if key == "-media_seg_name" { d.media = value.replace("$$ext$$", "m4s") }
+    else if key == "-adaptation_sets" { d.sets = value.clone() }
+    else if key == "-window_size" { d.window = number(value)? }
+    else if key == "-extra_window_size" { d.extra = number(value)? }
+    else if key == "-use_template" {
+        if !dash_switch(key, value)? { fail Problem { message: "DASH output needs -use_template 1, or -single_file 1 for ranges" } }
+    }
+    else if key == "-dash_segment_type" {
+        if value != "mp4" && value != "auto" { fail Problem { message: "DASH segments are MP4, expected -dash_segment_type mp4" } }
+    }
+    else if key == "-remove_at_exit" || key == "-streaming" || key == "-ldash" || key == "-hls_playlist" {
+        if dash_switch(key, value)? { fail Problem { message: "$key 1 is not supported" } }
+    }
+    else { return false }
+    d.used = true
+    true
+}
+
+priv fn dash_switch(key: str, value: str) -> bool fails { Problem } {
+    if value == "1" || value == "true" { return true }
+    if value == "0" || value == "false" { return false }
+    fail Problem { message: "expected 0 or 1 for $key" }
+}
+
+/// What goes wrong in the `dash` and `hls` packages, as a `Problem`.
+priv fn dash_problem(reason: str) -> Problem { Problem { message: "DASH: $reason" } }
+
+/// Where the segments of a track start, as packet numbers. `starts` holds the times at which the
+/// segments of the pictures start, and is empty when there are none.
+priv fn dash_cuts(t: CarryTrack, starts: [i64], d: DashOpts) -> Vec<u64> fails { Problem } {
+    let cuts: Vec<u64> = [0]
+    let length = (d.segment_ns / 100000 * 9 + d.segment_ns % 100000 * 9 / 100000).to_i64()
+    let begin = std.num.max(0, t.units[0].pts)
+    let from = begin
+    let next: u64 = 1
+    for k in 1..t.units.len() {
+        let u = t.units[k]
+        if !u.key && t.sort == 1 { continue }
+        if t.sort == 2 && !starts.is_empty() {
+            if next >= starts.len() || u.pts < starts[next] { continue }
+            while next < starts.len() && u.pts >= starts[next] { next += 1 }
+        } else {
+            let goal = if d.timeline || d.single { from + length } else { begin + length * cuts.len().to_i64() }
+            if u.pts < goal { continue }
+            from = u.pts
+        }
+        if cuts.len() == DASH_MAX_CUTS { fail dash_problem("more than $DASH_MAX_CUTS segments") }
+        cuts.push(k)
+    }
+    cuts
+}
+
+priv fn dash_near(rate: f64, value: f64, slack: f64) -> bool { rate - value < slack && value - rate < slack }
+
+/// Pictures per second as a fraction, with the usual rates for sound NTSC material.
+fn dash_rate(times: [i64]) -> (u64, u64) {
+    if times.len() < 2 { return (0, 0) }
+    let low = times[0]
+    let high = times[0]
+    for t in times { low = std.num.min(low, t); high = std.num.max(high, t) }
+    if high <= low { return (0, 0) }
+    let span = (high - low).to_u64()
+    let rate = (times.len() - 1).to_f64() * 90000.0 / span.to_f64()
+    let whole = (rate + 0.5).to_u64()
+    // Stamps in milliseconds are off by one at each end.
+    let slack = rate * 180.0 / span.to_f64() + 0.0001
+    let ntsc = (rate * 1.001 + 0.5).to_u64() * 1000
+    // In a short stream both rates are within the slack, so the nearer one counts.
+    let off = rate - ntsc.to_f64() / 1001.0
+    let nearer = dash_near(rate, whole.to_f64(), if off < 0.0 { -off } else { off })
+    if whole > 0 && dash_near(rate, whole.to_f64(), slack) && (nearer || !dash_near(off, 0.0, slack)) { return (whole, 1) }
+    if ntsc > 0 && dash_near(off, 0.0, slack) { return (ntsc, 1001) }
+    let top = (times.len() - 1) * 90000
+    let part = dash.common(top, span)
+    (top / part, span / part)
+}
+
+/// One stream while it is written.
+priv struct DashFile {
+    form: dash.Form
+    dir: str
+    /// Whether files that exist may go.
+    replace: bool
+    input: str
+    /// The single file, and how much is in it.
+    whole: str = ""
+    size: u64 = 0
+}
+
+/// Creates a file with `data`, or adds to the single file.
+priv fn DashFile.save(mut f: DashFile, name: str, data: [u8]) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let adds = !f.whole.is_empty()
+    let path = if adds { f.whole.clone() } else { "${f.dir}$name" }
+    let begins = !adds || f.size == 0
+    if begins && std.sys.Fs.exists(path)? {
+        if !f.replace { fail dash_problem("segment already exists: $path") }
+        if !f.input.is_empty() && cli_same_file(f.input, path) { fail dash_problem("segment $path is the input") }
+        std.sys.Fs.remove(path)?
+    }
+    let fd = std.sys.Fs.open(path, if begins { .CreateNew } else { .Append })?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+    f.size += data.len()
+}
+
+/// Writes the streams of all parts and then the manifest. Stream 0 is the first of the first part.
+fn carry_to_dash(parts: [DashPart], job: CarryJob) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let d = job.dash
+    let output = job.o.output
+    let slash = dash_folder(output)
+    let dir = output[0..slash].clone()
+    let stem = output[slash..output.len()].clone()
+    if stem.ends_with(".mpd") { stem = stem[0..stem.len() - 4].clone() }
+    // `exists` answers false for a file that `-y` lets go.
+    let there = try { let _ = std.sys.Fs.stat(output)?; true } catch { std.sys.IoError { .. } => false }
+    let replace = there && !std.sys.Fs.exists(output)?
+    let single = if d.single_name.is_empty() { "$stem-stream$$RepresentationID$$.mp4" } else { d.single_name.replace("$$ext$$", "mp4") }
+    let starts = dash_starts(parts, d)?
+    let planned = dash_plan(parts, d, single)?
+    let forms: Vec<dash.Form> = []
+    let longest: u64 = 0
+    let end: i64 = 0
+    for part in parts {
+        let r = CarryReader.new(part.from)?
+        for t in part.plan.tracks {
+            let form = planned[forms.len()].clone()
+            let f = DashFile { form, dir: dir.clone(), replace, input: job.o.input.clone() }
+            if d.single { f.whole = "$dir${f.form.media}" }
+            dash_track(part, t, mut r, mut f, dash_cuts(t, starts, d)?, d)?
+            for c in f.form.cuts { longest = std.num.max(longest, c.length * 1000000000 / f.form.clock) }
+            end = std.num.max(end, carry_end(t))
+            forms.push(f.form)
+        }
+    }
+    let m = dash.Mpd {
+        groups: dash_groups(forms, d.sets)?, listing: if d.single { .Ranges } else if d.timeline { .Timeline } else { .Template },
+        length_ns: carry_hls_ns(end), segment_ns: d.segment_ns, longest_ns: longest
+    }
+    std.sys.Fs.write_atomic(output, std.bytes.of_str(m.text()))?
+}
+
+/// Describes every stream and checks all names, sets and codecs, so that a wrong option is refused
+/// before the first file is written.
+priv fn dash_plan(parts: [DashPart], d: DashOpts, single: str) -> Vec<dash.Form> fails { Problem } {
+    let forms: Vec<dash.Form> = []
+    let names: Vec<str> = []
+    for part in parts {
+        carry_upright(part.plan)?
+        for t in part.plan.tracks {
+            let _ = dash_kind(t)?
+            let form = dash_form(t, forms.len(), d)
+            try {
+                if d.single {
+                    form.media = dash.fill(single, dash_fill(form, 1, 0))?
+                    dash_unique(mut names, form.media)?
+                } else { dash_names(form, mut names)? }
+            } catch {
+                dash.Error { reason } => fail dash_problem(reason),
+                _ => ?
+            }
+            forms.push(form)
+        }
+    }
+    let _ = dash_groups(forms, d.sets)?
+    forms
+}
+
+/// Where the name of the file starts in a path.
+priv fn dash_folder(path: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i + 1 } }
+    at
+}
+
+/// The times at which the first stream of pictures is cut.
+priv fn dash_starts(parts: [DashPart], d: DashOpts) -> Vec<i64> fails { Problem } {
+    for part in parts {
+        let t = part.plan.tracks[0]
+        if t.sort == 1 { return [t.units[k].pts for k in dash_cuts(t, [], d)?] }
+    }
+    []
+}
+
+priv fn dash_fill(f: dash.Form, number: u64, time: u64) -> dash.Fill {
+    dash.Fill { id: "${f.id}", bandwidth: f.bandwidth, number, time }
+}
+
+/// Refuses names that several segments or streams would share.
+priv fn dash_names(f: dash.Form, mut names: Vec<str>) fails { Problem, dash.Error } {
+    let first = dash.fill(f.media, dash_fill(f, 1, 1))?
+    let second = dash.fill(f.media, dash_fill(f, 2, 2))?
+    if first == second { fail dash_problem("expected $$Number$$ or $$Time$$ in -media_seg_name") }
+    dash_unique(mut names, dash.fill(f.header, dash_fill(f, 1, 0))?)?
+    dash_unique(mut names, first)?
+}
+
+priv fn dash_unique(mut names: Vec<str>, name: str) fails { Problem } {
+    if names.contains(name) { fail dash_problem("several streams have a file named $name, expected $$RepresentationID$$ in it") }
+    names.push(name.clone())
+}
+
+/// What the manifest says of a track, without its segments.
+priv fn dash_form(t: CarryTrack, id: u64, d: DashOpts) -> dash.Form {
+    let bytes: u64 = 0
+    for u in t.units { bytes += u.len }
+    let ns = std.num.max(1, carry_hls_ns(carry_end(t) - std.num.max(0, t.units[0].pts)))
+    let bandwidth = (bytes.to_f64() * 8000000000.0 / ns.to_f64()).to_u64()
+    let stamps: Vec<i64> = [u.pts for u in t.units]
+    dash.Form {
+        id, video: t.sort == 1, codecs: carry_codec_name(t), bandwidth: std.num.max(1, bandwidth), width: t.width, height: t.height,
+        rate: if t.sort == 1 { dash_rate(stamps) } else { (0, 0) }, sound_rate: t.rate, channels: t.channels,
+        language: if t.language == "und" { "" } else { t.language.clone() }, clock: if t.sort == 1 { 90000 } else { t.rate }, cuts: [],
+        header: d.header.clone(), media: d.media.clone()
+    }
+}
+
+/// Ticks of 90 kHz on another clock, none before 0.
+priv fn dash_scale(ticks: i64, clock: u64) -> u64 { if ticks <= 0 { 0 } else { (ticks.to_u64() * clock + 45000) / 90000 } }
+
+/// The start of each segment on the clock of the track, and the end. Sound that came on a 90 kHz clock
+/// is counted in samples.
+priv fn dash_times(t: CarryTrack, cuts: [u64], clock: u64) -> Vec<u64> {
+    let times: Vec<u64> = []
+    if t.sort == 1 {
+        for k in cuts { times.push(dash_scale(t.units[k].pts, clock)) }
+        times.push(dash_scale(carry_end(t), clock))
+        return times
+    }
+    let samples = carry_sound_samples(t)
+    let slack = clock / 1000 + 1
+    let base = (t.units[0].pts * clock.to_i64() - 45000) / 90000
+    if t.units[0].pts >= 0 { base = dash_scale(t.units[0].pts, clock).to_i64() }
+    for i in 0..cuts.len() + 1 {
+        let k = if i < cuts.len() { cuts[i] } else { t.units.len() }
+        let exact = dash_scale(if i < cuts.len() { t.units[k].pts } else { carry_end(t) }, clock)
+        let counted = std.num.max(0, base + (k * samples).to_i64()).to_u64()
+        let apart = if exact > counted { exact - counted } else { counted - exact }
+        times.push(if apart <= slack { counted } else { exact })
+    }
+    times
+}
+
+/// The codec of a track, if fragments can hold it.
+priv fn dash_kind(t: CarryTrack) -> hls.Kind fails { Problem } {
+    match t.kind {
+        .Avc => .Avc, .Hevc => .Hevc, .Aac => .Aac, .Mpeg => .Mpeg, .Ac3 => .Ac3, .Eac3 => .Eac3,
+        _ => { fail Problem { message: "codec ${t.codec} cannot be copied to DASH" } }
+    }
+}
+
+/// Writes the segments of one track.
+priv fn dash_track(part: DashPart, t: CarryTrack, mut r: CarryReader, mut f: DashFile, cuts: [u64], d: DashOpts)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let kind = dash_kind(t)?
+    let config = if t.sort == 1 { t.config.clone() } else { carry_sound_config(t, r.read(part.from, t, t.units[0])?)? }
+    let track = hls.Track { kind, config, width: t.width, height: t.height, rate: t.rate, channels: t.channels, language: t.language.clone() }
+    let times = dash_times(t, cuts, f.form.clock)
+    // Segments that nobody would list any more are not written at all.
+    let listed = if d.window == 0 { 0 } else { cuts.len() - std.num.min(cuts.len(), d.window) }
+    let written = if d.single { 0 } else { listed - std.num.min(listed, d.extra) }
+    let list: Vec<dash.Cut> = []
+    let shift = part.plan.early.to_i64()
+    try {
+        let w = hls.Fragments.new([track], part.plan.early)?
+        let header = w.header()
+        f.form.header_size = header.len()
+        let name = if d.single { "" } else { dash.fill(f.form.header, dash_fill(f.form, 1, 0))? }
+        f.save(name, header)?
+        for i in 0..cuts.len() {
+            let end = if i + 1 < cuts.len() { cuts[i + 1] } else { t.units.len() }
+            let bytes: u64 = 0
+            for k in cuts[i]..end {
+                let u = t.units[k]
+                bytes += u.len
+                if bytes > DASH_MAX_SEGMENT { fail dash_problem("a segment is larger than 64 MiB") }
+                let s = hls.Sample { track: 0, pts: (u.pts + shift).to_u64(), dts: (u.dts + shift).to_u64(), duration: carry_unit_ticks(t, k), key: u.key }
+                let data = r.read(part.from, t, u)?
+                w.check_sample(s, data.len())?
+                w.add(s, data)
+            }
+            let data = w.take()
+            let cut = dash.Cut { start: times[i], length: std.num.max(1, times[i + 1] - std.num.min(times[i], times[i + 1])), at: f.size, size: data.len() }
+            if i >= listed { list.push(cut) }
+            if i < written { continue }
+            f.save(if d.single { "" } else { dash.fill(f.form.media, dash_fill(f.form, i + 1, times[i]))? }, data)?
+        }
+    } catch {
+        hls.Error { reason } => fail dash_problem(reason),
+        dash.Error { reason } => fail dash_problem(reason),
+        _ => ?
+    }
+    f.form.cuts = list
+    f.form.number = listed + 1
+}
+
+/// The adaptation sets. Without `-adaptation_sets` each stream has its own.
+priv fn dash_groups(forms: [dash.Form], sets: str) -> Vec<dash.Group> fails { Problem } {
+    if sets.is_empty() { return [dash.Group { id: f.id, forms: [f.clone()] } for f in forms] }
+    let groups: Vec<dash.Group> = []
+    let used: Vec<u64> = []
+    for text in sets.split(" ") {
+        if text.is_empty() { continue }
+        let comma = text.find(",") ?? text.len()
+        if !text.starts_with("id=") || !text[comma..text.len()].starts_with(",streams=") {
+            fail dash_problem("expected -adaptation_sets like \"id=0,streams=v id=1,streams=a\"")
+        }
+        let id = number(text[3..comma])?
+        for g in groups { if g.id == id { fail dash_problem("two adaptation sets have the id $id") } }
+        let picked: Vec<dash.Form> = []
+        let list = text[comma + 9..text.len()].clone()
+        for name in list.split(",") {
+            let one: Option<u64> = if name == "v" || name == "a" { .None } else { .Some(number(name)?) }
+            let found = false
+            for f in forms {
+                if one is .Some(n) { if f.id != n { continue } } else if f.video != (name == "v") { continue }
+                if used.contains(f.id) { fail dash_problem("stream ${f.id} is in two adaptation sets") }
+                if !picked.is_empty() && picked[0].video != f.video { fail dash_problem("an adaptation set cannot hold both video and sound") }
+                found = true
+                used.push(f.id)
+                picked.push(f.clone())
+            }
+            if !found { fail dash_problem("-adaptation_sets names stream $name, which is not there") }
+        }
+        groups.push(dash.Group { id, forms: picked })
+    }
+    if used.len() != forms.len() { fail dash_problem("a stream is in no adaptation set") }
+    groups
+}
+
+test "picture rates for a manifest" {
+    let pal: Vec<i64> = [(k * 3600).to_i64() for k in 0..50u64]
+    let ntsc: Vec<i64> = [(k * 3003).to_i64() for k in 0..50u64]
+    let film: Vec<i64> = [(k * 1001 / 24 * 90).to_i64() for k in 0..100u64]
+    let half: Vec<i64> = [(k * 7200).to_i64() for k in 0..3u64]
+    assert dash_rate(pal) == (25, 1) && dash_rate(ntsc) == (30000, 1001)
+    assert dash_rate(film) == (24000, 1001)
+    // A short stream in milliseconds, as from Matroska.
+    let round: Vec<i64> = [(k * 1000 / 30 * 90).to_i64() for k in 0..50u64]
+    assert dash_rate(round) == (30, 1)
+    assert dash_rate(half) == (25, 2) && dash_rate([5]) == (0, 0)
+}
+
+priv fn dash_test_form(id: u64, video: bool) -> dash.Form {
+    dash.Form { id, video, codecs: "x", bandwidth: 1, rate: (0, 0), clock: 1, cuts: [], header: "h", media: "m" }
+}
+
+test "adaptation sets" {
+    let forms = [dash_test_form(0, true), dash_test_form(1, true), dash_test_form(2, false)]
+    assert dash_groups(forms, "")?.len() == 3
+    let two = dash_groups(forms, "id=0,streams=v id=7,streams=a")?
+    assert two.len() == 2 && two[0].forms.len() == 2 && two[1].id == 7
+    assert dash_groups(forms, "id=0,streams=0,1 id=1,streams=2")?.len() == 2
+    for bad in ["x", "id=0,streams=v", "id=0,streams=0,2 id=1,streams=1", "id=0,streams=v id=0,streams=a", "id=0,streams=9", "id=0,streams=v id=1,streams=0,2", "id=0"] {
+        assert try { let _ = dash_groups(forms, bad)?; false } catch { Problem { .. } => true }
+    }
+}
+
+test "names of DASH segments" {
+    let f = dash_test_form(0, true)
+    let bad = try { dash_names(f, mut [])?; "" } catch { Problem { message } => message, dash.Error { reason } => reason }
+    assert bad.contains("-media_seg_name")
+    f.media = "c-$$Number$$"
+    let names: Vec<str> = []
+    dash_names(f, mut names)?
+    let again = try { dash_names(f, mut names)?; "" } catch { Problem { message } => message, dash.Error { reason } => reason }
+    assert again.contains("several streams")
+}

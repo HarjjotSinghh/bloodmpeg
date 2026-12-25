@@ -25,6 +25,11 @@ STREAMS = {
     "interlaced_quarter": [*OWN, "-q:v", "6", "-bf", "2", "-flags", "+ildct+ilme+qpel+mv4", "-mbd", "rd"],
     "matrices": [*OWN, "-q:v", "6", "-bf", "2", "-mpeg_quant", "1"],
     "resync": [*OWN, "-b:v", "500k", "-bf", "2", "-ps", "400"],
+    "partitions": [*OWN, "-q:v", "5", "-data_partitioning", "1", "-ps", "300"],
+    "partitions_both": [*OWN, "-b:v", "300k", "-bf", "2", "-data_partitioning", "1", "-flags", "+mv4", "-mbd", "rd"],
+    "global": [*XVID, "-q:v", "5", "-gmc", "1"],
+    "global_both": [*XVID, "-q:v", "5", "-gmc", "1", "-bf", "2"],
+    "global_quarter": [*XVID, "-q:v", "5", "-gmc", "1", "-bf", "2", "-flags", "+qpel+mv4"],
     "xvid": [*XVID, "-q:v", "5"],
     "xvid_quarter": [*XVID, "-q:v", "5", "-bf", "2", "-flags", "+qpel+mv4"],
     "xvid_matrices": [*XVID, "-q:v", "5", "-bf", "2", "-mpeg_quant", "1", "-trellis", "1"],
@@ -36,6 +41,41 @@ def decoded(folder, source, name=None):
     out.unlink(missing_ok=True)
     bmpeg("-i", source, "-an", "-qp", "0", out)
     same_frames(frames(out), frames(source, *PLAIN), name or source.name)
+
+
+def moving(size):
+    """A picture that turns and grows, which is what global motion is for."""
+    turn = "rotate=0.03*n:c=gray,zoompan=z=1+0.004*in:d=1:s=" + size
+    return [*picture("352x288"), "-vf", turn]
+
+
+def global_motion(folder):
+    for name in ("global", "global_both", "global_quarter"):
+        source = folder / f"{name}.avi"
+        ffmpeg(*moving("176x144"), *STREAMS[name], source)
+        kinds = [d[d.index(b"\0\0\1\xb6") + 4] >> 6 for d in chunks_of(source) if b"\0\0\1\xb6" in d]
+        assert 3 in kinds, f"{name}: the fixture has no global motion"
+        decoded(folder, source)
+
+
+def chunks_of(source):
+    data = source.read_bytes()
+    at, found = data.index(b"movi") + 4, []
+    while data[at:at + 4] == b"00dc":
+        size = int.from_bytes(data[at + 4:at + 8], "little")
+        found.append(data[at + 8:at + 8 + size])
+        at += 8 + size + size % 2
+    return found
+
+
+def short_header(folder):
+    """H.263 without annexes, in its fixed sizes, with groups of macroblocks and changing quantizers."""
+    for size, options in (("128x96", ["-q:v", "4"]), ("176x144", ["-b:v", "150k"]), ("352x288", ["-b:v", "300k", "-ps", "500"]),
+                          ("704x576", ["-q:v", "9", "-mbd", "rd"]), ("176x144", ["-q:v", "1", "-g", "2"])):
+        for kind in ("avi", "mov"):
+            source = folder / f"short.{kind}"
+            ffmpeg(*picture(size, seconds="0.6"), "-c:v", "h263", *options, source)
+            decoded(folder, source, f"H.263 {size} {options} {kind}")
 
 
 def avi_streams(folder):
@@ -114,8 +154,8 @@ def packed(folder):
 
 
 def refusals(folder):
-    ffmpeg(*picture(), *XVID, "-q:v", "5", "-gmc", "1", folder / "gmc.avi")
-    bmpeg("-i", folder / "gmc.avi", folder / "x.mp4", reject="global motion")
+    ffmpeg(*picture("176x144"), "-c:v", "h263p", "-umv", "1", "-obmc", "1", folder / "plus.avi")
+    bmpeg("-i", folder / "plus.avi", folder / "x.mp4", reject="H.263")
     ffmpeg(*picture(), "-c:v", "msmpeg4", folder / "ms.avi")
     bmpeg("-i", folder / "ms.avi", folder / "x.mp4", reject="bmpeg:")
     ffmpeg(*picture(), *OWN, folder / "good.avi")
@@ -126,8 +166,13 @@ def damaged(folder):
     ffmpeg(*picture(seconds="0.4"), *STREAMS["both"], folder / "a.avi")
     codes = [survives(folder / "bad.avi", folder / "x.mp4", "-qp", "30") for _ in damage(folder / "a.avi", folder / "bad.avi", 60, 1, first=5600)]
     codes += [survives(folder / "bad.avi", folder / "x.mp4", "-qp", "30") for _ in damage(folder / "a.avi", folder / "bad.avi", 60, 2, last=5800)]
+    for name in ("partitions", "global"):
+        ffmpeg(*picture(seconds="0.4"), *STREAMS[name], folder / "a.avi")
+        codes += [survives(folder / "bad.avi", folder / "x.mp4", "-qp", "30") for _ in damage(folder / "a.avi", folder / "bad.avi", 40, 3, first=5600)]
+    ffmpeg(*picture("176x144", seconds="0.4"), "-c:v", "h263", folder / "a.avi")
+    codes += [survives(folder / "bad.avi", folder / "x.mp4", "-qp", "30") for _ in damage(folder / "a.avi", folder / "bad.avi", 40, 4, first=5600)]
     assert 0 < sum(codes), "no damaged file was refused"
 
 
 if __name__ == "__main__":
-    main([avi_streams, mp4_streams, with_sound, default_flags, packed, refusals, damaged], __doc__)
+    main([avi_streams, global_motion, short_header, mp4_streams, with_sound, default_flags, packed, refusals, damaged], __doc__)
