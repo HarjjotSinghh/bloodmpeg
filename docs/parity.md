@@ -60,7 +60,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | VP9 decoding | partial | `vp9_decode.py` | Profiles 0 to 3 from IVF, WebM and MKV, every picture equal to FFmpeg's. 4:2:2, 4:4:0 and 4:4:4 only to Y4M, no picture size that changes, and not from MP4 |
 | VP9 encoding | partial | `new_video.py`, `encode_next.py` | Opt-in, through libvpx |
 | FFV1 | done | `e2e.py` video | |
-| MJPEG decoding and encoding | partial | `mjpeg.py` | In AVI, MOV and MKV, with progressive pictures. Always limited range. 4:2:2 and 4:4:4 chroma stays in Y4M and is averaged to 4:2:0 for encoders |
+| Colour tags and ranges | partial | `colour_tags.py` | Matrix, primaries, transfer and range go from the input to H.264, HEVC, MPEG-4 and ProRes files, and pictures get FFmpeg's colours. `-color_range` converts the samples. `-colorspace` only names the matrix and is refused when the samples would need another. `-color_primaries` and `-color_trc` change nothing, as in FFmpeg |
+| MJPEG decoding and encoding | partial | `mjpeg.py` | In AVI, MOV and MKV, with progressive pictures, written in full range. Films made from it get limited range, where FFmpeg keeps full range. 4:2:2 and 4:4:4 chroma stays in Y4M and is averaged to 4:2:0 for encoders |
 | MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0 and 4:2:2 with D pictures, in elementary, program and transport streams and MKV. No scalable streams. AC-3 in program streams is refused. Slower than FFmpeg |
 | MPEG-4 Part 2 decoding | partial | `mpeg4.py` | Xvid and DivX in AVI, MP4 and MKV, with global motion, data partitions and short headers. Slower than FFmpeg |
 | ProRes decoding | partial | `prores.py` | All 422 profiles and 4444 with alpha, 8-bit 4:2:0 for encoders or full depth in Y4M |

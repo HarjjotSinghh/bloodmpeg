@@ -251,6 +251,15 @@ bmpeg -i out/source.mp4 -an -c:v copy out/video.mp4
 bmpeg -i out/source.mp4 -c:v copy out/video.h264
 ```
 
+The encoded film keeps the matrix, primaries, transfer and range of its input. FFV1, MPEG-4, MPEG-2 and ProRes get limited range unless `-color_range pc` asks for full range. Put colour options after `-i`.
+
+```sh
+bmpeg -i out/source.mp4 -c:v libx264 -crf 20 -color_range pc out/full.mp4
+bmpeg -i out/source.mp4 -c:v libx264 -crf 20 -colorspace smpte170m out/named.mp4
+```
+
+`-colorspace` names the matrix of the samples and does not convert them to another one.
+
 To verify lossless encoding, compare the decoded video hashes.
 
 ```sh
@@ -333,7 +342,7 @@ Text needs a TrueType font. Fonts with CFF outlines are refused. Glyphs are draw
 - **Native H.264 input** supports one `avc1` track in MP4, MOV, MKV or MPEG-TS. Use square pixels, no rotation, 8-bit or 10-bit, progressive or interlaced, even dimensions from 16 to 4096. The decoder handles Baseline, Main and High, CABAC and CAVLC, I/P/B pictures, up to 16 references, several slices per picture, weighted prediction, custom scaling matrices and 8×8 transforms. It crops before filtering. It also handles long-term references, all adaptive reference marking, picture order count types 0 to 2, frame number gaps and lossless 4:2:0. It decodes on several threads. Interlaced streams can hold field pairs, single fields and frames that mix both. 10-bit, 4:2:2 and 4:4:4 pictures are exact in Y4M output, and other outputs convert them to 8-bit 4:2:0.
 - **Native H.264 output** is Constrained Baseline with one reference and one slice per picture by default. Presets add CABAC, B-frames, the 8x8 transform, up to 4 references and, in large pictures, several slices that are coded in parallel. The quantized encoder inserts an IDR every 120 pictures by default. Set `-g` from 1 to 255 to change it. HLS chooses an interval based on the segment target. The lossless encoder uses exact prediction and falls back to raw macroblocks when needed, with an IDR every 60 pictures. Bitrate targets are approximate. `-maxrate` with `-bufsize` keeps the stream inside a decoder buffer, and `-pass` plans the bits of the whole video from a first pass. Both need CABAC. Large or noisy streams may exceed hardware decoder limits. Raw Annex B output contains video only and carries no container timestamps.
 - **AAC-LC decoding** accepts mono to 7.1 except seven channels, one 1024-sample frame per packet and standard sample rates from 7350 to 96000 Hz. The decoder handles long and short windows, mid/side and intensity stereo, noise substitution and temporal noise shaping. HE-AAC v1 and v2 are decoded from ADTS, M4A and MP4, but not from MKV. AAC stream copy can carry more channels, subject to container limits.
-- **Timing** uses rounded millisecond presentation times internally. The MP4 writer restores constant frame intervals when they fit that grid. For variable rates, the last picture uses the duration from the longest run of equal decode intervals. MP4 stream copy rebuilds decode timestamps. Complex edits, delayed audio, extra tracks and metadata such as color annotations can be rejected or lost.
+- **Timing** uses rounded millisecond presentation times internally. The MP4 writer restores constant frame intervals when they fit that grid. For variable rates, the last picture uses the duration from the longest run of equal decode intervals. MP4 stream copy rebuilds decode timestamps. Complex edits, delayed audio and extra tracks can be rejected or lost.
 - **Resource limits** apply to buffered inputs (including audio-only extraction), buffered encoded packets and decoded WAV output at 256 MiB each. Buffered MP4 and MKV output allows up to 100,000 pictures. Indexed MP4 and MKV copies have separate limits above. The display reorder queue holds at most 16 pictures or 256 MiB. The AAC input limit is 500,000 packets. Peak memory can exceed these individual limits. Use lowercase file extensions.
 
 This prototype is for trusted clips. Blood is pre-alpha. Only the documented subset of FFmpeg options is supported.
