@@ -1,0 +1,390 @@
+namespace av1dec
+
+// Prediction of motion vectors: a list of candidates from the blocks around, and from the motion
+// of stored frames, in order of weight.
+
+/// Weight that puts the candidates next to the block before all others.
+const NEAR_WEIGHT: u64 = 640
+const STACK_MOST: u64 = 8
+const COMPOUND_CONTEXT: [[u64; 5]; 3] = [[0, 1, 1, 1, 1], [1, 2, 3, 4, 4], [4, 4, 5, 6, 7]]
+
+/// The candidates of one block for its one or two references.
+@derive(Copy)
+struct MvStack {
+    refs: [i64; 2] = [0, -1]
+    /// The motion of the whole frame at the block, and its model for each reference.
+    globals: [Mv; 2] = [Mv {}; 2]
+    kinds: [u64; 2] = [0; 2]
+    n: u64 = 0
+    mv: [[Mv; 2]; 10] = [[Mv {}; 2]; 10]
+    weight: [u64; 10] = [0; 10]
+    /// How many candidates carry a vector of their own.
+    fresh: u64 = 0
+    // How far up and to the left the scans may go, and how far one block already covered them.
+    most_up: i64 = 0
+    most_left: i64 = 0
+    done_up: i64 = 0
+    done_left: i64 = 0
+    /// Contexts for reading the mode.
+    new_ctx: u64 = 0
+    zero_ctx: u64 = 0
+    ref_ctx: u64 = 0
+}
+
+fn is_new_mode(mode: u64) -> bool { mode == NEWMV || (mode >= NEAREST_NEW && mode <= NEW_NEAR) || mode == NEW_NEW }
+
+/// Whether a block of this mode and size moves with the model of the whole frame.
+fn follows_frame(mode: u64, size: u64, kind: u64) -> bool {
+    (mode == GLOBALMV || mode == GLOBAL_GLOBAL) && kind > GM_TRANSLATION && BW4[size] >= 2 && BH4[size] >= 2
+}
+
+/// Drops the precision that the frame does not use.
+fn Header.lower(h: Header, v: Mv) -> Mv {
+    Mv { y: lower_part(v.y.to_i32(), h).to_i16(), x: lower_part(v.x.to_i32(), h).to_i16() }
+}
+
+fn lower_part(v: i32, h: Header) -> i32 {
+    if h.integer_mv {
+        let rest = v % 8
+        let whole = v - rest
+        return if rest > 4 { whole + 8 } else if rest < -4 { whole - 8 } else { whole }
+    }
+    if h.hp || v & 1 == 0 { v } else if v > 0 { v - 1 } else { v + 1 }
+}
+
+fn round_signed(v: i64, n: i64) -> i64 {
+    if n == 0 { return v }
+    let half = 1i64 << (n - 1)
+    if v < 0 { -((half - v) >> n) } else { (v + half) >> n }
+}
+
+/// The motion of the frame's model in the middle of the block, as a vector.
+@overflow(wrap)
+fn Tile.global_mv(t: Tile, f: Frame, name: i64) -> Mv {
+    if name <= 0 { return Mv {} }
+    let g = f.h.gm[name.to_u64()]
+    if g.kind == GM_IDENTITY { return Mv {} }
+    if g.kind == GM_TRANSLATION { return f.h.lower(Mv { y: (g.m[0] >> 13).to_i16(), x: (g.m[1] >> 13).to_i16() }) }
+    let x = ((t.c0 + t.b.c) * 4 + t.b.w4 * 2).to_i64() - 1
+    let y = ((t.r0 + t.b.r) * 4 + t.b.h4 * 2).to_i64() - 1
+    let xc = (g.m[2] - 65536).to_i64() * x + g.m[3].to_i64() * y + g.m[0].to_i64()
+    let yc = g.m[4].to_i64() * x + (g.m[5] - 65536).to_i64() * y + g.m[1].to_i64()
+    let v = if f.h.hp { [round_signed(yc, 13), round_signed(xc, 13)] } else { [round_signed(yc, 14) * 2, round_signed(xc, 14) * 2] }
+    f.h.lower(Mv { y: v[0].to_i16(), x: v[1].to_i16() })
+}
+
+fn MvStack.push(mut s: MvStack, v: [Mv; 2], weight: u64) {
+    for i in 0..s.n {
+        if s.mv[i][0] == v[0] && s.mv[i][1] == v[1] {
+            s.weight[i] += weight
+            return
+        }
+    }
+    if s.n >= STACK_MOST { return }
+    s.mv[s.n] = v
+    s.weight[s.n] = weight
+    s.n += 1
+}
+
+/// Adds the vectors of a neighbour that uses the same references, and says whether there were any.
+fn MvStack.add(mut s: MvStack, m: Mi, weight: u64) -> bool {
+    if !m.inter { return false }
+    let mode = m.mode.to_u64()
+    let size = m.size.to_u64()
+    let a = m.refs[0].to_i64()
+    let b = m.refs[1].to_i64()
+    if s.refs[1] > 0 {
+        if a != s.refs[0] || b != s.refs[1] { return false }
+        let v = m.mv
+        for i in 0..2 { if follows_frame(mode, size, s.kinds[i]) { v[i] = s.globals[i] } }
+        s.push(v, weight)
+        if is_new_mode(mode) { s.fresh += 1 }
+        return true
+    }
+    let hit = false
+    for i in 0..2 {
+        if (if i == 0 { a } else { b }) != s.refs[0] { continue }
+        let v = if follows_frame(mode, size, s.kinds[0]) { s.globals[0] } else { m.mv[i] }
+        s.push([v, Mv {}], weight)
+        if is_new_mode(mode) { s.fresh += 1 }
+        hit = true
+    }
+    hit
+}
+
+// Looks at the blocks along a row above the block, `up` units from it.
+fn Tile.scan_row(mut t: Tile, up: i64) -> bool {
+    let b = t.b
+    let end = std.num.min(std.num.min(b.w4, t.cols - b.c), 16)
+    let far = up > 1
+    let shift = if far && !(b.c & 1 == 1 && b.w4 < 2) { 1u64 } else { 0u64 }
+    let row = (b.r - up.to_u64()) * t.stride + b.c + shift
+    let hit = false
+    let i: u64 = 0
+    while i < end {
+        let m = t.mi[std.num.min(row + i, t.mi.len() - 1)]
+        let wide = BW4[m.size]
+        let n = std.num.min(b.w4, wide)
+        if b.w4 >= 16 { n = std.num.max(n, 4) } else if far { n = std.num.max(n, 2) }
+        let weight: u64 = 2
+        if b.w4 >= 2 && b.w4 <= wide {
+            let more = std.num.min(t.mvs.most_up - up + 1, BH4[m.size].to_i64())
+            weight = std.num.max(weight, std.num.max(more, 0).to_u64())
+            t.mvs.done_up = more + up - 1
+        }
+        if t.mvs.add(m, n * weight) { hit = true }
+        i += n
+    }
+    hit
+}
+
+// Looks at the blocks along a column to the left of the block, `back` units from it.
+fn Tile.scan_column(mut t: Tile, back: i64) -> bool {
+    let b = t.b
+    let end = std.num.min(std.num.min(b.h4, t.rows - b.r), 16)
+    let far = back > 1
+    let shift = if far && !(b.r & 1 == 1 && b.h4 < 2) { 1u64 } else { 0u64 }
+    let hit = false
+    let i: u64 = 0
+    while i < end {
+        let m = t.mi[std.num.min((b.r + shift + i) * t.stride + b.c - back.to_u64(), t.mi.len() - 1)]
+        let high = BH4[m.size]
+        let n = std.num.min(b.h4, high)
+        if b.h4 >= 16 { n = std.num.max(n, 4) } else if far { n = std.num.max(n, 2) }
+        let weight: u64 = 2
+        if b.h4 >= 2 && b.h4 <= high {
+            let more = std.num.min(t.mvs.most_left - back + 1, BW4[m.size].to_i64())
+            weight = std.num.max(weight, std.num.max(more, 0).to_u64())
+            t.mvs.done_left = more + back - 1
+        }
+        if t.mvs.add(m, n * weight) { hit = true }
+        i += n
+    }
+    hit
+}
+
+/// Whether the unit above and to the right of the block is decoded already.
+fn Tile.has_top_right(t: Tile, f: Frame) -> bool {
+    let b = t.b
+    if !b.up || b.w4 > 16 || b.h4 > 16 || b.c + b.w4 >= t.cols { return false }
+    let mask: u64 = if f.s.sb128 { 31 } else { 15 }
+    t.is_ready(0, b.r & mask, (b.c & mask) + b.w4 + 1)
+}
+
+/// Collects the candidates for the references `refs` and the contexts that come with them.
+fn Tile.find_candidates(mut t: Tile, f: Frame, refs: [i64; 2]) {
+    let b = t.b
+    let s = MvStack { refs }
+    for i in 0..2 {
+        if refs[i] <= 0 { continue }
+        s.globals[i] = t.global_mv(f, refs[i])
+        s.kinds[i] = f.h.gm[refs[i].to_u64()].kind
+    }
+    let odd_row: i64 = if b.h4 < 2 && b.r & 1 == 1 { 1 } else { 0 }
+    let odd_col: i64 = if b.w4 < 2 && b.c & 1 == 1 { 1 } else { 0 }
+    if b.up { s.most_up = std.num.min((if b.h4 < 2 { 4 } else { 6 }) - odd_row, b.r.to_i64()) }
+    if b.left { s.most_left = std.num.min((if b.w4 < 2 { 4 } else { 6 }) - odd_col, b.c.to_i64()) }
+    t.mvs = s
+    let above = b.up && t.scan_row(1)
+    let beside = b.left && t.scan_column(1)
+    if t.has_top_right(f) {
+        let m = t.mi[(b.r - 1) * t.stride + b.c + b.w4]
+        if t.mvs.add(m, 4) { above = true }
+    }
+    let close = count(above, beside)
+    let near = t.mvs.n
+    let fresh = t.mvs.fresh
+    for i in 0..near { t.mvs.weight[i] += NEAR_WEIGHT }
+    if f.h.ref_mvs { t.add_stored(f) }
+    if b.up && b.left {
+        let m = t.mi[(b.r - 1) * t.stride + b.c - 1]
+        if t.mvs.add(m, 4) { above = true }
+    }
+    for i in [3i64, 5] {
+        let up = i - odd_row
+        let back = i - odd_col
+        if up <= t.mvs.most_up && up > t.mvs.done_up && t.scan_row(up) { above = true }
+        if back <= t.mvs.most_left && back > t.mvs.done_left && t.scan_column(back) { beside = true }
+    }
+    t.mvs.set_contexts(close, count(above, beside), fresh > 0)
+    t.mvs.sort(0, near)
+    t.mvs.sort(near, t.mvs.n)
+    if t.mvs.n < 2 { if refs[1] > 0 { t.more_pairs(f) } else { t.more_vectors(f) } }
+    for i in 0..t.mvs.n { for k in 0..2 { t.mvs.mv[i][k] = t.clamp_mv(f, t.mvs.mv[i][k]) } }
+    for i in t.mvs.n..2 { t.mvs.mv[i] = t.mvs.globals }
+}
+
+fn MvStack.set_contexts(mut s: MvStack, close: u64, all: u64, fresh: bool) {
+    if close == 0 {
+        s.new_ctx = std.num.min(all, 1)
+        s.ref_ctx = all
+    }
+    else if close == 1 {
+        s.new_ctx = if fresh { 2 } else { 3 }
+        s.ref_ctx = 2 + all
+    }
+    else {
+        s.new_ctx = if fresh { 4 } else { 5 }
+        s.ref_ctx = 5
+    }
+}
+
+// Orders a part of the list by weight; candidates of the same weight keep their order.
+fn MvStack.sort(mut s: MvStack, from: u64, to: u64) {
+    for i in from + 1..to {
+        let j = i
+        while j > from && s.weight[j - 1] < s.weight[j] {
+            let v = s.mv[j]
+            let w = s.weight[j]
+            s.mv[j] = s.mv[j - 1]
+            s.weight[j] = s.weight[j - 1]
+            s.mv[j - 1] = v
+            s.weight[j - 1] = w
+            j -= 1
+        }
+    }
+}
+
+// Keeps a vector from pointing further than 16 samples past the frame.
+fn Tile.clamp_mv(t: Tile, f: Frame, v: Mv) -> Mv {
+    let w = t.b.w4.to_i64()
+    let h = t.b.h4.to_i64()
+    let c = (t.c0 + t.b.c).to_i64()
+    let r = (t.r0 + t.b.r).to_i64()
+    let x = std.num.clamp(v.x.to_i64(), -(c + w + 4) * 32, (f.h.mi_cols.to_i64() - c + 4) * 32)
+    let y = std.num.clamp(v.y.to_i64(), -(r + h + 4) * 32, (f.h.mi_rows.to_i64() - r + 4) * 32)
+    Mv { y: std.num.clamp(y, -32768, 32767).to_i16(), x: std.num.clamp(x, -32768, 32767).to_i16() }
+}
+
+// ---- motion of stored frames ----
+
+fn Tile.add_stored(mut t: Tile, f: Frame) {
+    let b = t.b
+    let high = std.num.min(b.h4, 16)
+    let wide = std.num.min(b.w4, 16)
+    let down: u64 = if b.h4 >= 16 { 4 } else { 2 }
+    let right: u64 = if b.w4 >= 16 { 4 } else { 2 }
+    let y: u64 = 0
+    while y < high {
+        let x: u64 = 0
+        while x < wide {
+            let far = t.add_stored_at(f, y.to_i64(), x.to_i64())
+            if y == 0 && x == 0 && far { t.mvs.zero_ctx = 1 }
+            x += right
+        }
+        y += down
+    }
+    if b.h4 < 2 || b.h4 >= 16 || b.w4 < 2 || b.w4 >= 16 { return }
+    let h = b.h4.to_i64()
+    let w = b.w4.to_i64()
+    for at in [[h, -2], [h, w], [h - 2, w]] {
+        let r = (b.r & 15).to_i64() + at[0]
+        let c = (b.c & 15).to_i64() + at[1]
+        if r >= 16 || c < 0 || c >= 16 { continue }
+        let _ = t.add_stored_at(f, at[0], at[1])
+    }
+}
+
+// Adds the stored motion at an offset from the block. Returns whether there is none or it is far
+// from the motion of the frame.
+fn Tile.add_stored_at(mut t: Tile, f: Frame, dy: i64, dx: i64) -> bool {
+    let b = t.b
+    let r = (b.r | 1).to_i64() + dy
+    let c = (b.c | 1).to_i64() + dx
+    if c < 0 || r >= t.rows.to_i64() || c >= t.cols.to_i64() { return true }
+    let m = f.motion.cells[((t.r0.to_i64() + r) >> 1).to_u64() * f.motion.cols + ((t.c0.to_i64() + c) >> 1).to_u64()]
+    if m.over == 0 { return true }
+    let v = [Mv {}; 2]
+    let far = false
+    for i in 0..(if t.mvs.refs[1] > 0 { 2u64 } else { 1u64 }) {
+        let distance = f.s.distance(f.h.hint, f.h.hints[t.mvs.refs[i].to_u64()])
+        v[i] = f.h.lower(project(m.mv, distance, m.over.to_i32()))
+        let g = t.mvs.globals[i]
+        if abs(v[i].y.to_i32() - g.y.to_i32()) >= 16 || abs(v[i].x.to_i32() - g.x.to_i32()) >= 16 { far = true }
+    }
+    t.mvs.push(v, 2)
+    far
+}
+
+// ---- when fewer than two candidates were found ----
+
+fn turned(f: Frame, v: Mv, from: i64, to: i64) -> Mv {
+    if f.later(from) == f.later(to) { v } else { Mv { y: (-v.y.to_i32()).to_i16(), x: (-v.x.to_i32()).to_i16() } }
+}
+
+/// Whether a reference is shown after the frame.
+fn Frame.later(f: Frame, name: i64) -> bool { f.s.distance(f.h.hints[name.to_u64()], f.h.hint) > 0 }
+
+// The neighbours above, then those to the left, for the searches that ignore which reference is used.
+fn Tile.edge_units(t: Tile) -> Vec<Mi> {
+    let b = t.b
+    let n = std.num.min(std.num.min(std.num.min(b.w4, t.cols - b.c), std.num.min(b.h4, t.rows - b.r)), 16)
+    let out: Vec<Mi> = []
+    let i: u64 = 0
+    while b.up && i < n {
+        let m = t.mi[(b.r - 1) * t.stride + b.c + i]
+        out.push(m)
+        i += BW4[m.size]
+    }
+    i = 0
+    while b.left && i < n {
+        let m = t.mi[(b.r + i) * t.stride + b.c - 1]
+        out.push(m)
+        i += BH4[m.size]
+    }
+    out
+}
+
+fn Tile.more_vectors(mut t: Tile, f: Frame) {
+    let to = t.mvs.refs[0]
+    if to <= 0 { return }
+    for m in t.edge_units() {
+        if t.mvs.n >= 2 { return }
+        for i in 0..2 { if m.refs[i] > 0 { t.mvs.push_last(turned(f, m.mv[i], m.refs[i].to_i64(), to)) } }
+    }
+}
+
+// Adds a vector that is not in the list yet.
+fn MvStack.push_last(mut s: MvStack, v: Mv) {
+    for i in 0..s.n { if s.mv[i][0] == v { return } }
+    s.mv[s.n] = [v, Mv {}]
+    s.weight[s.n] = 2
+    s.n += 1
+}
+
+fn Tile.more_pairs(mut t: Tile, f: Frame) {
+    let same: [[Mv; 2]; 2] = [[Mv {}; 2]; 2]
+    let other: [[Mv; 2]; 2] = [[Mv {}; 2]; 2]
+    let same_n: [u64; 2] = [0; 2]
+    let other_n: [u64; 2] = [0; 2]
+    for m in t.edge_units() {
+        for i in 0..2 {
+            let name = m.refs[i].to_i64()
+            if name <= 0 { continue }
+            for k in 0..2 {
+                if name == t.mvs.refs[k] && same_n[k] < 2 {
+                    same[k][same_n[k]] = m.mv[i]
+                    same_n[k] += 1
+                }
+                else if other_n[k] < 2 {
+                    other[k][other_n[k]] = turned(f, m.mv[i], name, t.mvs.refs[k])
+                    other_n[k] += 1
+                }
+            }
+        }
+    }
+    let pairs: [[Mv; 2]; 2] = [t.mvs.globals; 2]
+    for k in 0..2 {
+        for i in 0..2 {
+            if i < same_n[k] { pairs[i][k] = same[k][i] }
+            else if i - same_n[k] < other_n[k] { pairs[i][k] = other[k][i - same_n[k]] }
+        }
+    }
+    if t.mvs.n == 1 {
+        let known = t.mvs.mv[0][0] == pairs[0][0] && t.mvs.mv[0][1] == pairs[0][1]
+        t.mvs.mv[1] = if known { pairs[1] } else { pairs[0] }
+    }
+    else { for i in 0..2 { t.mvs.mv[i] = pairs[i] } }
+    for i in t.mvs.n..2 { t.mvs.weight[i] = 2 }
+    t.mvs.n = 2
+}

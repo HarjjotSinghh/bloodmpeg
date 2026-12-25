@@ -1,0 +1,390 @@
+namespace av1dec
+
+// A tile: its superblocks, how they split into blocks, and what is read once per superblock.
+
+/// What every tile of a frame reads and none changes.
+struct Frame {
+    s: Seq = Seq {}
+    h: Header = Header {}
+    /// The stored pictures, and the place there of every reference by name.
+    stores: Vec<Stored> = []
+    refs: [u64; 8] = [0; 8]
+    /// Segment ids of the frame this one builds on; empty when there are none.
+    old_segs: Vec<u8> = []
+    motion: Motion = Motion {}
+    tools: Tools = Tools {}
+    scales: [Scale; 8] = [Scale {}; 8]
+}
+
+/// How one unit of a plane is restored: nothing, a Wiener filter or a self-guided one.
+@derive(Copy)
+struct Unit {
+    kind: u64 = LR_NONE
+    /// Three taps of the vertical and of the horizontal Wiener filter.
+    taps: [[i32; 3]; 2] = [[0; 3]; 2]
+    set: u64 = 0
+    weights: [i32; 2] = [0; 2]
+}
+
+struct UnitRead {
+    plane: u64
+    at: u64
+    unit: Unit
+}
+
+/// The block being decoded. Positions are in units of 4 samples from the start of the tile.
+@derive(Copy)
+struct Block {
+    r: u64 = 0
+    c: u64 = 0
+    size: u64 = 0
+    w4: u64 = 1
+    h4: u64 = 1
+    chroma: bool = true
+    /// Whether there are blocks above and to the left, for luma and for chroma.
+    up: bool = false
+    left: bool = false
+    up_uv: bool = false
+    left_uv: bool = false
+    skip: bool = false
+    skip_mode: bool = false
+    seg: u64 = 0
+    seg_pred: bool = false
+    lossless: bool = false
+    inter: bool = false
+    intrabc: bool = false
+    mode: u64 = 0
+    uv: u64 = 0
+    /// Angle steps of the directional modes, for luma and chroma.
+    angle: [i32; 2] = [0; 2]
+    filter_intra: Option<u64> = .None
+    cfl: [i32; 2] = [0; 2]
+    pal: [u64; 2] = [0; 2]
+    tx: u64 = 0
+    refs: [i64; 2] = [0, -1]
+    mv: [Mv; 2] = [Mv {}; 2]
+    filter: [u64; 2] = [0; 2]
+    /// 0 is a plain prediction, 1 overlaps with the neighbours, 2 warps.
+    motion: u64 = 0
+    warp: Warp = Warp {}
+    warp_ok: bool = false
+    ii: bool = false
+    ii_mode: u64 = 0
+    ii_wedge: bool = false
+    wedge: u64 = 0
+    wedge_sign: u64 = 0
+    /// How two predictions blend: one of the COMP constants.
+    blend: u64 = 0
+    diff_inverse: bool = false
+    group: u64 = 0
+    even: u64 = 1
+    /// Extent of the luma that chroma from luma may read, in samples.
+    luma_w: u64 = 0
+    luma_h: u64 = 0
+    /// Transform type of the last luma transform, and whether the frame allows only a few.
+    kind: u64 = 0
+    few_types: bool = false
+}
+
+/// The state of one tile while it is decoded, and then its result. The planes and the unit arrays
+/// start at the corner of the tile and reach past its end to whole superblocks.
+struct Tile {
+    sy: Symbols
+    /// Position and size in units of 4 samples.
+    r0: u64
+    c0: u64
+    rows: u64
+    cols: u64
+    stride: u64
+    mi: Vec<Mi> = []
+    /// Transform sizes of luma and chroma, for deblocking; chroma has a unit per 4 chroma samples.
+    tx: Vec<Vec<u8>> = []
+    planes: Vec<Plane> = []
+    /// Coefficient contexts of the row above and the column to the left, by plane.
+    coef_up: Vec<Vec<u8>> = []
+    coef_left: Vec<Vec<u8>> = []
+    /// CDEF strengths by 64x64 block; -1 where nothing was coded.
+    cdef: Vec<i8> = []
+    cdef_stride: u64 = 0
+    units: Vec<UnitRead> = []
+    q: i32 = 0
+    delta_lf: [i32; 4] = [0; 4]
+    read_deltas: bool = false
+    ref_taps: [[[i32; 3]; 2]; 3] = [[[3, -7, 15]; 2]; 3]
+    ref_weights: [[i32; 2]; 3] = [[-32, 31]; 3]
+    /// Palettes above and to the left, by unit: luma, then Cb.
+    pal_up: Vec<[[u16; 8]; 2]> = []
+    pal_left: Vec<[[u16; 8]; 2]> = []
+    palette: [[u16; 8]; 3] = [[0; 8]; 3]
+    color_y: Vec<u8> = []
+    color_uv: Vec<u8> = []
+    /// Which 4x4 units around and in the superblock exist: bit x + 1 of row y + 1, luma then chroma.
+    ready: [[u64; 34]; 2] = [[0; 34]; 2]
+    b: Block = Block {}
+    /// The units above and to the left of the block; plain intra units where there are none.
+    a: Mi = Mi {}
+    l: Mi = Mi {}
+    tx_types: Vec<u8> = []
+    level: Vec<u8> = []
+    coef: Vec<i32> = []
+    work: Work = Work {}
+    edge: Edge = Edge {}
+    luma: Vec<i32> = []
+    mvs: MvStack = MvStack {}
+    pred: Pred = Pred {}
+    error: Option<str> = .None
+}
+
+/// Sets up the tile that covers the given units of the frame, over its coded bytes.
+fn new_tile(f: Frame, data: [u8], move probs: Vec<u16>, r0: u64, r1: u64, c0: u64, c1: u64) -> Tile {
+    let sb = if f.s.sb128 { 32u64 } else { 16u64 }
+    let rows = r1 - r0
+    let cols = c1 - c0
+    let stride = (cols + sb - 1) / sb * sb
+    let high = (rows + sb - 1) / sb * sb
+    let t = Tile { sy: Symbols.new(data, move probs, !f.h.no_cdf_update), r0, c0, rows, cols, stride, q: f.h.base_q }
+    t.mi = Vec.filled<Mi>(stride * high, Mi {})
+    t.tx.push(Vec.filled<u8>(stride * high, 0))
+    t.tx.push(Vec.filled<u8>(stride * high / 4, 0))
+    for p in 0..3 {
+        let s = if p == 0 { 0u64 } else { 1u64 }
+        let row = stride * 4 >> s
+        t.planes.push(Plane { data: Vec.filled<u16>(row * (high * 4 >> s), 0), stride: row, w: cols * 4 >> s, h: rows * 4 >> s })
+        t.coef_up.push(Vec.filled<u8>(stride, 0))
+        t.coef_left.push(Vec.filled<u8>(32, 0))
+    }
+    t.cdef_stride = (stride + 15) / 16
+    t.cdef = Vec.filled<i8>(t.cdef_stride * ((high + 15) / 16), -1)
+    if f.h.screen {
+        t.pal_up = Vec.filled<[[u16; 8]; 2]>(stride, [[0; 8]; 2])
+        t.pal_left = Vec.filled<[[u16; 8]; 2]>(32, [[0; 8]; 2])
+        t.color_y = Vec.filled<u8>(64 * 64, 0)
+        t.color_uv = Vec.filled<u8>(32 * 32, 0)
+    }
+    t.tx_types = Vec.filled<u8>(32 * 32, 0)
+    t.level = Vec.filled<u8>(37 * 36, 0)
+    t.coef = Vec.filled<i32>(32 * 32, 0)
+    t.work = new_work()
+    t.edge = new_edge()
+    t.luma = Vec.filled<i32>(32 * 32, 0)
+    if !f.h.intra || f.h.intrabc { t.pred = new_pred(f.s.bits) }
+    t
+}
+
+/// Decodes every superblock of a tile. A stream error is kept in the tile.
+fn Tile.run(mut t: Tile, f: Frame) {
+    try { t.superblocks(f)? } catch { Error { reason } => t.error = .Some(reason) }
+}
+
+fn Tile.superblocks(mut t: Tile, f: Frame) fails { Error } {
+    let sb = if f.s.sb128 { 32u64 } else { 16u64 }
+    let size = if f.s.sb128 { BLOCK_128X128 } else { BLOCK_64X64 }
+    for y in 0..(t.rows + sb - 1) / sb {
+        for p in 0..3 { std.slice.fill(mut t.coef_left[p], 0) }
+        for x in 0..(t.cols + sb - 1) / sb {
+            t.read_deltas = f.h.delta_q
+            t.mark_ready(y * sb, x * sb, sb)
+            t.restoration_units(f, y * sb, x * sb, sb)
+            t.partition(f, y * sb, x * sb, size)?
+        }
+    }
+}
+
+// Before a superblock, the units above it are there up to the end of the tile and the ones to the
+// left down to its end.
+fn Tile.mark_ready(mut t: Tile, r: u64, c: u64, sb: u64) {
+    for p in 0..2 {
+        let n = sb >> p
+        let w = std.num.min((t.cols - c) >> p, n + 1)
+        let h = std.num.min((t.rows - r) >> p, n + 1)
+        // The corner and the units to the right share the row above.
+        t.ready[p][0] = (1u64 << (w + 1)) - 1
+        for y in 0..n + 1 { t.ready[p][y + 1] = if y < h && y < n { 1 } else { 0 } }
+    }
+}
+
+@inline
+fn Tile.is_ready(t: Tile, plane: u64, y: u64, x: u64) -> bool {
+    (t.ready[std.num.min(plane, 1)][y] >> x) & 1 == 1
+}
+
+// ---- partitions ----
+
+fn Tile.partition(mut t: Tile, f: Frame, r: u64, c: u64, size: u64) fails { Error } {
+    if r >= t.rows || c >= t.cols { return }
+    let n = BW4[size]
+    let half = n / 2
+    let k = BW_LOG[size] - 1
+    let rows = r + half < t.rows
+    let cols = c + half < t.cols
+    let part = t.read_partition(r, c, k, rows, cols)
+    let small = PART_QUARTER[k]
+    let wide = PART_HALF_H[k]
+    let tall = PART_HALF_V[k]
+    if part == 0 { t.block(f, r, c, size)? }
+    else if part == 1 {
+        t.block(f, r, c, wide)?
+        if rows { t.block(f, r + half, c, wide)? }
+    }
+    else if part == 2 {
+        t.block(f, r, c, tall)?
+        if cols { t.block(f, r, c + half, tall)? }
+    }
+    else if part == 3 {
+        if k == 0 {
+            t.block(f, r, c, BLOCK_4X4)?
+            t.block(f, r, c + 1, BLOCK_4X4)?
+            t.block(f, r + 1, c, BLOCK_4X4)?
+            t.block(f, r + 1, c + 1, BLOCK_4X4)?
+            return
+        }
+        t.partition(f, r, c, small)?
+        t.partition(f, r, c + half, small)?
+        t.partition(f, r + half, c, small)?
+        t.partition(f, r + half, c + half, small)?
+    }
+    else if part == 4 {
+        t.block(f, r, c, small)?
+        t.block(f, r, c + half, small)?
+        t.block(f, r + half, c, wide)?
+    }
+    else if part == 5 {
+        t.block(f, r, c, wide)?
+        t.block(f, r + half, c, small)?
+        t.block(f, r + half, c + half, small)?
+    }
+    else if part == 6 {
+        t.block(f, r, c, small)?
+        t.block(f, r + half, c, small)?
+        t.block(f, r, c + half, tall)?
+    }
+    else if part == 7 {
+        t.block(f, r, c, tall)?
+        t.block(f, r, c + half, small)?
+        t.block(f, r + half, c + half, small)?
+    }
+    else if part == 8 {
+        for i in 0..4 { if r + half / 2 * i < t.rows { t.block(f, r + half / 2 * i, c, PART_STRIP_H[k])? } }
+    }
+    else { for i in 0..4 { if c + half / 2 * i < t.cols { t.block(f, r, c + half / 2 * i, PART_STRIP_V[k])? } } }
+}
+
+/// Reads how a square block of `8 << k` samples splits. A block that crosses the end of the frame
+/// has only two ways to go, or one.
+fn Tile.read_partition(mut t: Tile, r: u64, c: u64, k: u64, rows: bool, cols: bool) -> u64 {
+    if !rows && !cols { return 3 }
+    let up = r > 0 && BW_LOG[t.mi[(r - 1) * t.stride + c].size] <= k
+    let left = c > 0 && BH_LOG[t.mi[r * t.stride + c - 1].size] <= k
+    let ctx = (if left { 2u64 } else { 0u64 }) + (if up { 1u64 } else { 0u64 })
+    let at = if k == 0 { CD_PART8 + ctx * 4 } else if k == 4 { CD_PART128 + ctx * 8 } else { CD_PART + ((k - 1) * 4 + ctx) * 10 }
+    if rows && cols { return t.sy.symbol(at, if k == 0 { 4 } else if k == 4 { 8 } else { 10 }) }
+    let split = t.chance(at, 3)
+    if cols {
+        split += t.chance(at, 2)
+        if k > 0 { split += t.chance(at, 4) + t.chance(at, 6) + t.chance(at, 7) }
+        if k > 0 && k < 4 { split += t.chance(at, 9) }
+        return if t.sy.bool_of(split) { 3 } else { 1 }
+    }
+    split += t.chance(at, 1)
+    if k > 0 { split += t.chance(at, 4) + t.chance(at, 5) + t.chance(at, 6) }
+    if k > 0 && k < 4 { split += t.chance(at, 8) }
+    if t.sy.bool_of(split) { 3 } else { 2 }
+}
+
+/// Probability of the symbol `i` of the set at `at`, which has more than `i` symbols; the counter
+/// after the values stands for 0.
+fn Tile.chance(t: Tile, at: u64, i: u64) -> u64 {
+    let from = if i == 0 { 32768u64 } else { t.sy.probs[at + i - 1].to_u64() }
+    let last = if at < CD_PART { 3u64 } else if at >= CD_PART128 { 7u64 } else { 9u64 }
+    from - (if i == last { 0 } else { t.sy.probs[at + i].to_u64() })
+}
+
+// ---- loop restoration units ----
+
+const LR_KINDS: [u64; 3] = [LR_NONE, LR_WIENER, LR_SGR]
+const WIENER_MIN: [i32; 3] = [-5, -23, -17]
+const WIENER_MAX: [i32; 3] = [10, 8, 46]
+const SGR_MIN: [i32; 2] = [-96, -32]
+const SGR_MAX: [i32; 2] = [31, 95]
+/// Radii and strengths of the two passes of every self-guided filter.
+const SGR_SETS: [[i32; 4]; 16] = [
+    [2, 1, 140, 3236], [2, 1, 112, 2158], [2, 1, 93, 1618], [2, 1, 80, 1438],
+    [2, 1, 70, 1295], [2, 1, 58, 1177], [2, 1, 47, 1079], [2, 1, 37, 996],
+    [2, 1, 30, 925], [2, 1, 25, 863], [0, 1, 0, 2589], [0, 1, 0, 1618],
+    [0, 1, 0, 1177], [0, 1, 0, 925], [2, 0, 56, 0], [2, 0, 22, 0],
+]
+
+/// How many restoration units of `size` samples cover `n` samples.
+fn unit_count(n: u64, size: u64) -> u64 { std.num.max((n + size / 2) / size, 1) }
+
+// Reads the restoration units whose corner lies in a superblock.
+fn Tile.restoration_units(mut t: Tile, f: Frame, r: u64, c: u64, sb: u64) {
+    let h = f.h
+    for p in 0..3 {
+        if h.lr[p] == LR_NONE { continue }
+        let s = if p == 0 { 0u64 } else { 1u64 }
+        let size = 1u64 << h.lr_shift[p]
+        let rows = unit_count((h.h + s) >> s, size)
+        let cols = unit_count((h.up_w + s) >> s, size)
+        let num = (4 >> s) * h.denom
+        let den = size * 8
+        let y0 = ((t.r0 + r) * (4 >> s) + size - 1) / size
+        let y1 = ((t.r0 + r + sb) * (4 >> s) + size - 1) / size
+        let x0 = ((t.c0 + c) * num + den - 1) / den
+        let x1 = ((t.c0 + c + sb) * num + den - 1) / den
+        for y in y0..std.num.min(y1, rows) {
+            for x in x0..std.num.min(x1, cols) {
+                let unit = t.restoration_unit(h.lr[p], p)
+                t.units.push(UnitRead { plane: p, at: y * cols + x, unit })
+            }
+        }
+    }
+}
+
+fn Tile.restoration_unit(mut t: Tile, frame_kind: u64, p: u64) -> Unit {
+    let u = Unit {}
+    if frame_kind == LR_SWITCHABLE { u.kind = LR_KINDS[t.sy.symbol(CD_LR, 3)] }
+    else if frame_kind == LR_WIENER { if t.sy.flag(CD_WIENER) { u.kind = LR_WIENER } }
+    else if t.sy.flag(CD_SGR) { u.kind = LR_SGR }
+    if u.kind == LR_WIENER {
+        for pass in 0..2 {
+            for j in (if p == 0 { 0u64 } else { 1u64 })..3 {
+                let v = t.sy.near(WIENER_MIN[j], WIENER_MAX[j] + 1, j + 1, t.ref_taps[p][pass][j])
+                u.taps[pass][j] = v
+                t.ref_taps[p][pass][j] = v
+            }
+        }
+    }
+    if u.kind == LR_SGR {
+        u.set = t.sy.bits(4)
+        for i in 0..2 {
+            let v = if SGR_SETS[u.set][i] > 0 { t.sy.near(SGR_MIN[i], SGR_MAX[i] + 1, 4, t.ref_weights[p][i]) }
+                else if i == 1 { std.num.clamp(128 - t.ref_weights[p][0], SGR_MIN[1], SGR_MAX[1]) }
+                else { 0 }
+            u.weights[i] = v
+            t.ref_weights[p][i] = v
+        }
+    }
+    u
+}
+
+/// A number from `low` up to but not including `high`, coded by its distance from `near`.
+fn Symbols.near(mut s: Symbols, low: i32, high: i32, k: u64, near: i32) -> i32 {
+    let n = high - low
+    let r = near - low
+    let v = s.subexp(n.to_u64(), k).to_i32()
+    low + (if 2 * r <= n { recenter(r, v) } else { n - 1 - recenter(n - 1 - r, v) })
+}
+
+fn Symbols.subexp(mut s: Symbols, n: u64, k: u64) -> u64 {
+    let base: u64 = 0
+    let bits = k
+    let i: u64 = 0
+    loop {
+        if n <= base + (3u64 << bits) { return base + s.below(n - base) }
+        if s.bit() == 0 { return base + s.bits(bits) }
+        base += 1u64 << bits
+        i += 1
+        bits = k + i - 1
+    }
+}
