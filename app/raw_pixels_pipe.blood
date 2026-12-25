@@ -1,0 +1,90 @@
+namespace app
+
+// Framing for concatenated pictures. Keep a cursor at the first incomplete
+// marker or chunk so that even large pictures need just one linear scan.
+
+priv fn rawv_jpeg(d: [u8], mut at: u64) -> u64 fails { Problem } {
+    while at < d.len() {
+        at = d.find_byte(at, d.len(), 255)
+        if at + 2 > d.len() { break }
+        let code = d[at + 1]
+        if code == 217 { return at + 2 }
+        if code == 255 { at += 1; continue }
+        if code == 0 || code == 1 || (code >= 208 && code <= 215) { at += 2; continue }
+        if code == 216 { fail Problem { message: "missing JPEG end marker" } }
+        if at + 4 > d.len() { break }
+        let length = bare_be(d, at + 2, 2)
+        if length < 2 { fail Problem { message: "invalid JPEG marker length" } }
+        at += length + 2
+    }
+    0
+}
+
+priv fn rawv_png(d: [u8], mut at: u64) -> u64 fails { Problem } {
+    while at + 12 <= d.len() {
+        let length = bare_be(d, at, 4)
+        if length > LIMIT { fail Problem { message: "PNG chunk exceeds 256 MiB" } }
+        if bare_named(d, at, "IEND") {
+            if length != 0 { fail Problem { message: "invalid PNG end chunk" } }
+            return at + 12
+        }
+        at += length + 12
+    }
+    0
+}
+
+/// Keep any bytes of later pictures that arrived in the same read.
+priv fn rawv_next(fd: Option<std.os.Fd>, mut buf: std.bytes.Bytes, codec: str) -> Option<Pic>
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let at: u64 = 0
+    while true {
+        if buf.len() >= 8 {
+            let png = buf.view_of()[0] == 137 && buf.view_of()[1] == 80
+            let jpeg = buf.view_of()[0] == 255 && buf.view_of()[1] == 216
+            if (!png && !jpeg) || (png && codec == "mjpeg") || (jpeg && codec == "png") {
+                fail Problem { message: "image2pipe expected a PNG or JPEG picture" }
+            }
+            if at == 0 { at = if png { 8 } else { 2 } }
+            let end = if png { rawv_png(buf.view_of(), mut at)? } else { rawv_jpeg(buf.view_of(), mut at)? }
+            if end > 0 {
+                let pic = pic_load(buf.view_range(0, end))?
+                let rest = buf.view_range(end, buf.len()).to_vec()
+                buf = std.bytes.Bytes.with_capacity(65536)
+                buf.push_bytes(rest)
+                return .Some(pic)
+            }
+        }
+        if buf.len() >= LIMIT { fail Problem { message: "image2pipe picture exceeds 256 MiB" } }
+        if read_source(fd, mut buf, std.num.min(65536, LIMIT - buf.len()))? == 0 {
+            if !buf.is_empty() { fail Problem { message: "truncated image2pipe picture" } }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn rawv_pictures(o: Options, fd: Option<std.os.Fd>, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let .Some(first) = rawv_next(fd, mut buf, o.rawv_decoder)? else { fail Problem { message: "empty image2pipe input" } }
+    let fit = pic_fit(o, first.w, first.h)?
+    let raw = RawVideo { size: fit.size, fps_num: o.img.rate_num, fps_den: o.img.rate_den, first: 0 }
+    let plain = Options { spec: fit.spec.clone(), ..o.clone() }
+    let output = sink(plain, fit.size, raw_time(raw, 1), select_audio(o, .None, move extra)?)?
+    defer Sink.close(move output)
+    let i: u64 = 0
+    while true {
+        if i >= 0x7fffffff { fail Problem { message: "stream too long" } }
+        let time = raw_time(raw, i)
+        if (output.stop != 0 && time >= output.stop) || output.trimmed() { break }
+        let frame = if i == 0 { fit.pic(first) } else {
+            let .Some(p) = rawv_next(fd, mut buf, o.rawv_decoder)? else { break }
+            if p.w != first.w || p.h != first.h { fail Problem { message: "image2pipe picture dimensions changed" } }
+            fit.pic(p)
+        }
+        i += 1
+        output.push(move frame, time, raw_time(raw, i) - time)?
+    }
+    output.finish()?
+}

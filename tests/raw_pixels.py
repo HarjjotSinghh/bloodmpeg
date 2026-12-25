@@ -119,9 +119,20 @@ def image_outputs():
           and Path("mjpeg.stream").read_bytes().startswith(one), "one JPEG")
 
 
+def image_inputs():
+    for codec in ("mjpeg", "png"):
+        data = ff("-i", "film.mp4", "-frames:v", "4", "-c:v", codec, "-f", "image2pipe", "-")
+        for flag, decoder in (("-r", []), ("-framerate", ["-c:v", codec])):
+            path = codec + flag + ".mp4"
+            run(bmpeg, "-f", "image2pipe", *decoder, flag, "10", "-i", "pipe:0", path, data=data)
+            count(path, 4, "10/1")
+        run(bmpeg, "-f", "image2pipe", "-i", "-", "bad.mp4", data=data[:-5], bad=True)
+
+
 with tempfile.TemporaryDirectory() as folder:
     os.chdir(folder)
     outputs()
     inputs()
     image_outputs()
+    image_inputs()
 print(f"{cases} cases passed")
