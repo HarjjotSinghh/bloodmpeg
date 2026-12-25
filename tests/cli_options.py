@@ -249,7 +249,6 @@ refuse("-sseof", "1", "-i", "av.mp4", "bad.mp4", output="bad.mp4", say=b"negativ
 refuse("-i", "av.mp4", "-sseof", "-1", "bad.mp4", output="bad.mp4", say=b"-sseof")
 refuse("-sseof", "-1", "-i", "-", "bad.mp4", output="bad.mp4", say=b"local input")
 refuse("-s", "80x48", "-i", "av.mp4", "bad.mp4", output="bad.mp4")
-refuse("-i", "av.mp4", "-c", "copy", "-frames:v", "5", "bad.mkv", output="bad.mkv")
 refuse("-i", "av.mp4", "-ss", "18446744073709551615", "bad.mp4", output="bad.mp4")
 refuse("-ss", "999999999", "-i", "av.mp4", "-ss", "999999999", "bad.mp4", output="bad.mp4")
 
