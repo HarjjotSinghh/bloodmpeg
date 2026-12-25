@@ -1,0 +1,127 @@
+namespace app
+
+// Headerless video has no row padding. Keep 4:2:0 in the filter pipeline, then
+// change the layout once, on the way out. Each write owns at most one picture.
+
+priv fn rawv_check(name: str) fails { Problem } {
+    for kind in ["rgb24", "bgr24", "rgba", "bgra", "gray", "yuv420p", "yuv422p", "yuv444p", "nv12"] {
+        if name == kind { return }
+    }
+    fail Problem { message: "unsupported raw pixel format $name" }
+}
+
+/// A format requested by a filter sets the default output. Leave gray in
+/// the chain as it also changes the chroma seen by later filters.
+priv fn rawv_output(mut o: Options, explicit: str) fails { Problem } {
+    let layout = if o.rawv_in == "image2pipe" { "rgb24" } else if o.rawv_in.is_empty() { "yuv420p" } else { o.rawv_in.clone() }
+    let keep: Vec<str> = []
+    if !o.spec.is_empty() {
+        for item in split_top(o.spec, 44)? {
+            if item.starts_with("format=") {
+                let args = parse_args("format", item[7..item.len()], ["pix_fmts"])?
+                let names = args.text("pix_fmts", "").split("|")
+                layout = names[0].trim().clone()
+                rawv_check(layout)?
+                if layout != "gray" { continue }
+            }
+            keep.push(item.clone())
+        }
+        o.spec = std.text.join(keep, ",")
+    }
+    if !explicit.is_empty() { rawv_check(explicit)?; layout = explicit.clone() }
+    o.rawv_layout = layout
+    o.no_audio = true
+}
+
+priv fn rawv_rgb(name: str) -> bool {
+    name == "rgb24" || name == "bgr24" || name == "rgba" || name == "bgra"
+}
+
+/// Reorder packed channels, preserving alpha when present.
+priv fn rawv_channels(data: [u8], step: u64, name: str) -> Vec<u8> {
+    let blue = name.starts_with("bgr")
+    let alpha = name.ends_with("a")
+    let out = Vec.with_capacity<u8>(data.len() / step * (if alpha { 4u64 } else { 3 }))
+    for i in 0..data.len() / step {
+        let at = i * step
+        out.push(data[at + (if blue { 2u64 } else { 0 })])
+        out.push(data[at + 1])
+        out.push(data[at + (if blue { 0u64 } else { 2 })])
+        if alpha { out.push(if step == 4 { data[at + 3] } else { 255 }) }
+    }
+    out
+}
+
+/// Resample only U and V. The horizontal position of subsampled chroma
+/// depends on the source, as it does in film_plan.
+priv fn rawv_planes(frame: [u8], g: Geometry, sw: u64, sh: u64, dw: u64, dh: u64, site: i64) -> Vec<u8> {
+    let n = g.w * g.h
+    let out = Vec.with_capacity<u8>(n + 2 * dw * dh)
+    out.push_bytes(frame[0..n])
+    for c in 0u64..2 {
+        scale_sited(frame, n + c * sw * sh, sw, sh, dw, dh, SCALE_BICUBIC,
+            if sw == g.w { SITE_CENTRE } else { site }, if dw == g.w { SITE_CENTRE } else { site },
+            if dw == g.w { 2 } else { 1 }, mut out)
+    }
+    out
+}
+
+priv fn rawv_pack(frame: [u8], g: Geometry, name: str, colour: VencColour, site: i64) -> Vec<u8> {
+    if name == "gray" { return colour_gray(frame, g.w, g.h, colour).data }
+    if rawv_rgb(name) {
+        let rgb = colour_rgb(frame, g.w, g.h, colour)
+        if name == "rgb24" { return rgb }
+        return rawv_channels(rgb, 3, name)
+    }
+    if name == "nv12" {
+        let n = g.w * g.h
+        let out = Vec.with_capacity<u8>(frame.len())
+        out.push_bytes(frame[0..n])
+        for i in 0..n / 4 { out.push(frame[n + i]); out.push(frame[n + n / 4 + i]) }
+        return out
+    }
+    if name == "yuv420p" { return frame.to_vec() }
+    rawv_planes(frame, g, g.w / 2, g.h / 2, if name == "yuv444p" { g.w } else { g.w / 2 }, g.h, site)
+}
+
+/// RawFile owns file creation and cleanup. With a pipe there is no file to finish.
+priv fn rawv_write(mut file: RawFile, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if file.direct() { file.add(data)? } else { std.sys.Stdio.write_out(data)? }
+}
+
+/// image2pipe concatenates individually encoded pictures without separators.
+priv fn rawv_image_output(mut o: Options) fails { Problem } {
+    if o.format != "image2pipe" && !(o.format == "image2" && o.to_pipe()) { return }
+    if o.format == "image2" && o.img.frames != 1 { fail Problem { message: "use -frames:v 1 or -f image2pipe" } }
+    if o.video.is_empty() { o.video = "mjpeg" }
+    if o.video != "mjpeg" && o.video != "png" && o.video != "bmp" {
+        fail Problem { message: "image2pipe needs -c:v mjpeg, png or bmp" }
+    }
+    if o.output.contains("%") { fail Problem { message: "image2pipe writes one stream" } }
+    o.format = image_format(o.video)
+    o.rawv_images = true
+}
+
+/// Wide 8-bit Y4M uses the same chroma resampling as headerless output.
+/// A passive filter keeps the decoder's native high-depth path from bypassing it.
+priv fn rawv_y4m(mut o: Options, name: str) -> bool {
+    if !old_y4m(o) || (name != "yuv422p" && name != "yuv444p") { return false }
+    o.rawv_layout = name.clone()
+    o.old.small = true
+    if o.spec.is_empty() && o.graph.is_empty() { o.spec = "format=yuv420p" }
+    true
+}
+
+/// Output -r uses FFmpeg's constant-rate synchronisation, which can keep
+/// the first few pictures even while reducing the rate. This differs from
+/// the fps filter. Round half frames to even, and never buffer duplicates.
+priv fn rawv_copies(rate: TimingRate, stamp: u64, span: u64, done: u64) -> u64 fails { Problem } {
+    if rate.num == 0 { return 1 }
+    let delta = (stamp + span).to_f64() * rate.num.to_f64() / (1000000000.0 * rate.den.to_f64()) - done.to_f64()
+    if delta < -1.1 { return 0 }
+    if delta <= 1.1 { return 1 }
+    if delta > 100000.0 { fail Problem { message: "-r would repeat a picture over 100000 times" } }
+    let n = delta.to_u64()
+    let part = delta - n.to_f64()
+    if part > 0.500001 || (part >= 0.499999 && n % 2 == 1) { n + 1 } else { n }
+}

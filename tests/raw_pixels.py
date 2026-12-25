@@ -1,0 +1,166 @@
+"""Raw pictures and image pipes, compared to the local FFmpeg oracle."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+bmpeg = str(Path(sys.argv[1]).resolve())
+formats = "rgb24 bgr24 rgba bgra gray yuv420p yuv422p yuv444p nv12".split()
+cases = 0
+
+
+def run(*args, data=None, bad=False):
+    p = subprocess.run(args, input=data, capture_output=True, timeout=45)
+    assert bool(p.returncode) == bad, (args, p.returncode, p.stderr)
+    if bad:
+        assert p.stderr and not p.stdout, args
+    return p.stdout
+
+
+def ff(*args, **kw):
+    return run("ffmpeg", "-v", "error", *args, **kw)
+
+
+def check(ok, label):
+    global cases
+    assert ok, label
+    cases += 1
+
+
+def compare(got, want, label, limit=0):
+    assert len(got) == len(want) > 0, (label, len(got), len(want))
+    diff = max(abs(a - b) for a, b in zip(got, want))
+    check(diff <= limit, (label, diff, limit))
+
+
+def outputs():
+    ff("-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10:duration=1",
+       "-c:v", "libx264", "-pix_fmt", "yuv420p", "film.mp4")
+    src = ["-i", "film.mp4"]
+    raw = ["-f", "rawvideo"]
+    plain = ff(*src, *raw, "-")
+    run(bmpeg, *src, "plain.yuv")
+    compare(Path("plain.yuv").read_bytes(), plain, "unscaled")
+    run(bmpeg, *src, "plain.yuv", bad=True)
+    run(bmpeg, "-y", *src, "-frames:v", "1", "plain.yuv")
+    compare(Path("plain.yuv").read_bytes(), plain[:96*64*3//2], "replace")
+    for name in formats:
+        args = [*src, "-an", "-c:v", "rawvideo", *raw, "-pix_fmt", name]
+        want = ff(*args, "-")
+        limit = 0 if name in ("yuv420p", "nv12") else 4
+        compare(run(bmpeg, *args, "pipe:1"), want, name, limit)
+        run(bmpeg, *args, name + ".bin")
+        compare(Path(name + ".bin").read_bytes(), want, name, limit)
+    run(bmpeg, *src, "-pix_fmt", "rgb24", "inferred.rgb")
+    compare(Path("inferred.rgb").read_bytes(), Path("rgb24.bin").read_bytes(), "rgb suffix")
+    for opts in (["-vf", "format=gray"], ["-vf", "hflip,format=bgr24"],
+                 ["-ss", "0.2", "-t", "0.4", "-vf", "vflip"], ["-s", "48x32"],
+                 ["-frames:v", "3", "-pix_fmt", "nv12"]):
+        args = [*src, *opts, *raw, "-"]
+        compare(run(bmpeg, *args), ff(*args), opts, 4 if "format=" in str(opts) else 0)
+    for rate in ("5", "12", "15", "20", "25"):
+        args = [*src, "-r", rate, *raw, "-"]
+        compare(run(bmpeg, *args), ff(*args), "rate " + rate)
+    run(bmpeg, *src, "-pix_fmt", "unknown", *raw, "-", bad=True)
+
+
+def count(path, frames, rate, audio=False):
+    import json
+    info = json.loads(run("ffprobe", "-v", "error", "-count_frames", "-show_streams",
+                          "-of", "json", path))["streams"]
+    video = next(x for x in info if x["codec_type"] == "video")
+    check(int(video["nb_read_frames"]) == frames and video["r_frame_rate"] == rate
+          and any(x["codec_type"] == "audio" for x in info) == audio, (path, info))
+
+
+def inputs():
+    raw = ["-f", "rawvideo"]
+    for name in formats:
+        path = name + ".bin"
+        data = Path(path).read_bytes()
+        if name.endswith("a"):
+            data = bytearray(data)
+            data[3::4] = bytes(i % 256 for i in range(len(data)//4))
+            Path(path).write_bytes(data)
+        args = [*raw, "-pixel_format", name, "-video_size", "96x64", "-framerate", "10"]
+        compare(run(bmpeg, *args, "-c:v", "rawvideo", "-i", "pipe:0", *raw, "-", data=data),
+                data, name + " stdin")
+        compare(run(bmpeg, *args, "-i", path, "-pix_fmt", name, *raw, "-"), data, name + " file")
+        run(bmpeg, *args, "-i", path, "-vf", "hflip", name + ".mp4")
+        count(name + ".mp4", 10, "10/1")
+    src = [*raw, "-s", "96x64", "-pix_fmt", "rgb24", "-vcodec", "rawvideo"]
+    run(bmpeg, *src, "-i", "rgb24.bin", "default.mkv")
+    count("default.mkv", 10, "25/1")
+    run(bmpeg, *src, "-r", "10", "-i", "rgb24.bin", "-frames:v", "1", "one.png")
+    compare(ff("-i", "one.png", *raw, "-"), Path("rgb24.bin").read_bytes()[:96*64*3], "packed picture")
+    ff("-f", "lavfi", "-i", "sine=d=0.5", "short.wav")
+    run(bmpeg, *src, "-r", "10", "-i", "rgb24.bin", "-i", "short.wav", "-shortest", "short.mp4")
+    count("short.mp4", 5, "10/1", True)
+    data = Path("yuv420p.bin").read_bytes()
+    for partial in (data[:17], data[:96*64*3//2+17], data[:-1], b""):
+        args = [*raw, "-s", "96x64", "-i", "-", *raw, "-"]
+        ref = subprocess.run(["ffmpeg", "-v", "error", *args], input=partial, capture_output=True)
+        got = subprocess.run([bmpeg, *args], input=partial, capture_output=True)
+        check((got.returncode, got.stdout, bool(got.stderr)) ==
+              (ref.returncode, ref.stdout, bool(ref.stderr)), ("partial", len(partial), got.stderr))
+    run(bmpeg, *raw, "-s", "96x64", "-i", "-", "from.y4m", data=data)
+    compare(ff("-i", "from.y4m", *raw, "-"), data, "Y4M")
+    for opts in ([], ["-s", "1.5x20"], ["-s", "96x64", "-pix_fmt", "nonsense"]):
+        run(bmpeg, *raw, *opts, "-i", "-", *raw, "-", data=data, bad=True)
+
+
+def image_outputs():
+    for codec in ("mjpeg", "png", "bmp"):
+        args = ["-i", "film.mp4", "-frames:v", "3", "-c:v", codec, "-f", "image2pipe"]
+        data = run(bmpeg, *args, "pipe:1")
+        run(bmpeg, *args, codec + ".stream")
+        compare(data, Path(codec + ".stream").read_bytes(), codec + " stream")
+        decoded = ff("-f", "image2pipe", "-c:v", codec, "-i", "-", "-pix_fmt", "rgb24",
+                     "-f", "rawvideo", "-", data=data)
+        check(len(decoded) == 3 * 96 * 64 * 3, codec)
+        if codec != "mjpeg":
+            compare(decoded, Path("rgb24.bin").read_bytes()[:len(decoded)], codec + " samples")
+    one = run(bmpeg, "-i", "film.mp4", "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "pipe:1")
+    check(one.startswith(b"\xff\xd8") and one.endswith(b"\xff\xd9")
+          and Path("mjpeg.stream").read_bytes().startswith(one), "one JPEG")
+
+
+def image_inputs():
+    for codec in ("mjpeg", "png"):
+        data = ff("-i", "film.mp4", "-frames:v", "4", "-c:v", codec, "-f", "image2pipe", "-")
+        for flag, decoder in (("-r", []), ("-framerate", ["-c:v", codec])):
+            path = codec + flag + ".mp4"
+            run(bmpeg, "-f", "image2pipe", *decoder, flag, "10", "-i", "pipe:0", path, data=data)
+            count(path, 4, "10/1")
+        run(bmpeg, "-f", "image2pipe", "-i", "-", "bad.mp4", data=data[:-5], bad=True)
+
+
+def graph():
+    args = ["-i", "film.mp4", "-filter_complex", "[0:v]scale=32:24[v]", "-map", "[v]"]
+    run(bmpeg, *args, "out-%03d.png")
+    check(len(list(Path(".").glob("out-*.png"))) == 10, "numbered pictures")
+    run(bmpeg, *args, "out-%03d.png", bad=True)
+    got = ff("-i", "out-%03d.png", "-f", "rawvideo", "-")
+    want = ff(*args, "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+    rgb = ff("-f", "rawvideo", "-s", "32x24", "-pix_fmt", "yuv420p", "-i", "-",
+             "-pix_fmt", "rgb24", "-f", "rawvideo", "-", data=want)
+    compare(got, rgb, "graph order and samples", 4)
+
+
+def wide():
+    for name in ("yuv422p", "yuv444p"):
+        path = name + ".y4m"
+        run(bmpeg, "-i", "film.mp4", "-pix_fmt", name, path)
+        compare(ff("-i", path, "-f", "rawvideo", "-"), Path(name + ".bin").read_bytes(), name)
+
+
+with tempfile.TemporaryDirectory() as folder:
+    os.chdir(folder)
+    outputs()
+    inputs()
+    image_outputs()
+    image_inputs()
+    graph()
+    wide()
+print(f"{cases} cases passed")
