@@ -794,6 +794,18 @@ def gif_input():
     suite("gif_input.py")
 
 
+def palette_gif():
+    suite("palette_gif.py")
+
+
+def webp():
+    suite("webp.py")
+
+
+def vp8_decode():
+    suite("vp8_decode.py")
+
+
 def ogv():
     suite("ogv.py")
 
@@ -962,6 +974,9 @@ with tempfile.TemporaryDirectory() as tmp:
     images()
     flv()
     gif_input()
+    palette_gif()
+    webp()
+    vp8_decode()
     ogv()
     avi()
     mjpeg()

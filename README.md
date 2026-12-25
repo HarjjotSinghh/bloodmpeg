@@ -19,10 +19,10 @@ bmpeg -show_streams -of json clip.mp4
 | Area | Supported today |
 | --- | --- |
 | Containers | MP4, MOV, MKV, MPEG-TS, HLS, AVI, FLV. WebM with optional libraries |
-| Video | H.264 and HEVC decoding and encoding with CRF, presets and B-frames. Theora, VP9 and AV1 decoding. MPEG-1, MPEG-2, MPEG-4, ProRes, Motion JPEG and FFV1 both ways |
+| Video | H.264 and HEVC decoding and encoding with CRF, presets and B-frames. Theora, VP8, VP9 and AV1 decoding. MPEG-1, MPEG-2, MPEG-4, ProRes, Motion JPEG and FFV1 both ways |
 | Audio | AAC, AC-3, ALAC, FLAC, MP2, Vorbis and WAV both ways. HE-AAC and E-AC-3 decoding |
 | Filters | Scaling, overlays, crossfades, text, subtitles, color, speed, mixing and loudness, in chains or in `-filter_complex` graphs |
-| Pictures and text | PNG, JPEG, GIF, BMP and PPM both ways, TIFF and lossless WebP input, and SRT, WebVTT and ASS subtitles |
+| Pictures and text | PNG, JPEG, WebP, GIF, BMP and PPM both ways, TIFF input, and SRT, WebVTT and ASS subtitles |
 
 Optional libraries add MP3, Opus, VP9 and AV1 encoding. On a Mac, VideoToolbox adds hardware H.264 and HEVC.
 

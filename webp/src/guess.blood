@@ -1,0 +1,241 @@
+namespace webp
+
+// The transforms of a lossless picture that are chosen tile by tile: the guess of every pixel from its
+// neighbours, and the share of green in red and blue. Pixels are 0xAARRGGBB.
+
+/// Adds or takes away each channel on its own.
+fn pixel_add(a: u32, b: u32) -> u32 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    ((((x & 0xff00ff00) + (y & 0xff00ff00)) & 0xff00ff00) | (((x & 0x00ff00ff) + (y & 0x00ff00ff)) & 0x00ff00ff)).to_u32()
+}
+
+fn pixel_sub(a: u32, b: u32) -> u32 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    ((((x & 0xff00ff00) + 0x1_0001_0000 - (y & 0xff00ff00)) & 0xff00ff00) | ((0x0100_0100 + (x & 0x00ff00ff) - (y & 0x00ff00ff)) & 0x00ff00ff)).to_u32()
+}
+
+priv fn pixel_mean(a: u32, b: u32) -> u32 { (a & b) + (((a ^ b) & 0xfefefefe) >> 1) }
+
+priv fn channel(p: u32, shift: u32) -> i64 { ((p >> shift) & 255).to_i64() }
+
+priv fn clip(v: i64) -> u32 { std.num.clamp(v, 0, 255).to_u32() }
+
+/// The guess of one of the 14 modes from the pixels left, above, above right and above left.
+fn guess(mode: u64, l: u32, t: u32, r: u32, c: u32) -> u32 {
+    if mode == 1 { return l }
+    if mode == 2 { return t }
+    if mode == 3 { return r }
+    if mode == 4 { return c }
+    if mode == 5 { return pixel_mean(pixel_mean(l, r), t) }
+    if mode == 6 { return pixel_mean(l, c) }
+    if mode == 7 { return pixel_mean(l, t) }
+    if mode == 8 { return pixel_mean(c, t) }
+    if mode == 9 { return pixel_mean(t, r) }
+    if mode == 10 { return pixel_mean(pixel_mean(l, c), pixel_mean(t, r)) }
+    if mode == 11 {
+        // Whichever of the two is nearer to left + top - corner.
+        let left: i64 = 0
+        let top: i64 = 0
+        for s in [0u32, 8, 16, 24] {
+            left += (channel(t, s) - channel(c, s)).abs()
+            top += (channel(l, s) - channel(c, s)).abs()
+        }
+        return if left < top { l } else { t }
+    }
+    if mode == 12 || mode == 13 {
+        let out: u32 = 0
+        for s in [0u32, 8, 16, 24] {
+            let x = channel(l, s)
+            let y = channel(t, s)
+            let z = channel(c, s)
+            let v = if mode == 12 { x + y - z } else { let m = (x + y) / 2; m + (m - z) / 2 }
+            out = out | (clip(v) << s)
+        }
+        return out
+    }
+    0xff000000
+}
+
+/// `n` cells of `1 << bits` pixels cover a side.
+fn cells(side: u64, bits: u64) -> u64 { (side + (1u64 << bits) - 1) >> bits }
+
+/// How often each value of the four channels occurred, and what a value costs in 1/16 bit from that.
+struct Tally { seen: Vec<u64>, cost: Vec<u64>, total: u64 }
+
+fn Tally.new() -> Tally {
+    // To begin with, small differences are taken to be common.
+    let seen = Vec.with_capacity<u64>(1024)
+    for _ in 0u64..4 { for v in 0u64..256 { seen.push(1 + 256 / (1 + std.num.min(v, 256 - v) * std.num.min(v, 256 - v))) } }
+    let t = Tally { seen, cost: Vec.filled<u64>(1024, 0), total: 0 }
+    t.price()
+    t
+}
+
+fn Tally.price(mut t: Tally) {
+    for c in 0u64..4 {
+        let sum: u64 = 0
+        for v in 0u64..256 { sum += t.seen[c * 256 + v] }
+        let all = std.f64.log2(sum.to_f64())
+        for v in 0u64..256 { t.cost[c * 256 + v] = ((all - std.f64.log2(t.seen[c * 256 + v].to_f64())) * 16.0).to_u64() }
+    }
+}
+
+fn Tally.count(mut t: Tally, p: u32) {
+    let v = p.to_u64()
+    t.seen[v >> 24] += 1
+    t.seen[256 + ((v >> 16) & 255)] += 1
+    t.seen[512 + ((v >> 8) & 255)] += 1
+    t.seen[768 + (v & 255)] += 1
+}
+
+fn Tally.of(t: Tally, p: u32) -> u64 {
+    let v = p.to_u64()
+    t.cost[v >> 24] + t.cost[256 + ((v >> 16) & 255)] + t.cost[512 + ((v >> 8) & 255)] + t.cost[768 + (v & 255)]
+}
+
+/// The bits that a list of counts takes with a perfect code, in 1/16 bit.
+fn count_bits(counts: [u64]) -> u64 {
+    let sum: u64 = 0
+    let part: f64 = 0.0
+    for n in counts { if n > 0 { sum += n; part += n.to_f64() * std.f64.log2(n.to_f64()) } }
+    if sum == 0 { return 0 }
+    (std.f64.max(sum.to_f64() * std.f64.log2(sum.to_f64()) - part, 0.0) * 16.0).to_u64()
+}
+
+/// A transform of tiles: the picture after it, and one pixel for each tile that tells how to undo it.
+struct Tiled { pixels: Vec<u32>, tiles: Vec<u32> }
+
+/// Replaces every pixel by its difference from a guess, with the cheapest of the 14 modes in every tile.
+fn guess_tiles(p: [u32], w: u64, h: u64, bits: u64) -> Tiled {
+    let out = Vec.filled<u32>(p.len(), 0)
+    let across = cells(w, bits)
+    let tiles: Vec<u32> = []
+    let tally = Tally.new()
+    let side = 1u64 << bits
+    for ty in 0..cells(h, bits) {
+        for tx in 0..across {
+            let x1 = std.num.min((tx + 1) * side, w)
+            let y1 = std.num.min((ty + 1) * side, h)
+            let best: u64 = 0xFFFF_FFFF_FFFF
+            let mode: u64 = 0
+            for m in 0u64..14 {
+                let cost: u64 = 0
+                // A tile that goes on like its neighbour needs fewer bits for the mode.
+                if tx > 0 && tiles[tiles.len() - 1] != tile_mode(m) { cost += 48 }
+                for y in ty * side..y1 {
+                    for x in tx * side..x1 {
+                        cost += tally.of(pixel_sub(p[y * w + x], guess_at(p, w, x, y, m)))
+                    }
+                    if cost >= best { break }
+                }
+                if cost < best { best = cost; mode = m }
+            }
+            tiles.push(tile_mode(mode))
+            for y in ty * side..y1 {
+                for x in tx * side..x1 {
+                    let d = pixel_sub(p[y * w + x], guess_at(p, w, x, y, mode))
+                    out[y * w + x] = d
+                    tally.count(d)
+                }
+            }
+            tally.price()
+        }
+    }
+    Tiled { pixels: out, tiles }
+}
+
+priv fn tile_mode(m: u64) -> u32 { 0xff000000 | (m.to_u32() << 8) }
+
+priv fn guess_at(p: [u32], w: u64, x: u64, y: u64, mode: u64) -> u32 {
+    let at = y * w + x
+    if y == 0 { return if x == 0 { 0xff000000 } else { p[at - 1] } }
+    if x == 0 { return p[at - w] }
+    // Right of the last column is the first pixel of the same row.
+    guess(mode, p[at - 1], p[at - w], p[at - w + 1], p[at - w - 1])
+}
+
+/// The signed product of two bytes, of which the top three bits are kept.
+priv fn share(a: i64, b: i64) -> i64 {
+    let x = if a > 127 { a - 256 } else { a }
+    let y = if b > 127 { b - 256 } else { b }
+    (x * y) >> 5
+}
+
+/// Takes the share of green out of red and blue, and the share of red out of blue, tile by tile.
+fn share_tiles(p: [u32], w: u64, h: u64, bits: u64) -> Tiled {
+    let out = Vec.filled<u32>(p.len(), 0)
+    let tiles: Vec<u32> = []
+    let tally = Tally.new()
+    let side = 1u64 << bits
+    for ty in 0..cells(h, bits) {
+        for tx in 0..cells(w, bits) {
+            let x1 = std.num.min((tx + 1) * side, w)
+            let y1 = std.num.min((ty + 1) * side, h)
+            let some: Vec<u32> = []
+            for y in ty * side..y1 { for v in p[y * w + tx * side..y * w + x1] { some.push(v) } }
+            let red = share_red(some, tally)
+            let (blue, second) = share_blue(some, tally)
+            tiles.push(0xff000000 | (second.to_u32() << 16) | (blue.to_u32() << 8) | red.to_u32())
+            for y in ty * side..y1 {
+                for x in tx * side..x1 {
+                    let v = p[y * w + x]
+                    let r = (channel(v, 16) - share(red, channel(v, 8))) & 255
+                    let b = (channel(v, 0) - share(blue, channel(v, 8)) - share(second, channel(v, 16))) & 255
+                    let d = (v & 0xff00ff00) | (r.to_u32() << 16) | b.to_u32()
+                    out[y * w + x] = d
+                    tally.count(d)
+                }
+            }
+            tally.price()
+        }
+    }
+    Tiled { pixels: out, tiles }
+}
+
+// The best multiplier of green for red, as a byte, found with shrinking steps from 0.
+priv fn share_red(some: [u32], tally: Tally) -> i64 {
+    let at: i64 = 0
+    let best = red_cost(some, tally, 0)
+    let step: i64 = 32
+    while step > 1 {
+        for d in [-step, step] {
+            let k = at + d
+            if k < -128 || k > 127 { continue }
+            let cost = red_cost(some, tally, k & 255)
+            if cost < best { best = cost; at = k; break }
+        }
+        step = step / 2
+    }
+    at & 255
+}
+
+// A multiplier other than 0 costs a little itself.
+priv fn red_cost(some: [u32], tally: Tally, k: i64) -> u64 {
+    let sum: u64 = if k == 0 { 0 } else { 48 }
+    for v in some { sum += tally.cost[256 + ((channel(v, 16) - share(k, channel(v, 8))) & 255).to_u64()] }
+    sum
+}
+
+priv fn share_blue(some: [u32], tally: Tally) -> (i64, i64) {
+    let a: i64 = 0
+    let b: i64 = 0
+    let best = blue_cost(some, tally, 0, 0)
+    let step: i64 = 32
+    while step > 1 {
+        for (da, db) in [(-step, 0i64), (step, 0), (0, -step), (0, step)] {
+            if a + da < -128 || a + da > 127 || b + db < -128 || b + db > 127 { continue }
+            let cost = blue_cost(some, tally, (a + da) & 255, (b + db) & 255)
+            if cost < best { best = cost; a += da; b += db; break }
+        }
+        step = step / 2
+    }
+    (a & 255, b & 255)
+}
+
+priv fn blue_cost(some: [u32], tally: Tally, a: i64, b: i64) -> u64 {
+    let sum: u64 = (if a == 0 { 0 } else { 48 }) + (if b == 0 { 0 } else { 48 })
+    for v in some { sum += tally.cost[768 + ((channel(v, 0) - share(a, channel(v, 8)) - share(b, channel(v, 16))) & 255).to_u64()] }
+    sum
+}

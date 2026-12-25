@@ -1,0 +1,114 @@
+namespace vp8dec
+
+// The loop filter of section 15 of RFC 6386. It runs over the finished picture, macroblock by
+// macroblock, because prediction uses the pixels from before it.
+
+/// The strengths for one macroblock: the limits at its own edges and at those of its 4x4 blocks, the
+/// limit of the steps beside an edge, and the step from which an edge counts as sharp.
+@derive(Copy)
+struct Edge { outer: i64, inner: i64, side: i64, sharp: i64 }
+
+/// The strengths for a macroblock, or none when it is not filtered.
+fn edge_of(s: Smooth, segments: Segments, mb: Macro, key: bool) -> Option<Edge> {
+    let level = s.level
+    if segments.on {
+        level = segments.levels[mb.segment]
+        if !segments.absolute { level += s.level }
+    }
+    if s.on {
+        level += s.refs[mb.from]
+        if mb.luma == FINE { level += s.modes[0] }
+        if mb.luma >= RESTING { level += s.modes[mb.luma - RESTING + 1] }
+    }
+    level = std.num.clamp(level, 0, 63)
+    if level == 0 { return .None }
+    let side = level
+    if s.sharp > 0 {
+        side = std.num.min(if s.sharp > 4 { side >> 2 } else { side >> 1 }, 9 - s.sharp)
+    }
+    side = std.num.max(side, 1)
+    let sharp: i64 = if key {
+        if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }
+    } else if level >= 40 { 3 } else if level >= 20 { 2 } else if level >= 15 { 1 } else { 0 }
+    .Some(Edge { outer: level * 2 + side + 4, inner: level * 2 + side, side: side, sharp: sharp })
+}
+
+/// Filters a whole picture. `macros` has a border of one macroblock above and to the left.
+fn smooth_frame(mut f: Frame, s: Smooth, segments: Segments, macros: [Macro], wide: u64, high: u64, key: bool) {
+    if s.level == 0 { return }
+    for y in 0..high {
+        for x in 0..wide {
+            let mb = macros[(y + 1) * (wide + 1) + x + 1]
+            if edge_of(s, segments, mb, key) is .Some(e) {
+                let fine = !mb.bare || mb.luma == FINE || mb.luma == SPLIT
+                smooth_plane(mut f.luma, x, y, 16, e, fine, s.simple)
+                if !s.simple {
+                    smooth_plane(mut f.u, x, y, 8, e, fine, false)
+                    smooth_plane(mut f.v, x, y, 8, e, fine, false)
+                }
+            }
+        }
+    }
+}
+
+// Filters the edges of one macroblock in one plane, where it has `n` by `n` pixels.
+priv fn smooth_plane(mut p: Plane, x: u64, y: u64, n: u64, e: Edge, fine: bool, simple: bool) {
+    let w = p.w
+    let at = y * n * w + x * n
+    if x > 0 { soften(mut p.data, at, 1, w, n, e, true, simple) }
+    if fine { for i in 1..n / 4 { soften(mut p.data, at + i * 4, 1, w, n, e, false, simple) } }
+    if y > 0 { soften(mut p.data, at, w, 1, n, e, true, simple) }
+    if fine { for i in 1..n / 4 { soften(mut p.data, at + i * 4 * w, w, 1, n, e, false, simple) } }
+}
+
+@inline(always)
+priv fn held8(v: i64) -> i64 { if v < -128 { -128 } else if v > 127 { 127 } else { v } }
+
+// Filters `n` pixels along an edge that begins at `at`. `across` leads over the edge and `along` follows
+// it. `whole` marks the edge of a macroblock.
+@overflow(wrap)
+priv fn soften(mut pic: [u8], at: u64, across: u64, along: u64, n: u64, e: Edge, whole: bool, simple: bool) {
+    let limit = if whole { e.outer } else { e.inner }
+    for i in 0..n {
+        let q = at + i * along
+        let p1 = pic[q - across * 2].to_i64()
+        let p0 = pic[q - across].to_i64()
+        let q0 = pic[q].to_i64()
+        let q1 = pic[q + across].to_i64()
+        if (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) > limit { continue }
+        if simple { nudge(mut pic, q, across, p1, p0, q0, q1, true); continue }
+        let p3 = pic[q - across * 4].to_i64()
+        let p2 = pic[q - across * 3].to_i64()
+        let q2 = pic[q + across * 2].to_i64()
+        let q3 = pic[q + across * 3].to_i64()
+        let near = std.num.max((p1 - p0).abs(), (q1 - q0).abs())
+        if near > e.side || (p3 - p2).abs() > e.side || (p2 - p1).abs() > e.side { continue }
+        if (q3 - q2).abs() > e.side || (q2 - q1).abs() > e.side { continue }
+        if near > e.sharp || !whole { nudge(mut pic, q, across, p1, p0, q0, q1, near > e.sharp); continue }
+        let w = held8(held8(p1 - q1) + 3 * (q0 - p0))
+        let a = (27 * w + 63) >> 7
+        let b = (18 * w + 63) >> 7
+        let c = (9 * w + 63) >> 7
+        pic[q - across * 3] = pixel(p2 + c)
+        pic[q - across * 2] = pixel(p1 + b)
+        pic[q - across] = pixel(p0 + a)
+        pic[q] = pixel(q0 - a)
+        pic[q + across] = pixel(q1 - b)
+        pic[q + across * 2] = pixel(q2 - c)
+    }
+}
+
+// Moves the two pixels at an edge towards each other, and unless the edge is sharp also the next two.
+@inline(always) @overflow(wrap)
+priv fn nudge(mut pic: [u8], q: u64, across: u64, p1: i64, p0: i64, q0: i64, q1: i64, sharp: bool) {
+    let a = held8(3 * (q0 - p0) + (if sharp { held8(p1 - q1) } else { 0 }))
+    let f = std.num.min(a + 4, 127) >> 3
+    let g = std.num.min(a + 3, 127) >> 3
+    pic[q - across] = pixel(p0 + g)
+    pic[q] = pixel(q0 - f)
+    if !sharp {
+        let h = (f + 1) >> 1
+        pic[q - across * 2] = pixel(p1 + h)
+        pic[q + across] = pixel(q1 - h)
+    }
+}

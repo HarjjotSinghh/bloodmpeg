@@ -1,0 +1,147 @@
+/// VP8 decoding in pure Blood, after RFC 6386: frames of a WebM, Matroska or WebP file in, 4:2:0
+/// pictures out.
+namespace vp8dec
+
+/// Why the stream was refused.
+@derive(Show)
+pub struct Error { pub reason: str }
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+/// What the plain bytes at the start of a frame say.
+@derive(Copy)
+struct Tag { key: bool, profile: u64, shown: bool, size: u64, width: u64, height: u64, start: u64 }
+
+/// Reads the plain bytes at the start of `data`. `size` is the length of the first partition, which
+/// begins at `start`. Only key frames have a width and height; the sizes to scale to are ignored.
+fn tag_of(data: [u8]) -> Tag fails { Error } {
+    refuse(data.len() < 3, "truncated VP8 frame")?
+    let bits = data[0].to_u64() | data[1].to_u64() << 8 | data[2].to_u64() << 16
+    let t = Tag { key: bits & 1 == 0, profile: (bits >> 1) & 7, shown: bits & 16 != 0, size: bits >> 5, width: 0, height: 0, start: 3 }
+    refuse(t.profile > 3, "unknown VP8 profile")?
+    if t.key {
+        refuse(data.len() < 10, "truncated VP8 key frame")?
+        refuse(data[3] != 0x9D || data[4] != 0x01 || data[5] != 0x2A, "the start code of a VP8 key frame is missing")?
+        t.width = data[6].to_u64() | (data[7].to_u64() & 63) << 8
+        t.height = data[8].to_u64() | (data[9].to_u64() & 63) << 8
+        t.start = 10
+        refuse(t.width == 0 || t.height == 0, "a VP8 frame without a size")?
+    }
+    refuse(t.size > data.len() - t.start, "truncated VP8 frame")?
+    t
+}
+
+/// The quantizer and the filter level of the four segments. They stay until a frame changes them.
+struct Segments {
+    on: bool = false
+    /// The frame says for each macroblock which segment it is in.
+    mapped: bool = false
+    absolute: bool = false
+    quants: Vec<i64>
+    levels: Vec<i64>
+    probs: Vec<u8>
+}
+
+fn Segments.none() -> Segments { Segments { quants: [0, 0, 0, 0], levels: [0, 0, 0, 0], probs: [255, 255, 255] } }
+
+fn Segments.read(mut s: Segments, mut b: Bool) {
+    s.on = b.literal(1) == 1
+    s.mapped = false
+    if !s.on { return }
+    s.mapped = b.literal(1) == 1
+    if b.literal(1) == 1 {
+        s.absolute = b.literal(1) == 1
+        for i in 0u64..4 { s.quants[i] = b.maybe_signed(7) }
+        for i in 0u64..4 { s.levels[i] = b.maybe_signed(6) }
+    }
+    if s.mapped {
+        for i in 0u64..3 { s.probs[i] = if b.literal(1) == 1 { b.literal(8).to_u8() } else { 255 } }
+    }
+}
+
+/// The loop filter of a frame. `refs` and `modes` change the level by how a macroblock was
+/// predicted; they stay until a frame changes them.
+struct Smooth { simple: bool = false, level: i64 = 0, sharp: i64 = 0, on: bool = false, refs: Vec<i64>, modes: Vec<i64> }
+
+fn Smooth.none() -> Smooth { Smooth { refs: [0, 0, 0, 0], modes: [0, 0, 0, 0] } }
+
+fn Smooth.read(mut s: Smooth, mut b: Bool) {
+    s.simple = b.literal(1) == 1
+    s.level = b.literal(6).to_i64()
+    s.sharp = b.literal(3).to_i64()
+    s.on = b.literal(1) == 1
+    if !s.on || b.literal(1) == 0 { return }
+    for i in 0u64..4 { if b.literal(1) == 1 { s.refs[i] = b.signed(6) } }
+    for i in 0u64..4 { if b.literal(1) == 1 { s.modes[i] = b.signed(6) } }
+}
+
+/// The probabilities that frames change: coefficients, motion vectors and modes of inter frames.
+struct Probs { tokens: Vec<u8>, motion: Vec<u8>, luma: Vec<u8>, chroma: Vec<u8> }
+
+fn Probs.fresh() -> Probs {
+    Probs { tokens: std.slice.to_vec(TOKEN_PROBS), motion: std.slice.to_vec(MOTION_PROBS), luma: [112, 86, 140, 37], chroma: [162, 101, 204] }
+}
+
+fn Probs.read_tokens(mut p: Probs, mut b: Bool) {
+    for i in 0..TOKEN_CHANGES.len() {
+        if b.read(TOKEN_CHANGES[i].to_u64()) == 1 { p.tokens[i] = b.literal(8).to_u8() }
+    }
+}
+
+// The probabilities that only inter frames use.
+fn Probs.read_inter(mut p: Probs, mut b: Bool) {
+    if b.literal(1) == 1 { for i in 0u64..4 { p.luma[i] = b.literal(8).to_u8() } }
+    if b.literal(1) == 1 { for i in 0u64..3 { p.chroma[i] = b.literal(8).to_u8() } }
+    for i in 0..MOTION_CHANGES.len() {
+        if b.read(MOTION_CHANGES[i].to_u64()) == 1 {
+            let v = b.literal(7)
+            p.motion[i] = if v == 0 { 1 } else { (v << 1).to_u8() }
+        }
+    }
+}
+
+/// The steps of one segment: for the first and the other coefficients of luma, of the block of luma
+/// means and of chroma.
+@derive(Copy)
+struct Steps { dc: i64, ac: i64, mean_dc: i64, mean_ac: i64, chroma_dc: i64, chroma_ac: i64 }
+
+priv fn dc_step(q: i64) -> i64 { DC_STEPS[std.num.clamp(q, 0, 127).to_u64()].to_i64() }
+
+priv fn ac_step(q: i64) -> i64 { AC_STEPS[std.num.clamp(q, 0, 127).to_u64()].to_i64() }
+
+/// Reads the quantizers and returns the steps of the four segments.
+fn read_steps(mut b: Bool, segments: Segments) -> Vec<Steps> {
+    let base = b.literal(7).to_i64()
+    let d: Vec<i64> = [b.maybe_signed(4) for _ in 0u64..5]
+    let out: Vec<Steps> = []
+    for i in 0u64..4 {
+        let q = if !segments.on { base } else if segments.absolute { segments.quants[i] } else { base + segments.quants[i] }
+        out.push(Steps {
+            dc: dc_step(q + d[0]), ac: ac_step(q)
+            mean_dc: dc_step(q + d[1]) * 2, mean_ac: std.num.max(ac_step(q + d[2]) * 155 / 100, 8)
+            chroma_dc: std.num.min(dc_step(q + d[3]), 132), chroma_ac: ac_step(q + d[4])
+        })
+    }
+    out
+}
+
+/// The partitions with the coefficients. Their number is a power of two, and all lengths but the last
+/// stand in front of them.
+fn read_parts(rest: [u8], count: u64) -> Vec<Bool> fails { Error } {
+    let at = (count - 1) * 3
+    refuse(rest.len() < at, "truncated VP8 partitions")?
+    let out: Vec<Bool> = []
+    for i in 0..count {
+        let n = rest.len() - at
+        if i + 1 < count {
+            let s = rest[i * 3..i * 3 + 3]
+            n = s[0].to_u64() | s[1].to_u64() << 8 | s[2].to_u64() << 16
+            refuse(n > rest.len() - at, "truncated VP8 partitions")?
+        }
+        out.push(Bool.open(rest[at..at + n]))
+        at += n
+    }
+    out
+}

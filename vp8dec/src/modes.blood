@@ -1,0 +1,241 @@
+namespace vp8dec
+
+/// A motion vector in quarters of a luma pixel.
+@derive(Copy, Eq)
+struct Motion { x: i64, y: i64 }
+
+const STILL: Motion = Motion { x: 0, y: 0 }
+
+/// How a whole block is predicted. `FINE` blocks predict each 4x4 block with a mode of its own. The
+/// last three come from other pictures: `MOVED` by one vector and `SPLIT` by several.
+pub const DC: u64 = 0
+pub const TRUE_MOTION: u64 = 1
+pub const VERTICAL: u64 = 2
+pub const HORIZONTAL: u64 = 3
+pub const FINE: u64 = 4
+const RESTING: u64 = 5
+const MOVED: u64 = 6
+const SPLIT: u64 = 7
+
+/// What is kept of a macroblock while its frame is decoded. `from` is 0 for intra and otherwise the
+/// picture it comes from: 1 the last, 2 the golden, 3 the alternate one. `bare` ones have no
+/// coefficients.
+@derive(Copy)
+struct Macro { luma: u64 = 0, chroma: u64 = 0, from: u64 = 0, segment: u64 = 0, bare: bool = false, motion: Motion = STILL }
+
+/// The parts of the current macroblock: the mode or the vector of each 4x4 block, and how a `SPLIT`
+/// one is divided: 0 into two halves one above the other, 1 side by side, 2 into quarters and 3 into 16.
+struct Parts { modes: Vec<u64>, moves: Vec<Motion>, shape: u64 = 0 }
+
+/// The mode decoder of a frame. `above` and `left` hold the modes and vectors of the 4x4 blocks next to
+/// the current macroblock.
+struct Modes {
+    wide: u64
+    high: u64
+    key: bool
+    /// Vectors to the golden and the alternate picture point the other way.
+    turned: Vec<bool>
+    /// The probabilities of a skipped, an inter, a last-picture and a golden-picture macroblock.
+    bare: Option<u64>
+    inter: u64 = 0
+    last: u64 = 0
+    golden: u64 = 0
+    above: Vec<u64>
+    left: Vec<u64>
+    above_moves: Vec<Motion>
+    left_moves: Vec<Motion>
+}
+
+/// The nodes of the tree of 4x4 modes, in the order DC, true motion, vertical, horizontal, down left,
+/// down right, vertical right, vertical left, horizontal down, horizontal up.
+pub const FINE_TREE: [i8; 18] = [0i8, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9]
+
+/// The probabilities of the 4x4 modes in inter frames.
+priv const FINE_PROBS: [u8; 9] = [120u8, 90, 79, 133, 87, 85, 80, 111, 151]
+
+/// The probabilities of the vector kinds by how many neighbours have the same vector.
+priv const KIND_PROBS: [u8; 24] = [7u8, 1, 1, 143, 14, 18, 14, 107, 135, 64, 57, 68, 60, 56, 128, 65, 159, 134, 128, 34, 234, 188, 128, 28]
+
+/// The probabilities of the vectors of a part by the vectors to its left and above.
+priv const PART_PROBS: [u8; 15] = [147u8, 136, 18, 106, 145, 1, 179, 121, 1, 223, 1, 34, 208, 1, 1]
+
+/// The part that each 4x4 block belongs to, for each shape.
+priv const PART_OF: [u8; 64] = [
+    0u8, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1,
+    0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+
+/// The first 4x4 block of each part, and the number of parts, for each shape.
+priv const PART_FIRST: [u8; 64] = [
+    0u8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 2, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+const PART_COUNT: [u64; 4] = [2, 2, 4, 16]
+
+fn Modes.start_row(mut m: Modes) {
+    for i in 0u64..4 { m.left[i] = DC; m.left_moves[i] = STILL }
+}
+
+// The mode of one 4x4 block: a leaf of the tree is a negative mode, and mode 0 can only be the first leaf.
+priv fn fine_mode(mut b: Bool, probs: [u8]) -> u64 {
+    let i: u64 = 0
+    loop {
+        let next = FINE_TREE[i + b.read(probs[i / 2].to_u64())].to_i64()
+        if next <= 0 { return (-next).to_u64() }
+        i = next.to_u64()
+    }
+}
+
+/// Reads the modes of an intra macroblock. The 4x4 modes of a whole mode are the ones that look like it.
+fn Modes.intra(mut m: Modes, mut b: Bool, probs: Probs, x: u64, mut mb: Macro, mut parts: Parts) {
+    mb.from = 0
+    mb.motion = STILL
+    mb.luma = if m.key { key_luma(mut b) } else { inter_luma(mut b, probs.luma) }
+    if mb.luma == FINE {
+        for i in 0u64..16 {
+            let up = if i < 4 { m.above[x * 4 + i] } else { parts.modes[i - 4] }
+            let side = if i & 3 == 0 { m.left[i >> 2] } else { parts.modes[i - 1] }
+            let at = (up * 10 + side) * 9
+            parts.modes[i] = if m.key { fine_mode(mut b, MODE_PROBS[at..at + 9]) } else { fine_mode(mut b, FINE_PROBS) }
+        }
+    } else {
+        for i in 0u64..16 { parts.modes[i] = mb.luma }
+    }
+    let probs: [u64; 3] = if m.key { [142, 114, 183] } else { [probs.chroma[0].to_u64(), probs.chroma[1].to_u64(), probs.chroma[2].to_u64()] }
+    mb.chroma = chroma_mode(mut b, probs)
+    for i in 0u64..4 {
+        m.above[x * 4 + i] = parts.modes[12 + i]
+        m.left[i] = parts.modes[i * 4 + 3]
+        m.above_moves[x * 4 + i] = STILL
+        m.left_moves[i] = STILL
+    }
+}
+
+priv fn key_luma(mut b: Bool) -> u64 {
+    if b.read(145) == 0 { return FINE }
+    if b.read(156) == 0 { return if b.read(163) == 0 { DC } else { VERTICAL } }
+    if b.read(128) == 0 { HORIZONTAL } else { TRUE_MOTION }
+}
+
+priv fn inter_luma(mut b: Bool, probs: [u8]) -> u64 {
+    if b.read(probs[0].to_u64()) == 0 { return DC }
+    if b.read(probs[1].to_u64()) == 0 { return if b.read(probs[2].to_u64()) == 0 { VERTICAL } else { HORIZONTAL } }
+    if b.read(probs[3].to_u64()) == 0 { TRUE_MOTION } else { FINE }
+}
+
+priv fn chroma_mode(mut b: Bool, probs: [u64; 3]) -> u64 {
+    if b.read(probs[0]) == 0 { return DC }
+    if b.read(probs[1]) == 0 { return VERTICAL }
+    if b.read(probs[2]) == 0 { HORIZONTAL } else { TRUE_MOTION }
+}
+
+// One component of a vector difference.
+priv fn read_step(mut b: Bool, p: [u8]) -> i64 {
+    let v: u64 = 0
+    if b.read(p[0].to_u64()) == 1 {
+        for i in 0u64..3 { v = v | b.read(p[9 + i].to_u64()) << i }
+        for i in 0u64..6 { v = v | b.read(p[18 - i].to_u64()) << (9 - i) }
+        // Without a higher bit this one must be set, or the short form would have been used.
+        if v & 0xFFF0 == 0 || b.read(p[12].to_u64()) == 1 { v += 8 }
+    } else {
+        let high = b.read(p[2].to_u64())
+        let mid = b.read(p[(3 + high * 3)].to_u64())
+        v = high << 2 | mid << 1 | b.read(p[4 + high * 3 + mid].to_u64())
+    }
+    if v != 0 && b.read(p[1].to_u64()) == 1 { -v.to_i64() } else { v.to_i64() }
+}
+
+// Vectors wrap to 16 bits, which only damaged streams reach.
+priv fn short(v: i64) -> i64 { ((v + 32768) & 65535) - 32768 }
+
+priv fn read_motion(mut b: Bool, probs: [u8], near: Motion) -> Motion {
+    let y = read_step(mut b, probs[0..19])
+    let x = read_step(mut b, probs[19..38])
+    Motion { x: short(near.x + x), y: short(near.y + y) }
+}
+
+// Reads the vectors of the parts of a split macroblock. `best` is what new ones are added to.
+priv fn Modes.split(m: Modes, mut b: Bool, probs: [u8], x: u64, best: Motion, mut parts: Parts) {
+    parts.shape = if b.read(110) == 0 { 3 } else if b.read(111) == 0 { 2 } else { b.read(150) }
+    let row = parts.shape * 16
+    for k in 0..PART_COUNT[parts.shape] {
+        let i = PART_FIRST[row + k].to_u64()
+        let side = if i & 3 == 0 { m.left_moves[i >> 2] } else { parts.moves[i - 1] }
+        let up = if i < 4 { m.above_moves[x * 4 + i] } else { parts.moves[i - 4] }
+        let set: u64 = if side == up { if side == STILL { 4 } else { 3 } } else if up == STILL { 2 } else if side == STILL { 1 } else { 0 }
+        let p = PART_PROBS[set * 3..set * 3 + 3]
+        let v = if b.read(p[0].to_u64()) == 0 { side }
+            else if b.read(p[1].to_u64()) == 0 { up }
+            else if b.read(p[2].to_u64()) == 0 { STILL }
+            else { read_motion(mut b, probs, best) }
+        for j in i..16 { if PART_OF[row + j].to_u64() == k { parts.moves[j] = v } }
+    }
+}
+
+// Limits a vector so that the block lies at most 16 pixels outside the picture.
+priv fn Modes.held(m: Modes, v: Motion, x: u64, y: u64) -> Motion {
+    let left = -64 - 64 * x.to_i64()
+    let top = -64 - 64 * y.to_i64()
+    Motion {
+        x: std.num.clamp(v.x, left, (m.wide - 1 - x).to_i64() * 64 + 64)
+        y: std.num.clamp(v.y, top, (m.high - 1 - y).to_i64() * 64 + 64)
+    }
+}
+
+/// Reads the source and the vectors of an inter macroblock. `near` are the ones above, to the left and
+/// above to the left.
+fn Modes.inter(mut m: Modes, mut b: Bool, probs: Probs, x: u64, y: u64, near: [Macro; 3], mut mb: Macro, mut parts: Parts) {
+    mb.from = if b.read(m.last) == 0 { 1 } else { 2 + b.read(m.golden) }
+    let found: [Motion; 4] = [STILL, STILL, STILL, STILL]
+    let count: [u64; 4] = [0, 0, 0, 0]
+    let k: u64 = 0
+    for i in 0u64..3 {
+        let n = near[i]
+        if n.from == 0 { continue }
+        let weight: u64 = if i == 2 { 1 } else { 2 }
+        if n.motion == STILL { count[0] += weight; continue }
+        let v = if m.turned[n.from] != m.turned[mb.from] { Motion { x: short(-n.motion.x), y: short(-n.motion.y) } } else { n.motion }
+        if k == 0 || v != found[k] { k += 1; found[k] = v }
+        count[k] += weight
+    }
+    mb.luma = MOVED
+    if b.read(KIND_PROBS[count[0] * 4].to_u64()) == 0 {
+        mb.luma = RESTING
+        mb.motion = STILL
+    } else {
+        if count[3] > 0 && found[1] == found[3] { count[1] += 1 }
+        if count[2] > count[1] {
+            let c = count[1]
+            count[1] = count[2]
+            count[2] = c
+            let v = found[1]
+            found[1] = found[2]
+            found[2] = v
+        }
+        if b.read(KIND_PROBS[count[1] * 4 + 1].to_u64()) == 0 {
+            mb.motion = m.held(found[1], x, y)
+        } else if b.read(KIND_PROBS[count[2] * 4 + 2].to_u64()) == 0 {
+            mb.motion = m.held(found[2], x, y)
+        } else {
+            let best = m.held(if count[1] >= count[0] { found[1] } else { found[0] }, x, y)
+            let splits: u64 = 0
+            for i in 0u64..3 { if near[i].luma == SPLIT { splits += if i == 2 { 1 } else { 2 } } }
+            if b.read(KIND_PROBS[splits * 4 + 3].to_u64()) == 1 {
+                mb.luma = SPLIT
+                m.split(mut b, probs.motion, x, best, mut parts)
+                mb.motion = parts.moves[15]
+            } else {
+                mb.motion = read_motion(mut b, probs.motion, best)
+            }
+        }
+    }
+    if mb.luma != SPLIT { for i in 0u64..16 { parts.moves[i] = mb.motion } }
+    for i in 0u64..4 {
+        m.above_moves[x * 4 + i] = parts.moves[12 + i]
+        m.left_moves[i] = parts.moves[i * 4 + 3]
+    }
+}

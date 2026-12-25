@@ -1,0 +1,285 @@
+namespace app
+
+// Animated WebP files as input. The pictures are drawn on a canvas as FFmpeg 9.1 does it: the canvas
+// keeps 4:2:0 samples while all pictures are lossy, and becomes RGB for good with the first lossless one.
+
+/// Time of a picture that asks for 10 milliseconds or less.
+const WEBP_NO_DELAY: u64 = 100
+/// Most pictures one file may have.
+const WEBP_MOST_PICTURES: u64 = 1000000
+
+/// One picture of the file: its chunks, its corner on the canvas, what becomes of it afterwards, and
+/// its time in milliseconds. `delay` is the time until the next picture, `asked` the delay in the file.
+@derive(Copy)
+struct WebpSpan { at: u64, end: u64, x: u64, y: u64, clear: bool, over: bool, time: u64, delay: u64, asked: u64 }
+
+/// A file being read. `advance` draws the pictures one after another on `canvas`.
+struct WebpReader {
+    data: Vec<u8>
+    width: u64
+    height: u64
+    spans: Vec<WebpSpan>
+    at: u64 = 0
+    canvas: WebpShot
+    /// The rectangle of the picture before, when it has to go before the next one.
+    gone: Option<(u64, u64, u64, u64)> = .None
+}
+
+/// Finds every picture without decoding any.
+priv fn webp_spans(d: [u8]) -> Vec<WebpSpan> fails { Problem } {
+    let spans: Vec<WebpSpan> = []
+    let at: u64 = 30
+    let time: u64 = 0
+    while at + 8 <= d.len() {
+        let size = pic_le(d, at + 4, 4)
+        pic_refuse(size > d.len() - at - 8, "WebP: file cut short")?
+        let from = at + 8
+        if std.bytes.eq(d[at..at + 4], b"ANMF") {
+            pic_refuse(size < 16, "WebP: bad picture header")?
+            pic_refuse(spans.len() >= WEBP_MOST_PICTURES, "WebP: more than a million pictures")?
+            let asked = pic_le(d, from + 12, 3)
+            let delay = if asked <= 10 { WEBP_NO_DELAY } else { asked }
+            spans.push(WebpSpan {
+                at: from + 16, end: from + size, x: pic_le(d, from, 3) * 2, y: pic_le(d, from + 3, 3) * 2,
+                clear: d[from + 15] & 1 != 0, over: d[from + 15] & 2 != 0, time, delay, asked
+            })
+            time += delay
+        }
+        at = from + size + size % 2
+    }
+    pic_refuse(spans.is_empty(), "WebP: no picture in the file")?
+    spans
+}
+
+/// Opens an animation and finds its pictures.
+fn webp_open(move data: Vec<u8>) -> WebpReader fails { Problem } {
+    pic_refuse(!webp_in_moves(data), "WebP: not an animation")?
+    let width = pic_le(data, 24, 3) + 1
+    let height = pic_le(data, 27, 3) + 1
+    pic_refuse(width * height > IMAGE_PIXELS, "WebP: picture size not supported")?
+    let spans = webp_spans(data)?
+    WebpReader { data, width, height, spans, canvas: WebpShot { w: width, h: height } }
+}
+
+/// A 4:2:0 sample triple as opaque 0xFFRRGGBB, in the arithmetic of FFmpeg's WebP decoder: 10 bits
+/// behind the point and one rounding for each colour.
+priv fn webp_colour(y: u8, u: u8, v: u8) -> u32 {
+    let t = (y.to_i64() - 16) * 1192 + 512
+    let cb = u.to_i64() - 128
+    let cr = v.to_i64() - 128
+    let r = image_clip((t + 1634 * cr) >> 10).to_u32()
+    let g = image_clip((t - 401 * cb - 832 * cr) >> 10).to_u32()
+    let b = image_clip((t + 2066 * cb) >> 10).to_u32()
+    0xFF000000 | (r << 16) | (g << 8) | b
+}
+
+/// The pixels of a picture. Opacity is 255 where it has none.
+fn WebpShot.colours(s: WebpShot) -> Vec<u32> {
+    if s.yuv.is_empty() { return s.packed.clone() }
+    let half = (s.w + 1) / 2
+    let u0 = s.w * s.h
+    let v0 = u0 + half * ((s.h + 1) / 2)
+    let out = Vec.with_capacity<u32>(s.w * s.h)
+    for y in 0..s.h {
+        for x in 0..s.w {
+            let c = y / 2 * half + x / 2
+            let p = webp_colour(s.yuv[y * s.w + x], s.yuv[u0 + c], s.yuv[v0 + c])
+            let a: u32 = if s.alpha.is_empty() { 255 } else { s.alpha[y * s.w + x].to_u32() }
+            out.push((p & 0xFFFFFF) | (a << 24))
+        }
+    }
+    out
+}
+
+/// How a picture with opacity `over` goes on one with opacity `under`: the opacity of the result, the
+/// share of the lower picture and the scale of the sum, in 1/2^24.
+priv fn webp_shares(over: u64, under: u64) -> (u64, u64, u64) {
+    let rest = (under * (256 - over)) >> 8
+    (over + rest, rest, (1u64 << 24) / (over + rest))
+}
+
+priv fn webp_mixed(a: u64, over: u64, b: u64, rest: u64, scale: u64) -> u64 {
+    (((a * over + b * rest) * scale) & 0xFFFFFFFF) >> 24
+}
+
+/// One pixel on another.
+fn webp_over(top: u32, low: u32) -> u32 {
+    let over = (top >> 24).to_u64()
+    if over == 255 { return top }
+    if over == 0 { return low }
+    let (alpha, rest, scale) = webp_shares(over, (low >> 24).to_u64())
+    let out = alpha << 24
+    for shift in [0u64, 8, 16] {
+        out = out | (webp_mixed((top.to_u64() >> shift) & 255, over, (low.to_u64() >> shift) & 255, rest, scale) << shift)
+    }
+    out.to_u32()
+}
+
+/// Makes the canvas empty: black without opacity.
+fn WebpShot.wipe(mut c: WebpShot, lossy: bool) {
+    c.packed = []
+    c.yuv = []
+    c.alpha = []
+    if !lossy { c.packed = Vec.filled<u32>(c.w * c.h, 0); return }
+    c.yuv = Vec.filled<u8>(c.w * c.h, 16)
+    let tint = (c.w + 1) / 2 * ((c.h + 1) / 2) * 2
+    c.yuv.push_bytes(Vec.filled<u8>(tint, 128))
+    c.alpha = Vec.filled<u8>(c.w * c.h, 0)
+}
+
+/// Makes one rectangle of the canvas empty. Its corner has even numbers.
+fn WebpShot.wipe_box(mut c: WebpShot, x: u64, y: u64, w: u64, h: u64) {
+    for row in y..y + h {
+        for i in row * c.w + x..row * c.w + x + w {
+            if c.yuv.is_empty() { c.packed[i] = 0 } else { c.yuv[i] = 16; c.alpha[i] = 0 }
+        }
+    }
+    if c.yuv.is_empty() { return }
+    let half = (c.w + 1) / 2
+    let low = (c.h + 1) / 2
+    for plane in 0u64..2 {
+        let base = c.w * c.h + plane * half * low
+        for row in y / 2..y / 2 + (h + 1) / 2 {
+            for i in row * half + x / 2..row * half + x / 2 + (w + 1) / 2 { c.yuv[base + i] = 128 }
+        }
+    }
+}
+
+/// Puts a picture on an RGB canvas.
+fn WebpShot.draw_packed(mut c: WebpShot, s: WebpShot, x: u64, y: u64, blend: bool) {
+    let top = s.colours()
+    for row in 0..s.h {
+        for i in 0..s.w {
+            let at = (y + row) * c.w + x + i
+            let p = top[row * s.w + i]
+            c.packed[at] = if blend { webp_over(p, c.packed[at]) } else { p }
+        }
+    }
+}
+
+/// The mean opacity of the pixels that share the chroma sample `x`, `y` in a plane of `w` by `h`,
+/// rounded up. `px` and `py` move the place in the plane, `tw` and `th` say how many pixels there are.
+priv fn webp_tile(a: [u8], w: u64, px: u64, py: u64, tw: u64, th: u64) -> u64 {
+    let sum: u64 = 0
+    for yy in 0..th { for xx in 0..tw { sum += a[(py + yy) * w + px + xx].to_u64() } }
+    (sum + tw * th - 1) / (tw * th)
+}
+
+/// Blends the chroma of a lossy picture. This goes before the opacity of the canvas changes.
+priv fn WebpShot.blend_tint(mut c: WebpShot, s: WebpShot, x: u64, y: u64) {
+    let half = (s.w + 1) / 2
+    let low = (s.h + 1) / 2
+    let wide = (c.w + 1) / 2
+    let tall = (c.h + 1) / 2
+    for cy in 0..low {
+        let th = std.num.min(s.h - cy * 2, 2)
+        for cx in 0..half {
+            let tw = std.num.min(s.w - cx * 2, 2)
+            let over = webp_tile(s.alpha, s.w, cx * 2, cy * 2, tw, th)
+            if over == 0 { continue }
+            let under = webp_tile(c.alpha, c.w, x + cx * 2, y + cy * 2, tw, th)
+            let (_, rest, scale) = webp_shares(over, under)
+            for plane in 0u64..2 {
+                let from = s.w * s.h + plane * half * low + cy * half + cx
+                let to = c.w * c.h + plane * wide * tall + (y / 2 + cy) * wide + x / 2 + cx
+                c.yuv[to] = if over == 255 { s.yuv[from] }
+                    else { webp_mixed(s.yuv[from].to_u64(), over, c.yuv[to].to_u64(), rest, scale).to_u8() }
+            }
+        }
+    }
+}
+
+/// Puts a lossy picture on a 4:2:0 canvas.
+fn WebpShot.draw_planes(mut c: WebpShot, s: WebpShot, x: u64, y: u64, blend: bool) {
+    if blend { c.blend_tint(s, x, y) }
+    else {
+        let half = (s.w + 1) / 2
+        let low = (s.h + 1) / 2
+        let wide = (c.w + 1) / 2
+        for plane in 0u64..2 {
+            for row in 0..low {
+                let from = s.w * s.h + plane * half * low + row * half
+                let to = c.w * c.h + plane * wide * ((c.h + 1) / 2) + (y / 2 + row) * wide + x / 2
+                for i in 0..half { c.yuv[to + i] = s.yuv[from + i] }
+            }
+        }
+    }
+    for row in 0..s.h {
+        for i in 0..s.w {
+            let from = row * s.w + i
+            let to = (y + row) * c.w + x + i
+            let over: u64 = if s.alpha.is_empty() { 255 } else { s.alpha[from].to_u64() }
+            if !blend || over == 255 {
+                c.yuv[to] = s.yuv[from]
+                c.alpha[to] = over.to_u8()
+            } else if over != 0 {
+                let (alpha, rest, scale) = webp_shares(over, c.alpha[to].to_u64())
+                c.yuv[to] = webp_mixed(s.yuv[from].to_u64(), over, c.yuv[to].to_u64(), rest, scale).to_u8()
+                c.alpha[to] = alpha.to_u8()
+            }
+        }
+    }
+}
+
+/// Draws one picture with what the picture before leaves behind.
+fn WebpReader.draw(mut r: WebpReader, s: WebpShot, n: WebpSpan) fails { Problem } {
+    pic_refuse(n.x + s.w > r.width || n.y + s.h > r.height, "WebP: a picture does not fit the canvas")?
+    let lossy = !s.yuv.is_empty()
+    let whole = n.x == 0 && n.y == 0 && s.w == r.width && s.h == r.height
+    if r.at == 0 || (n.over && whole) { r.canvas.wipe(lossy) }
+    else {
+        if !lossy && !r.canvas.yuv.is_empty() {
+            let pixels = r.canvas.colours()
+            r.canvas = WebpShot { w: r.width, h: r.height, packed: pixels }
+        }
+        if r.gone is .Some((x, y, w, h)) { r.canvas.wipe_box(x, y, w, h) }
+    }
+    let blend = !n.over && !(lossy && s.alpha.is_empty())
+    if r.canvas.yuv.is_empty() { r.canvas.draw_packed(s, n.x, n.y, blend) }
+    else { r.canvas.draw_planes(s, n.x, n.y, blend) }
+    r.gone = if n.clear { .Some((n.x, n.y, s.w, s.h)) } else { .None }
+}
+
+impl Moving for WebpReader {
+    fn shape(r: WebpReader) -> (u64, u64) { (r.width, r.height) }
+    fn times(r: WebpReader) -> Vec<gif.Moment> { [gif.Moment { time: s.time, delay: s.delay } for s in r.spans] }
+    fn advance(mut r: WebpReader) -> Option<gif.Moment> fails { Problem } {
+        if r.at == r.spans.len() { return .None }
+        let n = r.spans[r.at]
+        let shot = webp_in_shot(r.data, n.at, n.end)?
+        let .Some(s) = move shot else { fail Problem { message: "WebP: a picture of the animation has no data" } }
+        r.draw(s, n)?
+        r.at += 1
+        // FFmpeg moves the clock on by `delay`, but gives the frame itself the delay in the file. This decides
+        // how often a picture is repeated.
+        .Some(gif.Moment { time: n.time, delay: n.asked })
+    }
+    fn shown(r: WebpReader, fit: PicFit) -> Vec<u8> {
+        if r.canvas.yuv.is_empty() { return fit.pic(webp_in_pic(WebpShot { w: r.width, h: r.height, packed: r.canvas.packed.clone() })) }
+        fit.pic(Pic { w: r.width, h: r.height, chans: 3, deep: false, data: [], yuv: r.canvas.yuv.clone() })
+    }
+    fn still(r: WebpReader) -> Pic {
+        let c = WebpShot { w: r.width, h: r.height, packed: r.canvas.packed.clone(), yuv: r.canvas.yuv.clone(), alpha: r.canvas.alpha.clone() }
+        webp_in_pic(move c)
+    }
+}
+
+/// Whether the input is an animated WebP file. Patterns, `-loop` and `-framerate` mean still pictures.
+fn webp_moving_wanted(o: Options) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !o.input.ends_with(".webp") || netinput.is_url(o.input) || o.img.glob || pattern_parts(o.input).is_some() { return false }
+    if o.img.looped || (o.img.seen & (IMAGE_IN_RATE | IMAGE_IN_START)) != 0 { return false }
+    if !(std.sys.Fs.stat(o.input)?.kind is .File) { return false }
+    let fd = std.sys.Fs.open(o.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.with_capacity(64)
+    while head.len() < 30 && std.sys.Fs.read_some(fd, mut head)? > 0 {}
+    webp_in_moves(head.into_vec())
+}
+
+/// Turns an animation into video frames or pictures.
+fn from_webp(o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let r = webp_open(load(o.input)?)?
+    from_moving(o, mut r, 1000, move extra)?
+}
