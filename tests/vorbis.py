@@ -227,6 +227,29 @@ def webm(tmp):
     return 2
 
 
+def chains(tmp):
+    """Streams one after the other sound like the files joined, each cut by its own positions."""
+    names = []
+    for i, frames in enumerate((40000, 1000, 30011)):
+        names.append(encode(tmp, f"chain{i}.ogg", 2, 44100, frames / 44100 + 1e-7, 100 + i, "-serial_offset", str(i + 1)))
+    whole, joined = tmp / "chain.ogg", b""
+    whole.write_bytes(b"".join(n.read_bytes() for n in names))
+    for name in names:
+        bmpeg("-i", name, tmp / "link.wav")
+        joined += wav_parts(tmp / "link.wav")[1]
+    bmpeg("-i", whole, tmp / "chain.wav")
+    assert wav_parts(tmp / "chain.wav")[1] == joined and len(joined) == 71011 * 4, len(joined)
+    ffmpeg("-i", whole, tmp / "theirs.wav")
+    theirs = len(wav_parts(tmp / "theirs.wav")[1]) // 4
+    assert abs(theirs - 71011) <= 3 * BLOCK, theirs
+    other = encode(tmp, "other.ogg", 1, 44100, 0.2, 104)
+    whole.write_bytes(names[0].read_bytes() + other.read_bytes())
+    bmpeg("-i", whole, tmp / "chain.wav", reject="chained")
+    whole.write_bytes(names[0].read_bytes() + names[1].read_bytes()[:3000])
+    bmpeg("-i", whole, tmp / "chain.wav", reject="Ogg")
+    return 4
+
+
 def refusals(tmp):
     made = encode(tmp, "r.ogg", 2, 44100, 1.2, 80, "-page_duration", "200000")
     good = made.read_bytes()
@@ -235,7 +258,7 @@ def refusals(tmp):
     hurt = bytearray(good)
     hurt[len(good) // 2] ^= 1
     cases = [(bytes(hurt), "damaged Ogg page"), (good[:-9], "truncated"), (good[:60], "Vorbis"),
-             (good + good, "chained"), (b"".join(parts[:3] + parts[4:]), "missing Ogg page"),
+             (parts[0] + good, "multiplexed"), (b"".join(parts[:3] + parts[4:]), "missing Ogg page"),
              (b"".join(parts[:1]), "before its sound"), (good + b"tail", "Ogg")]
     for data, reason in cases:
         bad.write_bytes(data)
@@ -264,7 +287,7 @@ def refusals(tmp):
 binary = os.path.abspath(sys.argv[1])
 with tempfile.TemporaryDirectory() as directory:
     total = 0
-    for part in (decoding, edits, webm, refusals):
+    for part in (decoding, edits, chains, webm, refusals):
         count = part(Path(directory))
         print(f"{part.__name__}: {count}")
         total += count
