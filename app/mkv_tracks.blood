@@ -1,0 +1,331 @@
+/// The tracks of MP4, MOV, Matroska and plain sound files as Matroska tracks: the name and the setup of
+/// each codec, and the times of all packets. Packets stay in the file that they are in.
+namespace app
+
+/// A packet with its times in nanoseconds, less the start of its input.
+@derive(Copy)
+struct MkaUnit {
+    pts: i64
+    dts: i64
+    length: u64
+    key: bool
+    /// Nanoseconds of padding at the end of the packet.
+    discard: u64
+    /// Which packet of the track it is.
+    index: u64
+    /// Where it is in the file.
+    at: u64
+}
+
+/// A track of an input and how Matroska describes it.
+struct MkaTrack {
+    info: mkvwrite.TrackInfo
+    /// The place of the track in its file.
+    place: u64
+    /// In the order of the file.
+    units: Vec<MkaUnit>
+    /// How many pictures are held back until they are shown, where the file knows no decoding times.
+    depth: u64 = 0
+}
+
+/// `ticks` in nanoseconds, rounded to the nearest.
+priv fn mka_ns(ticks: i64, scale: u64) -> i64 {
+    let size = if ticks < 0 { (-ticks).to_u64() } else { ticks.to_u64() }
+    let ns = (size / scale * 1000000000 + (size % scale * 1000000000 + scale / 2) / scale).to_i64()
+    if ticks < 0 { -ns } else { ns }
+}
+
+/// Nanoseconds in milliseconds, rounded to the nearest and halves away from zero.
+fn mka_ms(ns: i64) -> i64 {
+    if ns < 0 { -((-ns + 500000) / 1000000) } else { (ns + 500000) / 1000000 }
+}
+
+/// The AudioSpecificConfig in an esds box: what follows the 13 bytes of the decoder's descriptor.
+priv fn mka_asc(t: mp4read.TrackInfo) -> Vec<u8> fails { Problem } {
+    let refusal = Problem { message: "AAC without a configuration" }
+    let d = t.setup
+    let at: u64 = 4
+    for kind in [3u8, 4, 5] {
+        if at >= d.len() || d[at] != kind { fail refusal }
+        at += 1
+        let size: u64 = 0
+        // Up to four bytes of size, all but the last with the top bit set.
+        for _ in 0..4 {
+            if at >= d.len() { fail refusal }
+            at += 1
+            size = size << 7 | (d[at - 1] & 127).to_u64()
+            if d[at - 1] < 128 { break }
+        }
+        if size > d.len() - at { fail refusal }
+        if kind == 5 {
+            if size < 2 { fail refusal }
+            return d[at..at + size].to_vec()
+        }
+        if kind == 4 {
+            if size < 13 { fail refusal }
+            at += 13
+            continue
+        }
+        if size < 3 { fail refusal }
+        let flags = d[at + 2]
+        at += 3
+        if flags & 128 != 0 { at += 2 }
+        if flags & 64 != 0 {
+            if at >= d.len() { fail refusal }
+            at += 1 + d[at].to_u64()
+        }
+        if flags & 32 != 0 { at += 2 }
+    }
+    fail refusal
+}
+
+/// The name of uncompressed sound. Eight bits are unsigned in Matroska and floats start with the low byte.
+priv fn mka_pcm(p: mp4read.TrackPcm) -> str fails { Problem } {
+    if p.float {
+        if p.big { fail Problem { message: "Matroska has no floating point sound that starts with the high byte" } }
+        return "A_PCM/FLOAT/IEEE"
+    }
+    if (p.bytes == 1) == p.signed { fail Problem { message: "Matroska has no such uncompressed sound" } }
+    if p.big && p.bytes > 1 { "A_PCM/INT/BIG" } else { "A_PCM/INT/LIT" }
+}
+
+/// The name of the codec of an MP4 track in Matroska and what sets up its decoder.
+fn mka_codec(t: mp4read.TrackInfo) -> (str, Vec<u8>) fails { Problem } {
+    if t.pcm is .Some(p) { return (mka_pcm(p)?, []) }
+    let kind = std.text.from_utf8(t.kind) ?? ""
+    let setup = std.text.from_utf8(t.setup_kind) ?? ""
+    if setup == "avcC" { return (MKV_AVC, t.setup.clone()) }
+    if setup == "hvcC" { return (MKV_HEVC, t.setup.clone()) }
+    if setup == "av1C" { return ("V_AV1", t.setup.clone()) }
+    if kind == "vp09" { return ("V_VP9", []) }
+    if kind == "vp08" { return ("V_VP8", []) }
+    if kind == "Opus" { return (MKV_OPUS, sound_opus_head(t.setup, t.start * 48000 / t.scale)?) }
+    if kind == "fLaC" {
+        if t.setup.len() < 42 { fail Problem { message: "invalid FLAC configuration" } }
+        let private = b"fLaC".to_vec()
+        private.push_bytes(t.setup[4..])
+        return (MKV_FLAC, private)
+    }
+    if kind == "ac-3" { return ("A_AC3", []) }
+    if kind == "ec-3" { return ("A_EAC3", []) }
+    if setup == "alac" && t.setup.len() >= 28 { return ("A_ALAC", t.setup[4..].to_vec()) }
+    let object = t.object_type()
+    if kind == ".mp3" || object == 0x69 || object == 0x6B { return ("A_MPEG/L3", []) }
+    if object == 0x40 { return (MKV_AAC, mka_asc(t)?) }
+    if kind.starts_with("ap") && !t.sound { return ("V_PRORES", t.kind.clone()) }
+    if kind == "jpeg" { return ("V_MJPEG", []) }
+    fail Problem { message: "'$kind' cannot be copied into Matroska" }
+}
+
+/// Whether WebM may hold a codec.
+fn mka_in_webm(codec: str) -> bool {
+    for name in ["V_VP8", "V_VP9", "V_AV1", "A_VORBIS", MKV_OPUS, "D_WEBVTT/SUBTITLES"] { if name == codec { return true } }
+    false
+}
+
+/// A number of two bytes in a sample entry, or zero past its end.
+priv fn mka_entry(d: [u8], at: u64) -> u64 { if at + 2 > d.len() { 0 } else { d[at].to_u64() << 8 | d[at + 1].to_u64() } }
+
+/// The Colour element for the `colr` box of a sample entry of pictures, or nothing.
+fn mka_colour(entry: [u8]) -> Vec<u8> {
+    // The boxes follow 86 bytes of fixed fields.
+    let at: u64 = 86
+    while entry.len() >= 8 && at <= entry.len() - 8 {
+        let size = mka_entry(entry, at) << 16 | mka_entry(entry, at + 2)
+        if size < 8 || size > entry.len() - at { return [] }
+        let form = if size >= 18 { std.text.from_utf8(std.slice.to_vec(entry[at + 4..at + 12])) ?? "" } else { "" }
+        if form != "colrnclx" && form != "colrnclc" { at += size; continue }
+        let body: Vec<u8> = []
+        for (id, value) in [(0xBBu8, mka_entry(entry, at + 12)), (0xBA, mka_entry(entry, at + 14)), (0xB1, mka_entry(entry, at + 16))] {
+            // 2 says that nobody knows.
+            if value == 2 || value > 255 { continue }
+            body.push_bytes([0x55, id, 0x81, value.to_u8()])
+        }
+        if form == "colrnclx" && size >= 19 { body.push_bytes([0x55, 0xB9, 0x81, if entry[at + 18] >= 128 { 2u8 } else { 1 }]) }
+        if body.is_empty() { return [] }
+        let out: Vec<u8> = [0x55, 0xB0, 0x80 | body.len().to_u8()]
+        out.push_bytes(body)
+        return out
+    }
+    []
+}
+
+/// The length that all but the last of the packets share, or zero.
+priv fn mka_steady(deltas: [u64]) -> u64 {
+    if deltas.is_empty() { return 0 }
+    for i in 0..deltas.len() - 1 { if deltas[i] != deltas[0] { return 0 } }
+    deltas[0]
+}
+
+/// The packets of an MP4 track. The time of the first one that plays is what the file says about it.
+priv fn mka_film_units(t: mp4read.TrackInfo) -> Vec<MkaUnit> {
+    let shown = t.shown()
+    let move_by = t.wait.to_i64() - t.start.to_i64()
+    let total: u64 = 0
+    for d in t.deltas { total += d }
+    // What is left after the part that plays is padding.
+    let over = if t.sound && t.length != 0 && total > t.start + t.length { total - t.start - t.length } else { 0 }
+    let out = Vec.with_capacity<MkaUnit>(t.deltas.len())
+    let at: u64 = 0
+    for i in 0..t.deltas.len() {
+        let after = total - at - t.deltas[i]
+        let discard = if over > after { std.num.min(over - after, t.deltas[i]) } else { 0 }
+        out.push(MkaUnit {
+            pts: mka_ns(shown[i] + move_by, t.scale), dts: mka_ns(at.to_i64() + move_by, t.scale),
+            length: mka_ns(t.deltas[i].to_i64(), t.scale).to_u64(), key: t.sound || t.is_key(i),
+            discard: mka_ns(discard.to_i64(), t.scale).to_u64(), index: i, at: t.spans[i].at
+        })
+        at += t.deltas[i]
+    }
+    out
+}
+
+/// A last AAC packet that the file calls shorter than the others is a whole one with padding.
+priv fn mka_whole_end(mut units: Vec<MkaUnit>) {
+    if units.len() < 2 { return }
+    let whole = units[0].length
+    let last = units.len() - 1
+    if units[last].length == 0 || units[last].length >= whole { return }
+    units[last].discard += whole - units[last].length
+    units[last].length = whole
+}
+
+/// How long a player is told that a packet lasts. Only Opus leaves the padding out.
+fn mka_told(codec: str, u: MkaUnit) -> u64 { if codec == MKV_OPUS { u.length - std.num.min(u.length, u.discard) } else { u.length } }
+
+/// Whether a packet of sound has to say how long it lasts, because the track says something else.
+fn mka_differs(default_ns: u64, length_ns: u64) -> bool {
+    let ms = mka_ms(length_ns.to_i64()).to_u64()
+    default_ns != 0 && ms != 0 && ms != default_ns / 1000000 && ms != (default_ns + 999999) / 1000000
+}
+
+/// How wide and how high a pixel is by the `pasp` box of a sample entry of pictures.
+fn mka_shape(entry: [u8]) -> Option<(u64, u64)> {
+    let at: u64 = 86
+    while entry.len() >= 8 && at <= entry.len() - 8 {
+        let size = mka_entry(entry, at) << 16 | mka_entry(entry, at + 2)
+        if size < 8 || size > entry.len() - at { return .None }
+        if size >= 16 && std.bytes.eq(entry[at + 4..at + 8], b"pasp") {
+            let across = mka_entry(entry, at + 8) << 16 | mka_entry(entry, at + 10)
+            let down = mka_entry(entry, at + 12) << 16 | mka_entry(entry, at + 14)
+            return if across == 0 || down == 0 { .None } else { .Some((across, down)) }
+        }
+        at += size
+    }
+    .None
+}
+
+/// Sets the size at which pictures with such pixels are shown: in pixels when that is a whole number, and
+/// as the ratio of the sides when not.
+fn mka_shown(mut info: mkvwrite.TrackInfo, across: u64, down: u64) {
+    let (wide, high) = (info.width * across, info.height * down)
+    if wide == 0 || high == 0 { return }
+    if wide % down == 0 {
+        info.shown_width = wide / down
+        info.shown_height = info.height
+        return
+    }
+    let (a, b) = (wide, high)
+    while b != 0 { let rest = a % b; a = b; b = rest }
+    info.shown_width = wide / a
+    info.shown_height = high / a
+    info.shown_unit = 3
+}
+
+/// The track `place` of an MP4, MOV or plain sound file.
+fn mka_film_track(film: mp4read.TrackFile, place: u64, raw: bool) -> MkaTrack fails { Problem } {
+    let t = film.tracks[place]
+    if t.spans.len() != t.deltas.len() || t.scale == 0 { fail Problem { message: "invalid packet times" } }
+    let (codec, private) = mka_codec(t)?
+    let units = mka_film_units(t)
+    if codec == MKV_AAC { mka_whole_end(mut units) }
+    let steady = mka_ns(mka_steady(t.deltas).to_i64(), t.scale).to_u64()
+    let bits: u64 = if t.pcm is .Some(p) { p.bytes * 8 }
+        else if codec == MKV_FLAC { ((private[20] & 1).to_u64() << 4 | (private[21] >> 4).to_u64()) + 1 } else { 0 }
+    let info = mkvwrite.TrackInfo {
+        kind: if t.sound { 2 } else { 1 }, codec: codec.clone(), private, width: 0, height: 0, rate: t.rate, channels: t.channels,
+        bit_depth: bits, default_ns: steady, delay_ns: 0, preroll_ns: 0, language: carry_letters(t.language),
+        name: std.text.from_utf8(t.title) ?? "", main: t.enabled && !raw
+    }
+    if t.sound {
+        // Plain MP3 says nothing about the start that a player skips.
+        if units.len() > 0 && units[0].pts < 0 { info.delay_ns = (-units[0].pts).to_u64() }
+        if raw && codec == "A_MPEG/L3" { info.delay_ns = 0 }
+        if codec == MKV_OPUS { info.preroll_ns = 80000000 }
+    } else {
+        info.width = mka_entry(t.entry, 32)
+        info.height = mka_entry(t.entry, 34)
+        info.projection = mkv_projection(t.matrix)?
+        info.look = mka_colour(t.entry)
+        let (wide, high) = ((t.shown_width + 32768) >> 16, (t.shown_height + 32768) >> 16)
+        if mka_shape(t.entry) is .Some((across, down)) {
+            if across != down { mka_shown(mut info, across, down) }
+        } else if wide != 0 && high != 0 && wide * info.height != high * info.width {
+            info.shown_width = (wide * info.height + high / 2) / high
+            info.shown_height = info.height
+        }
+    }
+    MkaTrack { info, place, units }
+}
+
+/// How many pictures are at most held back until they are shown.
+priv fn mka_depth(times: [i64]) -> u64 {
+    let depth: u64 = 0
+    for i in 0..times.len() {
+        // No codec here holds back more than 16.
+        let from = if i > 32 { i - 32 } else { 0 }
+        let later: u64 = 0
+        for k in from..i { if times[k] > times[i] { later += 1 } }
+        depth = std.num.max(depth, std.num.min(later, 16))
+    }
+    depth
+}
+
+/// The decoding times that FFmpeg gives to pictures that only say when they are shown.
+fn mka_decoded(times: [i64], step: u64, depth: u64) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(times.len())
+    // The latest times so far, the smallest first.
+    let held: Vec<i64> = []
+    for i in 0..times.len() {
+        let k: u64 = held.len()
+        while k > 0 && held[k - 1] > times[i] { k -= 1 }
+        held.push(times[i])
+        let j = held.len() - 1
+        while j > k { held[j] = held[j - 1]; j -= 1 }
+        held[k] = times[i]
+        if held.len() > depth + 1 {
+            for n in 1..held.len() { held[n - 1] = held[n] }
+            held.truncate(depth + 1)
+        }
+        out.push(if i < depth { times[0] - ((depth - i) * step).to_i64() } else { held[0] })
+    }
+    out
+}
+
+/// How many pictures the H.264 stream itself says are held back, or zero.
+priv fn mka_said_depth(t: mkvread.MkvTrack) -> u64 {
+    let d = t.private
+    if t.codec != MKV_AVC || d.len() < 9 || d[5] & 31 == 0 { return 0 }
+    let size = mka_entry(d, 6)
+    if size > d.len() - 8 { return 0 }
+    (try { old_reorder(d[8..8 + size])? } catch { Problem { .. } => .None }) ?? 0
+}
+
+/// The track `place` of a Matroska file. The times leave out the delay of the codec.
+fn mka_mkv_track(m: mkvread.Mkv, place: u64) -> MkaTrack {
+    let t = m.tracks[place]
+    // Both are whole milliseconds for FFmpeg before it takes one from the other.
+    let late = mka_ms(t.delay_ns.to_i64()) * 1000000
+    let times: Vec<i64> = [f.time_ns.to_i64() - late for f in t.frames]
+    let depth = if t.kind == 1 { std.num.max(mka_depth(times), mka_said_depth(t)) } else { 0 }
+    let decoded = if t.kind == 1 { mka_decoded(times, t.default_ns, depth) } else { times.clone() }
+    let units = Vec.with_capacity<MkaUnit>(times.len())
+    for i in 0..times.len() {
+        let f = t.frames[i]
+        units.push(MkaUnit {
+            pts: times[i], dts: decoded[i], length: mkv_length(t, i), key: f.key || t.kind != 1,
+            discard: f.discard_ns, index: i, at: f.at
+        })
+    }
+    MkaTrack { info: mkv_track_info(t, t.main), place, units, depth }
+}
