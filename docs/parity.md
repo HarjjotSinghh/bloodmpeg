@@ -72,10 +72,12 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MP3 and Opus | done | `audio_expansion.py` | Through C libraries |
 | 24-bit, 32-bit and float WAV, 24-bit FLAC, 5.1 | done | `audio_formats.py` | 32-bit samples become 24-bit in FLAC |
 | HE-AAC v1 and v2 decoding | partial | `he_aac.py` | Tested with generated streams only. Not in MKV. No copy to MP4 or M4A |
-| AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 without 7.1 extension streams, spectral extension or adaptive hybrid transform |
-| Vorbis decoding | partial | `vorbis.py` | Ogg up to 256 MiB, one stream per file. No floor type 0 |
+| AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 with spectral extension, without 7.1 extension streams, enhanced coupling or adaptive hybrid transform |
+| Vorbis decoding | done | `vorbis.py` | Ogg up to 256 MiB, with chained streams and both floor types |
+| MP1 and MP2 files as input | done | `mp2.py` | Same samples as FFmpeg |
 | ALAC decoding and encoding | done | `alac.py` | Bit exact, in M4A up to 256 MiB |
-| AC-3 and Vorbis encoding | missing | | |
+| AC-3 and MP2 encoding | done | `ac3_encode.py`, `mp2.py` | To raw files, MP4, MOV, MKV and MPEG-TS. Not to MPEG program streams |
+| Vorbis encoding | partial | `vorbis_encode.py` | To Ogg, MKV and WebM. 5.1 at low quality has more noise than libvorbis |
 
 ## Filters
 
