@@ -148,10 +148,57 @@ priv fn carry_hls_ts(p: CarryPlan, from: CarryFrom, mut r: CarryReader, path: st
     w.finish(carry_hls_ns(carry_end(p.tracks[0])))?
 }
 
+/// Sound that waits to share PES packets: for each track the frames and the time of the first.
+priv struct CarryShare {
+    frames: Vec<Vec<Vec<u8>>>
+    starts: Vec<i64>
+    bytes: Vec<u64>
+    /// The time of the first frame of all, none while nothing waits.
+    since: Option<i64>
+}
+
+priv fn CarryShare.new(tracks: u64) -> CarryShare {
+    CarryShare { frames: [[] for _ in 0..tracks], starts: [0i64 for _ in 0..tracks], bytes: [0u64 for _ in 0..tracks], since: .None }
+}
+
+/// Whether the packet can join what waits. A PES packet holds about 2930 bytes and what waits spans
+/// at most 350 ms, both as in FFmpeg. A frame that does not follow the last one needs its own time.
+priv fn CarryShare.takes(c: CarryShare, t: CarryTrack, i: u64, u: CarryUnit) -> bool {
+    let .Some(since) = c.since else { return true }
+    if u.pts - since >= 31500 { return false }
+    let count = c.frames[i].len()
+    if count == 0 { return true }
+    let due = c.starts[i] + (count * carry_sound_ns(t) * 9 / 100000).to_i64()
+    c.bytes[i] + u.len <= 2930 && u.pts - due <= 100 && due - u.pts <= 100
+}
+
+priv fn CarryShare.add(mut c: CarryShare, i: u64, u: CarryUnit, data: Vec<u8>) {
+    if c.since.is_none() { c.since = .Some(u.pts) }
+    if c.frames[i].is_empty() { c.starts[i] = u.pts }
+    c.bytes[i] += data.len()
+    c.frames[i].push(data)
+}
+
+/// The transport packets of everything that waits. Nothing waits afterwards.
+priv fn CarryShare.take(mut c: CarryShare, mut m: tswrite.Muxer, early: u64) -> Vec<u8> fails { Problem } {
+    let out: Vec<u8> = []
+    for i in 0..c.frames.len() {
+        if c.frames[i].is_empty() { continue }
+        let pts = (c.starts[i] + early.to_i64()).to_u64()
+        try { out.push_bytes(m.sound_run(i, c.frames[i], pts)?) }
+        catch { tswrite.Error { reason } => fail Problem { message: "MPEG-TS: $reason" } }
+        c.frames[i] = []
+        c.bytes[i] = 0
+    }
+    c.since = .None
+    out
+}
+
 /// Segments of a program without pictures. Every packet can start one.
 priv fn carry_hls_sound(p: CarryPlan, from: CarryFrom, mut r: CarryReader, move m: tswrite.Muxer, move w: hls.Writer)
     needs { std.sys.Fs } fails { Problem, hls.Error, std.sys.IoError } {
     let next = [0u64 for _ in p.tracks]
+    let run = CarryShare.new(p.tracks.len())
     let first = true
     while carry_next(p, next) is .Some(k) {
         let i = if first { 0 } else { k }
@@ -163,10 +210,23 @@ priv fn carry_hls_sound(p: CarryPlan, from: CarryFrom, mut r: CarryReader, move 
         let time = carry_hls_ns(u.pts + p.early.to_i64())
         // Only the first track cuts, so that a segment never starts between two sounds of one time.
         let cuts = i == 0 && w.starts(time)
-        if cuts { m.restart() }
-        w.push(carry_ts_packets(mut m, p, i, u, data)?, time, cuts)?
+        if cuts || !run.takes(p.tracks[i], i, u) { carry_hls_run(p, mut run, mut m, mut w)? }
+        run.add(i, u, data)
+        if cuts {
+            // The frame goes out alone, so that the writer knows of the new segment.
+            m.restart()
+            w.push(run.take(mut m, p.early)?, time, true)?
+        }
     }
+    carry_hls_run(p, mut run, mut m, mut w)?
     w.finish(carry_hls_ns(carry_end(p.tracks[0]) + p.early.to_i64()))?
+}
+
+/// Adds what waits to the open segment.
+priv fn carry_hls_run(p: CarryPlan, mut run: CarryShare, mut m: tswrite.Muxer, mut w: hls.Writer)
+    needs { std.sys.Fs } fails { Problem, hls.Error, std.sys.IoError } {
+    let .Some(since) = run.since else { return }
+    w.push(run.take(mut m, p.early)?, carry_hls_ns(since + p.early.to_i64()), false)?
 }
 
 /// A segment holds 64 MiB, so nothing larger can go into one.
