@@ -97,6 +97,12 @@ def inputs():
     run(bmpeg, *src, "-r", "10", "-i", "rgb24.bin", "-i", "short.wav", "-shortest", "short.mp4")
     count("short.mp4", 5, "10/1", True)
     data = Path("yuv420p.bin").read_bytes()
+    for partial in (data[:17], data[:96*64*3//2+17], data[:-1], b""):
+        args = [*raw, "-s", "96x64", "-i", "-", *raw, "-"]
+        ref = subprocess.run(["ffmpeg", "-v", "error", *args], input=partial, capture_output=True)
+        got = subprocess.run([bmpeg, *args], input=partial, capture_output=True)
+        check((got.returncode, got.stdout, bool(got.stderr)) ==
+              (ref.returncode, ref.stdout, bool(ref.stderr)), ("partial", len(partial), got.stderr))
     run(bmpeg, *raw, "-s", "96x64", "-i", "-", "from.y4m", data=data)
     compare(ff("-i", "from.y4m", *raw, "-"), data, "Y4M")
     for opts in ([], ["-s", "1.5x20"], ["-s", "96x64", "-pix_fmt", "nonsense"]):
