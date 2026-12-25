@@ -1,0 +1,206 @@
+namespace mpeg2enc
+
+// The search for motion: whole samples first, from the motion that is known around a macroblock, then
+// half samples around the best place.
+
+/// A vector in half samples.
+@derive(Copy, Eq, Show)
+pub struct Vector {
+    pub x: i64
+    pub y: i64
+}
+
+pub const STILL: Vector = Vector { x: 0, y: 0 }
+
+/// What a search found: the vector, its sum of absolute differences, and that sum with the price of
+/// the vector.
+@derive(Copy)
+pub struct Found {
+    pub vector: Vector
+    pub sum: u64
+    pub cost: u64
+}
+
+pub const NOWHERE: Found = Found { vector: STILL, sum: 1 << 40, cost: 1 << 40 }
+
+/// How far vectors may go.
+@derive(Copy)
+pub struct Reach {
+    /// Samples that a block may lie outside of the picture.
+    pub outside: i64
+    /// The longest vector, in whole samples.
+    pub far: i64
+    /// Whether halves are rounded down.
+    pub down: bool
+    /// What one bit of a vector weighs against a difference of 1.
+    pub weight: u64
+}
+
+/// The length of the code of a difference of vectors, nearly.
+@inline(always)
+@overflow(wrap)
+fn price(d: i64) -> u64 { 1 + 2 * (64 - d.abs().to_u64().leading_zeros()) }
+
+/// Sum of absolute differences between a macroblock and 16 by 16 samples of a plane. Stops early
+/// when the sum passes `enough`.
+@overflow(wrap)
+pub fn difference(mb: [u8; 256], plane: [u8], from: u64, stride: u64, enough: u64) -> u64 {
+    let one = std.simd.u8x16.splat(1)
+    let sum: u64 = 0
+    for half in 0u64..2 {
+        let acc = std.simd.u32x4.splat(0)
+        for y in half * 8..half * 8 + 8 {
+            let a = std.simd.u8x16.load_slice(mb, y * 16)
+            let b = std.simd.u8x16.load_slice(plane, from + y * stride)
+            let d = std.simd.u8x16.wrapping_add(std.simd.u8x16.sat_sub(a, b), std.simd.u8x16.sat_sub(b, a))
+            acc = std.simd.u8x16.udot(acc, d, one)
+        }
+        sum += std.simd.u32x4.reduce_add(acc).to_u64()
+        if sum > enough { return sum }
+    }
+    sum
+}
+
+/// The state of one search.
+struct Chase {
+    s: mpeg2.Source
+    reach: Reach
+    /// The macroblock, in samples.
+    x: i64
+    y: i64
+    /// The vector that the code of the new one starts from.
+    guess: Vector
+    best: Found
+}
+
+/// Whether a block at this place, in half samples, may be used.
+fn Chase.allows(h: Chase, v: Vector) -> bool {
+    let far = h.reach.far * 2
+    let out = h.reach.outside * 2
+    if v.x.abs() > far || v.y.abs() > far { return false }
+    let x = h.x * 2 + v.x
+    let y = h.y * 2 + v.y
+    x >= -out && y >= -out && x <= (h.s.width.to_i64() - 16) * 2 + out && y <= (h.s.height.to_i64() - 16) * 2 + out
+}
+
+/// Tries a vector and keeps it when it is better. Returns whether it is.
+fn Chase.try_vector(mut h: Chase, mb: [u8; 256], plane: [u8], v: Vector) -> bool {
+    if !h.allows(v) { return false }
+    let fee = (price(v.x - h.guess.x) + price(v.y - h.guess.y)) * h.reach.weight
+    if fee >= h.best.cost { return false }
+    let x = h.x + (v.x >> 1)
+    let y = h.y + (v.y >> 1)
+    let sum: u64 = 0
+    if (v.x | v.y) & 1 == 0 && mpeg2.inside(h.s, x, y, 16, 16) {
+        sum = difference(mb, plane, h.s.offset + y.to_u64() * h.s.stride + x.to_u64(), h.s.stride, h.best.cost - fee)
+    } else {
+        let p: [u8; 256] = [0; 256]
+        mpeg2.gather(mut p, plane, h.s, h.x * 2 + v.x, h.y * 2 + v.y, mpeg2.Shape { down: h.reach.down, ..LUMA })
+        sum = difference(mb, p, 0, 16, h.best.cost - fee)
+    }
+    if sum + fee >= h.best.cost { return false }
+    h.best = Found { vector: v, sum, cost: sum + fee }
+    true
+}
+
+const ROUND: [(i64, i64); 8] = [(2, 0), (1, 2), (-1, 2), (-2, 0), (-1, -2), (1, -2), (0, 2), (0, -2)]
+const NEAR: [(i64, i64); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+const STAR: [(i64, i64); 8] = [(2, 0), (0, 2), (-2, 0), (0, -2), (1, 1), (-1, 1), (-1, -1), (1, -1)]
+
+/// The mean difference of a sample above which a search looks far away.
+const POOR: u64 = 3
+
+/// Finds where the macroblock `mb` at (mx, my) comes from. `starts` are vectors worth trying.
+pub fn search(mb: [u8; 256], plane: [u8], s: mpeg2.Source, mx: u64, my: u64, guess: Vector, starts: [Vector], reach: Reach) -> Found {
+    let h = Chase { s, reach, x: (mx * 16).to_i64(), y: (my * 16).to_i64(), guess, best: NOWHERE }
+    h.try_vector(mb, plane, STILL)
+    let whole = Vector { x: guess.x & ~1i64, y: guess.y & ~1i64 }
+    if whole != STILL { h.try_vector(mb, plane, whole) }
+    for v in starts {
+        let w = Vector { x: v.x & ~1i64, y: v.y & ~1i64 }
+        if w != h.best.vector && w != STILL { h.try_vector(mb, plane, w) }
+    }
+    if h.best.sum > POOR * 256 {
+        for size in [4i64, 8, 16, 32] {
+            let c = h.best.vector
+            for (x, y) in STAR { h.try_vector(mb, plane, Vector { x: c.x + x * size, y: c.y + y * size }) }
+        }
+    }
+    for _ in 0u64..24 {
+        let c = h.best.vector
+        for (x, y) in ROUND { h.try_vector(mb, plane, Vector { x: c.x + x * 2, y: c.y + y * 2 }) }
+        if h.best.vector == c { break }
+    }
+    for size in [2i64, 1] {
+        let c = h.best.vector
+        for (x, y) in NEAR { h.try_vector(mb, plane, Vector { x: c.x + x * size, y: c.y + y * size }) }
+        // A step to one side is followed by steps across.
+        let d = h.best.vector
+        if d.x != c.x {
+            for y in [-size, size] { h.try_vector(mb, plane, Vector { x: d.x, y: c.y + y }) }
+        } else if d.y != c.y {
+            for x in [-size, size] { h.try_vector(mb, plane, Vector { x: c.x + x, y: d.y }) }
+        }
+    }
+    h.best
+}
+
+/// The motion of a macroblock towards the picture before and the one after.
+@derive(Copy)
+pub struct Motion {
+    pub ahead: Found
+    pub back: Found
+}
+
+/// `v` for another distance between the pictures.
+fn stretch(v: Vector, by: i64, span: i64) -> Vector {
+    if span == 0 { return STILL }
+    Vector { x: v.x * by / span, y: v.y * by / span }
+}
+
+/// How a search uses the motion of an earlier picture: its vectors times `ahead` over `span`, and
+/// times `back` over `span` for the picture after.
+@derive(Copy)
+pub struct Timing {
+    pub ahead: i64
+    pub back: i64
+    pub span: i64
+}
+
+/// Searches one plane for every macroblock of a row.
+fn sweep(now: Picture, plane: Picture, my: u64, old: [Vector], by: i64, span: i64, reach: Reach) -> Vec<Found> {
+    let out: Vec<Found> = Vec.with_capacity(now.across)
+    let mb: [u8; 256] = [0; 256]
+    let guess = STILL
+    for mx in 0..now.across {
+        mpeg2.gather(mut mb, now.data, now.luma(), (mx * 32).to_i64(), (my * 32).to_i64(), LUMA)
+        let starts = [STILL; 4]
+        if !old.is_empty() {
+            let at = my * now.across + mx
+            starts[0] = stretch(old[at], by, span)
+            starts[1] = stretch(old[if mx + 1 < now.across { at + 1 } else { at }], by, span)
+            starts[2] = stretch(old[if my + 1 < now.down { at + now.across } else { at }], by, span)
+            starts[3] = stretch(old[if my > 0 { at - now.across } else { at }], by, span)
+        }
+        let f = search(mb, plane.data, plane.luma(), mx, my, guess, starts, reach)
+        guess = f.vector
+        out.push(f)
+    }
+    out
+}
+
+/// Finds the motion of every macroblock of `now`. `old` holds the vectors of an earlier picture or
+/// nothing. `after` is only searched for B pictures, which have `t.back` below zero.
+pub fn survey(now: Picture, before: Picture, after: Picture, old: [Vector], t: Timing, reach: Reach) -> Vec<Motion> needs { std.tasks.Tasks } {
+    let order: Vec<u64> = [i for i in 0..now.down]
+    let rows = std.tasks.par_map_dynamic(order, 1, |my| {
+        let ahead = sweep(now, before, my, old, t.ahead, t.span, reach)
+        let back: Vec<Found> = if t.back != 0 { sweep(now, after, my, old, t.back, t.span, reach) } else { [] }
+        (ahead, back)
+    })
+    let out: Vec<Motion> = Vec.with_capacity(now.across * now.down)
+    for (ahead, back) in rows {
+        for i in 0..ahead.len() { out.push(Motion { ahead: ahead[i], back: if back.is_empty() { NOWHERE } else { back[i] } }) }
+    }
+    out
+}

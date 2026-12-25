@@ -1,0 +1,376 @@
+namespace app
+
+// MPEG transport and program streams for MPEG-1 and MPEG-2 video, and the raw streams. Both kinds of
+// streams count time in ticks of 1/90000 second. The program streams are of the MPEG-2 kind, for
+// MPEG-1 video as well; FFmpeg writes MPEG-1 system streams for `.mpg`.
+
+/// One coded picture, or one frame of sound.
+struct VencUnit {
+    video: bool
+    key: bool
+    /// When the decoder takes it out of its buffer, and when it is shown.
+    dts: u64
+    pts: u64
+    data: Vec<u8>
+}
+
+/// How long before its decoding time a unit has to arrive: 0.7 seconds, as in FFmpeg's streams.
+const VENC_LEAD: u64 = 63000
+/// The most samples of an MP3 encoder and decoder that come before the sound.
+const VENC_MP3_DELAY: u64 = 1105
+/// The end of a sequence of MPEG-1 and MPEG-2 video.
+const VENC_LAST: [u8; 4] = [0, 0, 1, 0xB7]
+
+priv fn venc_ticks(ns: u64) -> u64 { (ns * 9 + 50000) / 100000 }
+
+/// The frames of the sound with the time at which each begins, counted in ticks from the first one,
+/// and how long the encoder's delay is.
+priv fn venc_frames(move sound: VencSound) -> (Vec<(u64, Vec<u8>)>, u64) fails { Problem } {
+    let out: Vec<(u64, Vec<u8>)> = []
+    match move sound {
+        .Silent => (move out, 0),
+        .Pcm(_) => fail Problem { message: "this container does not take PCM sound" },
+        .Aac(a) => {
+            let all = try { mp4read.write_adts(a)? } catch { mp4read.Error { reason, .. } => fail Problem { message: "AAC: $reason" } }
+            let at: u64 = 0
+            for i in 0..a.packets.len() {
+                let end = at + 7 + a.packets[i].len()
+                out.push((venc_ticks(a.wait_ns) + i * 1024 * 90000 / a.rate, all[at..end].to_vec()))
+                at = end
+            }
+            (move out, venc_ticks(a.delay_ns))
+        },
+        .Mp3(a) => {
+            let n: u64 = 0
+            for c in a.chunks { out.push((n * a.samples * 90000 / a.rate, c.clone())); n += 1 }
+            (move out, VENC_MP3_DELAY * 90000 / a.rate)
+        }
+    }
+}
+
+/// All pictures and frames of sound in the order in which they are decoded. Time starts at zero, and
+/// no picture is shown before it is decoded.
+priv fn venc_units(move m: VencMovie, move sound: VencSound) -> Vec<VencUnit> fails { Problem } {
+    let (frames, early) = venc_frames(move sound)?
+    let sorted = m.stamps.clone()
+    sorted.sort()
+    let wait: u64 = 0
+    for i in 0..sorted.len() { if sorted[i] > m.stamps[i] { wait = std.num.max(wait, sorted[i] - m.stamps[i]) } }
+    let late = venc_ticks(wait)
+    let out: Vec<VencUnit> = Vec.with_capacity(sorted.len() + frames.len())
+    let next: u64 = 0
+    let i: u64 = 0
+    for p in move m.packets {
+        let dts = venc_ticks(sorted[i]) + early
+        while next < frames.len() && frames[next].0 + late <= dts {
+            out.push(venc_sound_unit(frames[next].0 + late, frames[next].1))
+            next += 1
+        }
+        out.push(VencUnit { video: true, key: m.keys[i], dts, pts: std.num.max(venc_ticks(m.stamps[i] + wait) + early, dts), data: move p })
+        i += 1
+    }
+    while next < frames.len() {
+        out.push(venc_sound_unit(frames[next].0 + late, frames[next].1))
+        next += 1
+    }
+    out
+}
+
+priv fn venc_sound_unit(at: u64, data: [u8]) -> VencUnit {
+    VencUnit { video: false, key: true, dts: at, pts: at, data: data.to_vec() }
+}
+
+/// A time of 33 bits after four bits that say which one it is.
+priv fn venc_put_time(mut o: Vec<u8>, kind: u64, t: u64) {
+    o.push((kind << 4 | (t >> 29) & 14 | 1).to_u8())
+    o.push(((t >> 22) & 255).to_u8())
+    o.push(((t >> 14) & 254 | 1).to_u8())
+    o.push(((t >> 7) & 255).to_u8())
+    o.push(((t << 1) & 254 | 1).to_u8())
+}
+
+/// The bytes in front of a packet of the stream `id` with `size` bytes of data. `at` has the times
+/// of the unit that begins in it. A `size` of 0 leaves the length open, which transport streams allow.
+priv fn venc_pes(mut o: Vec<u8>, id: u8, size: u64, at: Option<(u64, u64)>) {
+    let times: u64 = match at { .Some((pts, dts)) => if pts == dts { 5 } else { 10 }, .None => 0 }
+    o.push_bytes([0, 0, 1, id])
+    let length = if size == 0 { 0 } else { size + 3 + times }
+    o.push_bytes([(length >> 8).to_u8(), (length & 255).to_u8()])
+    // Data that begins at the start of the packet, then which times follow.
+    o.push(if at.is_some() { 0x84 } else { 0x80 })
+    o.push(if times == 10 { 0xC0 } else if times == 5 { 0x80 } else { 0 })
+    o.push(times.to_u8())
+    if at is .Some((pts, dts)) {
+        venc_put_time(mut o, if times == 10 { 3 } else { 2 }, pts)
+        if times == 10 { venc_put_time(mut o, 1, dts) }
+    }
+}
+
+// Transport streams.
+
+const VENC_PMT: u64 = 0x1000
+const VENC_VIDEO: u64 = 0x100
+const VENC_AUDIO: u64 = 0x101
+/// The clock starts here, so that it can run ahead of the first picture.
+const VENC_START: u64 = 126000
+/// The clock is sent at least every 0.09 seconds.
+const VENC_CLOCK_GAP: u64 = 8100
+
+/// Cuts `data` into transport packets. The first one has the fields `field` in front, and the last one
+/// is filled up. Returns the count of the next packet.
+priv fn venc_cut(mut o: Vec<u8>, pid: u64, start: u64, data: [u8], field: [u8]) -> u64 {
+    let count = start
+    let at: u64 = 0
+    loop {
+        let own = if at == 0 { field.len() } else { 0 }
+        let size = std.num.min(data.len() - at, if own == 0 { 184 } else { 183 - own })
+        let fill = 184 - size
+        let begins: u64 = if at == 0 && size > 0 { 0x40 } else { 0 }
+        o.push_bytes([0x47, (begins | pid >> 8).to_u8(), (pid & 255).to_u8()])
+        let parts: u64 = (if fill > 0 { 0x20 } else { 0 }) + (if size > 0 { 0x10 } else { 0 })
+        o.push((parts | count & 15).to_u8())
+        if fill > 0 { o.push((fill - 1).to_u8()) }
+        if own > 0 { o.push_bytes(field) } else if fill > 1 { o.push(0) }
+        let used = 1 + std.num.max(own, 1)
+        if fill > used { for _ in used..fill { o.push(0xFF) } }
+        o.push_bytes(data[at..at + size])
+        at += size
+        // A packet without data does not count.
+        if size > 0 { count += 1 }
+        if at >= data.len() { return count }
+    }
+}
+
+/// One packet with a table. `body` begins with the number that the table is about.
+priv fn venc_table(mut o: Vec<u8>, pid: u64, count: u64, kind: u8, body: [u8]) {
+    let table: Vec<u8> = [kind, 0xB0, (body.len() + 4).to_u8()]
+    table.push_bytes(body)
+    let crc = ts_in_crc(table)
+    table.push_u32_be(crc.to_u32())
+    o.push_bytes([0x47, (0x40 | pid >> 8).to_u8(), (pid & 255).to_u8(), (0x10 | (count & 15)).to_u8(), 0])
+    o.push_bytes(table)
+    for _ in 0..183 - table.len() { o.push(0xFF) }
+}
+
+/// The clock of 90 kHz as an adaptation field.
+priv fn venc_clock(t: u64, key: bool) -> [u8; 7] {
+    [if key { 0x50 } else { 0x10 }, ((t >> 25) & 255).to_u8(), ((t >> 17) & 255).to_u8(), ((t >> 9) & 255).to_u8(), ((t >> 1) & 255).to_u8(),
+        ((t & 1) << 7 | 0x7E).to_u8(), 0]
+}
+
+/// The transport stream of the pictures and of AAC or MP3 sound.
+priv fn venc_transport(move m: VencMovie, move sound: VencSound) -> Vec<u8> fails { Problem } {
+    let video: u8 = if m.tag == "mp1v" { 1 } else { 2 }
+    let audio: u8 = match sound { .Aac(_) => 0x0F, .Mp3(a) => if a.rate < 32000 { 4 } else { 3 }, _ => 0 }
+    let map: Vec<u8> = [0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0, video, 0xE1, 0, 0xF0, 0]
+    if audio != 0 { map.push_bytes([audio, 0xE1, 1, 0xF0, 0]) }
+    let units = venc_units(move m, move sound)?
+    let o: Vec<u8> = []
+    let (tables, pictures, sounds): (u64, u64, u64) = (0, 0, 0)
+    // Before the first one.
+    let clock: Option<u64> = .None
+    for u in units {
+        if u.video && u.key || tables == 0 {
+            venc_table(mut o, 0, tables, 0, [0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0])
+            venc_table(mut o, VENC_PMT, tables, 2, map)
+            tables += 1
+        }
+        let now = u.dts + VENC_START - VENC_LEAD
+        if clock is .Some(last) {
+            let t = last + VENC_CLOCK_GAP
+            while t < now {
+                let _ = venc_cut(mut o, VENC_VIDEO, pictures + 15, [], venc_clock(t, false))
+                t += VENC_CLOCK_GAP
+            }
+        }
+        let times = Option.Some((u.pts + VENC_START, u.dts + VENC_START))
+        let unit: Vec<u8> = Vec.with_capacity(u.data.len() + 19)
+        if u.video {
+            venc_pes(mut unit, 0xE0, 0, times)
+            unit.push_bytes(u.data)
+            pictures = venc_cut(mut o, VENC_VIDEO, pictures, unit, venc_clock(now, u.key))
+            clock = .Some(now)
+        } else {
+            venc_pes(mut unit, 0xC0, u.data.len(), times)
+            unit.push_bytes(u.data)
+            sounds = venc_cut(mut o, VENC_AUDIO, sounds, unit, [])
+        }
+    }
+    o
+}
+
+// Program streams.
+
+/// A pack is at most this long, one sector of a disc.
+const VENC_PACK: u64 = 2048
+/// What the headers of a pack and its packet take at most.
+const VENC_PACK_HEAD: u64 = 14 + 19
+
+/// About how many bytes a unit of `size` bytes takes in packs.
+priv fn venc_packed(size: u64) -> u64 { size + (size / (VENC_PACK - VENC_PACK_HEAD) + 1) * VENC_PACK_HEAD }
+
+/// The lowest of a row of rates, in units of 50 bytes a second, at which every unit arrives before it
+/// is decoded when none is sent more than `VENC_LEAD` too early.
+priv fn venc_mux_rate(units: [VencUnit]) -> u64 fails { Problem } {
+    let total: u64 = 0
+    for u in units { total += venc_packed(u.data.len()) }
+    let last = units[units.len() - 1].dts + VENC_LEAD
+    let rate = total * 90000 / last / 50 + 200
+    loop {
+        old_refuse(rate >= 1 << 22, "the bitrate is too high for a program stream")?
+        // In ticks times the rate.
+        let step = rate * 50
+        let now: u64 = 0
+        let fits = true
+        for u in units {
+            now = std.num.max(now, u.dts * step) + venc_packed(u.data.len()) * 90000
+            if now > (u.dts + VENC_LEAD) * step { fits = false; break }
+        }
+        if fits { return rate }
+        rate += rate / 4
+    }
+}
+
+/// The header of a pack that arrives at `now`.
+priv fn venc_pack_head(mut o: Vec<u8>, now: u64, rate: u64) {
+    o.push_bytes([0, 0, 1, 0xBA])
+    o.push((0x44 | ((now >> 30) & 7) << 3 | (now >> 28) & 3).to_u8())
+    o.push(((now >> 20) & 255).to_u8())
+    o.push((((now >> 15) & 31) << 3 | 4 | (now >> 13) & 3).to_u8())
+    o.push(((now >> 5) & 255).to_u8())
+    o.push_bytes([((now & 31) << 3 | 4).to_u8(), 1])
+    o.push(((rate >> 14) & 255).to_u8())
+    o.push(((rate >> 6) & 255).to_u8())
+    o.push(((rate & 63) << 2 | 3).to_u8())
+    o.push(0xF8)
+}
+
+/// The system header, which names the streams and how large their buffers are.
+priv fn venc_system_head(mut o: Vec<u8>, rate: u64, video: u64, sound: bool) {
+    o.push_bytes([0, 0, 1, 0xBB, 0, if sound { 12 } else { 9 }])
+    o.push((0x80 | rate >> 15).to_u8())
+    o.push(((rate >> 7) & 255).to_u8())
+    o.push(((rate & 127) << 1 | 1).to_u8())
+    // At most one sound and one video, with a variable rate.
+    o.push_bytes([if sound { 4 } else { 0 }, 0x21, 0x7F])
+    o.push_bytes([0xE0, (0xE0 | video >> 8).to_u8(), (video & 255).to_u8()])
+    if sound { o.push_bytes([0xC0, 0xC0, 32]) }
+}
+
+/// The units of 1024 bytes that hold the pictures which arrive within the lead.
+priv fn venc_buffer(units: [VencUnit]) -> u64 {
+    let most: u64 = 0
+    let held: u64 = 0
+    let first: u64 = 0
+    for u in units {
+        if !u.video { continue }
+        held += u.data.len()
+        while units[first].dts + VENC_LEAD < u.dts {
+            if units[first].video { held -= units[first].data.len() }
+            first += 1
+        }
+        most = std.num.max(most, held)
+    }
+    std.num.clamp(most / 1024 + 1, 230, 8191)
+}
+
+/// The program stream of the pictures and of MP3 sound.
+priv fn venc_program(move m: VencMovie, move sound: VencSound) -> Vec<u8> fails { Problem } {
+    let with_sound = !(sound is .Silent)
+    let units = venc_units(move m, move sound)?
+    let rate = venc_mux_rate(units)?
+    let o: Vec<u8> = []
+    // The time at which the next byte arrives, in ticks times the rate.
+    let step = rate * 50
+    let now: u64 = 0
+    for u in units {
+        now = std.num.max(now, u.dts * step)
+        let at: u64 = 0
+        while at < u.data.len() {
+            let from = o.len()
+            venc_pack_head(mut o, now / step, rate)
+            if from == 0 { venc_system_head(mut o, rate, venc_buffer(units), with_sound) }
+            let times: Option<(u64, u64)> = if at == 0 { .Some((u.pts + VENC_LEAD, u.dts + VENC_LEAD)) } else { .None }
+            let size = std.num.min(u.data.len() - at, VENC_PACK - 19 - (o.len() - from))
+            venc_pes(mut o, if u.video { 0xE0 } else { 0xC0 }, size, times)
+            o.push_bytes(u.data[at..at + size])
+            at += size
+            now += (o.len() - from) * 90000
+        }
+    }
+    o.push_bytes([0, 0, 1, 0xB9])
+    o
+}
+
+// The other containers.
+
+/// The headers of MPEG-1 and MPEG-2 video: what comes before the first group of pictures.
+priv fn venc_sequence_head(first: [u8]) -> Vec<u8> {
+    let at = mpeg2.next_start(first, 4)
+    while at + 3 < first.len() && first[at + 3] == 0xB5 { at = mpeg2.next_start(first, at + 4) }
+    first[..at].to_vec()
+}
+
+/// The pictures one after another.
+priv fn venc_raw(m: VencMovie) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for p in m.packets { o.push_bytes(p) }
+    o.push_bytes(VENC_LAST)
+    o
+}
+
+priv fn venc_matroska(move m: VencMovie, move sound: VencSound) -> Vec<u8> fails { Problem } {
+    let (codec, head) = match m.tag {
+        "mp4v" => ("V_MPEG4/ISO/ASP", m.head.clone()),
+        "mp1v" => ("V_MPEG1", venc_sequence_head(m.packets[0])),
+        _ => ("V_MPEG2", venc_sequence_head(m.packets[0]))
+    }
+    let tracks: Vec<mkvwrite.TrackInfo> = [mkvwrite.TrackInfo {
+        kind: 1, codec, private: move head, width: m.width, height: m.height,
+        rate: 0, channels: 0, bit_depth: 0, default_ns: m.frame_ns, delay_ns: 0, preroll_ns: 0
+    }]
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    let last: u64 = 0
+    for i in 0..m.packets.len() {
+        frames.push(mkvwrite.FrameInfo {
+            track: 0, time_ms: (m.stamps[i] + 500000) / 1000000, len: m.packets[i].len(), key: m.keys[i], discard_ns: 0, duration_ms: 0
+        })
+        last = std.num.max(last, m.stamps[i])
+    }
+    let end_ms = (last + m.frame_ns).to_f64() / 1000000.0
+    let data = std.mem.take(mut m.packets)
+    match move sound {
+        .Silent => {},
+        .Aac(a) => { end_ms = mkv_add_audio(mut tracks, mut frames, mut data, move a, end_ms) },
+        _ => fail Problem { message: "Matroska output takes only AAC sound beside this video" }
+    }
+    try { mkvwrite.mux_tracks(tracks, frames, data, end_ms)? }
+    catch { mkvwrite.TrackError { reason } => fail Problem { message: "Matroska muxer: $reason" } }
+}
+
+/// AVI has no times, so its pictures lie in the order of the stream, one in each frame period.
+priv fn venc_avi(move m: VencMovie, move sound: VencSound) -> Vec<u8> fails { Problem } {
+    let sorted = m.stamps.clone()
+    sorted.sort()
+    let video = old_avi_video("FMP4", m.width, m.height, std.mem.take(mut m.packets), m.keys, sorted, m.frame_ns)?
+    let track: Option<avi.AudioOut> = match move sound {
+        .Silent => .None,
+        .Mp3(a) => .Some(move a),
+        .Pcm(p) => .Some(avi.AudioOut { mp3: false, channels: p.channels, rate: p.rate, bit_rate: 0, samples: 0, chunks: [std.mem.take(mut p.bytes)] }),
+        .Aac(_) => fail Problem { message: "AVI output does not take AAC sound" }
+    }
+    old_avi_file(video, track)?
+}
+
+/// Writes the container.
+fn venc_file(v: VencOpts, move m: VencMovie, move sound: VencSound) -> Vec<u8> fails { Problem } {
+    match v.file {
+        "mov" => venc_movie(m, sound)?,
+        "mp4" => venc_movie(m, sound)?,
+        "avi" => venc_avi(move m, move sound)?,
+        "mkv" => venc_matroska(move m, move sound)?,
+        "mpegts" => venc_transport(move m, move sound)?,
+        "mpg" => venc_program(move m, move sound)?,
+        _ => venc_raw(m)
+    }
+}

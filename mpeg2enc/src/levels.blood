@@ -1,0 +1,127 @@
+namespace mpeg2enc
+
+// The choice of levels: the one with the least sum of squared error and `lambda` times the bits, by
+// dynamic programming over the coefficients of a block in the order of their scan.
+
+/// How coefficients become levels. A level L that is not zero stands for (L + offset) * step.
+pub struct Steps {
+    pub step: [f32; 64]
+    pub inverse: [f32; 64]
+    /// 0 for intra blocks and a half for others, whose zero level covers more values.
+    pub offset: f32
+    /// The first coefficient that has a level: 1 in intra blocks, whose DC value is coded apart.
+    pub first: u64
+    /// The largest level that has a code.
+    pub most: i32
+}
+
+/// Steps of `matrix`, in scan order, in units of a sixteenth.
+pub fn steps(matrix: [f32; 64], quantizer: f32, intra: bool, most: i32) -> Steps {
+    let s = Steps { step: [0.0; 64], inverse: [0.0; 64], offset: if intra { 0.0 } else { 0.5 }, first: if intra { 1 } else { 0 }, most }
+    for i in 0u64..64 {
+        s.step[i] = matrix[i] * quantizer / 16.0
+        s.inverse[i] = 1.0 / s.step[i]
+    }
+    s
+}
+
+/// Lengths of the codes in bits, with the sign, by run * 64 + level. Levels from 63 up share a place.
+pub struct Costs {
+    /// Codes of coefficients that others follow, and of the last one of a block.
+    pub more: Vec<f32>
+    pub last: Vec<f32>
+    /// What a first coefficient with run 0 and level 1 saves.
+    pub first: f32
+    /// Bits of a block without levels.
+    pub empty: f32
+}
+
+/// The largest coefficient that decoders keep.
+const PEAK: f32 = 2047.0
+
+/// A coefficient that may end the chain of levels so far.
+@derive(Copy)
+struct Link {
+    /// One more than the place of the coefficient, or where the block starts.
+    after: u64
+    cost: f32
+    level: i32
+    from: u64
+}
+
+/// Whether a coefficient of `c`, in scan order, is too large for the levels that have a code.
+pub fn Steps.overflows(q: Steps, c: [f32; 64]) -> bool {
+    let most = std.simd.f32x8.splat(q.most.to_f32() + 0.5 + q.offset)
+    let i: u64 = 0
+    while i < 64 {
+        let a = std.simd.f32x8.mul(std.simd.f32x8.abs(std.simd.f32x8.load_slice(c, i)), std.simd.f32x8.load_slice(q.inverse, i))
+        if std.simd.f32x8.reduce_max(std.simd.f32x8.sub(a, most)) > 0.0 { return true }
+        i += 8
+    }
+    false
+}
+
+/// Fills `out` with levels for the coefficients `c`, both in scan order. Returns how many of them there
+/// are up to the last one that is not zero, and by how much squared error and bits together differ from
+/// those of a block that is all zero, a number that is never above 0.
+pub fn choose(mut out: [i32; 64], c: [f32; 64], q: Steps, t: Costs, lambda: f32) -> (u64, f32) {
+    let sizes = [0.0f32; 64]
+    let i: u64 = 0
+    let found: u64 = 0
+    let bar = 1.0f32 - (0.5 - q.offset)
+    while i < 64 {
+        let a = std.simd.f32x8.mul(std.simd.f32x8.abs(std.simd.f32x8.load_slice(c, i)), std.simd.f32x8.load_slice(q.inverse, i))
+        std.simd.f32x8.store_slice(a, mut sizes, i)
+        if std.simd.f32x8.reduce_max(a) >= bar { found |= 1u64 << (i / 8) }
+        i += 8
+    }
+    for k in 0u64..64 { out[k] = 0 }
+    if found == 0 { return (0, 0.0) }
+    let links = [Link { after: 0, cost: 0.0, level: 0, from: 0 }; 65]
+    links[0].after = q.first
+    let count: u64 = 1
+    let alive = [0u64; 65]
+    let living: u64 = 1
+    // The best end so far: nothing at all, or after link `end`, whose level then is `tail`.
+    let best = lambda * t.empty
+    let end = Link { after: 0, cost: 0.0, level: 0, from: 0 }
+    for k in q.first..64 {
+        if (found >> (k / 8)) & 1 == 0 || sizes[k] < bar { continue }
+        let size = sizes[k] * q.step[k]
+        let high = std.num.min((sizes[k] + 0.5 - q.offset).to_i32(), q.most)
+        while high > 1 && (high.to_f32() + q.offset) * q.step[k] > PEAK { high -= 1 }
+        let here = Link { after: k + 1, cost: 1.0e30, level: 0, from: 0 }
+        for low in 0i32..2 {
+            let level = high - low
+            if level < 1 { break }
+            let miss = size - (level.to_f32() + q.offset) * q.step[k]
+            let gain = miss * miss - size * size - (if k == 0 && level == 1 { lambda * t.first } else { 0.0 })
+            let column = std.num.min(level, 63).to_u64()
+            for n in 0..living {
+                let l = links[alive[n]]
+                let place = (k - l.after) * 64 + column
+                let start = l.cost + gain
+                let cost = start + lambda * t.more[place]
+                if cost < here.cost { here = Link { after: k + 1, cost, level, from: alive[n] } }
+                let stop = start + lambda * t.last[place]
+                if stop < best {
+                    best = stop
+                    end = Link { after: k + 1, cost: stop, level, from: alive[n] }
+                }
+            }
+        }
+        // Chains that cost clearly more than this one can not win any more.
+        while living > 0 && links[alive[living - 1]].cost > here.cost + lambda * 2.0 { living -= 1 }
+        links[count] = here
+        alive[living] = count
+        living += 1
+        count += 1
+    }
+    if end.after == 0 { return (0, 0.0) }
+    let l = end
+    while l.level != 0 {
+        out[l.after - 1] = if c[l.after - 1] < 0.0 { -l.level } else { l.level }
+        l = links[l.from]
+    }
+    (end.after, best - lambda * t.empty)
+}
