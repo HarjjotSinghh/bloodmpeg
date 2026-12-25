@@ -1,7 +1,7 @@
 namespace app
 
 // Filters that work out every pixel of one picture from that picture alone: tables (lut, lutrgb,
-// lutyuv with alpha) and geq. All run in the graph engine.
+// lutyuv with alpha), geq, colorkey and chromakey. All run in the graph engine.
 
 /// What such a filter does, worked out once for all pictures.
 enum PixelJob {
@@ -9,15 +9,22 @@ enum PixelJob {
     Tables { tables: Vec<Vec<u8>>, rgb: bool },
     /// One expression for each plane, with a fourth one when the picture has alpha.
     Geq { codes: Vec<ExprCode>, rgb: bool, smooth: bool },
+    /// Alpha from the distance to a colour, in red, green and blue.
+    ColorKey { key: KeyColor },
+    /// Alpha from the mean distance of 3x3 pixels to a colour, in U and V.
+    ChromaKey { key: KeyColor },
 }
 
+/// The colour that turns transparent: red, green and blue, or U and V.
+struct KeyColor { a: i64, b: i64, c: i64, similar: f64, blend: f64 }
+
 fn pixel_is(name: str) -> bool {
-    graph_among(["lut", "lutrgb", "geq"], name)
+    graph_among(["lut", "lutrgb", "geq", "colorkey", "chromakey"], name)
 }
 
 /// Whether the filter takes the picture as RGB, so that it converts it even while `enable` is off.
 priv fn PixelJob.is_rgb(job: PixelJob) -> bool {
-    match job { .Tables { rgb, .. } => rgb, .Geq { rgb, .. } => rgb }
+    match job { .Tables { rgb, .. } => rgb, .Geq { rgb, .. } => rgb, .ColorKey { .. } => true, _ => false }
 }
 
 /// Puts one of these filters on every picture of `r`.
@@ -25,6 +32,7 @@ fn video_pixel(mut board: Board, name: str, text: str, enable: Option<str>, r: R
     let size = video_geometry(name, r)?
     let made = reel_clone(r)
     let job = pixel_parse(name, text, size, r.alpha)?
+    if name == "colorkey" || name == "chromakey" { made.alpha = true }
     let rgb = job.is_rgb()
     let op = board.op(.Pixel { job: move job })
     for i in 0..r.shots.len() {
@@ -42,6 +50,8 @@ fn video_pixel(mut board: Board, name: str, text: str, enable: Option<str>, r: R
 priv fn pixel_parse(name: str, text: str, size: Geometry, alpha: bool) -> PixelJob fails { Problem } {
     match name {
         "geq" => geq_parse(text, alpha)?,
+        "colorkey" => key_parse(name, text)?,
+        "chromakey" => key_parse(name, text)?,
         _ => tables_parse(name, text, size)?,
     }
 }
@@ -51,6 +61,8 @@ fn pixel_cel(job: PixelJob, move c: Cel, t: f64, n: i64, off: bool) -> Cel fails
     match job {
         .Tables { tables, rgb } => tables_cel(tables, rgb, move c, off),
         .Geq { codes, rgb, smooth } => geq_cel(codes, rgb, smooth, move c, t, n, off)?,
+        .ColorKey { key } => color_key_cel(key, move c, off),
+        .ChromaKey { key } => chroma_key_cel(key, move c),
     }
 }
 
@@ -196,4 +208,112 @@ priv fn geq_cel(codes: Vec<ExprCode>, rgb: bool, smooth: bool, move c: Cel, t: f
     let colors: Vec<u8> = Vec.with_capacity(size * 3)
     for i in 0..size { for k in 0u64..3 { colors.push(out[k * size + i]) } }
     cel_from_rgb(colors, move alpha, c.w, c.h, c.site)
+}
+
+// colorkey and chromakey ------------------------------------------------------------------------
+
+/// `colorkey` and `chromakey`: the colour, how far from it a pixel is still transparent, and how
+/// wide the soft edge after that is. FFmpeg's chromakey splits the picture among its threads and
+/// starts each part afresh, so up to nine pixels in a part may differ from this.
+priv fn key_parse(name: str, text: str) -> PixelJob fails { Problem } {
+    let chroma = name == "chromakey"
+    let keys: Vec<str> = ["color", "similarity", "blend"]
+    if chroma { keys.push("yuv") }
+    let args = parse_args(name, text, keys)?
+    let similar = pixel_number(args, "similarity", "0.01", 0.00001, 1.0)?
+    let blend = pixel_number(args, "blend", "0", 0.0, 1.0)?
+    let given = color_parts(args.text("color", "black"))?
+    let (r, g, b) = (given.r.to_i64(), given.g.to_i64(), given.b.to_i64())
+    similar = f32_round(similar)
+    blend = f32_round(blend)
+    if !chroma { return .ColorKey { key: KeyColor { a: r, b: g, c: b, similar, blend } } }
+    if video_flag(args, "yuv")? { return .ChromaKey { key: KeyColor { a: g, b, c: 0, similar, blend } } }
+    let u = ((512 * b - 173 * r - 339 * g + 511) >> 10) + 128
+    let v = ((512 * r - 429 * g - 83 * b + 511) >> 10) + 128
+    .ChromaKey { key: KeyColor { a: u, b: v, c: 0, similar, blend } }
+}
+
+/// A number from `low` to `high`.
+fn pixel_number(args: Args, name: str, fallback: str, low: f64, high: f64) -> f64 fails { Problem } {
+    let v = evaluate(args.text(name, fallback), Vars.new())?
+    if !(v >= low && v <= high) { fail Problem { message: "${args.filter}: $name must be from $low to $high" } }
+    v
+}
+
+// The alpha of a pixel `apart` from the key.
+@inline
+priv fn KeyColor.alpha(key: KeyColor, apart: f64) -> u8 {
+    if key.blend > 0.0001 { return std.f64.trunc(std.num.clamp((apart - key.similar) / key.blend, 0.0, 1.0) * 255.0).to_u8() }
+    if apart > key.similar { 255 } else { 0 }
+}
+
+priv fn color_key_cel(key: KeyColor, move c: Cel, off: bool) -> Cel {
+    let colors = pixel_argb(c.pix, c.w, c.h)
+    let alpha: Vec<u8> = Vec.with_capacity(c.w * c.h)
+    if off { alpha = std.mem.replace(mut c.alpha, []) } else {
+        for i in 0..c.w * c.h {
+            let r = colors[i * 3].to_i64() - key.a
+            let g = colors[i * 3 + 1].to_i64() - key.b
+            let b = colors[i * 3 + 2].to_i64() - key.c
+            alpha.push(key.alpha(std.f64.sqrt((r * r + g * g + b * b).to_f64() / (255.0 * 255.0 * 3.0))))
+        }
+    }
+    cel_from_rgb(colors, move alpha, c.w, c.h, c.site)
+}
+
+// A coefficient of the tables below, scaled to one step of luma.
+priv fn argb_scale(c: i64) -> i64 {
+    let v = (c << 16) + 32768
+    if v < 0 { -(-v / 76309) } else { v / 76309 }
+}
+
+// RGB as FFmpeg's scaler makes it for `argb`, which takes another path than `rgb24`: chroma moves
+// the place in a table of luma.
+priv fn pixel_argb(pix: [u8], w: u64, h: u64) -> Vec<u8> {
+    let table: Vec<u8> = [clip8((32768 - (400 << 16) + (i - 512 + 326) * 76309) >> 16) for i in 0i64..1792]
+    let (rv, bu, gu, gv) = (argb_scale(104597), argb_scale(132201), argb_scale(-25675), argb_scale(-53279))
+    let size = w * h
+    let out: Vec<u8> = Vec.with_capacity(size * 3)
+    for y in 0..h {
+        for x in 0..w {
+            let at = size + y / 2 * (w / 2) + x / 2
+            let u = pix[at].to_i64()
+            let v = pix[at + size / 4].to_i64()
+            let luma = pix[y * w + x].to_i64() + 512
+            out.push(table[(luma + argb_step(rv, v)).to_u64()])
+            out.push(table[(luma + argb_step(gu, u) + argb_step(gv, v)).to_u64()])
+            out.push(table[(luma + argb_step(bu, u)).to_u64()])
+        }
+    }
+    out
+}
+
+@inline
+priv fn argb_step(c: i64, x: i64) -> i64 { ((x * c) >> 16) - (c >> 9) }
+
+priv fn chroma_key_cel(key: KeyColor, move c: Cel) -> Cel {
+    let (w, h) = (c.w, c.h)
+    let size = w * h
+    let alpha: Vec<u8> = Vec.with_capacity(size)
+    // A neighbour outside the picture keeps the distance that its place had for the pixel before.
+    let apart = Vec.filled<f64>(9, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            for k in 0u64..9 {
+                let nx = x + k % 3
+                let ny = y + k / 3
+                if nx < 1 || nx > w || ny < 1 || ny > h { continue }
+                let at = size + (ny - 1) / 2 * (w / 2) + (nx - 1) / 2
+                let u = c.pix[at].to_i64() - key.a
+                let v = c.pix[at + size / 4].to_i64() - key.b
+                apart[k] = std.f64.sqrt((u * u + v * v).to_f64() / (255.0 * 255.0 * 2.0))
+            }
+            let sum = 0.0f64
+            for k in 0u64..9 { sum += apart[k] }
+            alpha.push(key.alpha(sum / 9.0))
+        }
+    }
+    c.alpha = move alpha
+    c.wide = []
+    c
 }
