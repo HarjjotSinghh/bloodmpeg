@@ -81,7 +81,7 @@ def late():
     """FFmpeg starts the sound packets late, and bmpeg writes silence up to there."""
     args = (*base.inputs("late.mov"), "-filter_complex", SPLIT, *BOTH)
     base.ffmpeg(*args, "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "ref_late.mkv")
-    base.convert(*args, "out_late.mkv")
+    base.convert(*args, "-c:v", "ffv1", "out_late.mkv")
     base.same_video("late", "out_late.mkv", "ref_late.mkv")
     base.ffmpeg("-i", "ref_late.mkv", "-map", "0:a", "-af", "aresample=async=1:first_pts=0", "ref_late.wav")
     base.same_sound("late", "out_late.mkv", "ref_late.wav")
