@@ -4,7 +4,8 @@ filters of bmpeg with FFmpeg.
 Usage: python3 tests/xfade.py /absolute/path/to/bmpeg
 Both programs write FFV1 in MKV. Packet times must be equal to the millisecond, and pixels equal
 unless a case states the smallest accepted PSNR. The chroma of a crossfade may be CHROMA levels away.
-Processors other than x86 round blends in another way: see `near_chroma` in graphs.py.
+Processors other than x86 round blends in another way: see `near_chroma` in graphs.py. A few crossfades
+make more of that rounding; ROUNDED_TWICE and FEW name them and say why, for those processors only.
 """
 import sys
 from pathlib import Path
@@ -28,6 +29,50 @@ CUSTOM = {
     "kept": "X/W*a2(X+0.7,Y)+(1-X/W)*b0(-1,Y)-40",
 }
 
+# FFmpeg scales chroma with other code on ARM, which is 1 away in a tenth of the samples. Crossfades work
+# in 4:4:4, so chroma is scaled up and down, and where one picture is enlarged or moved both can add up.
+ROUNDED_TWICE = ("x_slideleft", "x_revealleft", "x_zoomin", "x_pixelize")
+# Here a chroma value that is 1 away has a large effect, but only on a few samples: `distance` compares
+# the pictures with a limit, and the two expressions leave 0..255, where the byte starts again.
+# Most samples of a frame that may be over 1 away, (luma, chroma) of 15360 and 7680. FFmpeg without its
+# x86 code has 26 and 122 in distance, 0 and 30 in moved, 1 and 8 in kept.
+FEW = {"x_distance": (40, 160), "x_custom_moved": (4, 45), "x_custom_kept": (4, 16)}
+# The winds take their noise from the last digits of 43758 * sin(). For column 31 that is 0.996, and with a
+# sine one step higher, as macOS gives, it is 0. So luma column 31 is moved by other noise, and with it
+# the chroma columns that scaling mixes with it. No other column is that near to a whole number.
+WINDS = ("x_vuwind", "x_vdwind")
+WIND_LUMA, WIND_CHROMA = (31,), range(14, 18)
+# The frames of 0.5 s from 0.8 s. FFmpeg also blends the first frame after the end, with no share of the first picture.
+CROSSING = range(20, 34)
+
+
+def near_few(label, out, ref, most, noise=False):
+    """`near_chroma` for the cases in FEW and WINDS: samples over 1 away only where they are explained."""
+    if label not in FEW and label not in WINDS:
+        return near_chroma(label, out, ref, most, noise)
+    base.differ_times(label, base.times(out), base.times(ref))
+    width, height = base.size(ref)
+    a, b = base.pixels(out), base.pixels(ref)
+    assert len(a) == len(b), (label, "length", len(a), len(b))
+    luma, frame = width * height, width * height * 3 // 2
+    for at in range(0, len(b), frame):
+        x, y = a[at:at + frame], b[at:at + frame]
+        if x == y:
+            continue
+        far = [n for n, (i, j) in enumerate(zip(x, y)) if abs(i - j) > 1]
+        assert not far or at // frame in CROSSING, (label, "differs outside the crossfade, frame", at // frame)
+        if label in WINDS:
+            far = [n for n in far if (n % width not in WIND_LUMA if n < luma else (n - luma) % (width // 2) not in WIND_CHROMA)]
+        counts = sum(n < luma for n in far), sum(n >= luma for n in far)
+        limits = FEW.get(label, (0, 0))
+        assert counts[0] <= limits[0] and counts[1] <= limits[1], (
+            label, "luma and chroma samples over 1 away", counts, "allowed", limits, "in frame", at // frame)
+
+
+near_chroma = graphs.near_chroma
+if not graphs.SAME_ROUNDING:
+    graphs.near_chroma = near_few
+
 
 def crossings():
     ab = i("a.mp4", "b.mp4")
@@ -44,7 +89,8 @@ def crossings():
         ("x_fps", i("a.mp4", "c10.mp4"), "[0:v]fps=20[x];[1:v]fps=20[y];[x][y]xfade=duration=0.5:offset=0.6"),
         ("x_scaled", i("a.mp4", "small.mp4"), "[1:v]pad=160:96:48:24[y];[0:v][y]xfade=duration=0.4:offset=1"),
     ]
-    table("xfade", [(*row, {"chroma": CHROMA, "noise": row[0] == "x_dissolve"}) for row in rows])
+    twice = () if graphs.SAME_ROUNDING else ROUNDED_TWICE
+    table("xfade", [(*row, {"chroma": 1 if row[0] in twice else CHROMA, "noise": row[0] == "x_dissolve"}) for row in rows])
 
 
 def sound_crossings():

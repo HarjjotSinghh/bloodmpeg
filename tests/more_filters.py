@@ -81,7 +81,7 @@ CASES = [
     ("vignette=mode=backward:x0=0:y0=0", 3, 40, 28), ("vignette=PI/2:mode=backward:x0=0:y0=0:dither=0", 3, 40, 28),
     ("vignette=dither=0", 1, 48, 48), ("vignette=aspect=1/1", 2, 45, 45),
     ("rotate=PI/6", 2, 46, 46), ("rotate=45*PI/180", 2, 46, 46), ("rotate=a=-0.2:c=red", 2, 46, 46),
-    ("rotate=PI/2", 2, 46, 46), ("rotate=PI", 2, 46, 46), ("rotate=0", 0, 99, 99),
+    ("rotate=0.3:c=none", 2, 46, 46), ("rotate=0.3:c=red@0.5", 2, 46, 46), ("rotate=PI/2", 2, 46, 46), ("rotate=PI", 2, 46, 46), ("rotate=0", 0, 99, 99),
     ("rotate=0.3:bilinear=0", 0, 99, 99), ("rotate=PI/6:ow=40:oh=36:c=white", 2, 46, 46),
     ("rotate=PI/2:ow=ih:oh=iw", 2, 46, 46), ("rotate=0.4:ow='2*trunc(rotw(0.4)/2)':oh='2*trunc(roth(0.4)/2)'", 2, 46, 46),
     ("fade=in:0:4:color=red", 4, 40, 28), ("fade=out:0:4:c=white", 4, 40, 28), ("fade=in:0:4:color=0x3366cc", 4, 40, 28),
