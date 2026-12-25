@@ -129,10 +129,23 @@ def image_inputs():
         run(bmpeg, "-f", "image2pipe", "-i", "-", "bad.mp4", data=data[:-5], bad=True)
 
 
+def graph():
+    args = ["-i", "film.mp4", "-filter_complex", "[0:v]scale=32:24[v]", "-map", "[v]"]
+    run(bmpeg, *args, "out-%03d.png")
+    check(len(list(Path(".").glob("out-*.png"))) == 10, "numbered pictures")
+    run(bmpeg, *args, "out-%03d.png", bad=True)
+    got = ff("-i", "out-%03d.png", "-f", "rawvideo", "-")
+    want = ff(*args, "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+    rgb = ff("-f", "rawvideo", "-s", "32x24", "-pix_fmt", "yuv420p", "-i", "-",
+             "-pix_fmt", "rgb24", "-f", "rawvideo", "-", data=want)
+    compare(got, rgb, "graph order and samples", 4)
+
+
 with tempfile.TemporaryDirectory() as folder:
     os.chdir(folder)
     outputs()
     inputs()
     image_outputs()
     image_inputs()
+    graph()
 print(f"{cases} cases passed")
