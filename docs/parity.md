@@ -127,6 +127,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | `-to`, `-sseof`, `-y`, `-n`, `-s`, `-loglevel` | done | `cli_options.py` | `-s` before `-i` is refused |
 | `-threads`, `-filter_threads`, `-thread_queue_size`, `-max_muxing_queue_size` | partial | `cli_options.py` | Accepted and checked. bmpeg chooses its own threads and queues |
 | `-strict`, `-tune`, `-x264-params`, `-x265-params`, `-fps_mode`, `-vsync`, `-level`, `-refs`, `-bsf`, `-map_metadata 0`, `-copyts` | partial | `cli_options.py` | Accepted when they ask for what bmpeg does anyway or match another option, and refused by name otherwise. The level written is the lowest that fits, and the native encoders place no key frames at scene cuts |
+| `-map 0:a?`, `-map -0:s`, `-map 0:2`, `-map_metadata -1`, `-map_chapters -1` | done | `stream_choice.py` | `-map 0` with a negative map drops an MKV's attachments. Maps by language or program are refused |
+| Tags, chapters and languages when encoding, and from MKV to MP4 | not started | | An MP4 or MKV copied to its own kind, and MP4 to MKV, keep them. Encoding, and a copy from MKV to MP4, lose them today |
 | `-f tee` | partial | `cli_options.py` | Each output is made in turn. Only `f=` works in brackets |
 | `-f null -` | done | `null_output.py` | Pictures and sound are read one after the other, so their reports are not interleaved. Subtitles are not decoded |
 | Several outputs from one command | done | `cli_options.py` | A `-filter_complex` graph runs again for each output |
