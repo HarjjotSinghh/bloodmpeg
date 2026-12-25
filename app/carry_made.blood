@@ -1,0 +1,343 @@
+namespace app
+
+// What an encoded file keeps of its source besides pictures and sound: the tags, the chapters, and
+// the languages and names of the tracks. FFmpeg copies all of them unless `-map_metadata -1` or
+// `-map_chapters -1` says no, which `bare_input.blood` handles before this code runs.
+
+/// The language of a track as three letters, the name of its handler and its title. Empty is unknown.
+/// `main` is the default flag that Matroska shows.
+struct MadeTrack { language: str = "", name: str = "", title: str = "", main: bool = true }
+
+struct MadeChapter { start_ns: u64, end_ns: u64, title: str }
+
+/// What the output takes over. Nothing changes unless `on` is set.
+struct MadeExtras {
+    on: bool = false
+    keys: Vec<str> = []
+    values: Vec<str> = []
+    /// Tags of an MP4 file that have no name in FFmpeg, as MP4 stores them.
+    more: Vec<u8> = []
+    chapters: Vec<MadeChapter> = []
+    picture: MadeTrack = MadeTrack {}
+    sound: MadeTrack = MadeTrack {}
+    /// The `-metadata` options, which win over the source.
+    user: Vec<str> = []
+}
+
+priv fn MadeExtras.put(mut m: MadeExtras, key: str, value: str) {
+    // The writer names itself, and the brands describe the old file.
+    for own in ["encoder", "major_brand", "minor_version", "compatible_brands", "creation_time", "duration"] {
+        if key == own { return }
+    }
+    if key.is_empty() || value.is_empty() || value.contains("\0") || m.keys.contains(key) { return }
+    m.keys.push(key.clone())
+    m.values.push(value.clone())
+}
+
+/// The part of the source that the output shows, in nanoseconds. No end is the highest number.
+priv fn made_part(o: Options) -> (u64, u64) {
+    let from = o.start_ns + o.late_start
+    let length: u64 = 0xFFFFFFFFFFFFFFFF
+    if o.duration_ns != 0 { length = o.duration_ns - std.num.min(o.duration_ns, o.late_start) }
+    if o.late_length != 0 { length = std.num.min(length, o.late_length) }
+    (from, if length == 0xFFFFFFFFFFFFFFFF { length } else { from + length })
+}
+
+/// Which sound track of the input the output takes.
+priv fn made_sound(o: Options) -> u64 { if o.audio_map.is_empty() { 0 } else { o.audio_map[0] } }
+
+priv fn made_film(mut m: MadeExtras, path: str, o: Options) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let film = try { mp4read.open_tracks(path)? }
+        catch { mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" }, _ => ? }
+    let (from, until) = made_part(o)
+    let set = carry_set(film, TagPlan { quicktime: false, cover: false, from_ns: 0, until_ns: 0 }, mut m.more)
+    for i in 0..set.keys.len() { m.put(set.keys[i], set.values[i]) }
+    for c in mka_film_extras(film, from, until).chapters {
+        m.chapters.push(MadeChapter { start_ns: c.start_ns, end_ns: c.end_ns, title: c.title.clone() })
+    }
+    m.picture = made_film_track(film, false, 0)
+    m.sound = made_film_track(film, true, made_sound(o))
+}
+
+priv fn made_film_track(film: mp4read.TrackFile, sound: bool, n: u64) -> MadeTrack {
+    let left = n
+    for t in film.tracks {
+        if t.sound != sound { continue }
+        if left > 0 { left -= 1; continue }
+        return MadeTrack {
+            language: ffp_language(t.language), name: std.text.from_utf8_lossy(t.name), title: std.text.from_utf8_lossy(t.title)
+        }
+    }
+    MadeTrack {}
+}
+
+priv fn made_mkv_read(mut m: MadeExtras, path: str, o: Options) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let film = mkv_open(path)?
+    let (from, until) = made_part(o)
+    let last: u64 = 0xFFFFFFFFFFFFFFFF
+    m.put("title", film.title)
+    for t in film.tags {
+        if t.track_uid != 0 || t.chapter_uid != 0 || mkv_counts(t.name) { continue }
+        let key = match t.name { "LEAD_PERFORMER" => "performer", "PART_NUMBER" => "track", _ => sub_lower(t.name) }
+        m.put(key, t.value)
+    }
+    let extras = mkv_extras(film, [], mkv_origin(film), from / 1000000, if until == last { last } else { until / 1000000 }, o.trim() || from != 0 || until != last)
+    for c in extras.chapters {
+        m.chapters.push(MadeChapter { start_ns: c.start_ns, end_ns: c.end_ns, title: c.title.clone() })
+    }
+    m.picture = made_mkv_track(film, 1, 0)
+    m.sound = made_mkv_track(film, 2, made_sound(o))
+}
+
+priv fn made_mkv_track(film: mkvread.Mkv, kind: u64, n: u64) -> MadeTrack {
+    let .Some(i) = mkv_nth(film, kind, n) else { return MadeTrack {} }
+    let name = ""
+    for t in film.tags {
+        if t.track_uid == film.tracks[i].uid && t.track_uid != 0 && t.name == "HANDLER_NAME" { name = t.value.clone() }
+    }
+    MadeTrack { language: film.tracks[i].language.clone(), name, title: film.tracks[i].name.clone(), main: film.tracks[i].main }
+}
+
+/// The tags of a sound file. Ogg keeps them with the stream.
+priv fn made_sound_file(mut m: MadeExtras, path: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let file = ffp_open(path, std.sys.Fs.stat(path)?.len)?
+    m.sound.main = false
+    for t in file.tags { m.put(sub_lower(t.key), t.value) }
+    if file.tags.is_empty() && file.streams.len() == 1 {
+        for t in file.streams[0].tags { m.put(sub_lower(t.key), t.value) }
+    }
+}
+
+priv fn made_read(mut m: MadeExtras, path: str, o: Options) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if path.is_empty() || path == "-" || path.starts_with("pipe:") || netinput.is_url(path) { return }
+    if !std.sys.Fs.exists(path)? || !(std.sys.Fs.stat(path)?.kind is .File) { return }
+    let head = probe_opening(path)?.into_vec()
+    if head.len() < 12 { return }
+    if std.bytes.eq(head[4..8], b"ftyp") { made_film(mut m, path, o)?; return }
+    if std.bytes.eq(head[0..4], [0x1A, 0x45, 0xDF, 0xA3]) { made_mkv_read(mut m, path, o)?; return }
+    let riff = std.bytes.eq(head[0..4], b"RIFF") && std.bytes.eq(head[8..12], b"WAVE")
+    if riff || std.bytes.eq(head[0..3], b"ID3") || std.bytes.eq(head[0..4], b"fLaC") || std.bytes.eq(head[0..4], b"OggS") {
+        made_sound_file(mut m, path)?
+    }
+}
+
+/// One input, or nothing when its headers cannot be read: the decoder has the better message.
+priv fn made_from(path: str, o: Options) -> MadeExtras needs { std.sys.Fs } {
+    let m = MadeExtras { on: true }
+    try { made_read(mut m, path, o)? } catch {
+        Problem { .. } => return MadeExtras { on: true },
+        std.sys.IoError { .. } => return MadeExtras { on: true }
+    }
+    m
+}
+
+/// What the output of `o` takes over from its inputs.
+fn made_extras(o: Options) -> MadeExtras needs { std.sys.Fs } {
+    let film = o.mov || o.venc.on || o.hevcw.on
+    for name in ["mp4", "fmp4", "m4a", "mkv"] { if o.format == name { film = true } }
+    if !film { return MadeExtras {} }
+    let m = made_from(o.input, o)
+    if !o.extra.is_empty() {
+        let other = made_from(o.extra, o)
+        m.sound = other.sound.clone()
+        // The first input that has chapters gives them.
+        if m.chapters.is_empty() { m.chapters = other.chapters.clone() }
+    }
+    m.user = o.metadata.clone()
+    m
+}
+
+// MP4 and QuickTime.
+
+priv fn made_u16(mut o: Vec<u8>, d: [u8], at: u64, end: u64, field: u64, value: u64) {
+    o.push_bytes(d[at..field])
+    o.push_u16_be(value.to_u16())
+    o.push_bytes(d[field + 2..end])
+}
+
+/// The type of the handler in an `mdia` box.
+priv fn made_kind(d: [u8], mdia: TagBox) -> str fails { Problem } {
+    let kind = ""
+    let at = mdia.body
+    while at < mdia.end {
+        let b = tag_box(d, at, mdia.end)?
+        if tag_is(d, b, "hdlr") && b.end - b.body >= 24 { kind = std.text.from_utf8_lossy(d[b.body + 8..b.body + 12]) }
+        at = b.end
+    }
+    kind
+}
+
+/// The title of a track, which FFmpeg writes as `udta/name` in MP4 and MOV files but not in M4A files.
+priv fn made_title(mut o: Vec<u8>, kind: str, made: MadeExtras) {
+    let title = if kind == "vide" { made.picture.title.clone() } else if kind == "soun" { made.sound.title.clone() } else { "" }
+    if title.is_empty() { return }
+    let udta = tag_open(mut o, "udta")
+    let name = tag_open(mut o, "name")
+    o.push_bytes(std.bytes.of_str(title))
+    tag_close(mut o, name)
+    tag_close(mut o, udta)
+}
+
+/// The `mdia` box with the language and the name of the handler.
+priv fn made_media(mut o: Vec<u8>, d: [u8], mdia: TagBox, made: MadeExtras, quicktime: bool) fails { Problem } {
+    let kind = made_kind(d, mdia)?
+    let at = mdia.body
+    if kind != "vide" && kind != "soun" { o.push_bytes(d[mdia.at..mdia.end]); return }
+    let track = if kind == "vide" { made.picture.clone() } else { made.sound.clone() }
+    let name = if !track.name.is_empty() { track.name.clone() } else if kind == "vide" { "VideoHandler" } else { "SoundHandler" }
+    let top = tag_open(mut o, "mdia")
+    at = mdia.body
+    while at < mdia.end {
+        let b = tag_box(d, at, mdia.end)?
+        let field = b.body + (if b.end > b.body && d[b.body] == 1 { 32 } else { 20 })
+        if tag_is(d, b, "mdhd") && (quicktime || !track.language.is_empty()) && field + 4 <= b.end {
+            made_u16(mut o, d, b.at, b.end, field, mp4write.copy_language(ts_in_language(track.language), quicktime))
+        } else if tag_is(d, b, "hdlr") {
+            let h = tag_open(mut o, "hdlr")
+            o.push_bytes(d[b.body..b.body + 24])
+            let text = std.bytes.of_str(name)
+            if quicktime {
+                let n = std.num.min(255, text.len())
+                o.push(n.to_u8())
+                o.push_bytes(text[..n])
+            } else {
+                o.push_bytes(text)
+                o.push(0)
+            }
+            tag_close(mut o, h)
+        } else { o.push_bytes(d[b.at..b.end]) }
+        at = b.end
+    }
+    tag_close(mut o, top)
+}
+
+/// The `moov` box with the names, the languages and the box `extra`, and `pad` bytes of nothing.
+priv fn made_moov(d: [u8], moov: TagBox, extra: [u8], pad: u64, made: MadeExtras, quicktime: bool) -> Vec<u8> fails { Problem } {
+    let o: Vec<u8> = []
+    let titled = !std.bytes.eq(d[8..12], b"M4A ")
+    let top = tag_open(mut o, "moov")
+    let at = moov.body
+    while at < moov.end {
+        let b = tag_box(d, at, moov.end)?
+        if tag_is(d, b, "trak") {
+            let trak = tag_open(mut o, "trak")
+            let inner = b.body
+            let kind = ""
+            while inner < b.end {
+                let c = tag_box(d, inner, b.end)?
+                if tag_is(d, c, "mdia") {
+                    kind = made_kind(d, c)?
+                    made_media(mut o, d, c, made, quicktime)?
+                } else { o.push_bytes(d[c.at..c.end]) }
+                inner = c.end
+            }
+            if titled { made_title(mut o, kind, made) }
+            tag_close(mut o, trak)
+        } else { o.push_bytes(d[b.at..b.end]) }
+        at = b.end
+    }
+    o.push_bytes(extra)
+    if pad != 0 {
+        let free = tag_open(mut o, "free")
+        for _ in 8..pad { o.push(0) }
+        tag_close(mut o, free)
+    }
+    tag_close(mut o, top)
+    o
+}
+
+/// The box with the tags and chapters for a file that is not QuickTime, or nothing.
+fn made_udta(made: MadeExtras) -> Vec<u8> fails { Problem } {
+    if !made.on { return [] }
+    made_box(made, made.user, false)?
+}
+
+priv fn made_box(made: MadeExtras, user: [str], quicktime: bool) -> Vec<u8> fails { Problem } {
+    let set = TagSet { keys: made.keys.clone(), values: made.values.clone() }
+    let chapters = [mp4read.TrackChapter { at: c.start_ns / 100, title: std.bytes.of_str(c.title) } for c in made.chapters]
+    carry_udta(set, made.more, chapters, user, TagPlan { quicktime, cover: false, from_ns: 0, until_ns: 0 })?
+}
+
+/// The `moov` box of a file that this code can rewrite.
+priv fn made_place(d: [u8]) -> TagBox fails { Problem } {
+    let found: Option<TagBox> = .None
+    let at: u64 = 0
+    while at < d.len() {
+        let b = tag_box(d, at, d.len())?
+        if at == 0 && !tag_is(d, b, "ftyp") { fail Problem { message: "not an MP4 file" } }
+        if tag_is(d, b, "mfra") { fail Problem { message: "a fragment index" } }
+        if tag_is(d, b, "moov") {
+            if found.is_some() || b.body - b.at != 8 || tag_u32(d, b.at) == 0 { fail Problem { message: "an unusual moov box" } }
+            let inner = b.body
+            while inner < b.end {
+                let c = tag_box(d, inner, b.end)?
+                if tag_is(d, c, "udta") || tag_is(d, c, "meta") { fail Problem { message: "tags of its own" } }
+                inner = c.end
+            }
+            found = .Some(b)
+        }
+        at = b.end
+    }
+    found ?? fail Problem { message: "no moov box" }
+}
+
+/// Gives a finished MP4, MOV or M4A file the tags, chapters, languages and names of its source.
+/// `user` holds the `-metadata` options.
+fn made_mp4(move data: Vec<u8>, made: MadeExtras, user: [str]) -> Vec<u8> fails { Problem } {
+    // Other formats have their tags already, or take none.
+    if data.len() < 12 || !std.bytes.eq(data[4..8], b"ftyp") { return move data }
+    let place: Option<TagBox> = .None
+    if made.on && data.len() < 0xF0000000 {
+        match try made_place(data) {
+            .Ok(b) => { place = .Some(b) },
+            .Err(_) => {}
+        }
+    }
+    let .Some(moov) = place else {
+        if user.is_empty() { return move data }
+        return write_tags(move data, user)?
+    }
+    let quicktime = std.bytes.eq(data[4..12], std.bytes.of_str("ftypqt  "))
+    let extra = made_box(made, user, quicktime)?
+    let old = moov.end - moov.at
+    let size = made_moov(data, moov, extra, 0, made, quicktime)?.len()
+    // The offsets of samples only ever move up.
+    let pad = if size >= old { 0u64 } else { std.num.max(8, old - size) }
+    let grow = size + pad - old
+    tag_shift(mut data, moov.body, moov.end, moov, grow)?
+    let fresh = made_moov(data, moov, extra, pad, made, quicktime)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + grow)
+    out.push_bytes(data[..moov.at])
+    out.push_bytes(fresh)
+    out.push_bytes(data[moov.end..])
+    out
+}
+
+// Matroska.
+
+priv fn made_mkv_tell(mut info: mkvwrite.TrackInfo, from: MadeTrack, slot: u64, mut extras: mkvwrite.Extras) {
+    if !from.language.is_empty() { info.language = from.language.clone() }
+    info.name = from.title.clone()
+    info.main = from.main
+    if !from.name.is_empty() { extras.tags.push(mkvwrite.Tag { track: .Some(slot), name: "HANDLER_NAME", value: from.name.clone() }) }
+}
+
+/// The tags and chapters for the Matroska writer. The tracks get their languages and titles.
+fn made_mkv(made: MadeExtras, mut tracks: Vec<mkvwrite.TrackInfo>) -> mkvwrite.Extras fails { Problem } {
+    let extras = mkvwrite.Extras.none()
+    if !made.on { return extras }
+    for i in 0..made.keys.len() { mka_set_tag(mut extras, made.keys[i], made.values[i]) }
+    for tag in made.user {
+        let (key, value) = tag_split(tag)?
+        mka_set_tag(mut extras, key, value)
+    }
+    for i in 0..made.chapters.len() {
+        let c = made.chapters[i]
+        extras.chapters.push(mkvwrite.Chapter { uid: i + 1, start_ns: c.start_ns, end_ns: c.end_ns, title: c.title.clone() })
+    }
+    for i in 0..tracks.len() {
+        if tracks[i].kind == 1 { made_mkv_tell(mut tracks[i], made.picture, i, mut extras) }
+        if tracks[i].kind == 2 { made_mkv_tell(mut tracks[i], made.sound, i, mut extras) }
+    }
+    extras
+}
