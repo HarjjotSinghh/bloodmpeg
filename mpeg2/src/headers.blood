@@ -17,14 +17,17 @@ pub struct Sequence {
     pub mpeg2: bool
     /// Every picture is a whole progressive frame.
     pub progressive: bool
-    intra: [i32; 64]
-    inter: [i32; 64]
+    /// The chroma planes have as many lines as the luma plane: 4:2:2.
+    pub tall: bool
+    /// The matrices of luma blocks, then of chroma blocks, which only 4:2:2 may set apart.
+    intra: [[i32; 64]; 2]
+    inter: [[i32; 64]; 2]
 }
 
 fn sequence_new() -> Sequence {
     Sequence {
-        width: 0, height: 0, rate: 0, scale: 1, aspect: 1, mpeg2: false, progressive: true,
-        intra: INTRA_MATRIX, inter: [16; 64]
+        width: 0, height: 0, rate: 0, scale: 1, aspect: 1, mpeg2: false, progressive: true, tall: false,
+        intra: [INTRA_MATRIX; 2], inter: [[16; 64]; 2]
     }
 }
 
@@ -57,10 +60,8 @@ fn read_sequence(d: [u8]) -> Sequence fails { Error } {
     s.rate = RATES[rate - 1].0
     s.scale = RATES[rate - 1].1
     b.read(d, 30)
-    if b.flag(d) { s.intra = read_matrix(mut b, d)? }
-    // The first step only applies to the DC coefficient, which has a step of its own.
-    s.intra[0] = 8
-    if b.flag(d) { s.inter = read_matrix(mut b, d)? }
+    if b.flag(d) { s.intra = [read_matrix(mut b, d)?; 2] }
+    if b.flag(d) { s.inter = [read_matrix(mut b, d)?; 2] }
     refuse(b.overrun(), "a sequence header is cut short")?
     s
 }
@@ -72,7 +73,8 @@ fn Sequence.extend(mut s: Sequence, d: [u8]) fails { Error } {
     s.mpeg2 = true
     s.progressive = b.flag(d)
     let chroma = b.read(d, 2)
-    refuse(chroma != 1, "only 4:2:0 MPEG-2 video is supported")?
+    refuse(chroma != 1 && chroma != 2, "only 4:2:0 and 4:2:2 MPEG-2 video is supported")?
+    s.tall = chroma == 2
     s.width = (s.width & 0xFFF) | (b.read(d, 2) << 12)
     s.height = (s.height & 0xFFF) | (b.read(d, 2) << 12)
     b.read(d, 12 + 1 + 8 + 1)
@@ -85,15 +87,18 @@ fn Sequence.extend(mut s: Sequence, d: [u8]) fails { Error } {
 fn Sequence.rematrix(mut s: Sequence, d: [u8]) fails { Error } {
     let b = bits_at(0)
     b.read(d, 4)
-    if b.flag(d) { s.intra = read_matrix(mut b, d)? }
-    s.intra[0] = 8
-    if b.flag(d) { s.inter = read_matrix(mut b, d)? }
+    if b.flag(d) { s.intra = [read_matrix(mut b, d)?; 2] }
+    if b.flag(d) { s.inter = [read_matrix(mut b, d)?; 2] }
+    if b.flag(d) { s.intra[1] = read_matrix(mut b, d)? }
+    if b.flag(d) { s.inter[1] = read_matrix(mut b, d)? }
     refuse(b.overrun(), "a matrix extension is cut short")?
 }
 
 const INTRA_PICTURE: u64 = 1
 const FORWARD_PICTURE: u64 = 2
 const BOTH_PICTURE: u64 = 3
+/// MPEG-1 pictures for searching, with nothing but the DC values.
+const FLAT_PICTURE: u64 = 4
 /// Picture structures: one field of a frame or the whole frame.
 const TOP: u64 = 1
 const BOTTOM: u64 = 2
@@ -125,18 +130,22 @@ fn read_range(v: u64) -> u64 fails { Error } {
     v
 }
 
+/// A picture header of MPEG-1, without vectors.
+fn head_new(kind: u64) -> Head {
+    Head {
+        kind, whole: [false; 2], range: [1; 4], precision: 0, structure: WHOLE, top_first: false, plain: true,
+        concealment: false, uneven: false, second_table: false, alternate: false, repeat: false, progressive: true
+    }
+}
+
 /// Reads a picture header from the bytes after its start code, with the values MPEG-1 implies.
 fn read_head(d: [u8]) -> Head fails { Error } {
     let b = bits_at(0)
     b.read(d, 10)
-    let h = Head {
-        kind: b.read(d, 3), whole: [false; 2], range: [1; 4], precision: 0, structure: WHOLE, top_first: false,
-        plain: true, concealment: false, uneven: false, second_table: false, alternate: false, repeat: false,
-        progressive: true
-    }
-    refuse(h.kind == 0 || h.kind > BOTH_PICTURE, "D pictures and unknown picture types are not supported")?
+    let h = head_new(b.read(d, 3))
+    refuse(h.kind == 0 || h.kind > FLAT_PICTURE, "a picture has an unknown type")?
     b.read(d, 16)
-    for way in 0..h.kind - 1 {
+    for way in 0..if h.kind == FLAT_PICTURE { 0 } else { h.kind - 1 } {
         h.whole[way] = b.flag(d)
         let range = b.read(d, 3)
         h.range[way * 2] = range.to_u32()
@@ -149,6 +158,7 @@ fn read_head(d: [u8]) -> Head fails { Error } {
 
 /// Applies a picture coding extension.
 fn Head.extend(mut h: Head, d: [u8]) fails { Error } {
+    refuse(h.kind == FLAT_PICTURE, "a D picture in an MPEG-2 stream")?
     let b = bits_at(0)
     b.read(d, 4)
     let used = (h.kind - 1) * 2
@@ -183,33 +193,43 @@ fn field_count(h: Head, progressive_sequence: bool) -> u64 {
 }
 
 /// Where the planes of a picture lie in one vector: luma, then Cb, then Cr, in whole macroblocks.
+/// The same goes for a part of a picture that has fewer rows.
 @derive(Copy)
 struct Layout {
     columns: u64
     rows: u64
     stride: u64
     lines: u64
+    /// 1 when chroma has half the lines, 0 when it has all of them.
+    halve: u64
 }
 
 fn layout_of(s: Sequence) -> Layout {
     let columns = (s.width + 15) / 16
     let rows = if s.mpeg2 && !s.progressive { (s.height + 31) / 32 * 2 } else { (s.height + 15) / 16 }
-    Layout { columns, rows, stride: columns * 16, lines: rows * 16 }
+    layout_new(columns, rows, if s.tall { 0 } else { 1 })
+}
+
+fn layout_new(columns: u64, rows: u64, halve: u64) -> Layout {
+    Layout { columns, rows, stride: columns * 16, lines: rows * 16, halve }
+}
+
+/// Samples of all planes together.
+fn Layout.size(g: Layout) -> u64 {
+    g.stride * g.lines + g.stride * (g.lines >> g.halve)
 }
 
 /// Start of plane 0, 1 or 2.
-@inline
+@inline(always)
 fn Layout.plane(g: Layout, i: u64) -> u64 {
-    let luma = g.stride * g.lines
-    if i == 0 { 0 } else { luma + (i - 1) * (luma / 4) }
+    if i == 0 { 0 } else { g.stride * g.lines + (i - 1) * ((g.stride / 2) * (g.lines >> g.halve)) }
 }
 
 /// One plane of a frame or of one of its fields, by picture structure.
-@inline
+@inline(always)
 fn Layout.source(g: Layout, i: u64, structure: u64) -> Source {
-    let halve: u64 = if i == 0 { 0 } else { 1 }
-    let stride = g.stride >> halve
-    let lines = g.lines >> halve
+    let stride = if i == 0 { g.stride } else { g.stride / 2 }
+    let lines = if i == 0 { g.lines } else { g.lines >> g.halve }
     let start = g.plane(i)
     if structure == WHOLE {
         return Source { offset: start, stride, width: stride, height: lines }

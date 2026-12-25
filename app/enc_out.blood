@@ -1,0 +1,232 @@
+/// Coded sound on its way into a file, alone or with the picture of a temporary file that another job made.
+///
+/// Limits: MP4, MOV and Matroska need a file and cannot go to standard output.
+namespace app
+
+struct EncPlace {
+    /// `raw`, `mp4`, `m4a`, `mov`, `matroska`, `webm`, `mpegts`, `mpeg` or `ogg`.
+    format: str
+    /// A new file, or `-`.
+    output: str
+    /// A file of the same container that holds the picture. A transport stream takes it from an MP4 file.
+    picture: Option<str> = .None
+    metadata: Vec<str> = []
+}
+
+fn EncPlace.stdout(p: EncPlace) -> bool { p.output == "-" || p.output == "pipe:1" }
+
+/// Writes `s` where `p` says.
+fn enc_write(move s: EncSound, p: EncPlace) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if p.format == "mp4" || p.format == "m4a" || p.format == "mov" { enc_to_mp4(move s, p)?; return }
+    if p.format == "matroska" || p.format == "webm" { enc_to_mkv(s, p)?; return }
+    if p.format == "mpegts" && p.picture is .Some(picture) { enc_to_ts(s, picture, p)?; return }
+    if p.format == "mpegts" { enc_bytes(enc_ts(s), p)?; return }
+    if p.format == "ogg" { enc_bytes(enc_ogg(s), p)?; return }
+    enc_bytes(s.data, p)?
+}
+
+priv fn enc_bytes(d: [u8], p: EncPlace) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if p.stdout() { std.sys.Stdio.write_out(d)?; return }
+    cli_write_file(p.output, d)?
+}
+
+// MP4 and MOV
+
+/// The sound as a file with one track, whose hidden samples are named.
+priv fn enc_track(move s: EncSound) -> mp4read.TrackFile fails { Problem } {
+    let (pad, heard) = (s.pad, s.heard())
+    let EncSound { codec, rate, channels, units, data, .. } = move s
+    let file = if codec == "ac3" { raw_ac3(move data)? } else if codec == "mp2" { enc_mpeg(rate, channels, units, move data)? } else {
+        fail Problem { message: "$codec does not go into MP4" }
+    }
+    file.tracks[0].start = pad
+    file.tracks[0].length = heard
+    file
+}
+
+/// MPEG sound as a track. MP4 has one name for all layers of it.
+priv fn enc_mpeg(rate: u64, channels: u64, units: [EncUnit], move data: Vec<u8>) -> mp4read.TrackFile fails { Problem } {
+    let t = raw_info(".mp3", rate, channels)
+    for u in units { raw_push(mut t, u.at, u.len, u.dur)? }
+    raw_held(move t, move data)?
+}
+
+priv fn enc_to_mp4(move s: EncSound, p: EncPlace) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let files: Vec<mp4read.TrackFile> = []
+    try {
+        if p.picture is .Some(path) { files.push(mp4read.open_tracks(path)?) }
+        files.push(enc_track(move s)?)
+        let picks: Vec<mp4write.CopyPick> = []
+        if p.picture is .Some(_) {
+            let .Some(n) = copy_video(files[0]) else { fail Problem { message: "no picture to put next to the sound" } }
+            picks.push(mp4write.copy_pick(files, 0, n)?)
+        }
+        picks.push(mp4write.copy_pick(files, files.len() - 1, 0)?)
+        let mov = p.format == "mov"
+        let extra = carry_extras(files[0], p.metadata, TagPlan { quicktime: mov, cover: !mov, from_ns: 0, until_ns: 0 })?
+        let form = mp4write.CopyForm { quicktime: mov, sound_only: p.format == "m4a", extra }
+        let _ = mp4write.copy_tracks(files, picks, form, p.output)?
+    } catch {
+        mp4write.Error { reason } => fail Problem { message: "MP4: $reason" },
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+        Problem { message } => fail Problem { message },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+// Matroska
+
+priv fn enc_mkv_track(s: EncSound) -> mkvwrite.TrackInfo {
+    let codec = if s.codec == "ac3" { "A_AC3" } else if s.codec == "mp2" { "A_MPEG/L2" } else { "A_VORBIS" }
+    mkvwrite.TrackInfo {
+        kind: 2, codec, private: enc_laced(s.heads), width: 0, height: 0, rate: s.rate, channels: s.channels,
+        bit_depth: 0, default_ns: if s.codec == "vorbis" { 0 } else { enc_ns(s.units[0].dur, s.rate) },
+        delay_ns: enc_ns(s.pad, s.rate), preroll_ns: 0, language: "und", name: "", main: true, forced: false, projection: []
+    }
+}
+
+/// Samples as nanoseconds, to the nearest one.
+priv fn enc_ns(samples: u64, rate: u64) -> u64 {
+    samples / rate * 1000000000 + (samples % rate * 1000000000 + rate / 2) / rate
+}
+
+/// Samples as milliseconds, to the nearest one.
+priv fn enc_ms(samples: u64, rate: u64) -> u64 { (2000 * samples + rate) / (2 * rate) }
+
+/// The sound packets as frames of track `slot`. What the last ones hold past the end is cut from them.
+priv fn enc_mkv_frames(s: EncSound, slot: u64, mut frames: Vec<mkvwrite.FrameInfo>) {
+    let end = s.pad + s.heard()
+    let at: u64 = 0
+    for u in s.units {
+        let over = std.num.min(u.dur, at + u.dur - std.num.min(at + u.dur, end))
+        let pad = enc_ms(s.pad, s.rate)
+        frames.push(mkvwrite.FrameInfo {
+            track: slot, len: u.len, key: true, discard_ns: enc_ns(over, s.rate),
+            time_ms: if at < s.pad { pad - enc_ms(s.pad - at, s.rate) } else { pad + enc_ms(at - s.pad, s.rate) },
+            // A packet of Vorbis that only primes the decoder tells its length too, as in FFmpeg.
+            duration_ms: if over == 0 && !(s.codec == "vorbis" && at < s.pad) { 0 } else { std.num.max(1, enc_ms(u.dur - over, s.rate)) }
+        })
+        at += u.dur
+    }
+}
+
+/// `KEY=VALUE` pairs as the title and the tags of a Matroska file.
+priv fn enc_mkv_tags(list: [str], mut e: mkvwrite.Extras) fails { Problem } {
+    for item in list {
+        let at = item.find("=") ?? 0
+        if at == 0 { fail Problem { message: "metadata must be KEY=VALUE, not '$item'" } }
+        let (name, value) = (item[0..at].clone(), item[at + 1..item.len()].clone())
+        if name == "title" { e.title = value; continue }
+        let upper: Vec<u8> = Vec.with_capacity(name.len())
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            upper.push(if c >= 97 && c <= 122 { c - 32 } else { c })
+        }
+        let name = std.text.from_utf8(upper) ?? name
+        e.tags.push(mkvwrite.Tag { level: 50, track: .None, chapter_uid: 0, name, value, language: "und" })
+    }
+}
+
+/// Changes the name of the format from "matroska" to "webm", in place: the rest of the old name turns
+/// into an element without a meaning.
+priv fn enc_name_webm(path: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let size = std.sys.Fs.read_at(fd, 0, 64, mut buf)?
+    let head = buf.view_of()
+    let old: [u8; 11] = [0x42, 0x82, 0x88, 0x6D, 0x61, 0x74, 0x72, 0x6F, 0x73, 0x6B, 0x61]
+    let at: u64 = 0
+    let met: u64 = 0
+    while met < 11 && at + 11 <= size {
+        met = 0
+        while met < 11 && head[at + met] == old[met] { met += 1 }
+        if met < 11 { at += 1 }
+    }
+    if met < 11 { fail Problem { message: "the Matroska header has no name of the format" } }
+    let _ = std.sys.Fs.write_at(fd, at, [0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6D, 0xEC, 0x82, 0, 0])?
+}
+
+priv fn enc_to_mkv(s: EncSound, p: EncPlace) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let tracks: Vec<mkvwrite.TrackInfo> = []
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    let sources: Vec<MkvSource> = []
+    let end = mkv_ms(enc_ns(s.pad + s.heard(), s.rate))
+    let extras = mkvwrite.Extras.none()
+    let film: Option<mkvread.Mkv> = .None
+    if p.picture is .Some(path) {
+        let m = mkv_open(path)?
+        let origin = mkv_origin(m)
+        let n: u64 = 0
+        while n < m.tracks.len() && m.tracks[n].kind != 1 { n += 1 }
+        if n == m.tracks.len() { fail Problem { message: "no picture to put next to the sound" } }
+        let t = m.tracks[n]
+        tracks.push(mkv_track_info(t, true))
+        let times: Vec<u64> = [mkv_ms(f.time_ns) for f in t.frames]
+        let step = mkv_ms(mkv_frame_ns(t, times))
+        for k in 0..t.frames.len() {
+            let time = mkv_ms(t.frames[k].time_ns) - origin
+            frames.push(mkvwrite.FrameInfo { track: 0, time_ms: time, len: m.packet_len(n, k), key: t.frames[k].key, discard_ns: 0, duration_ms: 0 })
+            sources.push(MkvSource { track: n, frame: k })
+            end = std.num.max(end, time + step)
+        }
+        extras = mkv_extras(m, [n], origin, 0, 0xFFFFFFFFFFFFFFFF, false)
+        film = .Some(move m)
+    }
+    enc_mkv_tags(p.metadata, mut extras)?
+    let pictures = frames.len()
+    enc_mkv_frames(s, tracks.len(), mut frames)
+    tracks.push(enc_mkv_track(s))
+    try {
+        mkvwrite.stream_tracks_with(p.output, tracks, frames, end.to_f64(), extras, { i =>
+            if i >= pictures { return .Ok(std.slice.to_vec(s.packet(i - pictures))) }
+            if film is .Some(m) { mkv_read(m, sources[i]) } else { .Ok([]) }
+        })?
+    } catch {
+        mkvwrite.TrackError { reason } => fail Problem { message: "Matroska muxer: $reason" },
+        mkvwrite.InputError { reason } => fail Problem { message: reason },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        e => fail Problem { message: "Matroska muxer: $e" }
+    }
+    if p.format == "webm" { enc_name_webm(p.output)? }
+}
+
+// MPEG-TS with a picture
+
+/// Samples as ticks of the 90 kHz clock, to the nearest one.
+priv fn enc_ticks(samples: u64, rate: u64) -> i64 { ((samples * 90000 + rate / 2) / rate).to_i64() }
+
+priv fn enc_carry(s: EncSound, source: u64) -> CarryTrack {
+    let lead = enc_ticks(s.pad, s.rate)
+    let units: Vec<CarryUnit> = Vec.with_capacity<CarryUnit>(s.units.len())
+    let at: u64 = 0
+    for i in 0..s.units.len() {
+        let u = s.units[i]
+        let pts = enc_ticks(at, s.rate) - lead
+        units.push(CarryUnit { pts, dts: pts, dur: enc_ticks(u.dur, s.rate).to_u64(), len: u.len, key: true, slot: i })
+        at += u.dur
+    }
+    CarryTrack {
+        kind: if s.codec == "ac3" { .Ac3 } else { .Mpeg }, sort: 2, codec: s.codec.clone(), source, rate: s.rate,
+        channels: s.channels, layer: if s.codec == "mp2" { 2 } else { 0 }, main: true, timed: true, lead, units
+    }
+}
+
+/// Joins the picture of the MP4 file `path` and the sound.
+priv fn enc_to_ts(s: EncSound, path: str, p: EncPlace) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let CarryInput { from, tracks } = carry_from_mp4(path)?
+    let film: Vec<CarryTrack> = []
+    for t in mut tracks { if t.sort == 1 && film.is_empty() { film.push(carry_take(mut t)) } }
+    if film.is_empty() { fail Problem { message: "no picture to put next to the sound" } }
+    let packets: Vec<Vec<u8>> = [std.slice.to_vec(s.packet(i)) for i in 0..s.units.len()]
+    let source: u64 = 1
+    let joined: CarryFrom = match move from {
+        .Memory(list) => { source = list.len(); list.push(move packets); .Memory(move list) },
+        .Mp4(index, _) => .Mp4(move index, move packets),
+        _ => fail Problem { message: "no picture to put next to the sound" }
+    }
+    film.push(enc_carry(s, source))
+    let input = CarryInput { from: move joined, tracks: move film }
+    let plan = carry_plan(mut input, [], true, Options {})?
+    let _ = carry_to_ts(plan, input.from, p.output, p.stdout())?
+}

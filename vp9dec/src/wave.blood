@@ -1,0 +1,208 @@
+namespace vp9dec
+
+// Rebuilding a frame with several tasks. Each task takes the next row of superblocks. Prediction from
+// other pictures needs nothing of this one, so a task does all of it first. Then it goes along its row
+// close behind the task of the row above, which hands down the lines that intra prediction and the
+// loop filter need. A row waits only for rows that some task has already taken, so the tasks finish
+// however many threads there are.
+
+/// Lines for the row below, one stretch wide. They are either the last lines before the filter or the
+/// last `LEAD` lines after it.
+struct Piece<S> { filtered: bool, data: Vec<S> }
+
+/// The buffer of a finished row.
+struct Finished<S> { row: u64, data: Vec<S> }
+
+/// What a row got from the row above, and how many stretches of each kind.
+struct Above<S> {
+    lines: Vec<S>
+    tail: Vec<S>
+    got_lines: u64 = 0
+    got_tail: u64 = 0
+}
+
+/// The samples of luma from `left` to `right` and of chroma beside them.
+@derive(Copy)
+priv struct Reach { left: u64, right: u64 }
+
+/// Rebuilds a frame with up to `tasks` tasks.
+fn rebuild_wide<S: Sample + std.Copy + std.Storable>(mut picture: Picture<S>, f: Shared, p: Plan, store: [Picture<S>], tiles: [Column], tasks: u64)
+    needs { std.tasks.Tasks } {
+    let links = Vec.new_linear<std.sync.Channel<Piece<S>>>()
+    for _ in 0..p.shape.rows { links.push_linear(std.sync.Channel.new<Piece<S>>(0)) }
+    defer std.Vec.drain_with(move links) { move c => std.sync.Channel.release(move c) }
+    let done = std.sync.Channel.new<Finished<S>>(0)
+    defer std.sync.Channel.release(move done)
+    let spare = std.sync.Channel.new<Vec<S>>(0)
+    defer std.sync.Channel.release(move spare)
+    let next = std.sync.Atomic.new(0u64)
+    let numbers: Vec<u64> = []
+    for k in 0..tasks { numbers.push(k) }
+    let step = p.shape.step
+    scope {
+        let working = fork {
+            std.tasks.par_for(numbers, |_| { follow(f, p, store, tiles, next, links, done, spare) })
+            std.sync.Channel.close(done)
+        }
+        defer std.tasks.Task.join_ok(move working)
+        for _ in 0..p.shape.rows {
+            let row = try { done.recv()? } catch { std.sync.ChannelClosed => break }
+            let end = if row.row + 1 == p.shape.rows { 64 + LEAD } else { 64 }
+            let to = row.row * 64 * step
+            Sample.lay<S>(mut picture.data.slice_mut(to, to + end * step), row.data[0..end * step])
+            let _ = spare.try_send(std.mem.replace(mut row.data, []))
+        }
+    }
+}
+
+/// The work of one task: rows until none is left.
+priv fn follow<S: Sample + std.Copy + std.Storable>(f: Shared, p: Plan, store: [Picture<S>], tiles: [Column], next: std.sync.Atomic<u64>
+    links: [std.sync.Channel<Piece<S>>], done: std.sync.Channel<Finished<S>>, spare: std.sync.Channel<Vec<S>>) {
+    let step = p.shape.step
+    let w = Row.new<S>(p.shape)
+    let up = Above { lines: Vec.filled<S>(2 * step, Sample.cut<S>(0)), tail: Vec.filled<S>(LEAD * step, Sample.cut<S>(0)) }
+    loop {
+        let r = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if r >= p.shape.rows { return }
+        w.pass(f, p, store, tiles, r, links, mut up)
+        let room = match spare.try_recv() {
+            .Ok(v) => v,
+            .Err(_) => Vec.filled<S>(w.data.len(), Sample.cut<S>(0))
+        }
+        let _ = done.try_send(Finished { row: r, data: std.mem.replace(mut w.data, move room) })
+    }
+}
+
+/// Rebuilds and filters row `r`.
+priv fn Row.pass<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, store: [Picture<S>], tiles: [Column], r: u64
+    links: [std.sync.Channel<Piece<S>>], mut up: Above<S>) {
+    let at: Vec<u64> = []
+    for c in tiles {
+        at.push(c.tile.starts[r].to_u64())
+        if !f.h.intra() { w.build(f, p, store, c.tile, c.tile.starts[r].to_u64(), c.tile.starts[r + 1].to_u64(), BUILD_MOVED) }
+    }
+    up.got_lines = 0
+    up.got_tail = 0
+    let last = r + 1 == p.shape.rows
+    let wide = (f.cols + 7) / 8
+    // Handing down more often costs more, and less often makes the rows wait longer.
+    let stretch = std.num.max(wide / 16, 1)
+    let count = (wide + stretch - 1) / stretch
+    for i in 0..count {
+        let here = Reach { left: i * stretch * 64, right: std.num.min((i + 1) * stretch, wide) * 64 }
+        if r > 0 {
+            up.wait(links[r], p.shape, stretch, wide, i + 1, 0)
+            copy_reach(mut w.data, LEAD - 2, up.lines, 0, 2, p.shape, here)
+        }
+        for k in 0..tiles.len() { at[k] = w.still(f, p, store, tiles[k].tile, at[k], tiles[k].tile.starts[r + 1].to_u64(), here.right / 8) }
+        if !last { let _ = links[r + 1].try_send(Piece { filtered: false, data: pack(w.data, LEAD + 62, 2, p.shape, here) }) }
+        if i > 0 { w.complete(f, p, tiles, r, links, mut up, stretch, wide, i - 1) }
+    }
+    w.complete(f, p, tiles, r, links, mut up, stretch, wide, count - 1)
+    if !last {
+        let end = Reach { left: (count - 1) * stretch * 64, right: wide * 64 }
+        let _ = links[r + 1].try_send(Piece { filtered: true, data: pack(w.data, 64, LEAD, p.shape, end) })
+    }
+}
+
+/// Predicts the intra blocks from number `from` on that lie left of column `end`, and returns the
+/// number of the first block that does not.
+priv fn Row.still<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, store: [Picture<S>], t: Tile, from: u64, to: u64, end: u64) -> u64 {
+    let i = from
+    while i < to && t.blocks[i].col.to_u64() < end { i += 1 }
+    w.build(f, p, store, t, from, i, BUILD_STILL)
+    i
+}
+
+/// Filters stretch `i`, which has all its samples and is followed by one that does too. This completes
+/// the last lines of the stretch before it.
+priv fn Row.complete<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, tiles: [Column], r: u64, links: [std.sync.Channel<Piece<S>>]
+    mut up: Above<S>, stretch: u64, wide: u64, i: u64) {
+    let here = Reach { left: i * stretch * 64, right: std.num.min((i + 1) * stretch, wide) * 64 }
+    if r > 0 {
+        up.wait(links[r], p.shape, stretch, wide, 0, i + 1)
+        copy_reach(mut w.data, 0, up.tail, 0, LEAD, p.shape, here)
+    }
+    if p.levels.any {
+        for c in tiles {
+            let col = std.num.max(c.tile.left, here.left / 8)
+            while col < std.num.min(c.tile.right, here.right / 8) {
+                w.deblock(f, p, c.tile, r * 8, col)
+                col += 8
+            }
+        }
+    }
+    if i > 0 && r + 1 < p.shape.rows {
+        let before = Reach { left: (i - 1) * stretch * 64, right: here.left }
+        let _ = links[r + 1].try_send(Piece { filtered: true, data: pack(w.data, 64, LEAD, p.shape, before) })
+    }
+}
+
+/// Waits until so many stretches of lines and of filtered lines are here.
+priv fn Above.wait<S: Sample + std.Copy + std.Storable>(mut u: Above<S>, link: std.sync.Channel<Piece<S>>, s: Shape, stretch: u64, wide: u64, lines: u64, tail: u64) {
+    while u.got_lines < lines || u.got_tail < tail {
+        // The channel closes only after all rows are done.
+        let piece = try { link.recv()? } catch { std.sync.ChannelClosed => return }
+        let i = if piece.filtered { u.got_tail } else { u.got_lines }
+        let here = Reach { left: i * stretch * 64, right: std.num.min((i + 1) * stretch, wide) * 64 }
+        if piece.filtered {
+            unpack(mut u.tail, LEAD, piece.data, s, here)
+            u.got_tail += 1
+        } else {
+            unpack(mut u.lines, 2, piece.data, s, here)
+            u.got_lines += 1
+        }
+    }
+}
+
+/// The three pieces of a row of the buffer that a reach covers: where they start and their sizes.
+/// Chroma of half height has one piece in each row, U and V by turns.
+@inline
+priv fn Reach.spans(e: Reach, s: Shape) -> [(u64, u64); 3] {
+    let half = (e.right - e.left) >> s.sx
+    [(e.left, e.right - e.left), (s.u + (e.left >> s.sx), half), if s.sy == 1 { (0u64, 0u64) } else { (s.v + (e.left >> s.sx), half) }]
+}
+
+/// Copies `count` rows of a reach from row `b` of `from` to row `a` of `to`.
+priv fn copy_reach<S: Sample + std.Copy + std.Storable>(mut to: [S], a: u64, from: [S], b: u64, count: u64, s: Shape, e: Reach) {
+    let spans = e.spans(s)
+    for y in 0..count {
+        for k in 0u64..3 {
+            let x = spans[k].0
+            let n = spans[k].1
+            let i = (a + y) * s.step + x
+            let j = (b + y) * s.step + x
+            Sample.lay<S>(mut to[i..i + n], from[j..j + n])
+        }
+    }
+}
+
+/// Collects `count` rows of a reach from row `first` on.
+priv fn pack<S: Sample + std.Copy + std.Storable>(from: [S], first: u64, count: u64, s: Shape, e: Reach) -> Vec<S> {
+    let spans = e.spans(s)
+    let out = Vec.filled<S>(count * (spans[0].1 + spans[1].1 + spans[2].1), Sample.cut<S>(0))
+    let at: u64 = 0
+    for y in first..first + count {
+        for k in 0u64..3 {
+            let i = y * s.step + spans[k].0
+            let n = spans[k].1
+            Sample.lay<S>(mut out.slice_mut(at, at + n), from[i..i + n])
+            at += n
+        }
+    }
+    move out
+}
+
+/// Puts the rows of a reach that `pack` collected back in their places.
+priv fn unpack<S: Sample + std.Copy + std.Storable>(mut to: [S], count: u64, from: [S], s: Shape, e: Reach) {
+    let spans = e.spans(s)
+    let at: u64 = 0
+    for y in 0..count {
+        for k in 0u64..3 {
+            let i = y * s.step + spans[k].0
+            let n = spans[k].1
+            Sample.lay<S>(mut to[i..i + n], from[at..at + n])
+            at += n
+        }
+    }
+}

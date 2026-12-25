@@ -1,7 +1,7 @@
 namespace app
 
 // Turns the coded pictures of an older format into frames for the encoder: 8-bit planar 4:2:0 with
-// limited range, each with a time.
+// limited range, each with a time. app/old_pixels.blood has the conversions.
 
 /// A decoded frame. `time` is in nanoseconds; without one the frame follows the one before it, which
 /// lasts `fields` half frames.
@@ -24,28 +24,17 @@ struct OldDecoder {
     /// Size of the frames, 0 before the first one.
     width: u64
     height: u64
-    /// Limited range values for full range luma and chroma.
-    luma: Vec<u8>
-    chroma: Vec<u8>
     mpeg2: mpeg2.Decoder
     mpeg4: mpeg4.Decoder
     unpacker: mpeg4.Unpacker
+    /// Why a unit could not be decoded, kept until the frames before it have been taken.
+    failure: Option<str>
 }
 
-/// The table that brings full range samples to `span` steps above 16, with the rounding of
-/// FFmpeg's scaler.
-fn old_range(span: i64) -> Vec<u8> {
-    let factor = ((span << 21) / 255 + 127) >> 7
-    let offset = ((span + 16) << 21) - (255 << 7) * factor + (1 << 13)
-    let out: Vec<u8> = Vec.with_capacity(256)
-    for i in 0i64..256 { out.push(((((i << 7) * factor + offset >> 14) + 64) >> 7).to_u8()) }
-    out
-}
-
-fn OldDecoder.new(t: OldTrack) -> OldDecoder fails { Problem } {
+fn OldDecoder.new(t: OldTrack) -> OldDecoder needs { std.tasks.Tasks } fails { Problem } {
     let v = OldDecoder {
-        kind: t.kind, released: t.released, ordered: t.ordered, seen: .None, lines: t.height, width: 0, height: 0, luma: old_range(219), chroma: old_range(224)
-        mpeg2: mpeg2.Decoder.new(), mpeg4: mpeg4.Decoder.new(t.tag), unpacker: mpeg4.Unpacker.new()
+        kind: t.kind, released: t.released, ordered: t.ordered, seen: .None, lines: t.height, width: 0, height: 0
+        mpeg2: mpeg2.Decoder.new(), mpeg4: mpeg4.Decoder.new(t.tag), unpacker: mpeg4.Unpacker.new(), failure: .None
     }
     // The headers of the file come before those in the stream, and hold no pictures.
     if !t.head.is_empty() {
@@ -56,13 +45,24 @@ fn OldDecoder.new(t: OldTrack) -> OldDecoder fails { Problem } {
     v
 }
 
-fn OldDecoder.pictures2(mut v: OldDecoder, d: [u8], time: Option<i64>, mut out: Vec<OldFrame>) fails { Problem } {
+fn OldDecoder.pictures2(mut v: OldDecoder, d: [u8], time: Option<i64>, mut out: Vec<OldFrame>)
+    needs { std.tasks.Tasks } fails { Problem } {
     let frames: Vec<mpeg2.Frame> = []
     try { v.mpeg2.decode(d, time, mut frames)? } catch { e => fail old_mpeg_reason(e) }
-    for f in mut frames { out.push(OldFrame { pixels: std.mem.take(mut f.pixels), time: f.time, fields: f.fields }) }
+    v.take2(mut frames, mut out)
 }
 
-fn OldDecoder.pictures4(mut v: OldDecoder, d: [u8], time: i64, mut out: Vec<OldFrame>) fails { Problem } {
+/// Takes over MPEG-1 and MPEG-2 frames. Of 4:2:2 chroma it keeps the mean of every two lines.
+fn OldDecoder.take2(v: OldDecoder, mut frames: Vec<mpeg2.Frame>, mut out: Vec<OldFrame>) {
+    let s = v.mpeg2.sequence
+    for f in mut frames {
+        let pixels = std.mem.take(mut f.pixels)
+        if f.tall { pixels = old_halve_lines(pixels, s.width, s.height) }
+        out.push(OldFrame { pixels, time: f.time, fields: f.fields })
+    }
+}
+
+fn OldDecoder.pictures4(mut v: OldDecoder, d: [u8], time: i64, mut out: Vec<OldFrame>) needs { std.tasks.Tasks } fails { Problem } {
     let frames: Vec<mpeg4.Frame> = []
     try { v.mpeg4.decode(d, time, mut frames)? }
     catch { mpeg2.Error { reason } => fail Problem { message: "MPEG-4 video: $reason" } }
@@ -76,55 +76,36 @@ fn OldDecoder.size(mut v: OldDecoder, width: u64, height: u64) fails { Problem }
     v.height = height
 }
 
-/// One chroma plane at half height: the average of each pair of lines.
-fn old_halve(plane: [u8], stride: u64, lines: u64, mut out: Vec<u8>) {
-    for y in 0u64..(lines + 1) / 2 {
-        let above = y * 2 * stride
-        let below = std.num.min(y * 2 + 1, lines - 1) * stride
-        for x in 0u64..stride { out.push(((plane[above + x].to_u32() + plane[below + x].to_u32() + 1) >> 1).to_u8()) }
+/// A picture of a format whose pictures all stand alone, ready for the encoder.
+struct OldStill {
+    pixels: Vec<u8>
+    width: u64
+    height: u64
+    /// Why the picture could not be decoded.
+    failure: Option<str>
+}
+
+/// Whether the pictures of this format do not need each other, so that threads can share them out.
+fn old_alone(kind: OldKind) -> bool {
+    kind is .Mjpeg || kind is .Prores
+}
+
+/// Decodes one picture of such a format. `lines` is the height in the file header.
+fn old_still(kind: OldKind, d: [u8], lines: u64) -> OldStill {
+    match try old_still_or(kind, d, lines) {
+        .Ok(s) => s,
+        .Err(Problem { message }) => OldStill { pixels: [], width: 0, height: 0, failure: .Some(message) },
     }
 }
 
-/// One chroma plane at half width: the average of each pair of samples.
-fn old_narrow(plane: [u8], stride: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity((stride + 1) / 2 * (plane.len() / stride))
-    for y in 0u64..plane.len() / stride {
-        let row = plane[y * stride..(y + 1) * stride]
-        for x in 0u64..(stride + 1) / 2 {
-            out.push(((row[x * 2].to_u32() + row[std.num.min(x * 2 + 1, stride - 1)].to_u32() + 1) >> 1).to_u8())
-        }
+fn old_still_or(kind: OldKind, d: [u8], lines: u64) -> OldStill fails { Problem } {
+    if kind is .Prores {
+        let p = old_prores_picture(d)?
+        return OldStill { pixels: old_prores_small(p), width: p.width, height: p.height, failure: .None }
     }
-    out
-}
-
-fn old_chroma(plane: [u8], p: jpeg.Planar, mut out: Vec<u8>) {
-    let stride = (p.width + p.hsub - 1) / p.hsub
-    let lines = (p.height + p.vsub - 1) / p.vsub
-    let half: Vec<u8> = if p.hsub == 1 { old_narrow(plane, stride) } else { [] }
-    let src = if p.hsub == 1 { half.view_of() } else { plane }
-    let across = if p.hsub == 1 { (stride + 1) / 2 } else { stride }
-    if p.vsub == 1 { old_halve(src, across, lines, mut out) } else { out.push_bytes(src) }
-}
-
-/// A JPEG picture as limited range 4:2:0.
-fn OldDecoder.jpeg_frame(mut v: OldDecoder, d: [u8]) -> Vec<u8> fails { Problem } {
-    let p = try { jpeg.decode_planar(d, v.lines, 4096 * 4096)? }
-        catch { jpeg.Error { reason } => fail Problem { message: "Motion JPEG: $reason" } }
-    old_refuse(p.hsub > 2 || p.vsub > 2, "Motion JPEG with this chroma layout is not supported")?
-    v.size(p.width, p.height)?
-    let luma = p.width * p.height
-    let plane = (p.width + 1) / 2 * ((p.height + 1) / 2)
-    let out: Vec<u8> = Vec.with_capacity(luma + plane * 2)
-    out.push_bytes(p.y)
-    if p.cb.is_empty() {
-        for _ in 0u64..plane * 2 { out.push(128) }
-    } else {
-        old_chroma(p.cb, p, mut out)
-        old_chroma(p.cr, p, mut out)
-    }
-    for i in 0u64..luma { out[i] = v.luma[out[i].to_u64()] }
-    for i in luma..out.len() { out[i] = v.chroma[out[i].to_u64()] }
-    out
+    let p = old_jpeg_picture(d, lines)?
+    let (width, height) = (p.width, p.height)
+    OldStill { pixels: old_jpeg_small(move p), width, height, failure: .None }
 }
 
 /// Gives the frames from `first` on the time `now` of their release where their own does not count.
@@ -139,24 +120,81 @@ fn OldDecoder.retime(mut v: OldDecoder, first: u64, now: Option<i64>, mut out: V
 }
 
 /// Decodes one unit and adds the frames that are due to `out`.
-fn OldDecoder.feed(mut v: OldDecoder, d: [u8], time: Option<i64>, mut out: Vec<OldFrame>) fails { Problem } {
+fn OldDecoder.feed(mut v: OldDecoder, d: [u8], time: Option<i64>, mut out: Vec<OldFrame>)
+    needs { std.tasks.Tasks } fails { Problem } {
     let first = out.len()
-    if v.kind is .Mjpeg {
-        let pixels = v.jpeg_frame(d)?
-        out.push(OldFrame { pixels, time, fields: 2 })
+    if old_alone(v.kind) {
+        v.keep(old_still(v.kind, d, v.lines), time, mut out)?
     } else if v.kind is .Mpeg2 {
         v.pictures2(d, time, mut out)?
         if out.len() > first { v.size(v.mpeg2.sequence.width, v.mpeg2.sequence.height)? }
     } else if v.kind is .Mpeg4 {
         let chunk = v.unpacker.next(d)
-        v.pictures4(chunk, time ?? 0, mut out)?
-        if out.len() > first { v.size(v.mpeg4.stream.width, v.mpeg4.stream.height)? }
-    } else if v.kind is .Prores {
-        let p = old_prores_picture(d)?
-        v.size(p.width, p.height)?
-        out.push(OldFrame { pixels: old_prores_small(p), time, fields: 2 })
+        v.chunk4(chunk, time, mut out)?
     } else { fail Problem { message: "this video codec is not decoded here" } }
     v.retime(first, time, mut out)
+}
+
+/// Adds a picture that stands alone to `out`.
+fn OldDecoder.keep(mut v: OldDecoder, move s: OldStill, time: Option<i64>, mut out: Vec<OldFrame>) fails { Problem } {
+    let OldStill { pixels, width, height, failure } = move s
+    if failure is .Some(message) { fail Problem { message: message.clone() } }
+    v.size(width, height)?
+    out.push(OldFrame { pixels, time, fields: 2 })
+}
+
+/// Decodes the units from `at` on that are due next and adds their frames to `out`: one unit, or as
+/// many as keep all threads busy where pictures stand alone. Returns how many units that were.
+fn OldDecoder.advance(mut v: OldDecoder, data: [u8], units: [OldUnit], at: u64, mut out: Vec<OldFrame>) -> u64
+    needs { std.tasks.Tasks } fails { Problem } {
+    if v.failure is .Some(message) { fail Problem { message: message.clone() } }
+    let width = std.tasks.Tasks.width()
+    if v.kind is .Mpeg4 && width > 1 { return v.advance4(data, units[at..std.num.min(at + width * 3, units.len())], mut out)? }
+    if !old_alone(v.kind) || width == 1 {
+        let u = units[at]
+        v.feed(data[u.at..u.at + u.size], u.time, mut out)?
+        return 1
+    }
+    let some = units[at..std.num.min(at + width * 2, units.len())]
+    let (kind, lines) = (v.kind, v.lines)
+    let done = std.tasks.par_map_dynamic(some, 1, |u| old_still(kind, data[u.at..u.at + u.size], lines))
+    let n: u64 = 0
+    for s in move done {
+        let first = out.len()
+        v.keep(move s, some[n].time, mut out)?
+        v.retime(first, some[n].time, mut out)
+        n += 1
+    }
+    n
+}
+
+/// Decodes the MPEG-4 units in `some`, whose macroblocks are read on all threads first. Returns how
+/// many units that were. A failure comes with the next call when there are frames before it.
+fn OldDecoder.advance4(mut v: OldDecoder, data: [u8], some: [OldUnit], mut out: Vec<OldFrame>) -> u64
+    needs { std.tasks.Tasks } fails { Problem } {
+    let chunks = [v.unpacker.next(data[u.at..u.at + u.size]) for u in some]
+    v.mpeg4.ahead(chunks)
+    for i in 0..some.len() {
+        let first = out.len()
+        match try v.chunk4(chunks[i], some[i].time, mut out) {
+            .Ok(_) => {},
+            .Err(Problem { message }) => {
+                if i == 0 { fail Problem { message } }
+                v.failure = .Some(message)
+                out.truncate(first)
+                return i
+            },
+        }
+        v.retime(first, some[i].time, mut out)
+    }
+    some.len()
+}
+
+/// Decodes one unpacked chunk of MPEG-4 video.
+fn OldDecoder.chunk4(mut v: OldDecoder, d: [u8], time: Option<i64>, mut out: Vec<OldFrame>) needs { std.tasks.Tasks } fails { Problem } {
+    let first = out.len()
+    v.pictures4(d, time ?? 0, mut out)?
+    if out.len() > first { v.size(v.mpeg4.stream.width, v.mpeg4.stream.height)? }
 }
 
 /// Adds the frame that waits at the end of the stream; `time` is when the next unit would come.
@@ -165,7 +203,7 @@ fn OldDecoder.finish(mut v: OldDecoder, time: i64, mut out: Vec<OldFrame>) fails
     if v.kind is .Mpeg2 {
         let frames: Vec<mpeg2.Frame> = []
         try { v.mpeg2.flush(mut frames)? } catch { e => fail old_mpeg_reason(e) }
-        for f in mut frames { out.push(OldFrame { pixels: std.mem.take(mut f.pixels), time: f.time, fields: f.fields }) }
+        v.take2(mut frames, mut out)
         if out.len() > first { v.size(v.mpeg2.sequence.width, v.mpeg2.sequence.height)? }
     }
     if v.kind is .Mpeg4 {
@@ -178,7 +216,7 @@ fn OldDecoder.finish(mut v: OldDecoder, time: i64, mut out: Vec<OldFrame>) fails
 }
 
 /// The size of the first frame and the length of a frame, found by decoding up to it.
-fn old_measure(data: [u8], t: OldTrack) -> (Geometry, u64) fails { Problem } {
+fn old_measure(data: [u8], t: OldTrack) -> (Geometry, u64) needs { std.tasks.Tasks } fails { Problem } {
     let v = OldDecoder.new(t)?
     let some: Vec<OldFrame> = []
     for u in t.units {
@@ -220,12 +258,16 @@ fn old_frames(data: [u8], t: OldTrack, o: Options, move audio: Option<mp4read.Au
     let q = OldQueue { held: .None, time: 0, fields: 2, step }
     let ready: Vec<OldFrame> = []
     let next: i64 = 0
-    for i in 0..t.units.len() + 1 {
+    let i: u64 = 0
+    while i <= t.units.len() {
         if i < t.units.len() {
-            let u = t.units[i]
-            v.feed(data[u.at..u.at + u.size], u.time, mut ready)?
-            next = (u.time ?? next) + step.to_i64()
-        } else { v.finish(next, mut ready)? }
+            let taken = v.advance(data, t.units, i, mut ready)?
+            for u in t.units[i..i + taken] { next = (u.time ?? next) + step.to_i64() }
+            i += taken
+        } else {
+            v.finish(next, mut ready)?
+            i += 1
+        }
         for f in mut ready {
             let now = q.when(f)
             if q.held.take() is .Some(pixels) { old_push(mut output, move pixels, q.time, now - q.time)? }

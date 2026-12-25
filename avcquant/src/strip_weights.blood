@@ -1,0 +1,115 @@
+namespace avcquant
+
+// The forward transform of four 4x4 blocks at a time, and the test that finds the blocks whose
+// levels are all zero. Most blocks of a predicted picture need nothing else.
+
+/// The largest size a transformed difference can have and still become level 0, for vectors of
+/// even and of odd columns, by row.
+@derive(Copy)
+struct StripLimits {
+    even: [i16; 16]
+    odd: [i16; 16]
+    /// `even` for the vector that holds the DC values, which are left out if they are coded apart.
+    first: [i16; 16]
+}
+
+/// The limits of a quantizer. `apart` means that DC values are coded on their own.
+fn Quant.limits(q: Quant, apart: bool) -> StripLimits {
+    let shift = 15 + q.qp / 6
+    let row = (q.qp.to_u64() % 6) * 3
+    let t = StripLimits { even: [0; 16], odd: [0; 16], first: [0; 16] }
+    let most = (1i64 << shift) - (q.round << (shift - 6)) - 1
+    for i in 0u64..16 {
+        t.even[i] = std.num.min(most / MULTIPLIERS[row + i % 2], 32767).to_i16()
+        t.odd[i] = std.num.min(most / MULTIPLIERS[row + 1 + i % 2], 32767).to_i16()
+        t.first[i] = if apart && i % 4 == 0 { 32767 } else { t.even[i] }
+    }
+    t
+}
+
+/// One pass of the forward transform (the inverse of 8.5.12.2) over four vectors.
+@inline(always)
+priv fn strip_step(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
+    let p = std.simd.i16x16.wrapping_add(a, d)
+    let q = std.simd.i16x16.wrapping_add(b, c)
+    let r = std.simd.i16x16.wrapping_sub(b, c)
+    let s = std.simd.i16x16.wrapping_sub(a, d)
+    (
+        std.simd.i16x16.wrapping_add(p, q),
+        std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_add(s, s), r),
+        std.simd.i16x16.wrapping_sub(p, q),
+        std.simd.i16x16.wrapping_sub(s, std.simd.i16x16.wrapping_add(r, r))
+    )
+}
+
+/// Swaps rows and columns of four blocks, whose rows are the quarters of the four vectors.
+@inline(always)
+fn strip_turn(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>) -> (simd<i16, 16>, simd<i16, 16>, simd<i16, 16>, simd<i16, 16>) {
+    let (p, q) = deep_weave(a, b)
+    let (r, s) = deep_weave(c, d)
+    let (one, three) = deep_pairs(p, r)
+    let (two, four) = deep_pairs(q, s)
+    (one, two, three, four)
+}
+
+/// By how much the sizes of the lanes pass their limits.
+@inline(always)
+priv fn strip_over(v: simd<i16, 16>, limit: [i16; 16]) -> simd<i16, 16> {
+    let t = std.simd.i16x16.from_array(limit)
+    std.simd.i16x16.wrapping_sub(std.simd.i16x16.max(deep_size(v), t), t)
+}
+
+/// Differences of 16 samples of `a` and `b` at `i`, or with `half` of 8 there and 8 four rows down.
+@inline(always)
+priv fn strip_minus(a: [u8], b: [u8], i: u64, stride: u64, half: bool) -> simd<i16, 16> {
+    if half {
+        let j = i + 4 * stride
+        deep_minus(deep_beside(a, i, j), deep_beside(b, i, j))
+    } else { deep_minus(std.simd.u8x16.load_slice(a, i), std.simd.u8x16.load_slice(b, i)) }
+}
+
+/// Transforms the differences of four 4x4 blocks: a row of them from `at` on, or with `half` two
+/// rows of two. Column `c` and row `r` of block `i` goes to `w[c * 16 + i * 4 + r]`. Returns a bit
+/// for each block that has a level other than zero. No lane is above 36 * 255.
+@overflow(wrap)
+fn strip_weigh(a: [u8], b: [u8], at: u64, stride: u64, half: bool, t: StripLimits, mut w: [i16; 64]) -> u64 {
+    let (p, q, r, s) = strip_step(
+        strip_minus(a, b, at, stride, half),
+        strip_minus(a, b, at + stride, stride, half),
+        strip_minus(a, b, at + 2 * stride, stride, half),
+        strip_minus(a, b, at + 3 * stride, stride, half)
+    )
+    let (e, f, g, h) = strip_turn(p, q, r, s)
+    let (c0, c1, c2, c3) = strip_step(e, f, g, h)
+    std.simd.i16x16.store_slice(c0, mut w, 0)
+    std.simd.i16x16.store_slice(c1, mut w, 16)
+    std.simd.i16x16.store_slice(c2, mut w, 32)
+    std.simd.i16x16.store_slice(c3, mut w, 48)
+    let one = std.simd.i16x16.max(strip_over(c0, t.first), strip_over(c1, t.odd))
+    let two = std.simd.i16x16.max(strip_over(c2, t.even), strip_over(c3, t.odd))
+    let over = std.simd.i16x16.to_array(std.simd.i16x16.max(one, two))
+    let some: u64 = 0
+    for i in 0u64..4 {
+        if (over[i * 4] | over[i * 4 + 1] | over[i * 4 + 2] | over[i * 4 + 3]) != 0 { some = some | (1u64 << i) }
+    }
+    some
+}
+
+/// Block `i` of `strip_weigh` in raster order.
+@overflow(wrap)
+fn strip_block(w: [i16; 64], i: u64) -> [i64; 16] {
+    let v: [i64; 16] = [0; 16]
+    for k in 0u64..16 { v[k] = w[k % 4 * 16 + i * 4 + k / 4].to_i64() }
+    v
+}
+
+/// Block `i` of `strip_weigh` in raster order, for the `Deep` encoder.
+@overflow(wrap)
+fn strip_wide(w: [i16; 64], i: u64) -> [i32; 16] {
+    let v: [i32; 16] = [0; 16]
+    for k in 0u64..16 { v[k] = w[k % 4 * 16 + i * 4 + k / 4].to_i32() }
+    v
+}
+
+/// The number in coding order of the 4x4 block in a column and row of its macroblock.
+fn strip_order(col: u64, row: u64) -> u64 { row / 2 * 8 + col / 2 * 4 + row % 2 * 2 + col % 2 }

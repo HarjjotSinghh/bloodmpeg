@@ -108,7 +108,13 @@ pcm = wave(48000, 2)
 write(source, wav(48000, 2, pcm))
 print("ok: bitrates")
 
-refused("does not support 100000 bit/s", "encode", source, coded, 100000)
+# 100 kbit/s is not one that MP3 has. The closest is 96.
+sizes = []
+for bitrate in (100000, 96000):
+    ok("encode", source, coded, bitrate)
+    sizes.append(os.path.getsize(coded))
+assert sizes[0] == sizes[1], sizes
+refused("128 bit/s is too low", "encode", source, coded, 128)
 write(source, wav(96000, 2, pcm))
 refused("does not support 96000 Hz", "encode", source, coded, 0)
 

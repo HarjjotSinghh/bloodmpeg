@@ -1,14 +1,15 @@
-"""Check the ProRes 422 decoder against FFmpeg.
+"""Check the ProRes 422, 4444 and 4444 XQ decoder against FFmpeg.
 
 Usage: python3 tests/prores.py /absolute/path/to/bmpeg [CHECK]
 
-The 10-bit 4:2:2 samples that go to a Y4M file have to be identical to those of FFmpeg's decoder run
+The 10-bit 4:2:2 and 12-bit 4:4:4 samples that go to a Y4M file have to be identical to those of FFmpeg's decoder run
 with `-cpuflags 0`. FFmpeg's SSE transform rounds the same way unless it overflows, which noise at a
 coarse quantizer can cause, so default flags are checked with an ordinary picture. As 8-bit 4:2:0
 the luma has to be identical to what FFmpeg's scaler makes. Chroma is the average of two lines where
 FFmpeg uses a bicubic filter, so it only has to be close.
 """
-from old_tools import (TONE, bmpeg, damage, difference, ffmpeg, frames, main, picture, raw, streams, survives)
+from old_tools import (TONE, bmpeg, damage, difference, ffmpeg, frames, header, main, picture, planes, raw, streams,
+                       survives)
 
 PLAIN = ["-cpuflags", "0"]
 
@@ -65,6 +66,65 @@ def quantizers(folder):
         wide(folder, source, bits)
 
 
+def full(n, *more):
+    """The 4444 profiles are 4 and 5, the second one is XQ."""
+    return ["-c:v", "prores_ks", "-profile:v", n, "-vendor", "apl0", *more]
+
+
+def same_full(folder, source, name):
+    out = folder / "full.y4m"
+    out.unlink(missing_ok=True)
+    bmpeg("-i", source, "-pix_fmt", "yuv444p12le", out)
+    assert "C444p12" in header(out), (name, header(out))
+    got, want = planes(out, "yuv444p12le"), alone(source, "yuva444p12le", 3)
+    assert want and len(got) == len(want), (name, len(got), len(want))
+    assert got == want, (name, "samples differ")
+
+
+def alone(source, pixels, count):
+    """The first `count` planes of every picture. FFmpeg's scaler changes samples when it drops alpha."""
+    info = streams(source)[0]
+    size = info["width"] * info["height"] * (2 if "12" in pixels else 1)
+    if "a" not in info["pix_fmt"]:
+        return planes(source, info["pix_fmt"], *PLAIN)
+    data = planes(source, info["pix_fmt"], *PLAIN) if pixels == info["pix_fmt"] else planes(source, pixels, *PLAIN)
+    return b"".join(data[at:at + size * count] for at in range(0, len(data), size * 4))
+
+
+def four(folder):
+    """4444 and XQ without alpha, and with alpha of 8 and 16 bits."""
+    source = folder / "a.mov"
+    for n in ("4", "5"):
+        for size in ("160x96", "174x122"):
+            for more in (["-pix_fmt", "yuv444p10le"], ["-pix_fmt", "yuva444p10le", "-alpha_bits", "8"],
+                         ["-pix_fmt", "yuva444p10le", "-alpha_bits", "16"]):
+                ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={size}:rate=25:duration=0.2,noise=alls=9:allf=t:all_seed=2,"
+                       "format=yuva444p10le,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='mod(X*7+Y*3+N*90,1024)'",
+                       *full(n, *more), source)
+                same_full(folder, source, (n, size, more))
+
+
+def four_interlaced(folder):
+    source = folder / "a.mov"
+    for order in ("tff", "bff"):
+        ffmpeg("-f", "lavfi", "-i", f"testsrc2=size=176x120:rate=50:duration=0.2,noise=alls=16:allf=t:all_seed=7,setfield={order}",
+               *full("4", "-pix_fmt", "yuva444p10le", "-flags", "+ildct"), source)
+        same_full(folder, source, order)
+
+
+def alpha(folder):
+    """The alpha of 4444 goes to a Y4M file with 8-bit samples, the only kind that has it."""
+    source, out = folder / "a.mov", folder / "alpha.y4m"
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=0.2,format=yuva444p10le,"
+           "geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='mod(X*7+Y*3+N*90,1024)'",
+           *full("4", "-pix_fmt", "yuva444p10le"), source)
+    bmpeg("-i", source, "-pix_fmt", "yuva444p", out)
+    assert "C444alpha" in header(out), header(out)
+    got, want = planes(out, "yuva444p"), planes(source, "yuva444p", *PLAIN)
+    assert len(got) == len(want), (len(got), len(want))
+    assert got == want, difference(got, want)
+
+
 def small(folder):
     """8-bit 4:2:0 for the encoders."""
     source, out = folder / "a.mov", folder / "a.y4m"
@@ -91,12 +151,11 @@ def converted(folder):
 
 
 def refusals(folder):
-    ffmpeg(*picture(seconds="0.2"), "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuv444p10le", folder / "four.mov")
-    bmpeg("-i", folder / "four.mov", folder / "x.mp4", reject="ProRes 4444 is not supported")
     ffmpeg(*picture(seconds="0.2"), *profile("2"), folder / "a.mov")
     bmpeg("-i", folder / "a.mov", "-c:v", "copy", folder / "x.mp4", reject="bmpeg:")
     bmpeg("-i", folder / "a.mov", "-pix_fmt", "yuv422p10le", folder / "x.mp4", reject="Y4M")
     bmpeg("-i", folder / "a.mov", "-pix_fmt", "yuv444p", folder / "x.y4m", reject="-pix_fmt")
+    bmpeg("-i", folder / "a.mov", "-pix_fmt", "yuv444p12le", folder / "x.y4m", reject="needs -pix_fmt yuv422p10le")
     ffmpeg(*picture(seconds="0.2"), "-c:v", "libx264", "-pix_fmt", "yuv420p", folder / "h.mov")
     bmpeg("-i", folder / "h.mov", "-pix_fmt", "yuv422p10le", folder / "x.y4m", reject="needs ProRes")
 
@@ -110,4 +169,4 @@ def damaged(folder):
 
 
 if __name__ == "__main__":
-    main([profiles, default_flags, interlaced, quantizers, small, converted, refusals, damaged], __doc__)
+    main([profiles, default_flags, interlaced, quantizers, four, four_interlaced, alpha, small, converted, refusals, damaged], __doc__)
