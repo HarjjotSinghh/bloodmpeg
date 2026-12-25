@@ -854,6 +854,10 @@ def ffprobe_output():
     suite("ffprobe_output.py")
 
 
+def joins():
+    suite("joins.py")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -941,6 +945,7 @@ with tempfile.TemporaryDirectory() as tmp:
     mp3_decode()
     opus_decode()
     ffprobe_output()
+    joins()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()
