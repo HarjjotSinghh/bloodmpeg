@@ -541,8 +541,8 @@ def test_write_encrypted(tmp):
 
 
 def test_write_hevc_encoded(tmp):
-    """HEVC comes into playlists by copying alone: the encoder writes elementary streams, and only on macOS."""
-    bmpeg("-i", source(tmp), "-c:v", "libx265", tmp / "x.m3u8", reject="H.264 encoder")
+    """HEVC comes into playlists by copying alone: the encoder does not write HLS."""
+    bmpeg("-i", source(tmp), "-c:v", "libx265", tmp / "x.m3u8", reject="HEVC: output must be a bare stream, MP4, MOV, MKV or MPEG-TS, not hls")
     assert not list(tmp.glob("x*"))
 
 
