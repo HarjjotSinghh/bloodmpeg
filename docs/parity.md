@@ -90,7 +90,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 |---|---|---|---|
 | hflip, vflip, negate | done | `e2e.py` video, `filters.py` | |
 | crop, pad, transpose, drawbox, format, eq, boxblur | done | `filters.py` | Exact on yuv420p |
-| scale | partial | `filters.py` | `neighbor` is exact, other kernels differ by up to 4 levels |
+| scale | partial | `filters.py`, `graphs.py` | The tested kernels and ranges are exact on x86, and one level away at most elsewhere. `out_range` needs `in_range` |
 | overlay, hstack, vstack, split on one input | done | `workflows.py` | |
 | overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py`, `graphs.py` | MP4, MOV, MKV, TS, PNG and JPEG inputs. Odd and moving overlay positions, `enable` |
 | concat with audio | done | `multi_input.py`, `graphs.py` | |
@@ -100,12 +100,16 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | xfade and acrossfade | done | `xfade.py` | Every transition and `custom` expressions. Pictures equal FFmpeg |
 | reverse, loop, tpad, select, tile, zoompan | done | `xfade.py` | A graph holds up to 1 GiB of pictures |
 | curves, colorchannelmixer, vignette, hqdn3d | done | `more_filters.py`, `xfade.py` | Within a few levels, as they work on RGB in FFmpeg |
-| rotate | partial | `more_filters.py`, `graphs.py` | No transparent `fillcolor` |
-| yadif, bwdif, interlace, tinterlace, setfield, fieldorder | done | `interlace.py` | Exact on yuv420p |
+| rotate | done | `more_filters.py`, `graphs.py` | Transparent `fillcolor` too |
+| lut, lutrgb, lutyuv, geq, colorkey, chromakey, noise, lenscorrection, perspective, deshake | done | `pixel_filters.py` | `perspective` with `eval=frame` is refused |
+| blend, tblend, xstack | done | `pixel_filters.py`, `graphs.py` | |
+| showinfo | done | `show_info.py` | |
+| `-f lavfi` sources | partial | `sources.py` | `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2`. No sound sources such as `sine` or `anullsrc`, and no other pictures |
+| yadif, bwdif, interlace, tinterlace, setfield, fieldorder | done | `interlace.py` | Exact on yuv420p. `interlace` refuses interlaced input, `fieldorder` refuses odd heights |
 | framerate, thumbnail | done | `rate_filters.py` | Exact on yuv420p |
 | minterpolate | partial | `rate_filters.py` | `mi_mode=dup` and `blend`. No motion search |
-| hue, gblur, unsharp, lutyuv | done | `timing_filters.py` | Exact on yuv420p |
-| drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py`, `graph_text.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Clips, blur, rotation, karaoke and drawings in ASS are left out with a warning |
+| hue, gblur, unsharp | done | `timing_filters.py` | Exact on yuv420p |
+| drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py`, `graph_text.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Clips, blur, rotation, karaoke and drawings in ASS work. `Effect` and nested `\t` do not |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |
 | loudnorm, atempo, acompressor, dynaudnorm, agate, alimiter | done | `audio_dynamics.py` | Within 1 step of FFmpeg. loudnorm away from 192 kHz is within 0.1 LU |
 | silenceremove, aecho, channelmap, volumedetect, ebur128 | done | `audio_dynamics.py` | |
