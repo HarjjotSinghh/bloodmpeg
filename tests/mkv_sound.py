@@ -123,6 +123,12 @@ def test_film_cuts(tmp):
     for ext, out in (("mp4", "mkv"), ("mov", "mkv"), ("mkv", "mkv"), ("webm", "webm")):
         for cut in ("-frames:v 30", "-t 1.5", "-to 1", "-ss 1.3", "-ss 1.3 -t 1.5"):
             copies(d, f"-i f.{ext} -c copy {cut} out.{out}")
+        # A keyframe at one second is decoded before that time where pictures are held back. Matroska has no
+        # decode times: there bmpeg keeps the keyframe and FFmpeg does not (docs/parity.md).
+        if ext != "mkv":
+            copies(d, f"-i f.{ext} -ss 1 -c copy out.{out}")
+            copies(d, f"-i f.{ext} -ss 0.96 -t 1.5 -c copy out.{out}")
+        copies(d, f"-i f.{ext} -ss 0.9 -t 1.5 -c copy out.{out}")
         for cut in ("-ss 1.3", "-ss 1.3 -t 1.5", "-t 1", "-ss 1.3 -to 2"):
             copies(d, f"{cut} -i f.{ext} -c copy out.{out}")
 
@@ -131,6 +137,13 @@ def shown(path):
     """The times, lengths and flags of the packets of each stream, and what they decode to."""
     streams = [[p[:3] + p[4:5] for p in packets] for packets in probe(path)[4]]
     return streams, [command("ffmpeg", "-v", "error", "-i", path, "-map", f"0:{n}", "-f", "md5", "-") for n in range(len(streams))]
+
+
+def close(x, y):
+    """The same packet, with times up to a quarter of a millisecond apart. FFmpeg puts many AAC frames under one
+    time, and a reader counts on from there. bmpeg gives each frame its own time, which it takes from the
+    whole milliseconds of a Matroska file in the way that FFmpeg does for the first frame of each group."""
+    return x[2:] == y[2:] and all(abs(float(a) - float(b)) <= 0.00025 for a, b in zip(x[:2], y[:2]))
 
 
 def test_cuts_of_and_into_transport_streams(tmp):
@@ -146,8 +159,10 @@ def test_cuts_of_and_into_transport_streams(tmp):
                  "-i f.mp4 -ss 1.3 -c copy a.ts", "-i f.mkv -t 1.5 -c copy a.ts"):
         ours, theirs = (shown(p) for p in both(tmp, line))
         for n, (x, y) in enumerate(zip(ours[0], theirs[0])):
-            if x != y:
-                failed.append((line, n, len(x), len(y), next(((i, a, b) for i, (a, b) in enumerate(zip(x, y)) if a != b), None)))
+            fits = close if "f.mkv" in line and n == 1 else lambda a, b: a == b
+            wrong = next(((i, a, b) for i, (a, b) in enumerate(zip(x, y)) if not fits(a, b)), None)
+            if wrong or len(x) != len(y):
+                failed.append((line, n, len(x), len(y), wrong))
         if ours[1] != theirs[1]:
             failed.append((line, "decoded", [a == b for a, b in zip(ours[1], theirs[1])]))
     assert not failed, "\n".join(map(str, failed))
