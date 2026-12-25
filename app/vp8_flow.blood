@@ -1,0 +1,215 @@
+namespace app
+
+// VP8 from IVF, WebM and Matroska, on the road that VP9 takes through the filters and encoders. Sound
+// in Vorbis, Opus or AAC next to the pictures is taken along.
+//
+// Limits: those of `vp9_flow.blood`, and sound has to start with the first picture. VP8 can be copied
+// only between Matroska and WebM files, which another part of the program does. An alpha channel, which
+// WebM keeps in a second stream, is left out, as FFmpeg's own decoder does.
+
+/// The Matroska names of the codecs.
+const VP8_MKV: str = "V_VP8"
+const VP8_VORBIS: str = "A_VORBIS"
+const VP8_OPUS: str = "A_OPUS"
+
+const VP8_IVF_HEAD: u64 = 32
+const VP8_IVF_FRAME: u64 = 12
+
+/// Whether the input is a local file whose pictures are VP8.
+fn vp8_takes(o: Options) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if netinput.is_url(o.input) { return false }
+    if o.input.ends_with(".ivf") { return vp8_is_ivf(o.input)? }
+    if !o.input.ends_with(".webm") && !o.input.ends_with(".mkv") { return false }
+    let codecs: Vec<str> = try { mkvread.peek_codecs(o.input)? } catch {
+        mkvread.Error { .. } => return false,
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    for codec in codecs {
+        if codec.starts_with("V_") { return codec == VP8_MKV }
+    }
+    false
+}
+
+/// Whether an IVF file calls its stream VP8.
+priv fn vp8_is_ivf(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.with_capacity(VP8_IVF_HEAD)
+    while head.len() < VP8_IVF_HEAD && std.sys.Fs.read_some(fd, mut head)? > 0 {}
+    head.len() >= VP8_IVF_HEAD && std.bytes.eq(head.view_of()[0..4], "DKIF") && std.bytes.eq(head.view_of()[8..12], "VP80")
+}
+
+/// Decodes one packet. A packet may show no picture.
+fn vp8_picture(mut d: vp8dec.Decoder, packet: [u8]) -> Option<vp9dec.Image> fails { Problem } {
+    let shown = try { d.packet(packet)? } catch { vp8dec.Error { reason } => fail Problem { message: "VP8: $reason" } }
+    let .Some(i) = shown.take() else { return .None }
+    let format = vp9dec.Format { bits: 8, sx: 1, sy: 1, full: false, matrix: 0 }
+    .Some(vp9dec.Image { width: i.width, height: i.height, format, data: std.mem.replace(mut i.data, []) })
+}
+
+/// Converts a file that `vp8_takes`. The sound of WebM output goes to `ogg`.
+fn vp8_convert(o: Options, mut ogg: Vec<u8>, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks, opus.Native, mp3.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    if o.video == "copy" { fail Problem { message: "VP8 can only be copied from one Matroska or WebM file to another" } }
+    if o.input.ends_with(".ivf") {
+        let flow = vp8_ivf_flow(load(o.input)?)?
+        return vp9_run(move flow, o, select_audio(o, .None, move extra)?)?
+    }
+    let m = try { mkvread.open_webm(o.input)? } catch {
+        mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    let .Some(v) = mkv_nth(m, 1, 0) else { fail Problem { message: "no video track" } }
+    let flow = vp8_mkv_flow(m, v)?
+    if o.format == "webm" && o.extra.is_empty() && !o.no_audio {
+        let a = mkv_pick_one(m, o)?
+        if a is .Some(i) { ogg = vp8_webm_sound(m, i, o)? }
+        else if o.require_audio { fail Problem { message: "WebM has no audio track" } }
+    }
+    if o.format != "webm" && !o.raw_output() && extra.is_none() && !o.no_audio {
+        let a = mkv_pick_one(m, o)?
+        if a is .Some(i) { extra = .Some(vp8_sound(m, i, o)?) }
+    }
+    vp9_run(move flow, o, select_audio(o, .None, move extra)?)?
+}
+
+/// The packets of track `v` with their own times.
+priv fn vp8_mkv_flow(m: mkvread.Mkv, v: u64) -> Vp9Flow needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = m.tracks[v]
+    if t.codec != VP8_MKV { fail Problem { message: "the first video track is not VP8" } }
+    if !t.projection.is_empty() { fail Problem { message: "rotated or transformed video" } }
+    if mkv_bytes(m, v) > LIMIT { fail Problem { message: "Matroska packets exceed 256 MiB" } }
+    let coded = mkv_all_packets(m, v)?
+    let times: Vec<u64> = [mkv_ms(f.time_ns) for f in t.frames]
+    let flow = Vp9Flow { vp8: true, data: [], packets: [], num: 0, den: 1, frame_ns: std.num.max(1, mkv_frame_ns(t, times)) }
+    for i in 0..coded.len() {
+        let start = flow.data.len()
+        flow.data.push_bytes(coded[i])
+        flow.packets.push(Vp9Packet { start, end: flow.data.len(), shown: vp8dec.shows(coded[i]), time: t.frames[i].time_ns, until: 0 })
+    }
+    vp8_timed(move flow)?
+}
+
+/// Fills in the rate and when each picture ends.
+priv fn vp8_timed(move flow: Vp9Flow) -> Vp9Flow fails { Problem } {
+    let rate = probe_rate(flow.frame_ns)
+    flow.num = rate.num
+    flow.den = rate.den
+    flow.set_ends()?
+    move flow
+}
+
+priv fn vp8_little(d: [u8], at: u64, bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bytes { v = v | d[at + i].to_u64() << (8 * i) }
+    v
+}
+
+/// The packets of an IVF file with VP8. The head gives the time unit as a fraction of a second.
+priv fn vp8_ivf_flow(move d: Vec<u8>) -> Vp9Flow fails { Problem } {
+    let per_second = vp8_little(d, 16, 4)
+    let unit = vp8_little(d, 20, 4)
+    if vp8_little(d, 6, 2) != VP8_IVF_HEAD || per_second == 0 || unit == 0 || per_second > 1000000000 || unit > 1000000 {
+        fail Problem { message: "IVF: invalid header" }
+    }
+    let packets: Vec<Vp9Packet> = []
+    let shown: Vec<u64> = []
+    let at = VP8_IVF_HEAD
+    while at < d.len() {
+        if d.len() - at < VP8_IVF_FRAME { fail Problem { message: "IVF: truncated frame" } }
+        let size = vp8_little(d, at, 4)
+        let ticks = vp8_little(d, at + 4, 8)
+        at += VP8_IVF_FRAME
+        if size > d.len() - at { fail Problem { message: "IVF: truncated frame" } }
+        // Two weeks at a millionth of a second, which keeps the products below 64 bits.
+        if ticks > 1209600000000 / unit { fail Problem { message: "IVF: a frame time is out of range" } }
+        let time = vp9_count_ns(ticks, per_second, unit)
+        let seen = vp8dec.shows(d[at..at + size])
+        if seen { shown.push(time) }
+        packets.push(Vp9Packet { start: at, end: at + size, shown: seen, time, until: 0 })
+        at += size
+    }
+    if shown.is_empty() { fail Problem { message: "VP8: stream has no visible pictures" } }
+    let step = vp9_count_ns(1, per_second, unit)
+    if shown.len() > 1 && shown[1] > shown[0] { step = shown[1] - shown[0] }
+    vp8_timed(Vp9Flow { vp8: true, data: move d, packets: move packets, num: 0, den: 1, frame_ns: std.num.max(step, 1) })?
+}
+
+/// Audio track `t` for an output other than WebM, encoded as the options ask.
+priv fn vp8_sound(m: mkvread.Mkv, t: u64, o: Options) -> mp4read.Audio
+    needs { std.sys.Fs, opus.Native } fails { Problem, std.sys.IoError } {
+    let codec = m.tracks[t].codec.clone()
+    if codec != VP8_VORBIS && codec != VP8_OPUS { return transcode_audio(mkv_audio(m, t)?, o)? }
+    if o.audio == "copy" { fail Problem { message: "the sound of this file can only be decoded, not copied into this output" } }
+    let own = Options { grain: .Float32, ..o.clone() }
+    if codec == VP8_VORBIS { return compressed_track(vp8_vorbis_wav(m, t)?, "decoded.wav", own)? }
+    vp8_starts_on_time(m, t)?
+    let wav = try { opus.decode(mkv_opus_file(m, t)?)? } catch {
+        opus.Error { reason } => fail Problem { message: "Opus: $reason" },
+        Problem { message } => fail Problem { message },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    compressed_track(wav, "decoded.wav", own)?
+}
+
+/// Audio track `t` as the Ogg Opus file that WebM output takes. Opus stays as it is unless an option
+/// changes the sound.
+priv fn vp8_webm_sound(m: mkvread.Mkv, t: u64, o: Options) -> Vec<u8>
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    let codec = m.tracks[t].codec.clone()
+    if codec == VP8_OPUS { return webm_track(mkv_opus_file(m, t)?, "track.opus", o)? }
+    if codec == VP8_VORBIS { return webm_track(vp8_vorbis_wav(m, t)?, "decoded.wav", o)? }
+    fail Problem { message: "Matroska audio codec $codec is not supported here, use Vorbis, Opus or -an" }
+}
+
+priv fn vp8_starts_on_time(m: mkvread.Mkv, t: u64) fails { Problem } {
+    let track = m.tracks[t]
+    if track.frames.is_empty() { fail Problem { message: "empty audio track" } }
+    if track.frames[0].time_ns != 0 { fail Problem { message: "audio does not start at time zero, use -an" } }
+}
+
+/// The three header packets that CodecPrivate holds: their count less one, the sizes of all but the
+/// last, each as a run of bytes that ends below 255, and the packets.
+priv fn vp8_vorbis_heads(p: [u8]) -> Vec<Vec<u8>> fails { Problem } {
+    if p.is_empty() || p[0] != 2 { fail Problem { message: "invalid Vorbis configuration" } }
+    let at: u64 = 1
+    let sizes: Vec<u64> = []
+    let size: u64 = 0
+    while sizes.len() < 2 {
+        if at == p.len() { fail Problem { message: "invalid Vorbis configuration" } }
+        size += p[at].to_u64()
+        if p[at] != 255 {
+            sizes.push(size)
+            size = 0
+        }
+        at += 1
+    }
+    if sizes[0] + sizes[1] > p.len() - at { fail Problem { message: "invalid Vorbis configuration" } }
+    let second = at + sizes[0]
+    let third = second + sizes[1]
+    [p[at..second].to_vec(), p[second..third].to_vec(), p[third..].to_vec()].to_vec()
+}
+
+/// Decodes Vorbis track `t` to a WAV file of 32-bit floats.
+priv fn vp8_vorbis_wav(m: mkvread.Mkv, t: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    vp8_starts_on_time(m, t)?
+    let track = m.tracks[t]
+    let heads = vp8_vorbis_heads(track.private)?
+    let coded = mkv_all_packets(m, t)?
+    let d = try { vorbis.Decoder.new(heads[0], heads[2])? } catch { vorbis.Error { reason } => fail Problem { message: "Vorbis: $reason" } }
+    let bytes: Vec<u8> = []
+    for packet in coded {
+        let samples = try { d.decode(packet)? } catch { vorbis.Error { reason } => fail Problem { message: "Vorbis: $reason" } }
+        if bytes.len() + samples.len() * 4 > LIMIT - 128 { fail Problem { message: "the sound is too long" } }
+        for x in samples { bytes.push_u32_le(sound.float_bits(x.to_f64())) }
+    }
+    let align = d.info.channels * 4
+    let extra = track.frames[track.frames.len() - 1].discard_ns
+    let rate = d.info.rate
+    let drop = std.num.min(extra / 1000000000 * rate + (extra % 1000000000 * rate + 500000000) / 1000000000, bytes.len() / align)
+    bytes.truncate(bytes.len() - drop * align)
+    if bytes.is_empty() { fail Problem { message: "the Vorbis stream has no sound" } }
+    let wide = sound.Wide { rate, channels: d.info.channels, mask: vorbis.channel_mask(d.info.channels), coding: .Float32, bytes }
+    try { sound.wide_to_wav(wide)? } catch { e => fail Problem { message: "audio conversion failed ($e)" } }
+}
