@@ -377,6 +377,19 @@ def embedded_case(ext):
     return f"{len(sound) // 2} frames at 48 kHz"
 
 
+def film_case(codec):
+    """The sound of an MKV with H.264 pictures, for each codec that FFmpeg puts there."""
+    source, target, reference = f"film-{codec}.mkv", f"film-{codec}.webm", f"film-{codec}.wav"
+    ffmpeg("-i", "video.y4m", "-i", "stereo20.wav", "-c:v", "libx264", "-c:a", codec, source)
+    convert("-i", source, "-vn", reference)
+    convert("-i", source, "-c:v", "vp9", "-c:a", "opus", target)
+    original = read_wav(reference, 2)
+    sound = decoded(target)
+    assert abs(len(sound) - len(original)) <= 2, f"{codec}: audio length changed"
+    aligned(sound, original, 2, target)
+    return f"{len(sound) // 2} frames at 48 kHz"
+
+
 def reject_case(label, args, target):
     assert not Path(target).exists(), f"test bug: {target} already exists"
     result = bmpeg(*args, target)
@@ -430,6 +443,8 @@ def main():
     for channels, rate, count in ((2, 48000, 112345), (1, 48000, 124345), (2, 44100, 100001)):
         cases.append((f"encode {channels} channels at {rate} Hz with VP9", encode_case, (channels, rate, count)))
     cases += [(f"transcode embedded AAC from {ext}", embedded_case, (ext,)) for ext in ("mp4", "mkv")]
+    cases += [(f"transcode {codec} from MKV with H.264", film_case, (codec,))
+              for codec in ("aac", "libopus", "flac", "libmp3lame", "ac3")]
     cases += [(f"reject {case[0]}", reject_case, case) for case in rejects()]
     cases.append(("keep an existing output", keep_output_case, ()))
     failures = 0
