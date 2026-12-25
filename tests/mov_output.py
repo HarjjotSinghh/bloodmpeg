@@ -149,11 +149,15 @@ def check_tags(work, source):
     assert tags(out) == tags(ref) and tags(out)["title"] == "A film", (tags(out), tags(ref))
 
 
+def check_fragments(work, source):
+    """QuickTime files may be written in fragments."""
+    check_copy(work, source, "frag", ("-c", "copy", "-movflags", "+frag_keyframe+empty_moov"))
+    assert b"moof" in (work / "frag.mov").read_bytes()
+
+
 def check_refusals(work, source):
-    # No pipe and no fragments: the QuickTime writer has neither.
+    # No pipe: the QuickTime writer has none.
     bmpeg("-i", str(source), "-c", "copy", "-f", "mov", "-", reject=True)
-    bmpeg("-i", str(source), "-c", "copy", "-movflags", "+empty_moov", str(work / "frag.mov"), reject=True)
-    assert not (work / "frag.mov").exists()
     # A refused conversion never leaves a half file.
     bmpeg("-i", str(source), "-c", "copy", str(work / "new.mov"))
     bmpeg("-i", str(source), "-c", "copy", str(work / "new.mov"), reject=True)
@@ -185,6 +189,7 @@ def tests(work):
     yield "WAV encoded to MOV", lambda: check_wav_to_mov(work)
     yield "cut copy to MOV", lambda: check_cut(work, long)
     yield "tags in MOV", lambda: check_tags(work, plain)
+    yield "fragments", lambda: check_fragments(work, plain)
     yield "refusals", lambda: check_refusals(work, plain)
 
 
