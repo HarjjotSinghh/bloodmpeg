@@ -72,4 +72,15 @@ for dest in ("-", "pipe:1", "pipe:2", "status.txt"):
     for key in ("fps", "stream_0_0_q", "bitrate", "speed", "dup_frames", "drop_frames"):
         assert status[key]
 run("-progress", "a.y4m", *args, "bad.mp4", refusal="-progress")
+
+ff("-i", "a.y4m", "-c:v", "libx264", "-g", "5", "-sc_threshold", "0", "keys.mp4")
+ff("-f", "lavfi", "-i", "color=black:s=64x64:r=4:d=1", "-f", "lavfi", "-i",
+   "color=white:s=64x64:r=4:d=1", "-filter_complex", "concat=n=2:v=1:a=0", "cut.mp4")
+for name, spec, count in (("keys", r"select=eq(pict_type\,I)", 4), ("cut", "select='gt(scene,0.4)'", 1)):
+    args = ["-i", name + ".mp4", "-vf", spec]
+    ff(*args, "-fps_mode", "vfr", name + "-ref%d.png")
+    assert len(list(Path(".").glob(name + "-ref*.png"))) == count
+    for mode in ("-vsync", "-fps_mode"):
+        run(*args, mode, "vfr", name + mode + "%d.png")
+        assert len(list(Path(".").glob(name + mode + "*.png"))) == count
 print(f"{checks} cases passed")
