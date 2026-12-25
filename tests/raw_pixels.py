@@ -59,8 +59,9 @@ def outputs():
                  ["-frames:v", "3", "-pix_fmt", "nv12"]):
         args = [*src, *opts, *raw, "-"]
         compare(run(bmpeg, *args), ff(*args), opts, 4 if "format=" in str(opts) else 0)
-    args = [*src, "-r", "20", *raw, "-"]
-    compare(run(bmpeg, *args), ff(*args), "double rate")
+    for rate in ("5", "12", "15", "20", "25"):
+        args = [*src, "-r", rate, *raw, "-"]
+        compare(run(bmpeg, *args), ff(*args), "rate " + rate)
     run(bmpeg, *src, "-pix_fmt", "unknown", *raw, "-", bad=True)
 
 
