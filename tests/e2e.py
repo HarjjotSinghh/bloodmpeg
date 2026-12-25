@@ -707,11 +707,11 @@ def hls_fmp4():
 
 
 def dash():
-    subprocess.run([sys.executable, suites / "dash.py", binary], check=True)
+    suite("dash.py")
 
 
 def net_streams():
-    subprocess.run([sys.executable, suites / "net_streams.py", binary], check=True)
+    suite("net_streams.py")
 
 
 def mkv_subtitles():
