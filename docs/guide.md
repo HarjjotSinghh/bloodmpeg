@@ -273,12 +273,12 @@ The two switches work independently. `-hwaccel videotoolbox` requests hardware H
 ### Other video workflows
 
 ```sh
-bmpeg -i out/source.mp4 out/archive.mkv
+bmpeg -i out/source.mp4 -c:v ffv1 out/archive.mkv
 bmpeg -i out/archive.mkv -vf crop=256:144:20:10,vflip out/crop.mp4
-bmpeg -i out/archive.mkv -vf gray out/gray.mkv
+bmpeg -i out/archive.mkv -vf gray -c:v ffv1 out/gray.mkv
 ```
 
-Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska supports FFV1 v3 video with an optional AAC-LC track, including files written by `bmpeg`. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
+Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska output is H.264 unless `-c:v` names another encoder, as in FFmpeg. `-c:v ffv1` writes lossless FFV1 v3 video. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
 
 Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lut`, `lutyuv`, `lutrgb`, `geq`, `colorkey`, `chromakey`, `noise`, `lenscorrection`, `perspective`, `deshake`, `tblend`, `showinfo`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif`, `bwdif`, `interlace`, `tinterlace`, `setfield`, `fieldorder`, `framerate`, `minterpolate` (`mi_mode` `dup` or `blend`), `thumbnail`, `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
 
