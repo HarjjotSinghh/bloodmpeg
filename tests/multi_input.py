@@ -365,7 +365,7 @@ def refusals():
            output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack=inputs=3", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack=bogus=1", out, output=out)
-    refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "ssim", out, output=out, text="ssim")
+    refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "vif", out, output=out, text="vif")
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "blend=all_mode=bogus", out, output=out, text="bogus")
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", "[0:v]split[x][y];[x][y]hstack", out, output=out)
     refuse(*inputs("a.mp4", "b.mp4"), "-filter_complex", g + "hstack", "-map", "0:v", out, output=out)
