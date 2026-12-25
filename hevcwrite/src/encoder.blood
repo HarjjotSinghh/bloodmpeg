@@ -1,0 +1,259 @@
+namespace hevcwrite
+
+// The encoder as other packages see it: pictures in, packets in decoding order out.
+
+/// What to encode and how. Zero stands for the default of the preset where that is said.
+pub struct Settings {
+    /// Size in samples, even, 16 to 8192.
+    pub width: u64
+    pub height: u64
+    /// Pictures each `rate_den` seconds, and the shape of a sample.
+    pub rate_num: u64 = 25
+    pub rate_den: u64 = 1
+    pub sar_num: u64 = 1
+    pub sar_den: u64 = 1
+    pub colour: Colour = Colour {}
+    pub quality: Quality = .Factor(28.0)
+    pub preset: str = "medium"
+    /// Most pictures from one key picture to the next.
+    pub gop: u64 = 250
+    /// Most B pictures in a row; none means the default of the preset.
+    pub bframes: Option<u64> = .None
+    /// What a decoder can take: `peak` bits per second into a buffer of `buffer` bits. Both or none.
+    pub peak: u64 = 0
+    pub buffer: u64 = 0
+    /// 30 times the level to write, or 0 for the lowest that fits.
+    pub level: u64 = 0
+    /// What to code for, from `TUNES`, or nothing.
+    pub tune: str = ""
+    /// The log of a first pass at an average bit rate, which this pass then follows.
+    pub plan: str = ""
+    /// Whether packets carry the picture that a decoder shows, for tests.
+    pub proof: bool = false
+}
+
+/// One coded picture with start codes. Key packets begin with the parameter sets.
+pub struct Packet {
+    pub data: Vec<u8>
+    pub time: i64
+    pub key: bool
+    /// The decoded picture if `Settings.proof` is set: 4:2:0, planes one after the other.
+    pub shown: Vec<u8>
+}
+
+pub struct Encoder {
+    settings: Settings
+    engine: Engine
+    look: Look
+    rate: Rate
+    /// Pictures the decoder has, and the number of the last key picture.
+    kept: Vec<u64>
+    key: u64
+    cost: f64
+}
+
+/// Pictures that are kept for reference at most.
+const KEPT_MOST: u64 = 5
+
+priv fn refuse(when: bool, reason: str) fails { Error } { if when { fail Error { reason: reason.clone() } } }
+
+/// The number of `name` in `PRESETS`.
+pub fn preset_number(name: str) -> Option<u64> {
+    for i in 0..PRESETS.len() { if PRESETS[i] == name { return .Some(i) } }
+    .None
+}
+
+/// What an encoder can be tuned for: the best PSNR; the best SSIM, which it goes for anyway; and
+/// packets that come out at once, without B pictures and without looking ahead.
+pub const TUNES: [str; 3] = ["psnr", "ssim", "zerolatency"]
+
+/// The buffer that the settings ask for.
+priv fn tank_of(s: Settings, second: f64) -> Option<Tank> fails { Error } {
+    if s.peak == 0 && s.buffer == 0 { return .None }
+    refuse(s.quality is .Fixed(_), "a limited bit rate needs a rate factor or an average bit rate")?
+    refuse(s.peak < 1000 || s.peak > 800000000, "the largest bit rate must be 1 kb/s to 800 Mb/s")?
+    refuse(s.buffer > 4000000000, "the buffer must be at most 4 Gb")?
+    refuse(s.buffer.to_f64() * second < s.peak.to_f64(), "the buffer must hold what arrives during one picture")?
+    refuse(match s.quality { .Average(b) => b > s.peak, _ => false }, "the average bit rate is above the largest")?
+    .Some(Tank.make(s.buffer, s.peak, second))
+}
+
+pub fn Encoder.new(move s: Settings) -> Encoder fails { Error } {
+    refuse(s.width < 16 || s.height < 16 || s.width > 8192 || s.height > 8192, "the picture size must be 16x16 to 8192x8192")?
+    refuse(s.width % 2 != 0 || s.height % 2 != 0, "the picture size must be even")?
+    refuse(s.rate_num == 0 || s.rate_den == 0 || s.rate_num > 1000 * s.rate_den, "the frame rate must be above 0 and at most 1000")?
+    refuse(s.gop == 0 || s.gop > 100000, "the key picture distance must be 1 to 100000")?
+    let .Some(n) = preset_number(s.preset) else { fail Error { reason: "unknown preset ${s.preset}" } }
+    let p = preset(n)
+    let bits: u64 = 0
+    match s.quality {
+        .Fixed(qp) => refuse(qp < 0 || qp > 51, "the quantizer must be 0 to 51")?,
+        .Factor(f) => refuse(!(f >= 0.0 && f <= 51.0), "the rate factor must be 0 to 51")?,
+        .Average(b) => {
+            refuse(b < 1000 || b > 800000000, "the bit rate must be 1 kb/s to 800 Mb/s")?
+            bits = b
+        }
+    }
+    let known = s.tune.is_empty()
+    for t in TUNES { known = known || s.tune == t }
+    refuse(!known, "unknown tune ${s.tune}")?
+    let hasty = s.tune == "zerolatency"
+    let row = s.bframes ?? (if hasty { 0 } else { p.row })
+    refuse(row > 16, "at most 16 B pictures in a row")?
+    let (w, h) = (coded_size(s.width), coded_size(s.height))
+    let fixed = s.quality is .Fixed(_)
+    let span = row + 1
+    let reorder: u64 = 0
+    while (1u64 << reorder) < span { reorder += 1 }
+    let shape = Shape {
+        width: s.width, height: s.height, rate_num: s.rate_num, rate_den: s.rate_den, sar_num: s.sar_num, sar_den: s.sar_den,
+        colour: s.colour, held: KEPT_MOST + 1, reorder, deep_tu: false, hide: true,
+        rate: std.num.max(bits, std.num.max(s.peak, s.buffer)), level: 0
+    }
+    shape.level = level_for(shape, s.level)?
+    let most = std.num.max(AHEAD_BYTES / (w * h * 5 / 2), span + 2)
+    let look = Look {
+        f: field(w, h), views: [], first: 0, guesses: [], groups: [], settled: 0, key: 0, span, ahead: if hasty { 0 } else { std.num.min(p.ahead, most) }, every: s.gop,
+        cuts: !hasty, aq: if fixed || s.tune == "psnr" { 0.0 } else { 1.0 }, tree: if fixed || hasty || p.ahead < 10 { 0.0 } else { 2.0 }
+    }
+    let second = s.rate_num.to_f64() / s.rate_den.to_f64()
+    let engine = Engine.make(shape, p.effort, p.refs, p.sao)
+    engine.tank = tank_of(s, second)?
+    let rate = Rate.make(s.quality, second)
+    if !s.plan.is_empty() {
+        refuse(bits == 0, "a second pass needs an average bit rate")?
+        rate.follow(s.plan, s.width, s.height)?
+    }
+    Encoder {
+        engine: move engine, look, rate: move rate, kept: [], key: 0, cost: 0.0, settings: s
+    }
+}
+
+/// The plane padded to the coded size by repeating its last samples.
+priv fn padded(from: [u8], w: u64, h: u64, wide: u64, high: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(wide * high)
+    for y in 0..high {
+        let at = std.num.min(y, h - 1) * w
+        out.push_bytes(from[at..at + w])
+        for _ in w..wide { out.push(from[at + w - 1]) }
+    }
+    out
+}
+
+/// Takes the next picture in display order: 8-bit 4:2:0, planes one after the other. Returns the
+/// packets that are finished, which can be none.
+pub fn Encoder.push(mut e: Encoder, pixels: [u8], time: i64) -> Vec<Packet> needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = (e.settings.width, e.settings.height)
+    refuse(pixels.len() != w * h * 3 / 2, "a picture has the wrong number of samples")?
+    let planned = e.rate.plan.len()
+    refuse(planned > 0 && e.look.count() >= planned, "there are more pictures than in the first pass")?
+    let (wide, high) = (coded_size(w), coded_size(h))
+    let luma = w * h
+    let y = padded(pixels[..luma], w, h, wide, high)
+    let cb = padded(pixels[luma..luma + luma / 4], w / 2, h / 2, wide / 2, high / 2)
+    let cr = padded(pixels[luma + luma / 4..], w / 2, h / 2, wide / 2, high / 2)
+    let seen = view(move y, move cb, move cr, time, e.look.f, e.look.aq)
+    e.look.views.push(move seen)
+    let out: Vec<Packet> = []
+    while e.look.ready(false) { e.group(mut out) }
+    out
+}
+
+/// Ends the stream and returns the remaining packets.
+pub fn Encoder.finish(mut e: Encoder) -> Vec<Packet> needs { std.tasks.Tasks } {
+    let out: Vec<Packet> = []
+    if e.look.views.is_empty() { return out }
+    while e.look.ready(true) { e.group(mut out) }
+    out
+}
+
+/// What a second pass has to know about the pictures, as text. Call it after `finish`.
+pub fn Encoder.pass_log(e: Encoder) -> str { e.rate.told(e.settings.width, e.settings.height) }
+
+/// The pictures that stay while turn `i` is coded: what this and later turns need, then the latest.
+priv fn staying(kept: [u64], turns: [Turn], i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for k in kept {
+        let needed = k == turns[0].at
+        for t in turns[i..] { needed = needed || t.a == k || t.b == k }
+        if needed { out.push(k) } else { rest.push(k) }
+    }
+    rest.sort_u64()
+    while !rest.is_empty() && out.len() < KEPT_MOST { out.push(rest.pop() ?? 0) }
+    out
+}
+
+/// The quantizers of the 32x32 blocks: the mean of what their 16x16 blocks ask for.
+priv fn quantizers(f: Field, offsets: [i64], base: f64) -> Vec<i8> {
+    let across = (f.cols + 3) / 4 * 2
+    let down = (f.rows + 3) / 4 * 2
+    let out: Vec<i8> = Vec.with_capacity(across * down)
+    let fine = (base * 256.0).to_i64()
+    for y in 0..down {
+        for x in 0..across {
+            let sum: i64 = 0
+            let n: i64 = 0
+            for v in y * 2..std.num.min(y * 2 + 2, f.rows) {
+                for u in x * 2..std.num.min(x * 2 + 2, f.cols) { sum += offsets[v * f.cols + u]; n += 1 }
+            }
+            let mean = if n == 0 { 0 } else { sum / n }
+            out.push(std.num.clamp((fine + mean + 128) >> 8, 0, 51).to_i8())
+        }
+    }
+    out
+}
+
+/// How much coarser a picture is than the base: key pictures are finer, B pictures coarser.
+priv fn lean(key: bool, turn: Turn, tree: bool) -> f64 {
+    if key { -3.0 } else if tree { if turn.depth == 0 { 0.0 } else { 0.5 } } else { std.num.min(turn.depth, 3).to_f64() }
+}
+
+/// What the engine needs to code a shot around quantizer `base`. Takes the samples of the shot.
+priv fn Encoder.job(e: Encoder, mut s: Shot, key: bool, base: f64) -> Job {
+    let t = s.turn
+    let qps = quantizers(e.look.f, s.offsets, std.num.clamp(base, 0.0, 51.0))
+    let sum: i64 = 0
+    for q in qps { sum += q.to_i64() }
+    let n = qps.len().to_i64()
+    Job {
+        y: std.mem.take(mut s.view.y), cb: std.mem.take(mut s.view.cb), cr: std.mem.take(mut s.view.cr),
+        kind: if key { 2 } else if t.a == t.b { 1 } else { 0 }, fresh: key, poc: (t.at - e.key).to_i64(), used: t.used,
+        keep: [(k - e.key).to_i64() for k in e.kept], qps, qp: (sum + n / 2) / n
+    }
+}
+
+/// Codes the first group of the look ahead.
+priv fn Encoder.group(mut e: Encoder, mut out: Vec<Packet>) needs { std.tasks.Tasks } {
+    let tree = e.look.tree > 0.0
+    let (g, shots) = e.look.next()
+    if e.cost == 0.0 { for s in shots { e.cost = std.num.max(e.cost, s.cost.to_f64()) } }
+    let base = e.rate.next(shots, g.key, e.cost, tree)
+    if e.engine.tank is .Some(tank) { base = e.rate.guard(tank, shots, g.key, base) }
+    if g.key { e.key = g.end; e.kept = [] }
+    let turns: Vec<Turn> = [s.turn for s in shots]
+    let bits: Vec<f64> = []
+    let raised: Vec<f64> = []
+    let total = 0.0
+    let i: u64 = 0
+    while i < shots.len() {
+        // A picture that no other refers to is coded side by side with the next one.
+        let n: u64 = if i + 1 < shots.len() && !turns[i].used { 2 } else { 1 }
+        e.kept = staying(e.kept, turns, i)
+        let jobs: Vec<Job> = []
+        for k in i..i + n { jobs.push(e.job(mut shots[k], g.key, base + lean(g.key, turns[k], tree))) }
+        let made = e.engine.code(move jobs)
+        for done in move made {
+            let Done { data, frame, raised: by, .. } = move done
+            if turns[i].used { e.kept.push(turns[i].at) }
+            bits.push((data.len() * 8).to_f64())
+            raised.push(by)
+            total += shots[i].cost.to_f64()
+            let shown: Vec<u8> = if e.settings.proof { frame.shown(e.settings.width, e.settings.height) } else { [] }
+            out.push(Packet { data, time: shots[i].view.time, key: g.key, shown })
+            i += 1
+        }
+    }
+    e.rate.learn(shots, g.key, base, bits, raised)
+    if !g.key { e.cost = total / shots.len().to_f64() }
+}

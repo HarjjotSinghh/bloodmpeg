@@ -1,0 +1,202 @@
+namespace avcquant
+
+// Intra_16x16 and chroma predictions as whole rows of vectors. Attempts stay out of the picture:
+// only the prediction that wins is copied into it.
+
+/// The decoded samples around a square block of up to 16 samples.
+@derive(Copy)
+struct StripBorder {
+    top: [u8; 16]
+    left: [u8; 16]
+    corner: u8
+    has_top: bool
+    has_left: bool
+}
+
+/// The border of the block at `at` in a plane whose rows are `stride` apart.
+priv fn strip_border(cur: [u8], at: u64, stride: u64, size: u64, has_left: bool, has_top: bool) -> StripBorder {
+    let b = StripBorder { top: [0; 16], left: [0; 16], corner: 0, has_top, has_left }
+    if has_top { std.slice.copy_bytes(mut b.top[0..size], cur[at - stride..at - stride + size]) }
+    if has_left { for i in 0..size { b.left[i] = cur[at + i * stride - 1] } }
+    if has_top && has_left { b.corner = cur[at - stride - 1] }
+    b
+}
+
+/// The sum of `n` samples from `from` on.
+@inline(always)
+@overflow(wrap)
+priv fn strip_sum(v: [u8; 16], from: u64, n: u64) -> u32 {
+    let sum: u32 = 0
+    for i in from..from + n { sum += v[i & 15].to_u32() }
+    sum
+}
+
+/// The slope of a side of plane prediction over `half` samples on either side of its middle
+/// (8.3.3.4 and 8.3.4.4), before it is scaled.
+@overflow(wrap)
+priv fn strip_slope(v: [u8; 16], corner: u8, half: u64) -> i32 {
+    let sum: i32 = 0
+    for i in 1..half + 1 {
+        let low = if i == half { corner } else { v[half - 1 - i] }
+        sum += i.to_i32() * (v[half - 1 + i].to_i32() - low.to_i32())
+    }
+    sum
+}
+
+/// A row of plane prediction, of which `at` is the first value in 32nds and `step` the slope.
+@inline(always)
+@overflow(wrap)
+priv fn strip_ramp(at: i32, step: i32) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let a = at.to_i16()
+    let s = step.to_i16()
+    for i in 0u64..16 { out[i] = std.num.clamp((a + s * i.to_i16()) >> 5, 0, 255).to_u8() }
+    out
+}
+
+/// Row `row` of Intra_16x16 mode `mode`: vertical, horizontal, DC or plane.
+struct StripLarge {
+    border: StripBorder
+    dc: u8
+    /// The plane at its first sample and its slopes.
+    start: i32
+    across: i32
+    down: i32
+}
+
+@overflow(wrap)
+priv fn StripLarge.of(b: StripBorder) -> StripLarge {
+    let t = strip_sum(b.top, 0, 16)
+    let l = strip_sum(b.left, 0, 16)
+    let dc = if b.has_top && b.has_left { (t + l + 16) >> 5 } else if b.has_top { (t + 8) >> 4 } else if b.has_left { (l + 8) >> 4 } else { 128 }
+    let across = (5 * strip_slope(b.top, b.corner, 8) + 32) >> 6
+    let down = (5 * strip_slope(b.left, b.corner, 8) + 32) >> 6
+    let start = 16 * (b.left[15].to_i32() + b.top[15].to_i32()) - 7 * (across + down) + 16
+    StripLarge { border: b, dc: dc.to_u8(), start, across, down }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn StripLarge.row(s: StripLarge, mode: u64, row: u64) -> [u8; 16] {
+    if mode == 0 { s.border.top }
+    else if mode == 1 { [s.border.left[row & 15]; 16] }
+    else if mode == 2 { [s.dc; 16] }
+    else { strip_ramp(s.start + row.to_i32() * s.down, s.across) }
+}
+
+/// The best Intra_16x16 mode and its cost without the bits all modes share.
+@overflow(wrap)
+fn Picture.best_large(p: Picture, source: [u8], x: u64, y: u64) -> (u64, i64) {
+    let stride = p.cols * 16
+    let at = y * stride + x
+    let s = StripLarge.of(strip_border(p.cur, at, stride, 16, x > 0, y > 0))
+    let best: u64 = 2
+    let cost: i64 = 1 << 40
+    for mode in 0u64..4 {
+        if (mode == 0 && y == 0) || (mode == 1 && x == 0) || (mode == 3 && (x == 0 || y == 0)) { continue }
+        let sum: i64 = 0
+        for i in 0u64..4 {
+            let from = at + i * 4 * stride
+            sum += deep_total(deep_four(
+                deep_minus(std.simd.u8x16.load_slice(source, from), std.simd.u8x16.load_slice(s.row(mode, i * 4), 0)),
+                deep_minus(std.simd.u8x16.load_slice(source, from + stride), std.simd.u8x16.load_slice(s.row(mode, i * 4 + 1), 0)),
+                deep_minus(std.simd.u8x16.load_slice(source, from + 2 * stride), std.simd.u8x16.load_slice(s.row(mode, i * 4 + 2), 0)),
+                deep_minus(std.simd.u8x16.load_slice(source, from + 3 * stride), std.simd.u8x16.load_slice(s.row(mode, i * 4 + 3), 0))
+            ))
+            if sum >= cost { break }
+        }
+        if sum < cost {
+            cost = sum
+            best = mode
+        }
+    }
+    (best, cost)
+}
+
+/// Predicts the luma of a macroblock with an Intra_16x16 mode that its border allows.
+fn Picture.predict_large(mut p: Picture, x: u64, y: u64, mode: u64) {
+    let stride = p.cols * 16
+    let at = y * stride + x
+    let s = StripLarge.of(strip_border(p.cur, at, stride, 16, x > 0, y > 0))
+    for row in 0u64..16 { std.slice.copy_bytes(mut p.cur[at + row * stride..at + row * stride + 16], s.row(mode, row)) }
+}
+
+/// The DC values of the four 4x4 blocks of a chroma block (8.3.4.1 to 8.3.4.3).
+@overflow(wrap)
+priv fn strip_chroma_dc(b: StripBorder) -> [u8; 4] {
+    let t = [strip_sum(b.top, 0, 4), strip_sum(b.top, 4, 4)]
+    let l = [strip_sum(b.left, 0, 4), strip_sum(b.left, 4, 4)]
+    let out: [u8; 4] = [128; 4]
+    for i in 0u64..4 {
+        let above = t[i % 2]
+        let beside = l[i / 2]
+        // The blocks off the diagonal prefer the side they touch.
+        let v = if b.has_top && b.has_left {
+            if i == 1 { (above + 2) >> 2 } else if i == 2 { (beside + 2) >> 2 } else { (above + beside + 4) >> 3 }
+        } else if b.has_top { (above + 2) >> 2 } else if b.has_left { (beside + 2) >> 2 } else { 128 }
+        out[i] = v.to_u8()
+    }
+    out
+}
+
+/// A chroma block predicted with a mode: DC, horizontal, vertical or plane. Row `r` of the first
+/// four is at `r * 16`, and the row four below it follows it.
+@overflow(wrap)
+priv fn strip_chroma_mode(b: StripBorder, mode: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let dc = strip_chroma_dc(b)
+    let across = (34 * strip_slope(b.top, b.corner, 4) + 32) >> 6
+    let down = (34 * strip_slope(b.left, b.corner, 4) + 32) >> 6
+    let start = 16 * (b.left[7].to_i32() + b.top[7].to_i32()) - 3 * (across + down) + 16
+    for row in 0u64..8 {
+        let to = row % 4 * 16 + row / 4 * 8
+        let line = if mode == 0 {
+            let a = dc[row / 4 * 2]
+            let c = dc[row / 4 * 2 + 1]
+            [a, a, a, a, c, c, c, c, 0, 0, 0, 0, 0, 0, 0, 0]
+        } else if mode == 1 { [b.left[row]; 16] }
+        else if mode == 2 { b.top }
+        else { strip_ramp(start + row.to_i32() * down, across) }
+        std.slice.copy_bytes(mut out[to..to + 8], line[0..8])
+    }
+    out
+}
+
+/// Predicts U and V with the best mode, which it returns.
+@overflow(wrap)
+fn Picture.best_chroma(mut p: Picture, source: [u8], x: u64, y: u64) -> u64 {
+    let stride = p.cols * 8
+    let area = p.cols * p.rows * 256
+    let at = [plane_start(area, 1) + y * stride + x, plane_start(area, 2) + y * stride + x]
+    let borders = [strip_border(p.cur, at[0], stride, 8, x > 0, y > 0), strip_border(p.cur, at[1], stride, 8, x > 0, y > 0)]
+    let best: u64 = 0
+    let cost: i64 = 1 << 40
+    let kept: [[u8; 64]; 2] = [[0; 64]; 2]
+    for mode in 0u64..4 {
+        if (mode == 1 && x == 0) || (mode == 2 && y == 0) || (mode == 3 && (x == 0 || y == 0)) { continue }
+        let c = p.lambda * ue_size(mode).to_i64()
+        let tried: [[u8; 64]; 2] = [[0; 64]; 2]
+        for i in 0u64..2 {
+            tried[i] = strip_chroma_mode(borders[i], mode)
+            let d = [deep_minus(std.simd.u8x16.splat(0), std.simd.u8x16.splat(0)); 4]
+            for row in 0u64..4 {
+                let from = at[i] + row * stride
+                d[row] = deep_minus(deep_beside(source, from, from + 4 * stride), std.simd.u8x16.load_slice(tried[i], row * 16))
+            }
+            c += deep_total(deep_four(d[0], d[1], d[2], d[3]))
+        }
+        if c < cost {
+            cost = c
+            best = mode
+            kept = tried
+        }
+    }
+    for i in 0u64..2 {
+        for row in 0u64..8 {
+            let to = at[i] + row * stride
+            let from = row % 4 * 16 + row / 4 * 8
+            std.slice.copy_bytes(mut p.cur[to..to + 8], kept[i][from..from + 8])
+        }
+    }
+    best
+}

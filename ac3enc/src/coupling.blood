@@ -1,0 +1,236 @@
+namespace ac3enc
+
+/// The factors of a coupled channel as a block sends them, one for each coupling band.
+struct Shares { master: u64, exponents: Vec<u64>, parts: Vec<u64> }
+
+/// How far the spectrum goes, and from where on channels share it, for a bitrate.
+@derive(Copy)
+struct Plan {
+    /// Lines of a channel with a spectrum of its own: 73 + 3 * code.
+    width: u64
+    /// Coupling from 37 + 12 * first lines to 37 + 12 * last, if there is any.
+    couples: bool
+    /// Only when hardly anything is lost by it.
+    choosy: bool
+    first: u64
+    last: u64
+}
+
+/// Kilobits per second for each full channel and the kHz they pay for: of the whole spectrum, and
+/// of what channels still have for themselves when they share the rest.
+const WIDTHS: [[f64; 3]; 9] = [
+    [16.0, 5.0, 3.5], [24.0, 7.5, 3.5], [32.0, 10.0, 4.6], [48.0, 7.5, 3.5], [56.0, 8.7, 4.0]
+    [64.0, 10.0, 4.6], [80.0, 19.0, 11.5], [96.0, 20.2, 14.0], [128.0, 20.7, 16.0],
+]
+
+fn Plan.new(kilobits: u64, full: u64, rate: u64) -> Plan {
+    // The lower rates have fewer blocks to pay for.
+    let each = kilobits.to_f64() / full.to_f64() * 48000.0 / rate.to_f64()
+    let row: u64 = 0
+    while row + 1 < WIDTHS.len() && WIDTHS[row + 1][0] <= each { row += 1 }
+    let line = rate.to_f64() / 512000.0
+    let lines = WIDTHS[row][1] / line
+    let width = if lines <= 73.0 { 0 } else { std.num.min(((lines - 73.0) / 3.0).to_u64(), 60) }
+    // Shared lines cost little, so there can be more of them.
+    let first = std.num.min((std.f64.max(WIDTHS[row][2] / line - 37.0, 0.0) / 12.0).to_u64(), 15)
+    let wide = std.f64.min(WIDTHS[row][1] + 3.0, 20.0) / line
+    let last = std.num.clamp((std.f64.max(wide - 37.0, 0.0) / 12.0).to_u64(), 3, 18)
+    Plan { width, couples: full >= 2 && each <= 80.0 && last > first, choosy: each >= 48.0, first, last }
+}
+
+/// Decides which channels share their high lines in this frame, and sets the range of each voice.
+fn plan_ranges(mut f: Frame, p: Plan) {
+    let couples = p.couples && (!p.choosy || alike(f, p))
+    let sharing: u64 = 0
+    for c in 1..=f.full {
+        f.voices[c].coupled = couples
+        if f.voices[c].coupled { sharing += 1 }
+    }
+    f.coupling = sharing >= 2
+    f.first_band = p.first
+    f.last_band = p.last
+    for c in 1..=f.full {
+        if !f.coupling { f.voices[c].coupled = false }
+        f.voices[c].start = 0
+        f.voices[c].end = if f.voices[c].coupled { 37 + 12 * p.first } else { 73 + 3 * p.width }
+    }
+    if f.low { f.voices[f.full + 1].end = 7 }
+    if f.coupling {
+        f.voices[0].start = 37 + 12 * p.first
+        f.voices[0].end = 37 + 12 * p.last
+        for i in p.first + 1..p.last {
+            let joins = ac3.COUPLING_JOINS[i]
+            f.joins.push(joins)
+        }
+        f.sizes = [12]
+        for joins in f.joins { if joins { f.sizes[f.sizes.len() - 1] += 12 } else { f.sizes.push(12) } }
+    }
+}
+
+/// Whether the high lines of all full channels are nearly the same but for their level in each band, so that
+/// one channel can stand for all of them.
+priv fn alike(f: Frame, p: Plan) -> bool {
+    let lost: f64 = 0.0
+    let all: f64 = 0.0
+    for b in 0..BLOCKS {
+        for band in p.first..p.last {
+            let from = b * 256 + 37 + 12 * band
+            let mean = [0f64; 12]
+            for c in 1..=f.full { for i in 0..12u64 { mean[i] += f.voices[c].lines[from + i] } }
+            let power: f64 = 0.0
+            for v in mean { power += v * v }
+            for c in 1..=f.full {
+                let own: f64 = 0.0
+                let cross: f64 = 0.0
+                for i in 0..12u64 {
+                    let v = f.voices[c].lines[from + i]
+                    own += v * v
+                    cross += v * mean[i]
+                }
+                all += own
+                lost += if power > 0.0 { own - cross * cross / power } else { own }
+            }
+        }
+    }
+    lost < 0.03 * all
+}
+
+/// The energy of `count` lines of a voice from line `k` of block `b` on.
+priv fn energy(v: Voice, b: u64, k: u64, count: u64) -> f64 {
+    let sum: f64 = 0.0
+    for x in v.lines[b * 256 + k..b * 256 + k + count] { sum += x * x }
+    sum
+}
+
+/// Makes the coupling channel, a mean of the channels in it, and their factors.
+fn couple(mut f: Frame) {
+    let sharing: u64 = 0
+    for c in 1..=f.full { if f.voices[c].coupled { sharing += 1 } }
+    let k = f.voices[0].start
+    for size in f.sizes {
+        let turned = f.mode == 2 && opposed(f, k, size)
+        f.turns.push(turned)
+        for b in 0..BLOCKS {
+            for i in b * 256 + k..b * 256 + k + size {
+                let sum: f64 = 0.0
+                for c in 1..=f.full {
+                    if f.voices[c].coupled { sum += if c == 2 && turned { 0.0 - f.voices[c].lines[i] } else { f.voices[c].lines[i] } }
+                }
+                f.voices[0].lines[i] = sum / sharing.to_f64()
+            }
+        }
+        k += size
+    }
+    for c in 1..=f.full { if f.voices[c].coupled { find_shares(mut f, c) } }
+}
+
+/// Whether left and right mostly cancel each other in these lines of the frame.
+priv fn opposed(f: Frame, k: u64, size: u64) -> bool {
+    let sum: f64 = 0.0
+    for b in 0..BLOCKS {
+        for i in b * 256 + k..b * 256 + k + size { sum += f.voices[1].lines[i] * f.voices[2].lines[i] }
+    }
+    sum < 0.0
+}
+
+/// Finds the factors of channel `c`. A block keeps those of the one before it while no band is
+/// more than about 2 dB off.
+priv fn find_shares(mut f: Frame, c: u64) {
+    let bands = f.sizes.len()
+    let own: Vec<f64> = Vec.filled(bands, 0.0)
+    let mean: Vec<f64> = Vec.filled(bands, 0.0)
+    for b in 0..BLOCKS {
+        let here: Vec<f64> = []
+        let shared: Vec<f64> = []
+        let k = f.voices[0].start
+        for size in f.sizes {
+            here.push(energy(f.voices[c], b, k, size) + 1.0e-18)
+            shared.push(energy(f.voices[0], b, k, size) + 1.0e-18)
+            k += size
+        }
+        let renew = b == 0
+        for i in 0..bands {
+            let change = here[i] * mean[i] / (shared[i] * std.f64.max(own[i], 1.0e-30))
+            if change > 1.6 || change < 0.625 { renew = true }
+        }
+        f.voices[c].renews[b] = renew
+        if renew {
+            if b > 0 { f.voices[c].shares.push(pack_shares(own, mean)) }
+            own = move here
+            mean = move shared
+        } else {
+            for i in 0..bands {
+                own[i] += here[i]
+                mean[i] += shared[i]
+            }
+        }
+    }
+    f.voices[c].shares.push(pack_shares(own, mean))
+}
+
+/// The factors that give the coupling channel the energy `own` where it has `mean`: 4 + part / 4
+/// halved as often as the exponent and three times the master say.
+priv fn pack_shares(own: Vec<f64>, mean: Vec<f64>) -> Shares {
+    let halvings: Vec<u64> = []
+    let parts: Vec<u64> = []
+    let least: u64 = 99
+    let most: u64 = 0
+    for i in 0..own.len() {
+        let factor = std.f64.min(std.f64.sqrt(own[i] / mean[i]), 7.75)
+        let count: u64 = 0
+        while factor < 3.9375 && count < 24 {
+            factor *= 2.0
+            count += 1
+        }
+        halvings.push(count)
+        parts.push(std.num.clamp(std.f64.round(factor * 4.0).to_i64() - 16, 0, 15).to_u64())
+        least = std.num.min(least, count)
+        most = std.num.max(most, count)
+    }
+    let master: u64 = 0
+    while most > 14 + 3 * master && master < 3 && least >= 3 * (master + 1) { master += 1 }
+    // What is still too small becomes the least factor there is.
+    let exponents = [std.num.min(h - 3 * master, 14) for h in halvings]
+    for i in 0..parts.len() { if halvings[i] > 14 + 3 * master { parts[i] = 0 } }
+    Shares { master, exponents, parts }
+}
+
+/// The first lines of the bands in which left and right can turn into sum and difference.
+const SUM_START: [u64; 5] = [13, 25, 37, 61, 253]
+
+/// How many of these bands a frame has.
+fn sum_bands(f: Frame) -> u64 {
+    if !f.coupling || f.voices[0].start > 61 { return 4 }
+    if f.voices[0].start == 37 { 2 } else { 3 }
+}
+
+/// Turns left and right into half their sum and difference in the bands where that takes less.
+fn pair_up(mut f: Frame) {
+    let end = std.num.min(f.voices[1].end, f.voices[2].end)
+    for band in 0..sum_bands(f) {
+        let first = SUM_START[band]
+        let last = std.num.min(end, SUM_START[band + 1])
+        if last <= first { continue }
+        let gain: f64 = 0.0
+        for b in 0..BLOCKS {
+            let left = energy(f.voices[1], b, first, last - first)
+            let right = energy(f.voices[2], b, first, last - first)
+            let cross: f64 = 0.0
+            for i in b * 256 + first..b * 256 + last { cross += f.voices[1].lines[i] * f.voices[2].lines[i] }
+            let sum = (left + right) / 4.0 + cross / 2.0
+            let difference = (left + right) / 4.0 - cross / 2.0
+            // The noise of both ends up in each channel, hence the 4.
+            gain += std.f64.ln((left * right + 1.0e-18) / (4.0 * std.f64.max(sum, 0.0) * std.f64.max(difference, 0.0) + 1.0e-18))
+        }
+        if gain <= 0.3 { continue }
+        f.sums[band] = true
+        for b in 0..BLOCKS {
+            for i in b * 256 + first..b * 256 + last {
+                let left = f.voices[1].lines[i]
+                let right = f.voices[2].lines[i]
+                f.voices[1].lines[i] = (left + right) / 2.0
+                f.voices[2].lines[i] = (left - right) / 2.0
+            }
+        }
+    }
+}

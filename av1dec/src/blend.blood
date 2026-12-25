@@ -1,0 +1,186 @@
+namespace av1dec
+
+// How the predictions of a block become one: averages, masks, intra predictions and the overlap
+// with the blocks around it.
+
+/// Weights by distance, and the limits between them.
+const DISTANCE_STEPS: [[i32; 2]; 3] = [[2, 3], [2, 5], [2, 7]]
+const DISTANCE_WEIGHTS: [[i32; 2]; 4] = [[9, 7], [11, 5], [12, 4], [13, 3]]
+
+// The weight of the first of two predictions, of 16.
+fn distance_weight(d: [i32; 2]) -> i32 {
+    let d0 = std.num.min(d[1], 31)
+    let d1 = std.num.min(d[0], 31)
+    let order: u64 = if d0 <= d1 { 1 } else { 0 }
+    if d0 == 0 || d1 == 0 { return DISTANCE_WEIGHTS[3][order] }
+    let i: u64 = 0
+    while i < 3 {
+        let c0 = DISTANCE_STEPS[i][order]
+        let c1 = DISTANCE_STEPS[i][1 - order]
+        if (order == 1 && d0 * c0 > d1 * c1) || (order == 0 && d0 * c0 < d1 * c1) { break }
+        i += 1
+    }
+    DISTANCE_WEIGHTS[i][order]
+}
+
+/// Blends the two predictions of plane `p` into the tile. `at` is a row, a column, a height and a
+/// width in samples.
+fn Tile.blend_pair(mut t: Tile, f: Frame, p: u64, at: [u64; 4]) {
+    let b = t.b
+    let n = at[2] * at[3]
+    let half = p > 0
+    if b.blend == COMP_WEDGE {
+        let from = f.tools.masks.wedge(b.size, b.wedge_sign, b.wedge)
+        if p == 0 { std.slice.copy_from(mut t.pred.mask[0..n], f.tools.masks.data[from..from + n]) }
+    }
+    if b.blend == COMP_DIFF && p == 0 { t.pred.difference_mask(n, b.diff_inverse) }
+    let weight = if b.blend == COMP_DISTANCE { distance_weight(f.pair_distances(b.refs)) } else { 8 }
+    for y in 0..at[2] {
+        let to = (at[0] + y) * t.planes[p].stride + at[1]
+        if b.blend == COMP_WEDGE || b.blend == COMP_DIFF { t.pred.mask_row(y, at[3], half) }
+        else { t.pred.weigh_row(y, at[3], weight) }
+        put_samples(t.pred.row[0..at[3]], t.pred.top, mut t.planes[p].data[to..to + at[3]])
+    }
+}
+
+@overflow(wrap)
+fn Pred.weigh_row(mut p: Pred, y: u64, w: u64, weight: i32) {
+    let a = p.out[0][y * w..(y + 1) * w]
+    let b = p.out[1][y * w..(y + 1) * w]
+    let to = p.row.slice_mut(0, w)
+    let x: u64 = 0
+    while x + 8 <= w {
+        weigh_step(a[x..x + 8], b[x..x + 8], weight, mut to[x..x + 8], 8)
+        x += 8
+    }
+    if x < w { weigh_step(a[x..w], b[x..w], weight, mut to[x..w], w - x) }
+}
+
+@inline(always)
+@overflow(wrap)
+fn weigh_step(a: [i32], b: [i32], weight: i32, mut to: [i32], n: u64) {
+    for x in 0..n { to[x] = (a[x] * weight + b[x] * (16 - weight) + 128) >> 8 }
+}
+
+@overflow(wrap)
+fn Pred.mask_row(mut p: Pred, y: u64, w: u64, half: bool) {
+    let a = p.out[0][y * w..(y + 1) * w]
+    let b = p.out[1][y * w..(y + 1) * w]
+    let to = p.row.slice_mut(0, w)
+    for x in 0..w {
+        let m = if half { half_mask(p.mask, y, x, w) } else { p.mask[y * w + x].to_i32() }
+        to[x] = (a[x] * m + b[x] * (64 - m) + 512) >> 10
+    }
+}
+
+// The weight of a chroma sample from the four luma samples it covers.
+@inline
+@overflow(wrap)
+fn half_mask(mask: [u8], y: u64, x: u64, w: u64) -> i32 {
+    let at = y * w * 4 + x * 2
+    let below = at + w * 2
+    (mask[at].to_i32() + mask[at + 1].to_i32() + mask[below].to_i32() + mask[below + 1].to_i32() + 2) >> 2
+}
+
+// Weighs the predictions by how much they differ.
+@overflow(wrap)
+fn Pred.difference_mask(mut p: Pred, n: u64, inverse: bool) {
+    let shift: i32 = if p.top > 255 { 6 } else { 4 }
+    let a = p.out[0][0..n]
+    let b = p.out[1][0..n]
+    let to = p.mask.slice_mut(0, n)
+    for i in 0..n {
+        let d = a[i] - b[i]
+        let away = ((if d < 0 { -d } else { d }) + (1i32 << (shift - 1))) >> shift
+        let m = std.num.min(38 + away / 16, 64)
+        to[i] = (if inverse { 64 - m } else { m }).to_u8()
+    }
+}
+
+/// Blends the first prediction with an intra prediction of the same block.
+@overflow(wrap)
+fn Tile.blend_intra(mut t: Tile, f: Frame, p: u64, at: [u64; 4]) {
+    let b = t.b
+    let up = if p == 0 { b.up } else { b.up_uv }
+    let left = if p == 0 { b.left } else { b.left_uv }
+    let w = at[3]
+    let place = Place { x: at[1], y: at[0], w, h: at[2], up, left, bits: f.s.bits }
+    t.edge.collect(t.planes[p], place)
+    match b.ii_mode {
+        0 => predict_flat(t.edge, mut t.planes[p], place)
+        1 => predict_angle(t.edge, 90, [0, 0], mut t.planes[p], place)
+        2 => predict_angle(t.edge, 180, [0, 0], mut t.planes[p], place)
+        _ => predict_smooth(t.edge, SMOOTH_PRED, mut t.planes[p], place)
+    }
+    let wedge = f.tools.masks.wedge(b.size, 0, b.wedge)
+    let step = 128 / std.num.max(w, at[2])
+    for y in 0..at[2] {
+        let to = at[0] * t.planes[p].stride + y * t.planes[p].stride + at[1]
+        for x in 0..w {
+            let m = if b.ii_wedge {
+                if p == 0 { f.tools.masks.data[wedge + y * w + x].to_i32() } else { half_mask(f.tools.masks.data[wedge..], y, x, w) }
+            }
+            else if b.ii_mode == 0 { 32 }
+            else { II_W[(if b.ii_mode == 1 { y } else if b.ii_mode == 2 { x } else { std.num.min(x, y) }) * step] }
+            let v = std.num.clamp(t.pred.out[0][y * w + x], 0, t.pred.top)
+            t.planes[p].data[to + x] = ((m * t.planes[p].data[to + x].to_i32() + (64 - m) * v + 32) >> 6).to_u16()
+        }
+    }
+}
+
+// ---- overlap ----
+
+/// Fades the predictions with the vectors of the blocks above and to the left into the block.
+fn Tile.overlap(mut t: Tile, f: Frame, p: u64, at: [u64; 4]) {
+    let b = t.b
+    let s = if p == 0 { 0u64 } else { 1u64 }
+    if b.up && at[2] + at[3] >= 16 {
+        let h = std.num.min(at[2] / 2, 32 >> s)
+        let left = std.num.min(4, BW_LOG[b.size])
+        let c = b.c
+        while left > 0 && c < std.num.min(b.c + b.w4, t.cols) {
+            let m = t.mi[(b.r - 1) * t.stride + (c | 1)]
+            let step = std.num.clamp(BW4[m.size], 2, 16)
+            if m.refs[0] > 0 {
+                left -= 1
+                let part = [at[0], c * 4 >> s, h, std.num.min(b.w4, step) * 4 >> s]
+                t.fetch_neighbour(f, p, m, part, 1)
+                t.fade(p, part, true)
+            }
+            c += step
+        }
+    }
+    if b.left {
+        let w = std.num.min(at[3] / 2, 32 >> s)
+        let left = std.num.min(4, BH_LOG[b.size])
+        let r = b.r
+        while left > 0 && r < std.num.min(b.r + b.h4, t.rows) {
+            let m = t.mi[(r | 1) * t.stride + b.c - 1]
+            let step = std.num.clamp(BH4[m.size], 2, 16)
+            if m.refs[0] > 0 {
+                left -= 1
+                let part = [r * 4 >> s, at[1], std.num.min(b.h4, step) * 4 >> s, w]
+                t.fetch_neighbour(f, p, m, part, 1)
+                t.fade(p, part, false)
+            }
+            r += step
+        }
+    }
+}
+
+// Blends the second prediction into the plane, less with every row or column.
+@overflow(wrap)
+fn Tile.fade(mut t: Tile, p: u64, at: [u64; 4], down: bool) {
+    let w = at[3]
+    let top = t.pred.top
+    let weights = if down { at[2] - 2 } else { w - 2 }
+    for y in 0..at[2] {
+        let to = (at[0] + y) * t.planes[p].stride + at[1]
+        let from = t.pred.out[1][y * w..(y + 1) * w]
+        let row = t.planes[p].data.slice_mut(to, to + w)
+        for x in 0..w {
+            let m = OBMC_W[weights + (if down { y } else { x })]
+            row[x] = ((m * row[x].to_i32() + (64 - m) * std.num.clamp(from[x], 0, top) + 32) >> 6).to_u16()
+        }
+    }
+}

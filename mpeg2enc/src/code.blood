@@ -1,0 +1,360 @@
+namespace mpeg2enc
+
+// The macroblocks of one picture. Each row is a slice of its own, so that the rows are coded side by
+// side.
+
+/// What holds for a whole picture.
+@derive(Copy)
+struct Plan {
+    kind: Kind
+    /// MPEG-1 rather than MPEG-2.
+    one: bool
+    /// The quantizer code, 1 to 31.
+    q: u64
+    /// Range codes of the vectors to the picture before and the one after.
+    ahead: u64
+    back: u64
+    /// Squared error that is worth one bit.
+    lambda: f32
+    /// Whether intra blocks use the other table.
+    dense: bool
+}
+
+/// How a macroblock is predicted.
+@derive(Copy)
+struct Way {
+    before: bool
+    after: bool
+    ahead: Vector
+    back: Vector
+}
+
+/// The levels of a macroblock in the order of the scan. Those of intra blocks start with the DC value.
+pub struct Trial {
+    pub levels: [[i32; 64]; 6]
+    pub counts: [u64; 6]
+    pub q: u64
+    /// Blocks that have levels, the first one in the highest of six bits.
+    pub pattern: u64
+    /// Squared error plus lambda times the bits.
+    pub cost: f32
+}
+
+/// A macroblock without levels.
+pub fn trial(q: u64) -> Trial { Trial { levels: [[0; 64]; 6], counts: [0; 6], q, pattern: 0, cost: 0.0 } }
+
+/// The writer of a slice, and what its next codes depend on.
+struct Pen {
+    w: Writer
+    dc: [i32; 3]
+    ahead: Vector
+    back: Vector
+    q: u64
+    /// Macroblocks since the last one that was written, counting the next one.
+    step: u64
+    /// The prediction of the last macroblock, or none after an intra one.
+    way: Option<Way>
+}
+
+/// A coded row: its slice and its decoded samples, 16 lines of luma and then 8 of each chroma plane.
+struct Row {
+    bytes: Vec<u8>
+    strip: Vec<u8>
+}
+
+@inline
+fn colour(n: u64) -> u64 { if n < 4 { 0 } else { n - 3 } }
+
+/// The coefficients of a block in the order of the scan.
+pub fn scanned(a: Macro, p: Macro, n: u64) -> [f32; 64] {
+    let b = residual(a, p, n)
+    forward(mut b)
+    let c = [0.0f32; 64]
+    for k in 0u64..64 { c[k] = b[mpeg2.ZIGZAG[k]] }
+    c
+}
+
+/// The sum of the squares of a block.
+pub fn energy(c: [f32; 64]) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < 64 {
+        let v = std.simd.f32x8.load_slice(c, i)
+        sum = std.simd.f32x8.add(sum, std.simd.f32x8.mul(v, v))
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+/// The smallest quantizer from `q` up whose levels can hold the coefficients.
+fn enough(steps: Vec<Steps>, blocks: [[f32; 64]; 6], q: u64) -> u64 {
+    let code = q
+    for n in 0u64..6 { while code < 31 && steps[code].overflows(blocks[n]) { code += 1 } }
+    code
+}
+
+fn try_intra(mb: Macro, plan: Plan, t: Tables, pen: Pen) -> Trial {
+    let none = Macro {}
+    let blocks = [[0.0f32; 64]; 6]
+    let out = trial(plan.q)
+    let bits: u64 = if plan.kind == .I { 1 } else { 5 }
+    let dc = pen.dc
+    for n in 0u64..6 {
+        blocks[n] = scanned(mb, none, n)
+        let mean = blocks[n][0]
+        let level = std.num.clamp((mean / 8.0 + 0.5).to_i32(), 0, 255)
+        bits += dc_price(level - dc[colour(n)], n < 4)
+        dc[colour(n)] = level
+        let miss = mean - level.to_f32() * 8.0
+        blocks[n][0] = 0.0
+        out.cost += miss * miss + energy(blocks[n])
+        out.levels[n][0] = level
+    }
+    out.q = enough(t.intra_steps, blocks, plan.q)
+    let costs = if plan.dense { t.dense.costs } else { t.intra.costs }
+    for n in 0u64..6 {
+        let level = out.levels[n][0]
+        let (count, gain) = choose(mut out.levels[n], blocks[n], t.intra_steps[out.q], costs, plan.lambda)
+        out.levels[n][0] = level
+        out.counts[n] = std.num.max(count, 1)
+        out.cost += gain
+    }
+    out.pattern = 63
+    out.cost += plan.lambda * (bits.to_f32() + 6.0 * costs.empty)
+    out
+}
+
+/// Codes what a prediction leaves over. `bits` is the price of the vectors.
+fn try_inter(mb: Macro, p: Macro, plan: Plan, t: Tables, bits: u64) -> Trial {
+    let blocks = [[0.0f32; 64]; 6]
+    let out = trial(plan.q)
+    for n in 0u64..6 {
+        blocks[n] = scanned(mb, p, n)
+        out.cost += energy(blocks[n])
+    }
+    out.q = enough(t.inter_steps, blocks, plan.q)
+    let saved: f32 = 0.0
+    for n in 0u64..6 {
+        let (count, gain) = choose(mut out.levels[n], blocks[n], t.inter_steps[out.q], t.inter.costs, plan.lambda)
+        out.counts[n] = count
+        if count > 0 { out.pattern |= 32 >> n; saved += gain }
+    }
+    if out.pattern != 0 {
+        let (_, length, _) = PATTERN[out.pattern]
+        saved += plan.lambda * length.to_f32()
+        if saved >= 0.0 { out.pattern = 0; saved = 0.0 }
+    }
+    out.cost += saved + plan.lambda * bits.to_f32()
+    out
+}
+
+/// Turns the levels of a block back into coefficients, exactly as decoders do.
+fn rebuild(levels: [i32; 64], count: u64, q: u64, intra: bool, one: bool, mut b: [i32; 64]) {
+    let scale = (q * 2).to_i32()
+    let odd: i32 = 1
+    let first: u64 = 0
+    if intra { b[0] = levels[0] * 8; first = 1 }
+    for k in first..count {
+        let l = levels[k]
+        if l == 0 { continue }
+        let at = mpeg2.ZIGZAG[k]
+        let v = if intra { (l.abs() * scale * INTRA_MATRIX[at]) >> 4 } else { ((l.abs() * 2 + 1) * scale) >> 1 }
+        if one { v = (v - 1) | 1 }
+        odd ^= v
+        b[at] = if l < 0 { -v } else { v }
+    }
+    // MPEG-2 keeps the sum of all coefficients odd, so that transforms of decoders do not drift apart.
+    if !one { b[63] ^= odd & 1 }
+}
+
+/// Reads the prediction of the macroblock at (mx, my).
+fn fetch(mut p: Macro, from: Picture, v: Vector, mx: u64, my: u64) {
+    let x = (mx * 16).to_i64()
+    let y = (my * 16).to_i64()
+    mpeg2.gather(mut p.y, from.data, from.luma(), x * 2 + v.x, y * 2 + v.y, LUMA)
+    mpeg2.gather(mut p.cb, from.data, from.chroma(false), x + v.x / 2, y + v.y / 2, CHROMA)
+    mpeg2.gather(mut p.cr, from.data, from.chroma(true), x + v.x / 2, y + v.y / 2, CHROMA)
+}
+
+fn predict(mut p: Macro, before: Picture, after: Picture, way: Way, mx: u64, my: u64) {
+    if way.before { fetch(mut p, before, way.ahead, mx, my) }
+    if !way.after { return }
+    if way.before {
+        let q = Macro {}
+        fetch(mut q, after, way.back, mx, my)
+        p.average(q)
+    } else {
+        fetch(mut p, after, way.back, mx, my)
+    }
+}
+
+fn Pen.vector_price(pen: Pen, way: Way, plan: Plan) -> u64 {
+    let bits: u64 = 0
+    if way.before { bits += motion_price(way.ahead.x - pen.ahead.x, plan.ahead) + motion_price(way.ahead.y - pen.ahead.y, plan.ahead) }
+    if way.after { bits += motion_price(way.back.x - pen.back.x, plan.back) + motion_price(way.back.y - pen.back.y, plan.back) }
+    bits
+}
+
+/// Writes the address and the type of a macroblock, with a new quantizer where it has levels that
+/// need one.
+fn Pen.open(mut pen: Pen, plan: Plan, flags: u64, q: u64) {
+    pen.w.increment(pen.step)
+    pen.step = 1
+    let changed = q != pen.q && flags & 3 != 0
+    let (code, length) = type_code(plan.kind, if changed { flags | 16 } else { flags })
+    pen.w.put(code, length)
+    if changed {
+        pen.w.put(q, 5)
+        pen.q = q
+    }
+}
+
+fn Pen.write_intra(mut pen: Pen, plan: Plan, t: Tables, m: Trial) {
+    pen.open(plan, 1, m.q)
+    let words = if plan.dense { t.dense } else { t.intra }
+    for n in 0u64..6 {
+        let level = m.levels[n][0]
+        pen.w.dc(level - pen.dc[colour(n)], n < 4)
+        pen.dc[colour(n)] = level
+        pen.w.levels(words, m.levels[n], 1, m.counts[n], plan.one)
+    }
+    pen.ahead = STILL
+    pen.back = STILL
+    pen.way = .None
+}
+
+fn Pen.write_vector(mut pen: Pen, v: Vector, last: Vector, f: u64) {
+    pen.w.motion(v.x - last.x, f)
+    pen.w.motion(v.y - last.y, f)
+}
+
+fn Pen.write_inter(mut pen: Pen, plan: Plan, t: Tables, m: Trial, way: Way) {
+    let flags: u64 = if m.pattern != 0 { 2 } else { 0 }
+    // P pictures have a type for a vector of zero.
+    let bare = plan.kind == .P && way.ahead == STILL && m.pattern != 0
+    if way.before && !bare { flags |= 8 }
+    if way.after { flags |= 4 }
+    pen.open(plan, flags, m.q)
+    if flags & 8 != 0 { pen.write_vector(way.ahead, pen.ahead, plan.ahead); pen.ahead = way.ahead }
+    if flags & 4 != 0 { pen.write_vector(way.back, pen.back, plan.back); pen.back = way.back }
+    if bare { pen.ahead = STILL }
+    if m.pattern != 0 {
+        let (code, length, _) = PATTERN[m.pattern]
+        pen.w.put(code, length)
+        for n in 0u64..6 { if m.pattern & (32 >> n) != 0 { pen.w.levels(t.inter, m.levels[n], 0, m.counts[n], plan.one) } }
+    }
+    pen.dc = [128; 3]
+    pen.way = .Some(way)
+}
+
+fn Pen.skip(mut pen: Pen, plan: Plan) {
+    pen.step += 1
+    pen.dc = [128; 3]
+    if plan.kind == .P { pen.ahead = STILL }
+}
+
+/// Writes the decoded macroblock to the strip of its row.
+fn draw(mut strip: [u8], width: u64, mx: u64, p: Macro, m: Trial, intra: bool, one: bool) {
+    let blue = width * 16 + mx * 8
+    let red = blue + width * 4
+    if !intra {
+        mpeg2.store(mut strip, mx * 16, width, p.y, LUMA)
+        mpeg2.store(mut strip, blue, width / 2, p.cb, CHROMA)
+        mpeg2.store(mut strip, red, width / 2, p.cr, CHROMA)
+    }
+    let b = [0i32; 64]
+    for n in 0u64..6 {
+        if m.pattern & (32 >> n) == 0 { continue }
+        let (at, stride) = if n < 4 { ((n >> 1) * 8 * width + mx * 16 + (n & 1) * 8, width) } else if n == 4 { (blue, width / 2) } else { (red, width / 2) }
+        rebuild(m.levels[n], m.counts[n], m.q, intra, one, mut b)
+        if intra { jpeg.simple_put(mut strip, at, stride, mut b) } else { jpeg.simple_add(mut strip, at, stride, mut b) }
+    }
+}
+
+/// How much luma varies inside its 8x8 blocks: what an intra macroblock has to code.
+@overflow(wrap)
+pub fn unrest(y: [u8; 256]) -> u64 {
+    let sum: u64 = 0
+    for n in 0u64..4 {
+        let at = (n >> 1) * 128 + (n & 1) * 8
+        let total: u32 = 32
+        for r in 0u64..8 { for c in 0u64..8 { total += y[at + r * 16 + c].to_u32() } }
+        let mean = (total >> 6).to_i32()
+        let part: u32 = 0
+        for r in 0u64..8 { for c in 0u64..8 { part += (y[at + r * 16 + c].to_i32() - mean).abs().to_u32() } }
+        sum += part.to_u64()
+    }
+    sum
+}
+
+/// The ways worth coding: the best single one, or both pictures together.
+fn best_way(mb: Macro, before: Picture, after: Picture, found: Motion, plan: Plan, mx: u64, my: u64, mut p: Macro) -> (Way, u64) {
+    let ahead = Way { before: true, after: false, ahead: found.ahead.vector, back: STILL }
+    if plan.kind == .P {
+        predict(mut p, before, after, ahead, mx, my)
+        return (ahead, found.ahead.sum)
+    }
+    let both = Way { before: true, after: true, ahead: found.ahead.vector, back: found.back.vector }
+    predict(mut p, before, after, both, mx, my)
+    let sum = difference(mb.y, p.y, 0, 16, 1 << 40)
+    // The vectors of both cost as much as the two others together.
+    let fee = found.ahead.cost + found.back.cost - found.ahead.sum - found.back.sum
+    let single = std.num.min(found.ahead.cost, found.back.cost)
+    if sum + fee <= single { return (both, sum) }
+    let one = if found.ahead.cost <= found.back.cost { ahead } else { Way { before: false, after: true, ahead: STILL, back: found.back.vector } }
+    predict(mut p, before, after, one, mx, my)
+    (one, if one.before { found.ahead.sum } else { found.back.sum })
+}
+
+/// Whether the vectors of a macroblock to the left stay in the picture at column `mx`, as they must.
+fn inside(w: Way, mx: u64, across: u64) -> bool {
+    let room = ((across - 1 - mx) * 32).to_i64()
+    (!w.before || w.ahead.x <= room) && (!w.after || w.back.x <= room)
+}
+
+/// Codes row `my` of `now`. `before` and `after` are the decoded pictures around it.
+fn code_row(now: Picture, before: Picture, after: Picture, moves: [Motion], my: u64, plan: Plan, t: Tables) -> Row {
+    let width = now.across * 16
+    let strip: Vec<u8> = Vec.filled<u8>(width * 24, 0)
+    let pen = Pen { w: writer(), dc: [128; 3], ahead: STILL, back: STILL, q: plan.q, step: 1, way: .None }
+    pen.w.start(my + 1)
+    pen.w.put(plan.q << 1, 6)
+    let mb = Macro {}
+    let p = Macro {}
+    for mx in 0..now.across {
+        now.load(mut mb, mx, my)
+        if plan.kind == .I {
+            let m = try_intra(mb, plan, t, pen)
+            pen.write_intra(plan, t, m)
+            draw(mut strip, width, mx, p, m, true, plan.one)
+            continue
+        }
+        let (way, sum) = best_way(mb, before, after, moves[my * now.across + mx], plan, mx, my, mut p)
+        let m = try_inter(mb, p, plan, t, pen.vector_price(way, plan) + 3)
+        // A macroblock that is left out takes the vectors of the last one, or zero in P pictures.
+        let quiet: Option<Way> = if mx == 0 || mx + 1 == now.across { .None } else if plan.kind == .P {
+            .Some(Way { before: true, after: false, ahead: STILL, back: STILL })
+        } else if pen.way is .Some(w) && inside(w, mx, now.across) { pen.way } else { .None }
+        if quiet is .Some(w) {
+            let still = Macro {}
+            predict(mut still, before, after, w, mx, my)
+            if mb.distance(still).to_f32() + plan.lambda * 0.5 <= m.cost {
+                pen.skip(plan)
+                draw(mut strip, width, mx, still, trial(plan.q), false, plan.one)
+                continue
+            }
+        }
+        if sum * 4 > unrest(mb.y) * 3 {
+            let i = try_intra(mb, plan, t, pen)
+            if i.cost < m.cost {
+                pen.write_intra(plan, t, i)
+                draw(mut strip, width, mx, p, i, true, plan.one)
+                continue
+            }
+        }
+        pen.write_inter(plan, t, m, way)
+        draw(mut strip, width, mx, p, m, false, plan.one)
+    }
+    pen.w.align()
+    Row { bytes: std.mem.take(mut pen.w.bytes), strip }
+}
