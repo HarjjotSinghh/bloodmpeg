@@ -1,0 +1,101 @@
+namespace app
+
+// Older video codecs in Matroska files: MPEG-1, MPEG-2, MPEG-4 Part 2, Motion JPEG and ProRes. The
+// packets are joined in memory and go through the same decoders as those of AVI and MOV files.
+
+/// Codec, tag and decoder configuration of a track with one of the older codecs.
+priv fn old_mkv_codec(t: mkvread.MkvTrack) -> Option<(OldKind, str, Vec<u8>)> {
+    if t.codec == "V_MPEG1" || t.codec == "V_MPEG2" { return .Some((.Mpeg2, "MPG2", [])) }
+    if t.codec == "V_MJPEG" { return .Some((.Mjpeg, "MJPG", [])) }
+    if t.codec == "V_PRORES" { return .Some((.Prores, "apcn", [])) }
+    for name in ["V_MPEG4/ISO/SP", "V_MPEG4/ISO/ASP", "V_MPEG4/ISO/AP"] {
+        if t.codec == name { return .Some((.Mpeg4, "MP4V", t.private.clone())) }
+    }
+    .None
+}
+
+/// Every packet of track `t`. Files with more than 256 MiB of them are refused.
+priv fn old_mkv_packets(m: mkvread.Mkv, t: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    old_refuse(mkv_bytes(m, t) > LIMIT, "Matroska packets exceed 256 MiB, only Matroska to Matroska copy handles that")?
+    try { m.packets(t)? } catch {
+        mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+/// The packets joined, with their places. Matroska leaves out the size and the `icpf` mark that
+/// stand before a ProRes picture elsewhere, so these are put back.
+priv fn old_mkv_join(t: mkvread.MkvTrack, kind: OldKind, packets: [Vec<u8>]) -> (Vec<u8>, Vec<OldUnit>) {
+    let data: Vec<u8> = []
+    let units: Vec<OldUnit> = Vec.with_capacity(packets.len())
+    for i in 0..packets.len() {
+        let p = packets[i]
+        if p.is_empty() { continue }
+        let at = data.len()
+        let bare = kind is .Prores && !(p.len() >= 8 && std.bytes.eq(p[4..8], std.bytes.of_str("icpf")))
+        if bare {
+            data.push_u32_be((p.len() + 8).to_u32())
+            data.push_str("icpf")
+        }
+        data.push_bytes(p)
+        units.push(OldUnit { at, size: data.len() - at, time: .Some(t.frames[i].time_ns.to_i64()) })
+    }
+    (data, units)
+}
+
+/// The sound that `o` takes from a Matroska file when it is one track of Layer II, Layer III or AC-3.
+fn old_mkv_packed(o: Options) -> Option<OldSound> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let m = mkv_open(o.input)?
+    let picks = mkv_pick(m, o)?
+    if picks.len() != 1 { return .None }
+    old_mkv_sound(m, picks[0])?
+}
+
+/// The packets of the one AC-3 track that `o` takes from a Matroska file, joined. None for other codecs.
+fn old_mkv_ac3(o: Options) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let m = mkv_open(o.input)?
+    let picks = mkv_pick(m, o)?
+    if picks.len() != 1 || m.tracks[picks[0]].codec != "A_AC3" { return .None }
+    let data: Vec<u8> = []
+    for p in old_mkv_packets(m, picks[0])? { data.push_bytes(p) }
+    .Some(data)
+}
+
+/// The sound of track `a`: Layer II, Layer III and AC-3 besides the AAC that `mkv_audio` reads.
+priv fn old_mkv_sound(m: mkvread.Mkv, a: u64) -> Option<OldSound> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = m.tracks[a]
+    let layered = t.codec == "A_MPEG/L2" || t.codec == "A_MPEG/L3"
+    if (!layered && t.codec != "A_AC3") || t.frames.is_empty() { return .None }
+    let data: Vec<u8> = []
+    for p in old_mkv_packets(m, a)? { data.push_bytes(p) }
+    let start = t.frames[0].time_ns.to_i64()
+    if !layered { return .Some(old_floats(codec_ac3_file(data, Options {})?, start)) }
+    .Some(OldSound { tag: if t.codec == "A_MPEG/L2" { 0x50 } else { 0x55 }, channels: t.channels, rate: t.rate, bits: 0, start, data })
+}
+
+/// Converts video track `v` of a Matroska file when it has one of the older codecs. None for others,
+/// which `extra` is then left for.
+fn old_mkv(m: mkvread.Mkv, v: u64, o: Options, mut extra: Option<mp4read.Audio>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, vtenc.Native, mp3.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let t = m.tracks[v]
+    let .Some((kind, tag, head)) = old_mkv_codec(t) else {
+        old_refuse(!o.old.deep.is_empty(), "-pix_fmt ${o.old.deep} needs ProRes video")?
+        return .None
+    }
+    old_refuse(o.video == "copy", "video of this codec cannot be copied, only converted")?
+    old_refuse(t.frames.is_empty(), "no video frames")?
+    old_refuse(t.frames.len() > OLD_UNITS, "the Matroska file has too many pictures")?
+    old_refuse(!t.projection.is_empty(), "rotated or transformed video")?
+    let (data, units) = old_mkv_join(t, kind, old_mkv_packets(m, v)?)
+    let times = [mkv_ms(f.time_ns) for f in t.frames]
+    let track = OldTrack {
+        kind, tag, head, width: t.width, height: t.height, frame_ns: mkv_frame_ns(t, times)
+        released: false, ordered: false, units
+    }
+    if old_wide(data, track, o)? is .Some(file) { return .Some(file) }
+    let picked: Option<u64> = if extra.is_some() { .None } else { mkv_pick_one(m, o)? }
+    let .Some(a) = picked else { return .Some(old_frames(data, track, o, select_audio(o, .None, extra.take())?)?) }
+    if old_mkv_sound(m, a)? is .Some(sound) { return .Some(old_frames(data, track, o, old_select(o, sound, extra.take())?)?) }
+    .Some(old_frames(data, track, o, select_audio(o, .Some(mkv_audio(m, a)?), extra.take())?)?)
+}

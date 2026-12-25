@@ -1,0 +1,236 @@
+namespace av1dec
+
+// Warped motion: a model of how a block turns and stretches, found from the vectors around it or
+// coded with the frame, and the filter that follows such a model.
+
+const WARP_ONE: i64 = 65536
+const WARP_SPAN: i64 = 8192
+const WARP_FAR: i64 = 8388608
+
+/// Vectors of blocks around the current one that point to the same reference. Each holds a position
+/// in this frame and where it came from, in eighths of a sample from the corner of the tile.
+@derive(Copy)
+struct WarpSamples {
+    n: u64 = 0
+    seen: u64 = 0
+    y: [i64; 8] = [0; 8]
+    x: [i64; 8] = [0; 8]
+    from_y: [i64; 8] = [0; 8]
+    from_x: [i64; 8] = [0; 8]
+}
+
+/// Collects the samples of the block, whose vector must be known.
+fn Tile.warp_samples(t: Tile, f: Frame) -> WarpSamples {
+    let b = t.b
+    let s = WarpSamples {}
+    let corner = b.up && b.left
+    let right = b.up
+    if b.up {
+        let w = BW4[t.a.size]
+        if b.w4 <= w {
+            let off = b.c & (w - 1)
+            if off > 0 { corner = false }
+            if w - off > b.w4 { right = false }
+            t.add_warp_sample(mut s, b.r - 1, b.c)
+        }
+        else {
+            let x = b.c
+            while x < std.num.min(b.c + b.w4, t.cols) {
+                t.add_warp_sample(mut s, b.r - 1, x)
+                x += std.num.min(b.w4, BW4[t.mi[(b.r - 1) * t.stride + x].size])
+            }
+        }
+    }
+    if b.left {
+        let h = BH4[t.l.size]
+        if b.h4 <= h {
+            if b.r & (h - 1) > 0 { corner = false }
+            t.add_warp_sample(mut s, b.r, b.c - 1)
+        }
+        else {
+            let y = b.r
+            while y < std.num.min(b.r + b.h4, t.rows) {
+                t.add_warp_sample(mut s, y, b.c - 1)
+                y += std.num.min(b.h4, BH4[t.mi[y * t.stride + b.c - 1].size])
+            }
+        }
+    }
+    if corner { t.add_warp_sample(mut s, b.r - 1, b.c - 1) }
+    if right && t.has_top_right(f) { t.add_warp_sample(mut s, b.r - 1, b.c + b.w4) }
+    if s.n == 0 && s.seen > 0 { s.n = 1 }
+    s
+}
+
+// Adds the block at a position if it moves by one vector from the same reference. The first is kept
+// even when its vector is far from the one of the block, until a closer one replaces it.
+fn Tile.add_warp_sample(t: Tile, mut s: WarpSamples, r: u64, c: u64) {
+    let b = t.b
+    let m = t.mi[r * t.stride + c]
+    if s.seen >= 8 || m.refs[0].to_i64() != b.refs[0] || m.refs[1] != -1 { return }
+    let w = BW4[m.size]
+    let h = BH4[m.size]
+    let far = std.num.clamp(std.num.max(b.w4, b.h4) * 4, 16, 112).to_i32()
+    let away = abs(m.mv[0].y.to_i32() - b.mv[0].y.to_i32()) + abs(m.mv[0].x.to_i32() - b.mv[0].x.to_i32())
+    s.seen += 1
+    if away > far && s.seen > 1 { return }
+    let y = (((r & ~(h - 1)) * 4 + h * 2).to_i64() - 1) * 8
+    let x = (((c & ~(w - 1)) * 4 + w * 2).to_i64() - 1) * 8
+    s.y[s.n] = y
+    s.x[s.n] = x
+    s.from_y[s.n] = y + m.mv[0].y.to_i64()
+    s.from_x[s.n] = x + m.mv[0].x.to_i64()
+    if away <= far { s.n += 1 }
+}
+
+// One term of the least squares sums.
+@inline
+@overflow(wrap)
+fn square_term(a: i64, b: i64) -> i64 { ((a * b) >> 2) + a + b }
+
+/// A division by `d` as a factor and a shift.
+@derive(Copy)
+struct Divisor {
+    factor: i64
+    shift: i64
+}
+
+@overflow(wrap)
+fn divisor(d: i64) -> Divisor {
+    let v = (if d < 0 { -d } else { d }).to_u64()
+    let n = 63 - v.leading_zeros()
+    let rest = v - (1u64 << n)
+    let at = if n > 8 { (rest + (1u64 << (n - 9))) >> (n - 8) } else { rest << (8 - n) }
+    let factor = DIV_LUT[at].to_i64()
+    Divisor { factor: if d < 0 { -factor } else { factor }, shift: n.to_i64() + 14 }
+}
+
+/// Fits a model to the samples. Leaves `warp_ok` unset when there is none that can be used.
+@overflow(wrap)
+fn Tile.estimate_warp(mut t: Tile, s: WarpSamples) {
+    let b = t.b
+    let mid_y = (b.r * 4 + b.h4 * 2).to_i64() - 1
+    let mid_x = (b.c * 4 + b.w4 * 2).to_i64() - 1
+    let mv_y = b.mv[0].y.to_i64()
+    let mv_x = b.mv[0].x.to_i64()
+    let a = [0i64; 3]
+    let bx = [0i64; 2]
+    let by = [0i64; 2]
+    for i in 0..s.n {
+        let sy = s.y[i] - mid_y * 8
+        let sx = s.x[i] - mid_x * 8
+        let dy = s.from_y[i] - mid_y * 8 - mv_y
+        let dx = s.from_x[i] - mid_x * 8 - mv_x
+        let off_y = sy - dy
+        let off_x = sx - dx
+        if off_y >= 256 || off_y <= -256 || off_x >= 256 || off_x <= -256 { continue }
+        a[0] += square_term(sx, sx) + 8
+        a[1] += square_term(sx, sy) + 4
+        a[2] += square_term(sy, sy) + 8
+        bx[0] += square_term(sx, dx) + 8
+        bx[1] += square_term(sy, dx) + 4
+        by[0] += square_term(sx, dy) + 4
+        by[1] += square_term(sy, dy) + 8
+    }
+    let det = a[0] * a[2] - a[1] * a[1]
+    if det == 0 { return }
+    let d = divisor(det)
+    d.shift -= 16
+    if d.shift < 0 {
+        d.factor = d.factor << -d.shift
+        d.shift = 0
+    }
+    let m2 = fit(a[2] * bx[0] - a[1] * bx[1], d, WARP_ONE)
+    let m3 = fit(a[0] * bx[1] - a[1] * bx[0], d, 0)
+    let m4 = fit(a[2] * by[0] - a[1] * by[1], d, 0)
+    let m5 = fit(a[0] * by[1] - a[1] * by[0], d, WARP_ONE)
+    // The model holds for positions in the frame, not in the tile.
+    let y = mid_y + (t.r0 * 4).to_i64()
+    let x = mid_x + (t.c0 * 4).to_i64()
+    let m0 = std.num.clamp(mv_x * 8192 - (x * (m2 - WARP_ONE) + y * m3), -WARP_FAR, WARP_FAR - 1)
+    let m1 = std.num.clamp(mv_y * 8192 - (x * m4 + y * (m5 - WARP_ONE)), -WARP_FAR, WARP_FAR - 1)
+    let w = Warp { kind: GM_AFFINE, m: [m0.to_i32(), m1.to_i32(), m2.to_i32(), m3.to_i32(), m4.to_i32(), m5.to_i32()] }
+    t.b.warp = w
+    t.b.warp_ok = shear(w).ok
+}
+
+@overflow(wrap)
+fn fit(v: i64, d: Divisor, middle: i64) -> i64 {
+    std.num.clamp(round_signed(v * d.factor, d.shift), middle - WARP_SPAN + 1, middle + WARP_SPAN - 1)
+}
+
+/// A model as two steps, first along rows and then along columns: how the position of the filter
+/// changes from sample to sample.
+@derive(Copy)
+struct Shear {
+    ok: bool = false
+    alpha: i32 = 0
+    beta: i32 = 0
+    gamma: i32 = 0
+    delta: i32 = 0
+}
+
+/// Splits a model. `ok` stays unset when it turns or stretches too much for the filter.
+@overflow(wrap)
+fn shear(w: Warp) -> Shear {
+    let m2 = w.m[2].to_i64()
+    let m3 = w.m[3].to_i64()
+    let m4 = w.m[4].to_i64()
+    if m2 <= 0 { return Shear {} }
+    let d = divisor(m2)
+    let alpha = shear_part(m2 - WARP_ONE)
+    let beta = shear_part(m3)
+    let gamma = shear_part(round_signed((m4 << 16) * d.factor, d.shift))
+    let delta = shear_part(w.m[5].to_i64() - round_signed(m3 * m4 * d.factor, d.shift) - WARP_ONE)
+    let ok = 4 * abs(alpha) + 7 * abs(beta) < 65536 && 4 * abs(gamma) + 4 * abs(delta) < 65536
+    Shear { ok, alpha, beta, gamma, delta }
+}
+
+fn shear_part(v: i64) -> i32 { (round_signed(std.num.clamp(v, -32768, 32767), 6) << 6).to_i32() }
+
+/// Predicts a block of plane samples by following a model, 8x8 samples at a time. Its corner `x`, `y`
+/// is in samples of the plane, which has `s` halvings.
+@overflow(wrap)
+fn warp_block(plane: Plane, src: Source, w: Warp, by: Shear, cut: Cut, mut out: Vec<i32>) {
+    let mid: [i32; 120] = [0; 120]
+    for ty in 0..cut.h / 8 {
+        for tx in 0..cut.w / 8 {
+            let sx = (cut.x + (tx * 8).to_i64() + 4) << src.half.to_i64()
+            let sy = (cut.y + (ty * 8).to_i64() + 4) << src.half.to_i64()
+            let dx = (w.m[2].to_i64() * sx + w.m[3].to_i64() * sy + w.m[0].to_i64()) >> src.half.to_i64()
+            let dy = (w.m[4].to_i64() * sx + w.m[5].to_i64() * sy + w.m[1].to_i64()) >> src.half.to_i64()
+            warp_rows(plane, src, dx, dy >> 16, by, mut mid)
+            let part = (dy & 65535).to_i32()
+            let shift: i32 = if cut.pair { 7 } else { 11 }
+            for i in 0..8 {
+                let at = (ty * 8 + i) * cut.w + tx * 8
+                for j in 0..8 {
+                    let v = part + by.gamma * (j.to_i32() - 4) + by.delta * (i.to_i32() - 4)
+                    let taps = (((v + 512) >> 10) + 64).to_u64() * 8
+                    let sum: i32 = 1i32 << (shift - 1)
+                    for k in 0..8 { sum += WARP_TAPS[taps + k].to_i32() * mid[(i + k) * 8 + j] }
+                    out[at + j] = sum >> shift
+                }
+            }
+        }
+    }
+}
+
+// The 15 filtered rows around row `iy` that an 8x8 block needs.
+@overflow(wrap)
+fn warp_rows(plane: Plane, src: Source, dx: i64, iy: i64, by: Shear, mut mid: [i32; 120]) {
+    let ix = dx >> 16
+    let part = (dx & 65535).to_i32()
+    for i in 0..15 {
+        let row = std.num.clamp(iy + i.to_i64() - 7, 0, src.last_y).to_u64() * plane.stride
+        for j in 0..8 {
+            let v = part + by.alpha * (j.to_i32() - 4) + by.beta * (i.to_i32() - 7)
+            let taps = (((v + 512) >> 10) + 64).to_u64() * 8
+            let sum: i32 = 4
+            for k in 0..8 {
+                let x = std.num.clamp(ix + j.to_i64() + k.to_i64() - 7, 0, src.last_x).to_u64()
+                sum += WARP_TAPS[taps + k].to_i32() * plane.data[row + x].to_i32()
+            }
+            mid[i * 8 + j] = sum >> 3
+        }
+    }
+}

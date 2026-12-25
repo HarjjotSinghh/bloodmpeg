@@ -16,7 +16,11 @@ struct DeepMove {
 
 const DEEP_STILL: DeepMove = DeepMove { refs: [-1; 8], x: [0; 8], y: [0; 8] }
 
-/// A decoded picture that others can refer to.
+/// What `ready` of a complete picture is: more than any block can ask for.
+const DEEP_ALL: i64 = 1 << 20
+
+/// A decoded picture that others can refer to. It grows from the top, and others may use the part
+/// that is there.
 struct DeepFrame {
     luma: Planes
     cb: Vec<u8>
@@ -24,8 +28,17 @@ struct DeepFrame {
     chroma_stride: u64
     poc: i64
     motion: Vec<DeepMove>
-    /// Its number in decoding order, once it is known.
+    /// Its number in decoding order.
     serial: u64 = 0
+    /// Luma rows of the picture, from the top, that blocks may be predicted from.
+    ready: i64 = 0
+    /// Macroblock rows that are deblocked, but for what the next row changes in the last one.
+    rows: u64 = 0
+    /// The last of these rows, as a packed picture.
+    tail: Vec<u8> = []
+    /// Rows of the half sample planes that are there, with their margin.
+    halves: u64 = 2
+    fault: Option<str> = .None
 }
 
 /// What a picture nobody refers to leaves behind.
@@ -33,37 +46,110 @@ fn DeepFrame.none() -> DeepFrame {
     DeepFrame { luma: Planes { whole: [], right: [], down: [], both: [], stride: 0 }, cb: [], cr: [], chroma_stride: 0, poc: 0, motion: [] }
 }
 
-priv fn deep_spread(from: [u8], w: u64, h: u64) -> Vec<u8> {
-    let m = DEEP_CHROMA_MARGIN
-    let out = Vec.with_capacity<u8>((w + 2 * m) * (h + 2 * m))
-    for y in 0..h + 2 * m {
-        let line = std.num.clamp(y, m, m + h - 1) - m
-        let row = from[line * w..line * w + w]
-        for _ in 0..m { out.push(row[0]) }
-        out.push_bytes(row)
-        for _ in 0..m { out.push(row[w - 1]) }
+/// A picture without any rows yet.
+fn DeepFrame.blank(w: u64, h: u64) -> DeepFrame {
+    let stride = w + 2 * MARGIN
+    let size = stride * (h + 2 * MARGIN)
+    let tint = w / 2 + 2 * DEEP_CHROMA_MARGIN
+    let small = tint * (h / 2 + 2 * DEEP_CHROMA_MARGIN)
+    DeepFrame {
+        luma: Planes { whole: Vec.filled(size, 0), right: Vec.filled(size, 0), down: Vec.filled(size, 0), both: Vec.filled(size, 0), stride }
+        cb: Vec.filled(small, 0), cr: Vec.filled(small, 0), chroma_stride: tint, poc: 0
+        motion: Vec.filled(w * h / 256, DEEP_STILL)
     }
-    out
 }
 
-/// Prepares a packed planar 4:2:0 picture for motion compensation.
-fn DeepFrame.new(pixels: [u8], w: u64, h: u64, poc: i64, move motion: Vec<DeepMove>) -> DeepFrame {
-    let area = w * h
-    DeepFrame {
-        luma: planes(pixels[0..area], w, h)
-        cb: deep_spread(pixels[area..area + area / 4], w / 2, h / 2)
-        cr: deep_spread(pixels[area + area / 4..area + area / 2], w / 2, h / 2)
-        chroma_stride: w / 2 + 2 * DEEP_CHROMA_MARGIN
-        poc
-        motion
+/// Makes the buffers of a picture that is not needed any more ready for another one.
+fn DeepFrame.reuse(mut f: DeepFrame, serial: u64, poc: i64) {
+    f.serial = serial
+    f.poc = poc
+    f.ready = 0
+    f.rows = 0
+    f.halves = 2
+}
+
+/// Enters rows of a plane with samples on both sides: the `n` rows of `from`, `w` samples wide, but
+/// for the first `skip`, become the rows from `at` on. The margin is `m` samples wide.
+priv fn deep_lay(mut to: [u8], m: u64, from: [u8], w: u64, n: u64, skip: u64, at: u64) {
+    let stride = w + 2 * m
+    for y in skip..n {
+        let start = (at + y - skip + m) * stride
+        let row = from[y * w..y * w + w]
+        let first = row[0]
+        let last = row[w - 1]
+        for x in start..start + m { to[x] = first }
+        std.slice.copy_bytes(mut to[start + m..start + m + w], row)
+        for x in start + m + w..start + stride { to[x] = last }
     }
+}
+
+/// Repeats row `row` of a plane, counted with its margin, in the rows from `from` up to `to`.
+priv fn deep_repeat(mut plane: [u8], stride: u64, row: u64, from: u64, to: u64) {
+    let line: Vec<u8> = []
+    line.push_bytes(plane[row * stride..row * stride + stride])
+    for y in from..to { std.slice.copy_bytes(mut plane[y * stride..y * stride + stride], line) }
+}
+
+/// Adds the macroblock rows up to `rows`. `band` is a packed picture of them, deblocked, after the
+/// row above them if there is one. Only its last rows are changed by what comes below.
+fn DeepFrame.extend(mut f: DeepFrame, band: [u8], w: u64, h: u64, rows: u64) {
+    let lead: u64 = if f.rows > 0 { 1 } else { 0 }
+    let top = (f.rows - lead) * 16
+    let tall = rows * 16 - top
+    let area = w * tall
+    // Of the row above, deblocking has changed three lines of luma and one of chroma.
+    let skip = lead * 12
+    let m = DEEP_CHROMA_MARGIN
+    let Planes { whole, right, down, both, stride } = std.mem.replace(mut f.luma, move DeepFrame.none().luma)
+    deep_lay(mut whole, MARGIN, band[0..area], w, tall, skip, top + skip)
+    deep_lay(mut f.cb, m, band[area..area + area / 4], w / 2, tall / 2, skip / 2, (top + skip) / 2)
+    deep_lay(mut f.cr, m, band[area + area / 4..area + area / 2], w / 2, tall / 2, skip / 2, (top + skip) / 2)
+    if lead == 0 {
+        deep_repeat(mut whole, stride, MARGIN, 0, MARGIN)
+        deep_repeat(mut f.cb, f.chroma_stride, m, 0, m)
+        deep_repeat(mut f.cr, f.chroma_stride, m, 0, m)
+    }
+    let whole_height = rows * 16 == h
+    if whole_height {
+        deep_repeat(mut whole, stride, MARGIN + h - 1, MARGIN + h, h + 2 * MARGIN)
+        deep_repeat(mut f.cb, f.chroma_stride, m + h / 2 - 1, m + h / 2, h / 2 + 2 * m)
+        deep_repeat(mut f.cr, f.chroma_stride, m + h / 2 - 1, m + h / 2, h / 2 + 2 * m)
+    }
+    // Half positions need three more rows, of which the last three are not final.
+    let halves = if whole_height { h + 2 * MARGIN - 3 } else { MARGIN + rows * 16 - 6 }
+    planes_rows(whole, mut right, mut down, mut both, stride, f.halves, halves)
+    f.luma = Planes { whole, right, down, both, stride }
+    f.halves = halves
+    f.rows = rows
+    f.ready = if whole_height { DEEP_ALL } else { (rows * 16).to_i64() - 6 }
+    f.tail.clear()
+    if whole_height { return }
+    f.tail.push_bytes(band[area - 16 * w..area])
+    f.tail.push_bytes(band[area + area / 4 - 4 * w..area + area / 4])
+    f.tail.push_bytes(band[area + area / 2 - 4 * w..area + area / 2])
+}
+
+/// The picture itself, packed.
+fn DeepFrame.packed(f: DeepFrame, w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(w * h * 3 / 2)
+    for y in 0..h {
+        let at = (y + MARGIN) * f.luma.stride + MARGIN
+        out.push_bytes(f.luma.whole[at..at + w])
+    }
+    for plane in 0..2 {
+        for y in 0..h / 2 {
+            let at = (y + DEEP_CHROMA_MARGIN) * f.chroma_stride + DEEP_CHROMA_MARGIN
+            out.push_bytes(if plane == 0 { f.cb[at..at + w / 2] } else { f.cr[at..at + w / 2] })
+        }
+    }
+    out
 }
 
 /// Where a quarter sample position lies in the planes: the plane and place of the first sample, and
 /// of the second one to average with it. Planes are 0 whole, 1 right, 2 down and 3 both.
 @inline(always)
 @overflow(wrap)
-priv fn deep_place(stride: u64, x: i64, y: i64) -> (u64, u64, u64, u64) {
+fn deep_place(stride: u64, x: i64, y: i64) -> (u64, u64, u64, u64) {
     let base = ((y >> 2) + 40).to_u64() * stride + ((x >> 2) + 40).to_u64()
     let fx = (x & 3).to_u64()
     let fy = (y & 3).to_u64()
@@ -76,43 +162,50 @@ priv fn deep_place(stride: u64, x: i64, y: i64) -> (u64, u64, u64, u64) {
     (fx >> 1, base + (fy >> 1) * stride, (fx >> 1) + 2, base)
 }
 
-priv fn Planes.numbered(p: Planes, n: u64) -> [u8] {
+fn Planes.numbered(p: Planes, n: u64) -> [u8] {
     if n == 0 { p.whole } else if n == 1 { p.right } else if n == 2 { p.down } else { p.both }
+}
+
+/// The planes and places that make the prediction at quarter sample position `x`, `y`.
+@inline(always)
+fn Planes.pair(p: Planes, x: i64, y: i64) -> (u64, u64, DeepBlend) {
+    let (one, a, two, b) = deep_place(p.stride, x, y)
+    (one, two, DeepBlend { a, b, stride: p.stride })
+}
+
+/// Averages two rows of `n` samples.
+@inline(always)
+fn deep_mean_row(mut d: [u8], s: [u8], t: [u8], n: u64) {
+    if d.len() != n || s.len() != n || t.len() != n { return }
+    for x in 0..n { d[x] = deep_lane_mean(s[x], t[x]) }
 }
 
 /// The luma prediction of a block at quarter sample position `x`, `y` of the picture, into `out` at
 /// `at`. The block must lie within `DEEP_REACH` of the picture.
 @overflow(wrap)
 fn deep_fetch(p: Planes, mut out: [u8; 384], at: u64, w: u64, h: u64, x: i64, y: i64) {
-    let (one, a, two, b) = deep_place(p.stride, x, y)
+    let (one, two, s) = p.pair(x, y)
     let first = p.numbered(one)
-    if a == b && one == two {
-        for row in 0..h {
-            let i = a + row * p.stride
-            let to = at + row * 16
-            if w == 16 { std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(first, i), mut out, to) }
-            else {
-                let s = first[i..i + 8]
-                for col in 0..8 { out[to + col] = s[col] }
-            }
-        }
-        return
-    }
     let second = p.numbered(two)
     if w == 16 {
-        for row in 0..h {
-            let s = first[a + row * p.stride..a + row * p.stride + 16]
-            let t = second[b + row * p.stride..b + row * p.stride + 16]
-            let to = at + row * 16
-            for col in 0..16 { out[to + col] = ((s[col].to_u32() + t[col].to_u32() + 1) >> 1).to_u8() }
-        }
+        for row in 0..h { std.simd.u8x16.store_slice(s.wide(first, second, row), mut out, at + row * 16) }
         return
     }
     for row in 0..h {
-        let s = first[a + row * p.stride..a + row * p.stride + 8]
-        let t = second[b + row * p.stride..b + row * p.stride + 8]
+        let i = s.a + row * s.stride
+        let j = s.b + row * s.stride
         let to = at + row * 16
-        for col in 0..8 { out[to + col] = ((s[col].to_u32() + t[col].to_u32() + 1) >> 1).to_u8() }
+        deep_mean_row(mut out[to..to + 8], first[i..i + 8], second[j..j + 8], 8)
+    }
+}
+
+/// A row of `n` samples between two rows of `n` + 1, with the weights of the four corners in 1/64.
+@inline(always)
+@overflow(wrap)
+fn deep_blend_row(mut d: [u8], s: [u8], t: [u8], a: u16, b: u16, c: u16, e: u16, n: u64) {
+    if d.len() != n || s.len() != n + 1 || t.len() != n + 1 { return }
+    for x in 0..n {
+        d[x] = ((a * s[x].to_u16() + b * s[x + 1].to_u16() + c * t[x].to_u16() + e * t[x + 1].to_u16() + 32) >> 6).to_u8()
     }
 }
 
@@ -120,8 +213,8 @@ fn deep_fetch(p: Planes, mut out: [u8; 384], at: u64, w: u64, h: u64, x: i64, y:
 @overflow(wrap)
 fn deep_fetch_chroma(plane: [u8], stride: u64, mut out: [u8; 384], at: u64, w: u64, h: u64, x: i64, y: i64) {
     let from = ((y >> 3) + 20).to_u64() * stride + ((x >> 3) + 20).to_u64()
-    let fx = (x & 7).to_u32()
-    let fy = (y & 7).to_u32()
+    let fx = (x & 7).to_u16()
+    let fy = (y & 7).to_u16()
     if fx == 0 && fy == 0 {
         for row in 0..h {
             let i = from + row * stride
@@ -132,16 +225,13 @@ fn deep_fetch_chroma(plane: [u8], stride: u64, mut out: [u8; 384], at: u64, w: u
     let a = (8 - fx) * (8 - fy)
     let b = fx * (8 - fy)
     let c = (8 - fx) * fy
-    let d = fx * fy
+    let e = fx * fy
     for row in 0..h {
         let i = from + row * stride
-        let s = plane[i..i + w + 1]
-        let t = plane[i + stride..i + stride + w + 1]
+        let j = i + stride
         let to = at + row * 16
-        for col in 0..w {
-            let v = a * s[col].to_u32() + b * s[col + 1].to_u32() + c * t[col].to_u32() + d * t[col + 1].to_u32()
-            out[to + col] = ((v + 32) >> 6).to_u8()
-        }
+        if w == 8 { deep_blend_row(mut out[to..to + 8], plane[i..i + 9], plane[j..j + 9], a, b, c, e, 8) }
+        else { deep_blend_row(mut out[to..to + 4], plane[i..i + 5], plane[j..j + 5], a, b, c, e, 4) }
     }
 }
 

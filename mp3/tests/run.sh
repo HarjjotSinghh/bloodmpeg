@@ -25,7 +25,7 @@ workspace() {
 workspace "$f/real"
 workspace "$f/none"
 # The second driver looks where no library is.
-sed 's#"/[a-z][^"]*lib[^"]*"#"/nonexistent"#g' "$here/c/mp3.c" > "$f/none/mp3/c/mp3.c"
+sed 's#"/[^"]*lib[^"]*"#"/nonexistent"#g' "$here/c/mp3.c" > "$f/none/mp3/c/mp3.c"
 (cd "$f/none" && "$blood" pkg lock && "$blood" build codec.main --release -o "$f/codec-none") &
 none=$!
 (cd "$f/real" && "$blood" pkg lock && "$blood" test mp3 && "$blood" build codec.main --release -o "$f/codec")
