@@ -64,7 +64,47 @@ def outputs():
     run(bmpeg, *src, "-pix_fmt", "unknown", *raw, "-", bad=True)
 
 
+def count(path, frames, rate, audio=False):
+    import json
+    info = json.loads(run("ffprobe", "-v", "error", "-count_frames", "-show_streams",
+                          "-of", "json", path))["streams"]
+    video = next(x for x in info if x["codec_type"] == "video")
+    check(int(video["nb_read_frames"]) == frames and video["r_frame_rate"] == rate
+          and any(x["codec_type"] == "audio" for x in info) == audio, (path, info))
+
+
+def inputs():
+    raw = ["-f", "rawvideo"]
+    for name in formats:
+        path = name + ".bin"
+        data = Path(path).read_bytes()
+        if name.endswith("a"):
+            data = bytearray(data)
+            data[3::4] = bytes(i % 256 for i in range(len(data)//4))
+            Path(path).write_bytes(data)
+        args = [*raw, "-pixel_format", name, "-video_size", "96x64", "-framerate", "10"]
+        compare(run(bmpeg, *args, "-c:v", "rawvideo", "-i", "pipe:0", *raw, "-", data=data),
+                data, name + " stdin")
+        compare(run(bmpeg, *args, "-i", path, "-pix_fmt", name, *raw, "-"), data, name + " file")
+        run(bmpeg, *args, "-i", path, "-vf", "hflip", name + ".mp4")
+        count(name + ".mp4", 10, "10/1")
+    src = [*raw, "-s", "96x64", "-pix_fmt", "rgb24", "-vcodec", "rawvideo"]
+    run(bmpeg, *src, "-i", "rgb24.bin", "default.mkv")
+    count("default.mkv", 10, "25/1")
+    run(bmpeg, *src, "-r", "10", "-i", "rgb24.bin", "-frames:v", "1", "one.png")
+    compare(ff("-i", "one.png", *raw, "-"), Path("rgb24.bin").read_bytes()[:96*64*3], "packed picture")
+    ff("-f", "lavfi", "-i", "sine=d=0.5", "short.wav")
+    run(bmpeg, *src, "-r", "10", "-i", "rgb24.bin", "-i", "short.wav", "-shortest", "short.mp4")
+    count("short.mp4", 5, "10/1", True)
+    data = Path("yuv420p.bin").read_bytes()
+    run(bmpeg, *raw, "-s", "96x64", "-i", "-", "from.y4m", data=data)
+    compare(ff("-i", "from.y4m", *raw, "-"), data, "Y4M")
+    for opts in ([], ["-s", "1.5x20"], ["-s", "96x64", "-pix_fmt", "nonsense"]):
+        run(bmpeg, *raw, *opts, "-i", "-", *raw, "-", data=data, bad=True)
+
+
 with tempfile.TemporaryDirectory() as folder:
     os.chdir(folder)
     outputs()
+    inputs()
 print(f"{cases} cases passed")
