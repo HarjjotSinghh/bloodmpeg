@@ -44,6 +44,13 @@ def tables():
         ("lut_alpha", "format=yuva420p,lutyuv=a=128"), ("geq_alpha", "format=yuva420p,geq='lum(X,Y)':a='X*1.5'")])
 
 
+def keys():
+    over("colorkey and chromakey", [
+        ("color", "colorkey=0x808080:0.3:0.2"), ("color_hard", "colorkey=red:0.4"), ("color_plain", "colorkey"),
+        ("chroma", "chromakey=0x40a040:0.2:0.1"), ("chroma_hard", "chromakey=green:0.35"),
+        ("chroma_yuv", "chromakey=0x806050:0.3:0:yuv=1"), ("chroma_blend", "chromakey=blue:0.1:0.5")])
+
+
 def ranges():
     single("scale from one range to another", [
         ("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
@@ -52,7 +59,7 @@ def ranges():
 
 def refusals():
     alone = ["lut=y=nosuch", "lutrgb=r='1/0*0'", "lutrgb=q=1", "geq", "geq='p(X'", "geq=lum=1:r=1",
-             "geq='nosuch(X,Y)'"]
+             "geq='nosuch(X,Y)'", "colorkey=nocolor", "colorkey=red:2", "chromakey=red:-1", "chromakey=red:0.1:3"]
     cases = [(i("a.mp4"), f"[0:v]{spec}") for spec in alone]
     for args, graph in cases:
         base.refuse(*args, "-filter_complex", graph, "bad.mkv", output="bad.mkv")
@@ -60,4 +67,4 @@ def refusals():
 
 
 if __name__ == "__main__":
-    graphs.main((tables, ranges, refusals))
+    graphs.main((tables, keys, ranges, refusals))
