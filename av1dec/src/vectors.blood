@@ -1,0 +1,117 @@
+namespace av1dec
+
+// Motion vectors as the stream codes them: a place in the list of candidates and a difference.
+
+/// Vectors stay below this many eighths of a sample.
+const MV_END: i32 = 16384
+
+/// Reads which candidate of the list the block uses.
+fn Tile.read_position(mut t: Tile) -> u64 {
+    let mode = t.b.mode
+    let near = mode == NEARMV || mode == NEAR_NEAR || mode == NEAR_NEW || mode == NEW_NEAR
+    if !near && mode != NEWMV && mode != NEW_NEW { return 0 }
+    let pos = if near { 1u64 } else { 0u64 }
+    for _ in 0..2 {
+        if t.mvs.n <= pos + 1 { return pos }
+        let ctx = if t.mvs.weight[pos] < NEAR_WEIGHT { 2u64 } else if t.mvs.weight[pos + 1] < NEAR_WEIGHT { 1 } else { 0 }
+        if !t.sy.flag(CD_DRL + 2 * ctx) { return pos }
+        pos += 1
+    }
+    pos
+}
+
+/// Works out the vectors of the block from its mode, the candidate `pos` and the differences.
+fn Tile.assign_vectors(mut t: Tile, f: Frame, pos: u64) fails { Error } {
+    let mode = t.b.mode
+    for i in 0..(if t.b.refs[1] > 0 { 2u64 } else { 1u64 }) {
+        if mode == GLOBALMV || mode == GLOBAL_GLOBAL {
+            t.b.mv[i] = t.mvs.globals[i]
+            continue
+        }
+        let nearest = mode == NEARESTMV || mode == NEAREST_NEAREST || mode == (if i == 0 { NEAREST_NEW } else { NEW_NEAREST })
+        let coded = mode == NEWMV || mode == NEW_NEW
+            || (if i == 0 { mode == NEW_NEAREST || mode == NEW_NEAR } else { mode == NEAREST_NEW || mode == NEAR_NEW })
+        // With a single candidate, a coded difference always starts from that one.
+        let at = if nearest || (coded && t.mvs.n < 2) { 0 } else { pos }
+        let v = t.mvs.mv[at][i]
+        t.b.mv[i] = if coded { t.read_difference(CD_MV_JOINT, v, f.h.integer_mv, f.h.hp)? } else { v }
+    }
+}
+
+/// Reads the difference to the vector `near` and returns the sum.
+fn Tile.read_difference(mut t: Tile, base: u64, near: Mv, whole: bool, hp: bool) -> Mv fails { Error } {
+    let joint = t.sy.symbol(base, 4)
+    let y = near.y.to_i32()
+    let x = near.x.to_i32()
+    if joint >= 2 { y += t.read_component(base + 4, whole, hp) }
+    if (joint & 1) == 1 { x += t.read_component(base + 4 + MVC_LEN, whole, hp) }
+    refuse(abs(y) >= MV_END || abs(x) >= MV_END, "a motion vector is too long")?
+    Mv { y: y.to_i16(), x: x.to_i16() }
+}
+
+fn Tile.read_component(mut t: Tile, c: u64, whole: bool, hp: bool) -> i32 {
+    let negative = t.sy.flag(c + MVC_SIGN)
+    let class = t.sy.symbol(c + MVC_CLASS, 11)
+    let d: u64 = 0
+    let part: u64 = 3
+    let half = true
+    let start: u64 = 0
+    if class == 0 {
+        d = if t.sy.flag(c + MVC_CLASS0) { 1 } else { 0 }
+        if !whole { part = t.sy.symbol(c + MVC_CLASS0_FR + d * 4, 4) }
+        if !whole && hp { half = t.sy.flag(c + MVC_CLASS0_HP) }
+    }
+    else {
+        for i in 0..class { if t.sy.flag(c + MVC_BITS + 2 * i) { d |= 1u64 << i } }
+        start = 2u64 << (class + 2)
+        if !whole { part = t.sy.symbol(c + MVC_FR, 4) }
+        if !whole && hp { half = t.sy.flag(c + MVC_HP) }
+    }
+    let v = (start + ((d << 3) | (part << 1)) + (if half { 2 } else { 1 })).to_i32()
+    if negative { -v } else { v }
+}
+
+// ---- copies from the same frame ----
+
+/// Reads where an intra block copy takes its samples from.
+fn Tile.copy_vector(mut t: Tile, f: Frame) fails { Error } {
+    t.find_candidates(f, [0, -1])
+    let near = Mv {}
+    for i in 0..std.num.min(t.mvs.n, 2) {
+        if near == (Mv {}) { near = t.mvs.mv[i][0] }
+    }
+    near = Mv { y: (near.y >> 3) << 3, x: (near.x >> 3) << 3 }
+    if near == (Mv {}) {
+        let sb: i32 = if f.s.sb128 { 32 } else { 16 }
+        near = if t.b.r.to_i32() < sb { Mv { y: 0, x: (-(sb * 4 + 256) * 8).to_i16() } } else { Mv { y: (-sb * 32).to_i16(), x: 0 } }
+    }
+    let v = t.read_difference(CD_DV_JOINT, near, true, false)?
+    v = Mv { y: (v.y >> 3) << 3, x: (v.x >> 3) << 3 }
+    refuse(!t.may_copy(f, v), "an intra block copy points outside of the decoded area")?
+    t.b.mv[0] = v
+}
+
+/// Whether the block a copy points at is decoded: inside the tile, and far enough behind.
+fn Tile.may_copy(t: Tile, f: Frame, v: Mv) -> bool {
+    let b = t.b
+    let dy = (v.y >> 3).to_i64()
+    let dx = (v.x >> 3).to_i64()
+    let top = b.r.to_i64() * 4 + dy
+    let left = b.c.to_i64() * 4 + dx
+    let bottom = top + b.h4.to_i64() * 4
+    let right = left + b.w4.to_i64() * 4
+    if top < 0 || left < 0 || bottom > t.rows.to_i64() * 4 || right > t.cols.to_i64() * 4 { return false }
+    // Chroma of blocks 4 wide or high also covers the blocks before them.
+    if b.chroma && ((b.w4 == 1 && left < 4) || (b.h4 == 1 && top < 4)) { return false }
+    let sb: i64 = if f.s.sb128 { 128 } else { 64 }
+    let sb_y = b.r.to_i64() * 4 / sb
+    let sb_x = b.c.to_i64() * 4 / 64
+    let from_y = (bottom - 1) / sb
+    let from_x = (right - 1) / 64
+    if from_y > sb_y { return false }
+    let per_row = (t.cols.to_i64() * 4 + 63) / 64
+    if from_y * per_row + from_x >= sb_y * per_row + sb_x - 4 { return false }
+    // Rows further up may be read further to the right, but not without end.
+    let slope = 1 + 4 + (if f.s.sb128 { 1 } else { 0 })
+    from_x < sb_x - 4 + slope * (sb_y - from_y)
+}
