@@ -358,10 +358,13 @@ def main():
             if name != "f32" or kind == "wav":
                 flac_case(work, path)
                 count += 1
+        # Sound of 8 bits becomes 16 bits, as FFmpeg makes it.
+        eight, mine, other = (str(Path(work, name)) for name in ("eight.wav", "eo.wav", "ef.wav"))
+        ffmpeg("-f", "lavfi", "-i", "sine=440:sample_rate=8000:duration=0.1", "-c:a", "pcm_u8", eight)
+        bmpeg("-i", eight, mine)
+        ffmpeg("-fflags", "+bitexact", "-i", eight, "-fflags", "+bitexact", other)
+        assert Path(mine).read_bytes() == Path(other).read_bytes(), "8-bit WAV differs from FFmpeg"
         # Refusals leave no file and say why.
-        raw = Path(work, "eight.wav")
-        ffmpeg("-f", "s16le", "-ar", "8000", "-ac", "1", "-i", "/dev/zero", "-t", "0.1", "-c:a", "pcm_u8", str(raw))
-        bmpeg("-i", str(raw), str(Path(work, "o.wav")), reject=True)
         wide = inputs[(2, "s24", "wav")]
         bmpeg("-i", wide, "-af", "volume=0.5", "-c:a", "pcm_s24le", str(Path(work, "o2.wav")), reject=True)
         bmpeg("-i", wide, "-c:a", "flac", str(Path(work, "o3.wav")), reject=True)
