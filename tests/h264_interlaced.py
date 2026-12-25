@@ -300,8 +300,9 @@ def run(directory):
 
     def note(name, path):
         # FFmpeg shows a field without its other half from the second one on, and each of its decoder
-        # threads counts for itself. One thread is the only count that does not depend on the machine.
-        alone = ("-threads", "1") if "everywhere" in name else ()
+        # threads counts for itself. One thread is the only count that does not depend on the machine:
+        # five threads, the default on four cores, change the last picture of "missing fields in ts".
+        alone = ("-threads", "1") if "missing" in name else ()
         status = speak(path) if fixtures else base.check(name, path, directory, *alone)
         good = status in ("clean", "match")
         results.append((name, good))
