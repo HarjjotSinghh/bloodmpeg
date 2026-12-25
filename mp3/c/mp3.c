@@ -57,6 +57,7 @@ static struct {
     int (*num_channels)(void *, int);
     int (*mode)(void *, int);
     int (*vbr)(void *, int);
+    int (*vbr_q)(void *, int);
     int (*brate)(void *, int);
     int (*quality)(void *, int);
     int (*vbr_tag)(void *, int);
@@ -82,6 +83,7 @@ static void lame_load(void) {
         { "lame_set_num_channels", (void **)&lame.num_channels },
         { "lame_set_mode", (void **)&lame.mode },
         { "lame_set_VBR", (void **)&lame.vbr },
+        { "lame_set_VBR_q", (void **)&lame.vbr_q },
         { "lame_set_brate", (void **)&lame.brate },
         { "lame_set_quality", (void **)&lame.quality },
         { "lame_set_bWriteVbrTag", (void **)&lame.vbr_tag },
@@ -103,7 +105,7 @@ static void lame_silent(const char *format, va_list arguments) {
     (void)arguments;
 }
 
-int32_t bmpeg_mp3_encoder_open(uint32_t rate, uint32_t channels, uint32_t kbps, uint64_t *handle) {
+int32_t bmpeg_mp3_encoder_open(uint32_t rate, uint32_t channels, uint32_t kbps, uint32_t quality, uint64_t *handle) {
     *handle = 0;
     pthread_once(&lame_once, lame_load);
     if (!lame_ready) return MP3_MISSING;
@@ -114,11 +116,12 @@ int32_t bmpeg_mp3_encoder_open(uint32_t rate, uint32_t channels, uint32_t kbps, 
     lame.msgf(encoder, lame_silent);
     lame.id3_automatic(encoder, 0);
     // Blood writes the info frame, since LAME leaves it out at low bitrates.
-    // Constant bitrate, joint stereo (1) or mono (3), at the input's sample rate.
+    // Mode 4 is LAME vbr_mtrh. Zero quality here selects CBR, 1..10 select V0..V9.
     if (lame.in_samplerate(encoder, (int)rate) != 0 || lame.out_samplerate(encoder, (int)rate) != 0
         || lame.num_channels(encoder, (int)channels) != 0
         || lame.mode(encoder, channels == 1 ? 3 : 1) != 0
-        || lame.vbr(encoder, 0) != 0 || lame.brate(encoder, (int)kbps) != 0
+        || lame.vbr(encoder, quality ? 4 : 0) != 0
+        || (quality ? lame.vbr_q(encoder, (int)quality - 1) : lame.brate(encoder, (int)kbps)) != 0
         || lame.quality(encoder, 3) != 0 || lame.vbr_tag(encoder, 0) != 0
         || lame.init_params(encoder) < 0) {
         lame.close(encoder);
@@ -156,8 +159,8 @@ void bmpeg_mp3_encoder_close(uint64_t handle) {
 
 #else
 
-int32_t bmpeg_mp3_encoder_open(uint32_t rate, uint32_t channels, uint32_t kbps, uint64_t *handle) {
-    (void)rate; (void)channels; (void)kbps;
+int32_t bmpeg_mp3_encoder_open(uint32_t rate, uint32_t channels, uint32_t kbps, uint32_t quality, uint64_t *handle) {
+    (void)rate; (void)channels; (void)kbps; (void)quality;
     *handle = 0;
     return MP3_MISSING;
 }
