@@ -42,5 +42,15 @@ for codec in ("libx264", "libx265"):
         ff(*args, "ref.mp4")
         run(*args, "out.mp4")
         assert packets("out.mp4") == packets("ref.mp4"), (args, packets("out.mp4"), packets("ref.mp4"))
+    for bound, value in (("-qmin", "44"), ("-qmax", "12")):
+        args = [*base, "-crf", "26", bound, value]
+        ff(*args, "ref.mp4")
+        run(*args, "out.mp4")
+        assert len(packets("out.mp4")) == len(packets("ref.mp4")) == 16
+        if bound == "-qmin":
+            coarse = Path("out.mp4").stat().st_size
+        else:
+            assert Path("out.mp4").stat().st_size > coarse
+run("-i", "a.y4m", "-qmax", "52", "bad.mp4", refusal="-qmax")
 run("-i", "a.y4m", "-force_key_frames", "expr:bad(t)", "bad.mp4", refusal="-force_key_frames")
 print(f"{checks} cases passed")
