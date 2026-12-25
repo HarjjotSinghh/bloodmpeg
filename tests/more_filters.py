@@ -88,7 +88,7 @@ CASES = [
 ]
 
 REFUSALS = [
-    "setrange=nope", "setrange=pc:tv", "yadif=9", "yadif=deint=all", "yadif=bogus=1", "format=rgb48",
+    "setrange=nope", "setrange=pc:tv", "yadif=9", "yadif=deint=some", "yadif=bogus=1", "format=rgb48",
     "curves=preset=nope", "curves=master='0/0 0/1'", "curves=master='0.5/0.5 0.2/1'", "curves=master='2/0'",
     "curves=master='0/0 abc'", "curves=bogus=1", "curves=interp=pchip:master='0/0 1/1'", "curves=psfile=/x.acv",
     "colorchannelmixer=rr=3", "colorchannelmixer=rr=x", "colorchannelmixer=bogus=1",
