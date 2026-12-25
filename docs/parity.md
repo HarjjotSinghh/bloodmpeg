@@ -110,7 +110,11 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | `-f lavfi` sources | partial | `sources.py`, `sound_sources.py` | Pictures: `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2`. Sound: `sine` and `anullsrc`, with samples equal to FFmpeg's. No other sources, and no picture and sound from one source text |
 | yadif, bwdif, interlace, tinterlace, setfield, fieldorder | done | `interlace.py` | Exact on yuv420p. `interlace` refuses interlaced input, `fieldorder` refuses odd heights |
 | framerate, thumbnail | done | `rate_filters.py` | Exact on yuv420p |
-| minterpolate | partial | `rate_filters.py` | `mi_mode=dup` and `blend`. No motion search |
+| cropdetect, blackdetect, blackframe, freezedetect | done | `measure_filters.py` | `cropdetect`: `mode=black` only |
+| psnr, ssim, identity | done | `measure_filters.py` | `ssim` from 15x15 |
+| mpdecimate, decimate | partial | `measure_filters.py` | Inputs that end. No `ppsrc` |
+| showwaves, showwavespic | partial | `measure_filters.py` | Mono and stereo, even sizes up to 4096 |
+| minterpolate | done | `rate_filters.py` | Inputs that end |
 | hue, gblur, unsharp | done | `timing_filters.py` | Exact on yuv420p |
 | drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py`, `graph_text.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Clips, blur, rotation, karaoke and drawings in ASS work. `Effect` and nested `\t` do not |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |
