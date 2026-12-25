@@ -838,6 +838,10 @@ def cli_options():
     suite("cli_options.py")
 
 
+def stream_choice():
+    suite("stream_choice.py")
+
+
 def ffprobe_output():
     suite("ffprobe_output.py")
 
@@ -926,6 +930,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ass_subtitles()
     cli_options()
     ffprobe_output()
+    stream_choice()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()
