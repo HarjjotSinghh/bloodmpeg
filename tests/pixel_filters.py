@@ -102,6 +102,22 @@ def turned():
         ("turn_faint", "format=yuva420p,lutyuv=a=153,rotate=0.3:c=none")])
 
 
+def steadied():
+    base.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=1", "-vf",
+                "noise=alls=30:all_seed=3,gblur=1,loop=loop=20:size=1,trim=end_frame=10,rotate='0.01*n':ow=320:oh=240,"
+                "crop=160:128:x='60+5*sin(n*1.7)':y='50+4*cos(n*2.3)'",
+                "-c:v", "libx264", "-qp", "6", "-pix_fmt", "yuv420p", "shaky.mp4")
+    base.ffmpeg("-i", "shaky.mp4", "-vf", "deshake=contrast=40", "-c:v", "ffv1", "moved.mkv")
+    assert base.pixels("moved.mkv") != base.pixels("shaky.mp4"), "the shaky film does not shake"
+    table("deshake", [(name, i("shaky.mp4"), f"[0:v]{spec}") for name, spec in [
+        ("shake", "deshake"), ("shake_low", "deshake=contrast=40"),
+        ("shake_blank", "deshake=edge=blank:rx=32:ry=32:contrast=60"),
+        ("shake_original", "deshake=edge=original:contrast=40:blocksize=16"),
+        ("shake_clamp", "deshake=edge=clamp:contrast=40"), ("shake_less", "deshake=edge=clamp:contrast=40:search=less"),
+        ("shake_part", "deshake=x=20:y=8:w=120:h=96:edge=clamp:contrast=40:rx=8:ry=8"),
+        ("shake_flip", "hflip,deshake=contrast=40,vflip")]])
+
+
 def ranges():
     single("scale from one range to another", [
         ("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
@@ -113,11 +129,12 @@ def refusals():
     pair = ["blend=all_mode=nosuch", "blend=all_opacity=2", "blend=all_expr='A+'", "blend=all_expr=nosuch(A)", "blend=bogus=1",
             "xstack=inputs=2:layout=0_0", "xstack=inputs=2:layout=0_0|w9_0", "xstack=inputs=2:layout=a_b|0_0",
             "xstack=inputs=2:layout=0_0|9999_0", "xstack=grid=0x2", "xstack=grid=2", "xstack=grid=2x1:layout=0_0|w0_0"]
-    alone = ["tblend=all_mode=nosuch", "lut=y=nosuch", "lutrgb=r='1/0*0'", "lutrgb=q=1", "geq", "geq='p(X'",
-             "geq=lum=1:r=1", "geq='nosuch(X,Y)'", "colorkey=nocolor", "colorkey=red:2", "chromakey=red:-1",
-             "chromakey=red:0.1:3", "noise=alls=101", "noise=allf=q", "noise=alls=-1", "lenscorrection=k1=5",
-             "lenscorrection=i=cubic", "lenscorrection=fc=nocolor", "perspective=x0=nosuch", "perspective=eval=frame",
-             "perspective=interpolation=none", "perspective=x0=0:y0=0:x1=0:y1=0:x2=0:y2=0:x3=0:y3=0"]
+    alone = ["tblend=all_mode=nosuch", "lut=y=nosuch", "lutrgb=r='1/0*0'", "lutrgb=q=1", "geq", "geq='p(X'", "geq=lum=1:r=1",
+             "geq='nosuch(X,Y)'", "colorkey=nocolor", "colorkey=red:2", "chromakey=red:-1", "chromakey=red:0.1:3",
+             "noise=alls=101", "noise=allf=q", "noise=alls=-1", "lenscorrection=k1=5", "lenscorrection=i=cubic",
+             "deshake=edge=none", "deshake=rx=65", "deshake=filename=log.txt", "deshake=search=most",
+             "lenscorrection=fc=nocolor", "perspective=x0=nosuch", "perspective=eval=frame", "perspective=interpolation=none",
+             "perspective=x0=0:y0=0:x1=0:y1=0:x2=0:y2=0:x3=0:y3=0"]
     cases = [(ab, f"[0:v][1:v]{spec}") for spec in pair] + [(i("a.mp4"), f"[0:v]{spec}") for spec in alone]
     for args, graph in cases:
         base.refuse(*args, "-filter_complex", graph, "bad.mkv", output="bad.mkv")
@@ -125,4 +142,4 @@ def refusals():
 
 
 if __name__ == "__main__":
-    graphs.main((blends, tables, keys, moved, turned, ranges, refusals))
+    graphs.main((blends, tables, keys, moved, steadied, turned, ranges, refusals))
