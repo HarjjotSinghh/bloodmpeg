@@ -17,6 +17,8 @@ threaded = base.ffmpeg
 base.ffmpeg = lambda *args: threaded("-filter_threads", "1", "-filter_complex_threads", "1", *args)
 
 
+CORNERS = "x0=5:y0=3:x1=W-4:y1=6:x2=2:y2=H-3:x3=W:y3=H-8"
+
 
 def single(title, specs):
     """One input through one chain."""
@@ -52,10 +54,15 @@ def keys():
 
 
 def moved():
-    single("noise", [
+    single("noise, lenscorrection and perspective", [
         ("noise", "noise=alls=20"), ("noise_t", "noise=alls=20:allf=t"), ("noise_u", "noise=alls=20:allf=u"),
         ("noise_tu", "noise=alls=30:allf=t+u"), ("noise_at", "noise=alls=30:allf=a+t"), ("noise_a", "noise=alls=30:allf=a"),
         ("noise_p", "noise=c0s=40:c0f=p+t"), ("noise_seed", "noise=alls=20:all_seed=7"), ("noise_one", "noise=c1s=20"),
+        ("lens", "lenscorrection=k1=-0.227:k2=-0.022"),
+        ("lens_between", "lenscorrection=k1=-0.2:k2=0.1:i=bilinear"),
+        ("lens_side", "lenscorrection=cx=0.3:cy=0.6:k1=0.3:k2=0.05:fc=red"),
+        ("corners", f"perspective={CORNERS}"), ("corners_cubic", f"perspective={CORNERS}:interpolation=cubic"),
+        ("corners_to", f"perspective={CORNERS}:sense=destination"),
     ])
 
 
@@ -68,7 +75,9 @@ def ranges():
 def refusals():
     alone = ["lut=y=nosuch", "lutrgb=r='1/0*0'", "lutrgb=q=1", "geq", "geq='p(X'", "geq=lum=1:r=1",
              "geq='nosuch(X,Y)'", "colorkey=nocolor", "colorkey=red:2", "chromakey=red:-1", "chromakey=red:0.1:3",
-             "noise=alls=101", "noise=allf=q", "noise=alls=-1"]
+             "noise=alls=101", "noise=allf=q", "noise=alls=-1", "lenscorrection=k1=5", "lenscorrection=i=cubic",
+             "lenscorrection=fc=nocolor", "perspective=x0=nosuch", "perspective=eval=frame",
+             "perspective=interpolation=none", "perspective=x0=0:y0=0:x1=0:y1=0:x2=0:y2=0:x3=0:y3=0"]
     cases = [(i("a.mp4"), f"[0:v]{spec}") for spec in alone]
     for args, graph in cases:
         base.refuse(*args, "-filter_complex", graph, "bad.mkv", output="bad.mkv")
