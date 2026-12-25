@@ -1,0 +1,217 @@
+/// MPEG audio Layer I and II: MPEG-1 and the half sampling rates of MPEG-2, in mono, stereo, joint stereo
+/// and dual channel.
+///
+/// Limits: the checksum is not verified, free format streams are refused, and every frame must have the
+/// rate and the channels of the first one. As in FFmpeg nothing is taken off the start, so the sound
+/// begins with the 481 samples that the filter banks need.
+namespace mp2dec
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Interleaved samples from -1 to 1.
+pub struct Sound {
+    pub rate: u64
+    pub channels: u64
+    pub samples: Vec<f32>
+}
+
+/// A step that means no samples.
+const NO_STEP: u64 = 99
+
+/// Bits from the most significant end. Past the end come zeros.
+struct Bits { d: Vec<u8>, at: u64 }
+
+fn Bits.read(mut b: Bits, count: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..count {
+        let byte = b.at >> 3
+        let bit = if byte < b.d.len() { (b.d[byte] >> (7 - (b.at & 7)).to_u8() & 1).to_u64() } else { 0 }
+        v = v << 1 | bit
+        b.at += 1
+    }
+    v
+}
+
+pub struct Decoder {
+    priv bank: Bank
+    priv scales: Vec<f64>
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder { bank: bank_new(), scales: [std.f64.pow(2.0, 1.0 - i.to_f64() / 3.0) for i in 0..64] }
+}
+
+/// The allocation and scale factors of a frame, by channel * 32 + band.
+struct Shares {
+    steps: [u64; 64]
+    scales: [u64; 192]
+}
+
+/// The allocation of a Layer I frame. A step is then the number of bits, 2 to 15.
+fn shares1(mut b: Bits, h: Head) -> Shares {
+    let r = Shares { steps: [NO_STEP; 64], scales: [63; 192] }
+    for band in 0u64..32 {
+        let own = if band < h.bound { h.channels } else { 1 }
+        for c in 0..own {
+            let code = b.read(4)
+            // 15 is forbidden. Its samples cannot be told, so the band is silent.
+            if code == 0 || code == 15 { continue }
+            r.steps[c * 32 + band] = code + 1
+            if own < h.channels { r.steps[32 + band] = code + 1 }
+        }
+    }
+    for band in 0u64..32 {
+        for c in 0..h.channels { if r.steps[c * 32 + band] != NO_STEP { r.scales[(c * 32 + band) * 3] = b.read(6) } }
+    }
+    r
+}
+
+fn shares2(mut b: Bits, h: Head) -> Shares {
+    let r = Shares { steps: [NO_STEP; 64], scales: [63; 192] }
+    for band in 0..h.bands {
+        let own = if band < h.bound { h.channels } else { 1 }
+        for c in 0..own {
+            let code = b.read(code_bits(h.table, band))
+            if code == 0 { continue }
+            r.steps[c * 32 + band] = step_of(h.table, band, code)
+            if own < h.channels { r.steps[32 + band] = r.steps[band] }
+        }
+    }
+    let ways: [u64; 64] = [0; 64]
+    for band in 0..h.bands {
+        for c in 0..h.channels { if r.steps[c * 32 + band] != NO_STEP { ways[c * 32 + band] = b.read(2) } }
+    }
+    for band in 0..h.bands {
+        for c in 0..h.channels {
+            let i = c * 32 + band
+            if r.steps[i] == NO_STEP { continue }
+            let first = b.read(6)
+            let second = if ways[i] == 0 || ways[i] == 3 { b.read(6) } else { first }
+            let third = if ways[i] == 0 || ways[i] == 1 { b.read(6) } else if ways[i] == 3 { second } else { first }
+            r.scales[i * 3] = first
+            r.scales[i * 3 + 1] = second
+            r.scales[i * 3 + 2] = third
+        }
+    }
+    r
+}
+
+/// Three samples in a row of one Layer II band, as fractions of the scale factor.
+fn read_three(mut b: Bits, step: u64) -> [f64; 3] {
+    let levels = STEPS[step]
+    let raw: [u64; 3] = [0; 3]
+    if STEP_BITS[step] == 0 {
+        let code = b.read(if step == 0 { 5 } else if step == 1 { 7 } else { 10 })
+        for i in 0u64..3 { raw[i] = code % levels; code /= levels }
+    } else {
+        for i in 0u64..3 { raw[i] = b.read(STEP_BITS[step]) }
+    }
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0u64..3 { out[i] = (2 * raw[i].to_i64() + 1 - levels.to_i64()).to_f64() / levels.to_f64() }
+    out
+}
+
+/// Decodes the frame at the start of `d`, whose header is `h`, and adds its samples to `out`. Gives false,
+/// and adds silence, when the frame says more than its size holds.
+pub fn Decoder.frame(mut t: Decoder, h: Head, d: [u8], mut out: Vec<f32>) -> bool {
+    let start = out.len()
+    for _ in 0..h.samples() * h.channels { out.push(0.0f32) }
+    if d.len() < h.size || h.size < h.body { return false }
+    let b = Bits { d: std.slice.to_vec(d[0..h.size]), at: h.body * 8 }
+    let bands: Vec<f64> = Vec.filled(h.samples() * 2, 0.0)
+    if h.layer == 1 { t.read1(mut b, h, mut bands) } else { t.read2(mut b, h, mut bands) }
+    if b.at > h.size * 8 { return false }
+    let blocks = h.samples() / 32
+    for i in 0..blocks {
+        t.bank.step()
+        for c in 0..h.channels {
+            let from = (c * blocks + i) * 32
+            t.bank.block(c, bands[from..from + 32], mut out, start + i * 32 * h.channels + c, h.channels)
+        }
+    }
+    true
+}
+
+/// Reads the band samples of a frame, by channel, then block, then band.
+fn Decoder.read1(t: Decoder, mut b: Bits, h: Head, mut bands: [f64]) {
+    let shares = shares1(mut b, h)
+    for i in 0u64..12 {
+        for band in 0u64..32 {
+            let own = if band < h.bound { h.channels } else { 1 }
+            for c in 0..own {
+                let bits = shares.steps[c * 32 + band]
+                if bits == NO_STEP { continue }
+                let levels = (1i64 << bits.to_i64()) - 1
+                let v = (2 * b.read(bits).to_i64() + 1 - levels).to_f64() / levels.to_f64()
+                for k in c..(if own < h.channels { h.channels } else { c + 1 }) {
+                    bands[(k * 12 + i) * 32 + band] = v * t.scales[shares.scales[(k * 32 + band) * 3]]
+                }
+            }
+        }
+    }
+}
+
+fn Decoder.read2(t: Decoder, mut b: Bits, h: Head, mut bands: [f64]) {
+    let shares = shares2(mut b, h)
+    for part in 0u64..12 {
+        for band in 0..h.bands {
+            let own = if band < h.bound { h.channels } else { 1 }
+            for c in 0..own {
+                let step = shares.steps[c * 32 + band]
+                if step == NO_STEP { continue }
+                let three = read_three(mut b, step)
+                for k in c..(if own < h.channels { h.channels } else { c + 1 }) {
+                    let scale = t.scales[shares.scales[(k * 32 + band) * 3 + part / 4]]
+                    for i in 0u64..3 { bands[(k * 36 + part * 3 + i) * 32 + band] = three[i] * scale }
+                }
+            }
+        }
+    }
+}
+
+/// Where the first frame starts: past ID3v2 tags and past bytes that are no frame. A frame counts when
+/// another one follows it, or when it ends the data.
+pub fn first_frame(d: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at + 10 <= d.len() && d[at] == 0x49 && d[at + 1] == 0x44 && d[at + 2] == 0x33 {
+        let size: u64 = 0
+        for i in 6u64..10 { size = size << 7 | (d[at + i] & 0x7F).to_u64() }
+        at += 10 + size + if d[at + 5] & 0x10 != 0 { 10 } else { 0 }
+    }
+    // A frame has at most 1792 bytes, so a stream shows itself early. Other data is not searched for long.
+    let stop = std.num.min(d.len(), at + 65536)
+    while at < stop {
+        if read_head(d, at) is .Some(h) { if frame_stands(d, at, h) { return .Some(at) } }
+        at += 1
+    }
+    .None
+}
+
+fn frame_stands(d: [u8], at: u64, h: Head) -> bool {
+    let end = at + h.size
+    if h.size < h.body || end > d.len() { return false }
+    if end + 4 > d.len() || (d[end] == 0x54 && d[end + 1] == 0x41 && d[end + 2] == 0x47) { return true }
+    if read_head(d, end) is .Some(next) { next.layer == h.layer && next.rate == h.rate } else { false }
+}
+
+/// Decodes a stream to at most `most` numbers. Bytes between frames are skipped, a frame that is cut off
+/// at the end is left out, and a damaged frame gives silence.
+pub fn decode(d: [u8], most: u64) -> Sound fails { Error } {
+    let .Some(at) = first_frame(d) else { fail Error { reason: "no MPEG Layer I or II sound found" } }
+    let .Some(first) = read_head(d, at) else { fail Error { reason: "no MPEG Layer I or II sound found" } }
+    let out = Sound { rate: first.rate, channels: first.channels, samples: [] }
+    let t = Decoder.new()
+    let next = at
+    while at + 4 <= d.len() {
+        let .Some(h) = read_head(d, at) else { at += 1; continue }
+        if h.layer != first.layer || (at != next && !frame_stands(d, at, h)) { at += 1; continue }
+        if h.size < h.body || at + h.size > d.len() { break }
+        if h.rate != first.rate || h.channels != first.channels { fail Error { reason: "the sound changes its format at byte $at" } }
+        if out.samples.len() + h.samples() * h.channels > most { fail Error { reason: "the sound is too long to hold in memory" } }
+        t.frame(h, d[at..at + h.size], mut out.samples)
+        at += h.size
+        next = at
+    }
+    out
+}
