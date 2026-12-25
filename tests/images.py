@@ -568,22 +568,22 @@ def check_sequences(work):
     for n in range(6):
         (src / f"late_{n + 7:03d}.png").write_bytes((src / f"in_{n + 1:03d}.png").read_bytes())
     for ext in ("png", "jpg"):
-        for container in ("mp4", "mkv"):
-            out = work / f"seq_{ext}.{container}"
-            bmpeg("-framerate", "10", "-i", str(src / f"in_%03d.{ext}"), str(out))
+        for container, codec in (("mp4", []), ("mkv", []), ("mkv", ["-c:v", "ffv1"])):
+            out = work / f"seq_{ext}{len(codec)}.{container}"
+            bmpeg("-framerate", "10", "-i", str(src / f"in_%03d.{ext}"), *codec, str(out))
             count, duration, size = probe(out)
             assert (count, size) == (6, (W, H)), (ext, container, count, size)
             assert abs(duration - 0.6) < 0.02, (ext, container, duration)
             times = packet_times(out)
             assert all(abs(t - i / 10) < 0.005 for i, t in enumerate(times)), times
-            floor = 24 if container == "mp4" else 30
+            floor = 30 if codec else 24
             for i in (0, 3, 5):
                 want = rgb(src / f"in_{i + 1:03d}.{ext}")
                 got = video_frame(out, i, (W, H))
                 value = psnr(got, want)
                 if VERBOSE:
-                    print(f"  sequence {ext} {container} frame {i}: {value:.1f} dB")
-                assert value >= floor, (ext, container, i, value)
+                    print(f"  sequence {ext} {container} {codec} frame {i}: {value:.1f} dB")
+                assert value >= floor, (ext, container, codec, i, value)
     # A start number, and a frame rate written as a fraction.
     out = work / "late.mp4"
     bmpeg("-start_number", "7", "-framerate", "30000/1001", "-i", str(src / "late_%03d.png"), str(out))
