@@ -94,6 +94,14 @@ def moved():
     ])
 
 
+def turned():
+    over("rotate with transparent corners", [
+        ("turn_none", "format=yuva420p,rotate=0.3:c=none"), ("turn_half", "format=yuva420p,rotate=0.3:c=red@0.5"),
+        ("turn_plain", "format=yuva420p,rotate=0.3:c=red"), ("turn_opaque", "rotate=0.3:c=none"),
+        ("turn_moving", "format=yuva420p,rotate=t*2:c=none:ow=180:oh=ow"),
+        ("turn_faint", "format=yuva420p,lutyuv=a=153,rotate=0.3:c=none")])
+
+
 def ranges():
     single("scale from one range to another", [
         ("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
@@ -117,4 +125,4 @@ def refusals():
 
 
 if __name__ == "__main__":
-    graphs.main((blends, tables, keys, moved, ranges, refusals))
+    graphs.main((blends, tables, keys, moved, turned, ranges, refusals))
