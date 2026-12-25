@@ -1,0 +1,799 @@
+namespace app
+
+// `-f concat -i list.txt` and `-stream_loop N`. Both play several files, or one file several times, as if
+// they were one input. The pictures go into a temporary MP4 or MOV file without being decoded. So does
+// the sound when it is copied. Otherwise the sound of each file is decoded on its own, so that nothing is
+// heard where two files meet, and goes along as PCM. The rest of the command line then reads that file.
+
+/// The most plays of all files together, and the most samples in the tracks that are made.
+const JOIN_PLAYS: u64 = 100000
+const JOIN_SAMPLES: u64 = 1 << 24
+
+/// PCM is moved in pieces of this many bytes.
+const JOIN_CHUNK: u64 = 1 << 20
+
+/// The most files in one list.
+const JOIN_FILES: u64 = 4096
+
+/// An input that has to be joined first.
+struct JoinAsk {
+    /// Where its options begin among the arguments, and where its name is.
+    from: u64
+    name: u64
+    /// How many inputs come before it.
+    order: u64
+    /// Whether it is a list of files, whose names are checked unless `safe` is false.
+    listed: bool = false
+    safe: bool = true
+    /// What `-stream_loop` says.
+    loops: Option<i64> = .None
+}
+
+/// What the outputs take from the joined input.
+struct JoinWant {
+    pictures: bool = false
+    sound: bool = false
+    /// Whether an output copies the sound.
+    copied: bool = false
+}
+
+/// A file of a list, and how long it lasts when the list says so.
+struct JoinPlay {
+    path: str
+    lasts: Option<u64> = .None
+}
+
+/// One file, as far as the joining needs it. All times are in nanoseconds.
+priv struct JoinFile {
+    /// Its tracks in the order of the joined file, pictures first.
+    picks: Vec<mp4write.CopyPick>
+    /// When the file begins, as its picks count time.
+    begin: i64
+    lasts: u64
+    /// When each of its sounds begins after the start of the file.
+    heard: Vec<u64>
+}
+
+/// The first input that has to be joined, or none.
+fn join_ask(args: [str]) -> Option<JoinAsk> fails { Problem } {
+    let ask = JoinAsk { from: 0, name: 0, order: 0 }
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let key = args[i]
+        if cli_flag(key) || cli_global(key) || key == "-dn" || key == "-re" { i += 1; continue }
+        let value = args[i + 1]
+        if key == "-f" && value == "concat" { ask.listed = true }
+        if key == "-safe" { ask.safe = value != "0" }
+        if key == "-stream_loop" { ask.loops = .Some(join_count(value)?) }
+        if key == "-i" {
+            if ask.listed || ask.loops.is_some() {
+                ask.name = i + 1
+                return .Some(ask)
+            }
+            ask = JoinAsk { from: i + 2, name: 0, order: ask.order + 1 }
+        }
+        i += 2
+    }
+    .None
+}
+
+/// The value of `-stream_loop`: how often to play again, or -1 for no end.
+priv fn join_count(value: str) -> i64 fails { Problem } {
+    if value == "-1" { return -1 }
+    let count = number(value)?
+    if count >= JOIN_PLAYS { fail Problem { message: "-stream_loop plays at most $JOIN_PLAYS times" } }
+    count.to_i64()
+}
+
+/// The arguments with the joined file in the place of the input.
+fn join_replaced(args: [str], ask: JoinAsk, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let ours = i >= ask.from && i < ask.name
+        let key = args[i]
+        let gone = key == "-safe" || key == "-stream_loop" || key == "-protocol_whitelist" || key == "-auto_convert" || ask.listed && key == "-f"
+        if ours && gone { i += 2; continue }
+        out.push(if i == ask.name { path.clone() } else { key.clone() })
+        i += 1
+    }
+    out
+}
+
+/// What the outputs after `ask` take from it.
+fn join_want(args: [str], ask: JoinAsk) -> JoinWant {
+    let first: u64 = 0
+    for i in 0..args.len() - 1 { if args[i] == "-i" { first = i + 2 } }
+    let want = JoinWant {}
+    let one = JoinWant { pictures: true, sound: true }
+    let (video, audio, both) = ("", "", "")
+    let mapped = false
+    let graph = false
+    for i in 0..args.len() { if cli_key(args[i]) == "-filter_complex" { graph = true } }
+    let i = first
+    while i < args.len() {
+        let key = cli_key(args[i])
+        if key == "-vn" { one.pictures = false }
+        if key == "-an" { one.sound = false }
+        if cli_flag(key) || cli_global(key) || key == "-dn" { i += 1; continue }
+        if i + 1 < args.len() && key.starts_with("-") && key != "-" {
+            let value = args[i + 1]
+            if key == "-c:a" { audio = value.clone() }
+            if key == "-c" { both = value.clone() }
+            if key == "-map" {
+                if !mapped { one = JoinWant { pictures: graph, sound: graph }; mapped = true }
+                let parts = value.split(":")
+                if parts[0] == "${ask.order}" {
+                    if parts.len() == 1 || !parts[1].starts_with("a") { one.pictures = true }
+                    if parts.len() == 1 || !parts[1].starts_with("v") { one.sound = true }
+                }
+            }
+            i += 2
+            continue
+        }
+        // The name of an output ends its options.
+        if join_only_sound(key) { one.pictures = false }
+        want.pictures = want.pictures || one.pictures
+        want.sound = want.sound || one.sound
+        if one.sound && (audio == "copy" || audio == "" && both == "copy") { want.copied = true }
+        one = JoinWant { pictures: true, sound: true }
+        audio = ""
+        both = ""
+        mapped = false
+        i += 1
+    }
+    want
+}
+
+/// Whether a file of this name holds only sound.
+priv fn join_only_sound(path: str) -> bool {
+    for end in [".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".ac3", ".eac3", ".mp2", ".mka"] {
+        if path.ends_with(end) { return true }
+    }
+    false
+}
+
+priv fn join_is_movie(path: str) -> bool {
+    path.ends_with(".mp4") || path.ends_with(".mov") || path.ends_with(".m4a") || path.ends_with(".m4v")
+}
+
+priv fn join_is_still(path: str) -> bool {
+    for end in [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".ppm", ".pgm", ".svg"] {
+        if path.ends_with(end) { return true }
+    }
+    false
+}
+
+/// The next word of a line of a list, as FFmpeg reads it: a backslash keeps the byte after it, and
+/// everything between two single quotes is kept as it is.
+fn join_word(line: [u8], mut at: u64) -> str fails { Problem } {
+    let out: Vec<u8> = []
+    while at < line.len() && (line[at] == 32 || line[at] == 9) { at += 1 }
+    while at < line.len() && line[at] != 32 && line[at] != 9 {
+        let c = line[at]
+        at += 1
+        if c == 92 && at < line.len() { out.push(line[at]); at += 1; continue }
+        if c != 39 { out.push(c); continue }
+        while at < line.len() && line[at] != 39 { out.push(line[at]); at += 1 }
+        at += 1
+    }
+    std.text.from_utf8(out) ?? fail Problem { message: "the list of files is not UTF-8 text" }
+}
+
+/// Whether FFmpeg takes this name from a list without `-safe 0`: a relative one of plain letters, digits,
+/// `_`, `-` and dots, where no part begins with a dot.
+fn join_is_safe(name: str) -> bool {
+    let start = true
+    for c in std.bytes.of_str(name) {
+        let plain = c >= 48 && c <= 57 || c | 32 >= 97 && c | 32 <= 122 || c == 95 || c == 45
+        if plain { start = false; continue }
+        if start { return false }
+        if c == 47 { start = true } else if c != 46 { return false }
+    }
+    true
+}
+
+/// The files that the list at `list` names. Names are relative to the folder of the list.
+fn join_list(text: str, list: str, safe: bool) -> Vec<JoinPlay> fails { Problem } {
+    let folder = ""
+    let bytes = std.bytes.of_str(list)
+    for i in 0..bytes.len() { if bytes[i] == 47 { folder = list[0..i + 1].clone() } }
+    let plays: Vec<JoinPlay> = []
+    for line in text.split("\n") {
+        let row = std.slice.to_vec(std.bytes.of_str(line))
+        if row.len() > 0 && row[row.len() - 1] == 13 { let _ = row.truncate(row.len() - 1) }
+        let at: u64 = 0
+        let key = join_word(row, mut at)?
+        if key == "" || key.starts_with("#") || key == "ffconcat" || key.starts_with("file_packet_meta") { continue }
+        let value = join_word(row, mut at)?
+        if key == "file" {
+            if value == "" { fail Problem { message: "a file without a name in $list" } }
+            if safe && !join_is_safe(value) { fail Problem { message: "Unsafe file name '$value', add -safe 0 before -i to allow it" } }
+            let name = if value.starts_with("file:") { value[5..value.len()].clone() } else { value.clone() }
+            if name.contains("://") { fail Problem { message: "a list can only name local files: $name" } }
+            if plays.len() == JOIN_FILES { fail Problem { message: "a list can name at most $JOIN_FILES files" } }
+            plays.push(JoinPlay { path: if name.starts_with("/") { name.clone() } else { "$folder$name" } })
+            continue
+        }
+        if key != "duration" { fail Problem { message: "'$key' is not supported in a list of files" } }
+        if plays.is_empty() { fail Problem { message: "'duration' has to follow a file in $list" } }
+        plays[plays.len() - 1].lasts = .Some(time_ns(value)?)
+    }
+    if plays.is_empty() { fail Problem { message: "no files in $list" } }
+    plays
+}
+
+/// How long the outputs need an input that never ends, in nanoseconds.
+priv fn join_limit(args: [str], ask: JoinAsk) -> u64 needs { std.sys.Fs, netinput.Native } fails { Problem, std.sys.IoError } {
+    let endless = "-stream_loop -1 needs -t or -shortest, so that the output has an end"
+    for i in 0..args.len() {
+        let key = cli_key(args[i])
+        if key == "-vf" || key == "-af" || key == "-filter_complex" {
+            let text = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            if text.contains("setpts=") && !text.contains("setpts=PTS-STARTPTS") || text.contains("atempo=") {
+                fail Problem { message: "-stream_loop -1 cannot be used with a filter that changes the speed, give a number instead" }
+            }
+        }
+    }
+    // The end of the input itself.
+    for i in ask.from..ask.name {
+        if args[i] == "-t" || args[i] == "-to" { return time_ns(args[i + 1])? }
+    }
+    let first: u64 = 0
+    let shortest: Option<u64> = .None
+    let group: u64 = 0
+    for i in 0..args.len() - 1 {
+        if args[i] != "-i" { continue }
+        first = i + 2
+        let other = i + 1 != ask.name
+        let unending = false
+        for k in group..i { if args[k] == "-f" || args[k] == "-loop" || args[k] == "-stream_loop" { unending = true } }
+        group = i + 2
+        if other && !unending && !join_is_still(args[i + 1]) {
+            let lasts = join_length(args[i + 1])?
+            if lasts > 0 { shortest = .Some(std.num.min(shortest ?? lasts, lasts)) }
+        }
+    }
+    let most: u64 = 0
+    let limit: Option<u64> = .None
+    let from: u64 = 0
+    let short = false
+    for i in first..args.len() {
+        let last = i + 1 == args.len()
+        if args[i] == "-shortest" { short = true }
+        if !last && args[i] == "-ss" { from = time_ns(args[i + 1])? }
+        if !last && (args[i] == "-t" || args[i] == "-to") { limit = .Some(time_ns(args[i + 1])? + if args[i] == "-t" { from } else { 0 }) }
+        let named = !args[i].starts_with("-") && (i == first || !args[i - 1].starts_with("-") || cli_flag(args[i - 1]) || cli_global(args[i - 1]))
+        if !last && !named { continue }
+        if short && shortest is .Some(end) { limit = .Some(std.num.min(limit ?? end, end)) }
+        let .Some(end) = limit else { fail Problem { message: endless } }
+        most = std.num.max(most, end)
+        limit = .None
+        from = 0
+        short = false
+    }
+    most
+}
+
+/// How long a file lasts, or zero when nobody knows.
+priv fn join_length(path: str) -> u64 needs { std.sys.Fs, netinput.Native } fails { Problem, std.sys.IoError } {
+    if path == "-" || path.starts_with("pipe:") || netinput.is_url(path) { return 0 }
+    let info = std.sys.Fs.stat(path)?
+    if !(info.kind is .File) { return 0 }
+    let (_, length) = ffp_span(ffp_open(path, info.len)?)
+    std.num.min(length ?? 0, LONGEST_NS / 1000) * 1000
+}
+
+/// Runs a command line with an input that has to be joined first. False when there is none.
+fn join_call(args: [str]) -> bool needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let .Some(ask) = join_ask(args)? else { return false }
+    join_check(args, ask)?
+    if !ask.listed && ask.loops is .Some(0) {
+        stream_run(join_replaced(args, ask, args[ask.name]))?
+        return true
+    }
+    let base = join_base(args[args.len() - 1])?
+    defer join_clean(base)
+    let made = try { join_made(args, ask, base)? } catch {
+        mp4write.Error { reason } => fail Problem { message: reason },
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+        Problem { message } => fail Problem { message },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    stream_run(join_replaced(args, ask, made))?
+    true
+}
+
+/// Refuses what cannot work before any file is read.
+priv fn join_check(args: [str], ask: JoinAsk) needs { std.sys.Fs, netinput.Native } fails { Problem, std.sys.IoError } {
+    let what = if ask.listed { "-f concat" } else { "-stream_loop" }
+    let path = args[ask.name]
+    let piped = path == "-" || path == "pipe:" || path == "pipe:0"
+    if netinput.is_url(path) || piped && !ask.listed { fail Problem { message: "$what needs a local file" } }
+    if !ask.listed && join_is_still(path) { fail Problem { message: "-stream_loop needs a film or sound, a picture is repeated by -loop 1" } }
+    for i in ask.from..ask.name {
+        if args[i] == "-f" && args[i + 1] != "concat" { fail Problem { message: "$what does not work with -f ${args[i + 1]}" } }
+        if args[i] == "-ss" && ask.loops.is_some() { fail Problem { message: "-ss before a repeated input is not supported" } }
+    }
+    let output = args[args.len() - 1]
+    if output.starts_with("-") || netinput.is_url(output) { return }
+    for item in args { if item == "-y" { return } }
+    if std.sys.Fs.exists(output)? && std.sys.Fs.stat(output)?.kind is .File { fail Problem { message: "output already exists: $output" } }
+}
+
+/// The beginning of the names of the temporary files, next to the output.
+priv fn join_base(output: str) -> str needs { std.sys.Fs, netinput.Native } fails { Problem, std.sys.IoError } {
+    let near = if output.starts_with("-") || netinput.is_url(output) || output.starts_with("/dev/") || output.contains(":") { "bmpeg" } else { output.clone() }
+    for n in 0..100 {
+        let base = "$near.$n.tmp"
+        let used = false
+        for end in JOIN_ENDS { if std.sys.Fs.exists("$base$end")? { used = true } }
+        if !used { return base }
+    }
+    fail Problem { message: "too many temporary files next to $near" }
+}
+
+/// The endings of the temporary files: the joined file in the forms it can have, the joined sounds, and
+/// the pictures and the sound of the file at hand.
+const JOIN_ENDS: [str; 14] = [
+    ".mp4", ".mov", ".wav", ".mp3", ".txt", ".one.wav",
+    ".0.wav", ".1.wav", ".2.wav", ".3.wav", ".4.wav", ".5.wav", ".6.wav", ".7.wav",
+]
+
+/// The most sounds of one file.
+const JOIN_SOUNDS: u64 = 8
+
+priv fn join_clean(base: str) needs { std.sys.Fs } {
+    for end in JOIN_ENDS { carry_remove("$base$end") }
+    // Pictures taken out of other containers stand in files that are numbered from zero.
+    let i: u64 = 0
+    while i < JOIN_FILES && join_there("$base.f$i.mp4") {
+        carry_remove("$base.f$i.mp4")
+        i += 1
+    }
+}
+
+priv fn join_there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Makes the joined file and returns its name.
+priv fn join_made(args: [str], ask: JoinAsk, base: str) -> str needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError, mp4read.Error, mp4write.Error } {
+    let want = join_want(args, ask)
+    let path = args[ask.name]
+    let listed: Vec<JoinPlay> = [JoinPlay { path: path.clone() }]
+    if ask.listed {
+        let list = path.clone()
+        if !(path != "-" && path != "pipe:" && path != "pipe:0") { list = "$base.txt"; carry_spool(list)? }
+        let text = std.text.from_utf8(load(list)?) ?? fail Problem { message: "the list of files is not UTF-8 text" }
+        listed = join_list(text, if list == path { path } else { "" }, ask.safe)?
+    }
+    // Every file is opened once, however often it plays.
+    let paths: Vec<str> = []
+    let order: Vec<u64> = []
+    for play in listed {
+        if join_is_still(play.path) { fail Problem { message: "pictures are not supported in a list of files: ${play.path}" } }
+        let at: u64 = 0
+        while at < paths.len() && paths[at] != play.path { at += 1 }
+        if at == paths.len() { paths.push(play.path.clone()) }
+        order.push(at)
+    }
+    let mp3 = want.sound && want.copied && join_all_end(paths, ".mp3")
+    // 16-bit WAV files hold the samples that decoding them gives.
+    let copied = want.copied && !join_all_end(paths, ".wav")
+    let files: Vec<mp4read.TrackFile> = []
+    let parts: Vec<JoinFile> = []
+    for i in 0..paths.len() {
+        let (file, part) = join_open(paths[i], i, base, want, copied && !mp3)?
+        if file is .Some(opened) {
+            if files.len() != i { fail Problem { message: "${paths[i]} has pictures and other files of the list have none" } }
+            files.push(opened)
+        }
+        parts.push(part)
+    }
+    if !files.is_empty() && files.len() != paths.len() { fail Problem { message: "not every file of the list has pictures" } }
+    let lengths: Vec<u64> = []
+    for k in 0..order.len() {
+        let lasts = listed[k].lasts ?? parts[order[k]].lasts
+        if lasts == 0 || lasts > LONGEST_NS { fail Problem { message: "the length of ${listed[k].path} is unknown" } }
+        lengths.push(lasts)
+    }
+    // A film repeats when its longest stream has ended, and the sound of a copy ends with whole packets.
+    if ask.loops.is_some() && !ask.listed && copied && want.sound && !files.is_empty() {
+        lengths[0] = std.num.max(lengths[0], join_heard_ns(files[0]))
+    }
+    join_repeat(args, ask, mut order, mut lengths)?
+    if mp3 { return join_mp3(paths, order, base)? }
+    if copied || !want.sound { return join_copied(files, parts, order, lengths, [], base, !ask.listed)? }
+    let sounds = parts[0].heard.len()
+    if files.is_empty() {
+        if sounds == 0 { fail Problem { message: "${paths[0]} has no sound" } }
+        if sounds > 1 { sounds = 1 }
+    }
+    let heard: Vec<str> = []
+    for j in 0..sounds {
+        let name = if files.is_empty() { "$base.wav" } else { "$base.$j.wav" }
+        join_sound(paths, parts, order, lengths, j, !files.is_empty(), base, name)?
+        heard.push(name)
+    }
+    if files.is_empty() { return "$base.wav" }
+    join_copied(files, parts, order, lengths, heard, base, !ask.listed)?
+}
+
+/// How long the packets of the longest track of sound last. The last one counts as whole, even when the
+/// table of the file gives it less time.
+priv fn join_heard_ns(file: mp4read.TrackFile) -> u64 {
+    let longest: u64 = 0
+    for t in file.tracks {
+        if !t.sound || t.deltas.is_empty() || t.scale == 0 { continue }
+        let ticks: u64 = 0
+        for d in t.deltas { ticks += d }
+        let last = t.deltas[t.deltas.len() - 1]
+        if t.deltas[0] > last { ticks += t.deltas[0] - last }
+        longest = std.num.max(longest, ticks / t.scale * 1000000000 + ticks % t.scale * 1000000000 / t.scale)
+    }
+    longest
+}
+
+priv fn join_all_end(paths: [str], end: str) -> bool {
+    for path in paths { if !path.ends_with(end) { return false } }
+    true
+}
+
+/// Repeats the plays as `-stream_loop` asks.
+priv fn join_repeat(args: [str], ask: JoinAsk, mut order: Vec<u64>, mut lengths: Vec<u64>) needs { std.sys.Fs, netinput.Native } fails { Problem, std.sys.IoError } {
+    let .Some(loops) = ask.loops else { return }
+    let once: u64 = 0
+    for lasts in lengths { once += lasts }
+    // One more than needed, because the length of a file and the end of its last packet can differ.
+    let more = if loops < 0 { join_limit(args, ask)? / once + 1 } else { loops.to_u64() }
+    let count = order.len()
+    if more >= JOIN_PLAYS / count { fail Problem { message: "-stream_loop plays at most $JOIN_PLAYS files" } }
+    for _ in 0..more {
+        for i in 0..count { order.push(order[i]); lengths.push(lengths[i]) }
+    }
+}
+
+/// Opens the file `i` of the join. Without pictures to join and sound to copy there is no file to open.
+priv fn join_open(path: str, i: u64, base: str, want: JoinWant, copied: bool) -> (Option<mp4read.TrackFile>, JoinFile) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError, mp4read.Error, mp4write.Error } {
+    let info = std.sys.Fs.stat(path)?
+    if !(info.kind is .File) { fail Problem { message: "expected a regular file: $path" } }
+    let part = JoinFile { picks: [], begin: 0, lasts: 0, heard: [] }
+    let name = path.clone()
+    if !join_is_movie(path) {
+        let seen = ffp_open(path, info.len)?
+        let (from, length) = ffp_span(seen)
+        let pictures = false
+        let shown: i64 = 0
+        for s in seen.streams {
+            let start = ffp_scaled_time(s.start ?? 0, s.tick.num * 1000000, s.tick.den) - (from ?? 0)
+            if s.kind == "audio" { part.heard.push(std.num.max(start, 0).to_u64() * 1000) }
+            // A cover is no film.
+            if s.kind != "video" || s.codec == "mjpeg" || s.codec == "png" || pictures { continue }
+            pictures = true
+            shown = std.num.max(start, 0)
+        }
+        part.lasts = std.num.min(length ?? 0, LONGEST_NS / 1000) * 1000
+        if !(pictures && want.pictures) && !copied { return (.None, part) }
+        name = "$base.f$i.mp4"
+        let step: Vec<str> = ["-loglevel".clone(), "error".clone(), "-i".clone(), path.clone()]
+        if copied { step.push("-c".clone()) } else { step.push("-an".clone()); step.push("-c:v".clone()) }
+        step.push("copy".clone())
+        step.push(name.clone())
+        stream_run(step)?
+        if !copied { part.begin = 0 - shown * 1000 }
+    }
+    let file = mp4read.open_tracks(name)?
+    join_picks(file, mut part, want, copied, name == path)?
+    if part.picks.is_empty() { return (.None, part) }
+    (.Some(move file), part)
+}
+
+/// Chooses the tracks of an opened file. `whole` says that it is the file itself, with its sound.
+priv fn join_picks(file: mp4read.TrackFile, mut part: JoinFile, want: JoinWant, copied: bool, whole: bool) fails { mp4write.Error } {
+    let sounds: Vec<mp4write.CopyPick> = []
+    let first: Option<u64> = .None
+    let end: u64 = 0
+    let files = [file.clone()]
+    for n in 0..file.tracks.len() {
+        let t = file.tracks[n]
+        if t.spans.is_empty() || !t.sound && !t.pictures() { continue }
+        let p = mp4write.copy_pick(files, 0, n)?
+        let from = mp4write.copy_begin(files, p)
+        first = .Some(std.num.min(first ?? from, from))
+        end = std.num.max(end, mp4write.copy_ends(files, p))
+        if t.sound { sounds.push(p) } else if want.pictures { part.picks.push(p) }
+    }
+    let from = first ?? 0
+    part.lasts = std.num.max(part.lasts, end - std.num.min(from, end))
+    if whole || copied {
+        part.begin = from.to_i64()
+        part.heard = [mp4write.copy_begin(files, p) - from for p in sounds]
+    } else if !part.picks.is_empty() {
+        // The pictures begin as late after the sound as they do in the file they come from.
+        part.begin += from.to_i64()
+    }
+    if copied && want.sound { for p in sounds { part.picks.push(p) } }
+}
+
+/// `value` ticks of a clock of `from` a second in ticks of one of `to`, to the nearest.
+priv fn join_scaled(value: i64, from: u64, to: u64) -> i64 {
+    if from == to { return value }
+    let size = if value < 0 { (0 - value).to_u64() } else { value.to_u64() }
+    let whole = size / from * to + (size % from * to + from / 2) / from
+    if value < 0 { 0 - whole.to_i64() } else { whole.to_i64() }
+}
+
+/// One track of the joined file: the `n`-th of each file, one after the other.
+fn join_track(files: [mp4read.TrackFile], picks: [mp4write.CopyPick], begins: [i64], order: [u64], lengths: [u64]) -> mp4read.TrackInfo fails { Problem } {
+    let places = mp4read.track_places(files)
+    let model = files[order[0]].tracks[picks[order[0]].track]
+    let opening = picks[order[0]]
+    let out = model.clone()
+    out.spans = []
+    out.deltas = []
+    out.shifts = []
+    out.keys = []
+    out.title = []
+    let to = model.scale
+    let ns: u64 = 1000000000
+    let turned = false
+    let keyed = false
+    for p in picks { if !files[p.file].tracks[p.track].keys.is_empty() { keyed = true } }
+    let lead = std.num.max(0, opening.wait.to_i64() - join_scaled(begins[order[0]], ns, to))
+    let origin = opening.start.to_i64() - lead
+    let before: u64 = 0
+    let last: i64 = 0
+    let lasts: i64 = 1
+    let end: i64 = 0
+    for k in 0..order.len() {
+        let p = picks[order[k]]
+        let t = files[p.file].tracks[p.track]
+        let base = origin + join_scaled(before.to_i64(), ns, to) - join_scaled(begins[order[k]], ns, to)
+        let at: u64 = 0
+        let sorted = t.shifts.is_empty()
+        for i in p.first..p.end {
+            let shown = at.to_i64() + if sorted { 0 } else { t.shifts[i] }
+            let here = t.spans[i]
+            let after = shown >= (p.start + p.length).to_i64()
+            if t.sound && after { break }
+            if k > 0 && !t.sound && shown + t.deltas[i].to_i64() <= p.start.to_i64() || k + 1 < order.len() && !t.sound && after {
+                fail Problem { message: "a file with pictures hidden by its edit list cannot be joined without encoding it first" }
+            }
+            let moved = base + join_scaled((p.wait + at).to_i64() - p.start.to_i64(), t.scale, to)
+            if out.spans.is_empty() { last = moved } else {
+                let next = std.num.max(last + 1, moved)
+                out.deltas.push((next - last).to_u64())
+                last = next
+            }
+            lasts = std.num.max(1, join_scaled(t.deltas[i].to_i64(), t.scale, to))
+            if !t.sound {
+                let shift = base + join_scaled(p.wait.to_i64() + shown - p.start.to_i64(), t.scale, to) - last
+                if shift != 0 { turned = true }
+                out.shifts.push(shift)
+            }
+            if keyed { out.keys.push(t.is_key(i)) }
+            out.spans.push(mp4read.Span { at: places[p.file] + here.at, size: here.size })
+            at += t.deltas[i]
+        }
+        end = base - origin + join_scaled((p.wait + p.length).to_i64(), t.scale, to)
+        before += lengths[k]
+        if out.spans.len() > JOIN_SAMPLES { fail Problem { message: "the joined files are too long" } }
+    }
+    out.deltas.push(lasts.to_u64())
+    if !turned { out.shifts = [] }
+    out.wait = lead.to_u64()
+    out.start = opening.start
+    out.length = std.num.max(1i64, end - lead).to_u64()
+    out
+}
+
+/// Writes the joined tracks, with the sounds of the WAV files in `heard` next to them.
+priv fn join_copied(files: [mp4read.TrackFile], parts: [JoinFile], order: [u64], lengths: [u64], heard: [str], base: str, tagged: bool) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError, mp4read.Error, mp4write.Error } {
+    if files.is_empty() { fail Problem { message: "nothing to join" } }
+    let tracks: Vec<mp4read.TrackInfo> = []
+    let begins: Vec<i64> = [part.begin for part in parts]
+    for n in 0..parts[0].picks.len() {
+        let picks: Vec<mp4write.CopyPick> = []
+        for i in 0..parts.len() {
+            if parts[i].picks.len() != parts[0].picks.len() { fail Problem { message: "the files to join do not have the same tracks" } }
+            let p = parts[i].picks[n]
+            p.file = i
+            if !mp4read.track_alike(files[0].tracks[parts[0].picks[n].track], files[i].tracks[p.track]) {
+                fail Problem { message: "the files to join are encoded differently, encode them the same way first" }
+            }
+            picks.push(p)
+        }
+        tracks.push(join_track(files, picks, begins, order, lengths)?)
+    }
+    let all: Vec<mp4read.TrackFile> = [mp4read.track_joined(files, move tracks)?]
+    let picks: Vec<mp4write.CopyPick> = []
+    for n in 0..parts[0].picks.len() { picks.push(mp4write.copy_pick(all, 0, n)?) }
+    for path in heard {
+        all.push(join_pcm(path)?)
+        picks.push(mp4write.copy_pick(all, all.len() - 1, 0)?)
+    }
+    let quicktime = files[0].quicktime
+    let total: u64 = 0
+    for lasts in lengths { total += lasts }
+    let plan = TagPlan { quicktime, cover: false, from_ns: 0, until_ns: total }
+    let extra = if tagged { carry_extras(files[0], [], plan)? } else { [] }
+    let path = if quicktime { "$base.mov" } else { "$base.mp4" }
+    let _ = mp4write.copy_tracks(all, picks, mp4write.CopyForm { quicktime, sound_only: false, extra }, path)?
+    path
+}
+
+/// Joins MP3 files frame by frame.
+priv fn join_mp3(paths: [str], order: [u64], base: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = "$base.mp3"
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let frames: Vec<Vec<u8>> = []
+    let kinds: Vec<(u64, u64)> = []
+    for name in paths {
+        let data = load(name)?
+        let file = raw_track(name, data.clone())?
+        let out: Vec<u8> = []
+        for s in file.tracks[0].spans { out.push_bytes(data[s.at..s.at + s.size]) }
+        frames.push(move out)
+        kinds.push((file.tracks[0].rate, file.tracks[0].channels))
+        if kinds[kinds.len() - 1] != kinds[0] { fail Problem { message: "the files to join are encoded differently, encode them the same way first" } }
+    }
+    for i in order { std.sys.Fs.write_all(fd, frames[i])? }
+    path
+}
+
+/// What the header of a WAV file that bmpeg wrote says.
+priv struct JoinWave {
+    rate: u64
+    channels: u64
+    /// Where the samples begin, and how many bytes of them there are.
+    from: u64
+    bytes: u64
+}
+
+priv fn join_wave(path: str) -> JoinWave needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let len = std.sys.Fs.stat(path)?.len
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = join_read(fd, 0, std.num.min(len, 4096))?
+    let w = JoinWave { rate: 0, channels: 0, from: 0, bytes: 0 }
+    let at: u64 = 12
+    while at + 8 <= head.len() {
+        let size = join_le(head, at + 4, 4)
+        if raw_tag(head, at, "fmt ") && at + 24 <= head.len() {
+            w.channels = join_le(head, at + 10, 2)
+            w.rate = join_le(head, at + 12, 4)
+            if join_le(head, at + 22, 2) != 16 { break }
+        }
+        if raw_tag(head, at, "data") {
+            w.from = at + 8
+            w.bytes = len - w.from
+            break
+        }
+        at += 8 + size + size % 2
+    }
+    if w.from == 0 || w.rate == 0 { fail Problem { message: "the sound of a joined file cannot be read" } }
+    if w.channels < 1 || w.channels > 2 { fail Problem { message: "only files with one or two channels of sound can be joined, add -c copy or make them stereo first" } }
+    w.bytes -= w.bytes % (w.channels * 2)
+    w
+}
+
+priv fn join_le(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size { v = v | d[at + i].to_u64() << i * 8 }
+    v
+}
+
+priv fn join_read(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(size)
+    let got: u64 = 0
+    while got < size {
+        let more = std.sys.Fs.read_at(fd, at + got, size - got, mut chunk)?
+        if more == 0 { fail Problem { message: "a temporary file ended early" } }
+        got += more
+    }
+    chunk.into_vec()
+}
+
+/// The WAV file at `path` as a track.
+priv fn join_pcm(path: str) -> mp4read.TrackFile needs { std.sys.Fs } fails { Problem, std.sys.IoError, mp4read.Error } {
+    let w = join_wave(path)?
+    let t = raw_info("ipcm", w.rate, w.channels)
+    t.pcm = .Some(mp4read.TrackPcm { bytes: 2, big: false, signed: true, float: false })
+    let unit = w.channels * 2
+    let at: u64 = 0
+    while at < w.bytes {
+        let size = std.num.min(1024 * unit, w.bytes - at)
+        raw_push(mut t, w.from + at, size, size / unit)?
+        at += size
+    }
+    mp4read.track_disk(move t, path)?
+}
+
+/// Decodes the sound `n` of every file and writes the plays one after the other into the WAV file
+/// `target`. When it goes with pictures, each begins where its file does, with silence before it or
+/// without its end if need be.
+priv fn join_sound(paths: [str], parts: [JoinFile], order: [u64], lengths: [u64], n: u64, timed: bool, base: str, target: str) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    if n >= JOIN_SOUNDS { fail Problem { message: "at most $JOIN_SOUNDS sounds of a file can be joined" } }
+    let one = "$base.one.wav"
+    let raw = "$base.txt.pcm"
+    // All samples go into one file without a header first, each file once.
+    let from: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let (rate, channels) = (0u64, 0u64)
+    let store = std.sys.Fs.open(raw, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move store)
+    defer carry_remove(raw)
+    let stored: u64 = 0
+    for i in 0..paths.len() {
+        from.push(stored)
+        if n >= parts[i].heard.len() { sizes.push(0); continue }
+        let step: Vec<str> = ["-loglevel".clone(), "error".clone(), "-i".clone(), paths[i].clone()]
+        if parts[i].heard.len() > 1 { step.push("-map".clone()); step.push("0:a:$n") } else { step.push("-vn".clone()) }
+        if rate != 0 {
+            step.push("-ar".clone())
+            step.push("$rate")
+            step.push("-ac".clone())
+            step.push("$channels")
+        }
+        step.push(one.clone())
+        stream_run(step)?
+        let w = join_wave(one)?
+        if rate == 0 { rate = w.rate; channels = w.channels }
+        if w.rate != rate || w.channels != channels { fail Problem { message: "the sounds of the files cannot be made alike" } }
+        join_move(one, w.from, w.bytes, store)?
+        carry_remove(one)
+        sizes.push(w.bytes)
+        stored += w.bytes
+    }
+    if rate == 0 { fail Problem { message: "the files to join have no sound" } }
+    // Where each play begins, in bytes of the joined sound.
+    let unit = channels * 2
+    let spots: Vec<u64> = []
+    let before: u64 = 0
+    let total: u64 = 0
+    for k in 0..order.len() {
+        let i = order[k]
+        let heard = if n < parts[i].heard.len() { parts[i].heard[n] } else { 0 }
+        let spot = if timed { copy_ticks(before + heard, rate) * unit } else { total }
+        spots.push(spot)
+        if sizes[i] > 0 { total = spot + sizes[i] }
+        before += lengths[k]
+    }
+    if total / unit / 1024 > JOIN_SAMPLES { fail Problem { message: "the joined files are too long" } }
+    let fd = std.sys.Fs.open(target, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = try { sound.wav_header(rate, channels, total)? } catch { e => fail Problem { message: "WAV: $e" } }
+    std.sys.Fs.write_all(fd, head)?
+    let at: u64 = 0
+    for k in 0..order.len() {
+        let i = order[k]
+        if sizes[i] == 0 { continue }
+        while at < spots[k] {
+            let size = std.num.min(JOIN_CHUNK, spots[k] - at)
+            std.sys.Fs.write_all(fd, std.Vec.filled(size, 0u8))?
+            at += size
+        }
+        // The next play with sound ends this one.
+        let end = spots[k] + sizes[i]
+        let next = k + 1
+        while next < order.len() && sizes[order[next]] == 0 { next += 1 }
+        if next < order.len() { end = std.num.min(end, spots[next]) }
+        if end <= at { continue }
+        join_move(raw, from[i] + (at - spots[k]), end - at, fd)?
+        at = end
+    }
+}
+
+/// Appends `size` bytes from `at` on of the file at `path` to an open one.
+priv fn join_move(path: str, at: u64, size: u64, out: std.os.Fd) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let done: u64 = 0
+    while done < size {
+        let piece = std.num.min(JOIN_CHUNK, size - done)
+        std.sys.Fs.write_all(out, join_read(fd, at + done, piece)?)?
+        done += piece
+    }
+}
