@@ -716,6 +716,11 @@ def he_aac():
 
 def ac3():
     suite("ac3.py")
+    suite("ac3_encode.py")
+
+
+def mp2():
+    suite("mp2.py")
 
 
 def alac():
@@ -724,6 +729,7 @@ def alac():
 
 def vorbis():
     suite("vorbis.py")
+    suite("vorbis_encode.py")
 
 
 def audio_filters():
@@ -866,6 +872,7 @@ with tempfile.TemporaryDirectory() as tmp:
     audio_formats()
     he_aac()
     ac3()
+    mp2()
     alac()
     vorbis()
     audio_filters()
