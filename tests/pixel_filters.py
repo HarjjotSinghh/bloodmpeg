@@ -162,7 +162,8 @@ def steadied():
 
 def ranges():
     """An FFV1 file gets limited range at the end of the graph, unless the options ask for full range.
-    On processors other than x86 the two that change the size may be 1 away: see SCALED in graphs.py."""
+    On processors other than x86 the two that change the size may be 1 away: see SCALED in graphs.py.
+    With `-color_range pc` FFmpeg turns `narrow` back to full range, which stretches that error: it may be 2 away."""
     cases = [("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
              ("narrow", "scale=320:192:in_range=pc:out_range=tv:flags=bilinear")]
     bad = []
@@ -174,9 +175,10 @@ def ranges():
             base.convert(*args, f"out_{tail}")
             base.differ_times(name, base.times(f"out_{tail}"), base.times("a.mp4"))
             got, want = base.pixels(f"out_{tail}"), base.pixels(f"ff_{tail}")
-            most = 0 if graphs.SAME_ROUNDING or name == "wide_same" else 1
-            if len(got) != len(want) or any(abs(x - y) > most for x, y in zip(got, want)):
-                bad.append(name + "".join(full))
+            most = 0 if graphs.SAME_ROUNDING or name == "wide_same" else 2 if full and name == "narrow" else 1
+            worst = max((abs(x - y) for x, y in zip(got, want)), default=0)
+            if len(got) != len(want) or worst > most:
+                bad.append(f"{name}{''.join(full)} by {worst}")
     assert not bad, f"{bad} differ from FFmpeg"
     print(f"PASS {2 * len(cases)} graphs: scale from one range to another", flush=True)
 
