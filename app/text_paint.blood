@@ -1,0 +1,303 @@
+namespace app
+
+// Draws a laid-out ASS event: shadows, outlines or boxes, and the text with its karaoke colours,
+// turned, softened and cut by `\clip`. The masks are painted by app/text_subs.blood.
+
+/// Glyphs drawn together. It keeps the outline of a run below the rasterizer's limit.
+priv const SUB_MAX_RUN: u64 = 48
+/// The largest outline in pixels.
+priv const SUB_MAX_BORDER: f64 = 256.0
+/// An outline that grows in one direction only still needs a width in the other.
+priv const SUB_THIN: f64 = 0.02
+
+struct SubImage { mask: glyph.Mask, ink: TextInk }
+
+/// The images of an event: shadows first, then outlines and boxes, then the text.
+struct SubDrawn { shadows: Vec<SubImage>, edges: Vec<SubImage>, fills: Vec<SubImage>, bytes: u64 }
+
+/// The state that all runs of an event share.
+priv struct SubPaint { g: Geometry, scale: SubScale, shift: f64, around: SubPoint, fades: bool }
+
+/// The colours of a run at one moment. Pixels left of `cut` get `left`, the others `right`. A
+/// `bare` run has no outline yet.
+@derive(Copy)
+priv struct SubSung { left: u64, right: u64, cut: Option<i64>, bare: bool }
+
+/// One piece of a run: its shape before and after it is turned is the same path, in pixels.
+priv struct SubPiece { from: u64, to: u64, fill: glyph.Path }
+
+/// Adds a rectangle to an outline, whose y axis points up. The corners go clockwise like a glyph's.
+priv fn sub_bar(mut o: glyph.Outline, left: f64, top: f64, right: f64, bottom: f64) {
+    for p in [(left, top), (right, top), (right, bottom), (left, bottom)] {
+        o.xs.push(p.0)
+        o.ys.push(0.0 - p.1)
+        o.on.push(true)
+    }
+    o.ends.push(o.xs.len())
+}
+
+/// The outline of the glyphs `from..to`, which share a look, on the baseline `base`.
+priv fn sub_outline(l: SubLayout, f: glyph.Font, s: AssStyle, from: u64, to: u64, base: f64, scale: SubScale)
+    -> glyph.Outline fails { Problem } {
+    let unit = sub_unit(f, s, scale)
+    let wide = unit * std.f64.min(s.scale_x, 10000.0) / 100.0
+    let high = unit * std.f64.min(s.scale_y, 10000.0) / 100.0
+    let slant = sub_slant(f, s) * wide
+    let heavy = sub_heavy(f, s, scale)
+    let all = glyph.Outline.new()
+    for i in from..to {
+        let x = sub_eighth(l.glyphs[i].x)
+        if x > 100000.0 || x < -100000.0 { continue }
+        let o = try { f.outline(l.glyphs[i].id)? } catch { glyph.Error { reason } => fail Problem { message: "subtitles: $reason" } }
+        o.transform(wide, 0.0, slant, high, x + heavy, heavy - base)
+        all.append(o)
+    }
+    let left = l.glyphs[from].x
+    let right = l.glyphs[to - 1].x + l.glyphs[to - 1].step
+    let thick = f.underline_size.to_f64() * high / 2.0
+    if s.under && thick > 0.0 {
+        let y = base - f.underline_at.to_f64() * high
+        sub_bar(mut all, left, y - thick, right, y + thick)
+    }
+    if s.strike {
+        // DejaVu's place and width of the line. The reader does not give the font's own.
+        let y = base - 0.259 * f.units.to_f64() * high
+        let half = 0.025 * f.units.to_f64() * high
+        sub_bar(mut all, left, y - half, right, y + half)
+    }
+    all
+}
+
+/// How far a font without a bold style grows on each side, as FreeType's emboldening does it.
+priv fn sub_heavy(f: glyph.Font, s: AssStyle, scale: SubScale) -> f64 {
+    if s.bold && !f.bold { sub_unit(f, s, scale) * f.units.to_f64() / 128.0 } else { 0.0 }
+}
+
+/// The shape of the glyphs `from..to` before they are turned.
+priv fn sub_run_path(l: SubLayout, e: SubText, f: glyph.Font, s: AssStyle, from: u64, to: u64, base: f64, scale: SubScale)
+    -> glyph.Path fails { Problem } {
+    let g = l.glyphs[from]
+    if g.code >= SUB_SHAPE {
+        let shape = e.shapes[(g.code - SUB_SHAPE).to_u64()].clone()
+        let unit = sub_shape_unit(shape, s, scale)
+        return shape.path(unit.0, unit.1, sub_eighth(g.x), base - g.up)?
+    }
+    let o = sub_outline(l, f, s, from, to, base, scale)?
+    try { o.flatten()? } catch { glyph.Error { reason } => fail Problem { message: "subtitles: $reason" } }
+}
+
+priv fn sub_moved(p: glyph.Path, dx: f64, dy: f64) -> glyph.Path {
+    glyph.Path { xs: [x + dx for x in p.xs], ys: [y + dy for y in p.ys], ends: p.ends.clone() }
+}
+
+/// Draws `p` grown by `across` and `down`, then softened. The mask may reach outside of the picture
+/// as far as `soft` brings pixels back in.
+priv fn sub_mask(p: glyph.Path, across: f64, down: f64, g: Geometry, soft: SubSoft) -> glyph.Mask {
+    let reach = soft.reach().to_i64()
+    let all = text_frame(g)
+    let clip = glyph.Clip { left: all.left - reach, top: all.top - reach, right: all.right + reach, bottom: all.bottom + reach }
+    let m = p.render_wide(across, down, clip)
+    if soft.none() { m } else { soft.apply(m) }
+}
+
+/// Takes the glyphs out of their outline, as libass does under see-through text.
+priv fn sub_hollow(mut edge: glyph.Mask, fill: glyph.Mask) {
+    for y in 0..fill.height {
+        let row = fill.top + y.to_i64() - edge.top
+        if row < 0 || row >= edge.height.to_i64() { continue }
+        for x in 0..fill.width {
+            let column = fill.left + x.to_i64() - edge.left
+            if column < 0 || column >= edge.width.to_i64() { continue }
+            let at = row.to_u64() * edge.width + column.to_u64()
+            let g = fill.data[y * fill.width + x]
+            let o = edge.data[at]
+            edge.data[at] = if o > g { o - g / 2 } else { 0 }
+        }
+    }
+}
+
+fn sub_ink(color: u64) -> TextInk {
+    text_rgb(((color & 255) << 16) | (color & 0xff00) | ((color >> 16) & 255), 255 - (color >> 24))
+}
+
+/// The outline's width `v` in pixels at `scale`, which is `edge_x` or `edge_y`.
+fn sub_border(v: f64, scale: f64) -> f64 { std.f64.min(v * scale, SUB_MAX_BORDER) }
+
+priv fn sub_shadow(v: f64, scale: f64) -> f64 { sub_eighth(std.num.clamp(v * scale, -4096.0, 4096.0)) }
+
+priv fn SubDrawn.add(mut d: SubDrawn, move mask: glyph.Mask, color: u64, rank: u64) {
+    if mask.data.is_empty() || (color >> 24) == 255 { return }
+    d.bytes += mask.data.len()
+    let image = SubImage { mask, ink: sub_ink(color) }
+    if rank == 0 { d.shadows.push(move image) } else if rank == 1 { d.edges.push(move image) } else { d.fills.push(move image) }
+}
+
+/// The pixels of `m` from column `from` up to column `to` of the picture.
+priv fn sub_columns(m: glyph.Mask, from: i64, to: i64) -> glyph.Mask {
+    let a = std.num.clamp(from - m.left, 0, m.width.to_i64()).to_u64()
+    let b = std.num.clamp(to - m.left, 0, m.width.to_i64()).to_u64()
+    if a >= b { return glyph.Mask { left: m.left, top: m.top, width: 0, height: 0, data: [] } }
+    let data = Vec.with_capacity<u8>((b - a) * m.height)
+    for y in 0..m.height { data.push_bytes(m.data[y * m.width + a..y * m.width + b]) }
+    glyph.Mask { left: m.left + a.to_i64(), top: m.top, width: b - a, height: m.height, data }
+}
+
+/// How a run looks at `e.now`. `left` and `right` are where its ink begins and ends.
+priv fn sub_sung(e: SubText, s: AssStyle, late: bool, left: f64, right: f64) -> SubSung {
+    let done = SubSung { left: s.fill, right: s.fill, cut: .None, bare: false }
+    if s.sing == 0 { return done }
+    let song = e.songs[s.sing - 1]
+    let waits = SubSung { left: s.second, right: s.second, cut: .None, bare: song.kind == 2 }
+    if late || song.kind != 1 { return if e.now >= (if late { song.end } else { song.start }) { done } else { waits } }
+    if e.now >= song.end { return done }
+    if e.now < song.start { return waits }
+    let at = sub_round(left + (right - left) * (e.now - song.start) / (song.end - song.start))
+    SubSung { left: s.fill, right: s.second, cut: .Some(std.num.clamp(at, -1000000.0, 1000000.0).to_i64()), bare: false }
+}
+
+/// Draws one piece of a run on the baseline `base`.
+priv fn sub_paint_piece(mut d: SubDrawn, p: SubPaint, l: SubLayout, s: AssStyle, piece: SubPiece, base: f64, turn: SubTurn, heavy: f64, sung: SubSung)
+    fails { Problem } {
+    let sharp = SubSoft { across: 0.0, down: 0.0, rounds: 0 }
+    let soft = sub_soft(s, p.scale)
+    let across = sub_border(s.border, p.scale.edge_x)
+    let down = sub_border(s.border_y, p.scale.edge_y)
+    let bordered = (across > 0.0 || down > 0.0) && !sung.bare
+    let boxed = s.frame == 3 && bordered
+    let fill = sub_mask(piece.fill, heavy, heavy, p.g, if bordered && !boxed { sharp } else { soft })
+    let edge = glyph.Path.new()
+    let grow = (heavy, heavy)
+    if boxed {
+        let first = l.glyphs[piece.from]
+        let last = l.glyphs[piece.to - 1]
+        try { edge.rectangle(first.x - across, base - first.up - down, last.x + last.step + across, base + first.down + down)? }
+        catch { glyph.Error { reason } => fail Problem { message: "subtitles: $reason" } }
+        if !sub_upright(s) { turn.apply(mut edge) }
+        grow = (0.0, 0.0)
+    } else {
+        edge = sub_moved(piece.fill, 0.0, 0.0)
+        if bordered { grow = (std.f64.max(heavy + across, SUB_THIN), std.f64.max(heavy + down, SUB_THIN)) }
+    }
+    let hollow = !boxed && bordered && (p.fades || (s.fill >> 24) > 0)
+    let dx = sub_shadow(s.shadow, p.scale.edge_x)
+    let dy = sub_shadow(s.shadow_y, p.scale.edge_y)
+    if (dx != 0.0 || dy != 0.0) && s.frame != 4 {
+        let m = sub_mask(sub_moved(edge, dx, dy), grow.0, grow.1, p.g, soft)
+        if hollow { sub_hollow(mut m, sub_mask(sub_moved(piece.fill, dx, dy), heavy, heavy, p.g, sharp)) }
+        d.add(move m, s.back, 0)
+    }
+    if bordered {
+        let m = sub_mask(edge, grow.0, grow.1, p.g, soft)
+        if hollow { sub_hollow(mut m, fill) }
+        d.add(move m, s.edge, 1)
+    }
+    if sung.cut is .Some(at) {
+        d.add(sub_columns(fill, -1000000000, at), sung.left, 2)
+        d.add(sub_columns(fill, at, 1000000000), sung.right, 2)
+    } else { d.add(move fill, sung.left, 2) }
+}
+
+/// Draws the glyphs `from..to` of one line, which share a look.
+priv fn sub_paint_run(mut d: SubDrawn, p: SubPaint, l: SubLayout, e: SubText, f: glyph.Font, from: u64, to: u64, base: f64) fails { Problem } {
+    let s = e.looks[l.glyphs[from].look].clone()
+    let turn = sub_turn(s, l.glyphs[from].x, base, l.glyphs[from].up, p.around)
+    let pieces: Vec<SubPiece> = []
+    let left = std.f64.MAX
+    let right = 0.0 - std.f64.MAX
+    let a = from
+    while a < to {
+        let b = std.num.min(a + SUB_MAX_RUN, to)
+        let fill = sub_run_path(l, e, f, s, a, b, base, p.scale)?
+        if !sub_upright(s) { turn.apply(mut fill) }
+        for x in fill.xs { left = std.f64.min(left, x); right = std.f64.max(right, x) }
+        pieces.push(SubPiece { from: a, to: b, fill })
+        a = b
+    }
+    let heavy = if l.glyphs[from].code >= SUB_SHAPE { 0.0 } else { sub_heavy(f, s, p.scale) }
+    let sung = sub_sung(e, s, l.glyphs[from].late, left - heavy, right + heavy)
+    for piece in pieces { sub_paint_piece(mut d, p, l, s, piece, base, turn, heavy, sung)? }
+}
+
+/// Draws a laid-out event moved down by `shift` pixels.
+fn sub_draw(l: SubLayout, e: SubText, fonts: SubFonts, g: Geometry, scale: SubScale, shift: f64) -> SubDrawn fails { Problem } {
+    let d = SubDrawn { shadows: [], edges: [], fills: [], bytes: 0 }
+    if l.glyphs.is_empty() { return d }
+    let turns = if e.around.is_some() { l.around } else { SubPoint { x: l.around.x, y: l.around.y + shift } }
+    let p = SubPaint { g, scale, shift, around: turns, fades: if e.fade is .Some(f) { f.shows(e.length) } else { false } }
+    if e.looks[0].frame == 4 { sub_paint_box(mut d, p, l, e.looks[0])? }
+    let from: u64 = 0
+    for line in 0..l.ends.len() {
+        while from < l.ends[line] {
+            let first = l.glyphs[from]
+            let to = from + 1
+            while to < l.ends[line] && first.code < SUB_SHAPE && l.glyphs[to].look == first.look { to += 1 }
+            sub_paint_run(mut d, p, l, e, fonts.list[first.font].font, from, to, l.bases[line] + shift)?
+            from = to
+        }
+    }
+    d.cut(e, p)?
+    d
+}
+
+/// One box behind the whole event, for BorderStyle 4.
+priv fn sub_paint_box(mut d: SubDrawn, p: SubPaint, l: SubLayout, s: AssStyle) fails { Problem } {
+    let grow = (sub_border(s.border, p.scale.edge_x), sub_border(s.border_y, p.scale.edge_y))
+    let more = (sub_round(s.shadow * p.scale.edge_x), sub_round(s.shadow_y * p.scale.edge_y))
+    let box = glyph.Path.new()
+    try {
+        box.rectangle(sub_round(l.left - grow.0) - more.0, sub_round(l.top + p.shift - grow.1) - more.1,
+            sub_round(l.right + grow.0) + more.0, sub_round(l.bottom + p.shift + grow.1) + more.1)?
+    } catch { glyph.Error { reason } => fail Problem { message: "subtitles: $reason" } }
+    d.add(box.render(0.0, text_frame(p.g)), s.back, 0)
+}
+
+/// Takes away what `\clip` and `\iclip` hide.
+priv fn SubDrawn.cut(mut d: SubDrawn, e: SubText, p: SubPaint) fails { Problem } {
+    if e.window is .Some(w) {
+        let at = sub_window(w, p.scale)
+        for i in 0..d.shadows.len() { sub_cut_window(mut d.shadows[i].mask, at, w.outside) }
+        for i in 0..d.edges.len() { sub_cut_window(mut d.edges[i].mask, at, w.outside) }
+        for i in 0..d.fills.len() { sub_cut_window(mut d.fills[i].mask, at, w.outside) }
+    }
+    if e.stencil is .Some(shape) {
+        let path = shape.path(shape.unit * p.scale.x, shape.unit * p.scale.y, 0.0, 0.0)?
+        let cover = path.render(0.0, text_frame(p.g))
+        for i in 0..d.shadows.len() { sub_cut_shape(mut d.shadows[i].mask, cover, e.outside) }
+        for i in 0..d.edges.len() { sub_cut_shape(mut d.edges[i].mask, cover, e.outside) }
+        for i in 0..d.fills.len() { sub_cut_shape(mut d.fills[i].mask, cover, e.outside) }
+    }
+}
+
+/// The rectangle of `w` in whole pixels.
+priv fn sub_window(w: SubWindow, scale: SubScale) -> glyph.Clip {
+    glyph.Clip { left: sub_place(w.left * scale.x), top: sub_place(w.top * scale.y), right: sub_place(w.right * scale.x), bottom: sub_place(w.bottom * scale.y) }
+}
+
+priv fn sub_place(v: f64) -> i64 { std.num.clamp(std.f64.floor(v), -1000000000.0, 1000000000.0).to_i64() }
+
+/// Clears the pixels of `m` outside of `w`, or those inside when `outside` is set.
+priv fn sub_cut_window(mut m: glyph.Mask, w: glyph.Clip, outside: bool) {
+    for y in 0..m.height {
+        let row = m.top + y.to_i64()
+        let in_rows = row >= w.top && row < w.bottom
+        for x in 0..m.width {
+            let column = m.left + x.to_i64()
+            if (in_rows && column >= w.left && column < w.right) == outside { m.data[y * m.width + x] = 0 }
+        }
+    }
+}
+
+/// Multiplies `m` with the coverage `c`, or with what `c` leaves free when `outside` is set.
+priv fn sub_cut_shape(mut m: glyph.Mask, c: glyph.Mask, outside: bool) {
+    for y in 0..m.height {
+        let row = m.top + y.to_i64() - c.top
+        for x in 0..m.width {
+            let column = m.left + x.to_i64() - c.left
+            let inside = row >= 0 && row < c.height.to_i64() && column >= 0 && column < c.width.to_i64()
+            let cover: u64 = if inside { c.data[row.to_u64() * c.width + column.to_u64()].to_u64() } else { 0 }
+            if outside { cover = 255 - cover }
+            let at = y * m.width + x
+            m.data[at] = ((m.data[at].to_u64() * cover + 255) >> 8).to_u8()
+        }
+    }
+}
