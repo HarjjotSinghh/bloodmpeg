@@ -33,7 +33,7 @@ enum BoardOp {
     /// The part of picture `a` at `x`, `y` that a zoom of `p` shows, at the size `w` by `h`.
     Zoom { w: u64, h: u64 },
     /// `rotate` by the angle `p` of every picture.
-    Turn { from: Geometry, to: Geometry, fill: Yuv, smooth: bool },
+    Turn { from: Geometry, to: Geometry, fill: Yuv, veil: u8, smooth: bool },
     /// `hqdn3d` on picture `a`; `b` is the result before it.
     Denoise { tables: Denoise },
     /// Scales the alpha of picture `a` by `p`, or drops it when `p` is negative.
@@ -42,10 +42,22 @@ enum BoardOp {
     Text { layer: u64 },
     /// Work on fields of the three pictures from link `a` on, see `field_cel`.
     Field { job: FieldJob },
+    /// Mixes picture `a` with `b`, at `p` seconds as number `x`.
+    Blend { job: BlendJob },
+    /// `count` pictures from link `a` on, each at its place on a ground of one colour.
+    Place { count: u64, w: u64, h: u64, ground: Yuv, places: Vec<(u64, u64)> },
+    /// Work on every pixel of picture `a`, see `pixel_cel`. `b` is the result before it if the
+    /// filter needs that, and `y` is 1 while `enable` is off.
+    Pixel { job: PixelJob },
     /// Mixes the first two of four pictures from link `a` on with weight `x`, see `rate_cel`.
     Ease { mix: RateMix },
     /// The most typical of `count` pictures from link `a` on.
     Pick { count: u64 },
+    /// `deshake` on the first picture from link `a` on. The others are the one that came before it
+    /// and what was made of that, see `shake_cel`.
+    Steady { job: ShakeJob },
+    /// Notes what picture `a`, number `x` at `y` parts of `den` in a second, holds.
+    Info { den: u64, sums: bool, alpha: bool },
 }
 
 /// One recipe. `op` counts into `Board.ops`; the meaning of the rest depends on it.
@@ -96,6 +108,8 @@ priv fn Board.needs_of(board: Board, id: u64, mut out: Vec<u64>) {
         .Stack { count, .. } => count,
         .Tile { count, .. } => count,
         .Field { .. } => 3,
+        .Steady { .. } => 3,
+        .Place { count, .. } => count,
         .Pick { count } => count,
         .Ease { .. } => 4,
         _ => 0,
@@ -109,8 +123,8 @@ priv fn Board.needs_of(board: Board, id: u64, mut out: Vec<u64>) {
 }
 
 /// The working state while the pictures are made: how often each one is still needed and the
-/// finished ones that wait. `place` maps a picture to its cell.
-struct Easel { uses: Vec<u32>, place: Vec<u32>, cells: Vec<Option<Cel>>, free: Vec<u32>, bytes: u64, texts: Vec<Option<TextLayer>> }
+/// finished ones that wait. `place` maps a picture to its cell. `notes` are lines to print.
+struct Easel { uses: Vec<u32>, place: Vec<u32>, cells: Vec<Option<Cel>>, free: Vec<u32>, bytes: u64, texts: Vec<Option<TextLayer>>, notes: Vec<str> }
 
 priv const EASEL_EMPTY: u32 = 4294967295
 
@@ -129,7 +143,7 @@ fn easel_new(board: Board, wanted: [ReelSlot]) -> Easel {
         board.needs_of(id, mut needs_)
         for d in needs_ { uses[d] += 1 }
     }
-    Easel { uses, place: Vec.filled<u32>(n, EASEL_EMPTY), cells: [], free: [], bytes: 0, texts: [] }
+    Easel { uses, place: Vec.filled<u32>(n, EASEL_EMPTY), cells: [], free: [], bytes: 0, texts: [], notes: [] }
 }
 
 priv fn Easel.put(mut e: Easel, id: u64, move cel: Cel) fails { Problem } {
@@ -234,7 +248,7 @@ priv fn Easel.make(mut e: Easel, board: Board, id: u64) -> Cel fails { Problem }
             sheet
         },
         .Zoom { w, h } => cel_zoom(e.get(pic.a)?, w, h, pic.p, pic.x, pic.y),
-        .Turn { from, to, fill, smooth } => cel_each(e.get(pic.a)?, .Rotate { angle: pic.p, size: to, fill, smooth }, from, to),
+        .Turn { from, to, fill, veil, smooth } => cel_each(e.get(pic.a)?, .Rotate { angle: pic.p, size: to, fill, veil, smooth }, from, to),
         .Denoise { tables } => {
             let cel = e.get(pic.a)?
             let state: Vec<u16> = []
@@ -254,6 +268,25 @@ priv fn Easel.make(mut e: Easel, board: Board, id: u64) -> Cel fails { Problem }
             }
             field_cel(job, move from, pic.x, pic.y)?
         },
+        .Blend { job } => {
+            let a = e.get(pic.a)?
+            let b = e.get(pic.b)?
+            blend_cel(job, move a, b, pic.p, pic.x.to_f64())?
+        },
+        .Place { count, w, h, ground, places } => {
+            let parts: Vec<Cel> = []
+            for k in pic.a..pic.a + count { parts.push(e.get(board.links[k])?) }
+            cel_place(move parts, w, h, ground, places)
+        },
+        .Pixel { job } => {
+            let cel = e.get(pic.a)?
+            let state: Vec<u16> = []
+            if pic.b != REEL_NONE {
+                let before = e.get(pic.b)?
+                state = std.mem.replace(mut before.state, [])
+            }
+            pixel_cel(job, move cel, move state, pic.p, pic.x, pic.y == 1)?
+        },
         .Ease { mix } => {
             let a = e.get(board.links[pic.a])?
             let b = e.get(board.links[pic.a + 1])?
@@ -267,6 +300,19 @@ priv fn Easel.make(mut e: Easel, board: Board, id: u64) -> Cel fails { Problem }
             let parts: Vec<Cel> = []
             for k in pic.a..pic.a + count { parts.push(e.get(board.links[k])?) }
             let .Some(cel) = parts.try_remove(rate_choice(parts)) else { fail Problem { message: "invalid filter graph" } }
+            cel
+        },
+        .Steady { job } => {
+            let cel = e.get(board.links[pic.a])?
+            let before: Option<(Cel, Cel)> = .None
+            if board.links[pic.a + 2] != REEL_NONE {
+                before = .Some((e.get(board.links[pic.a + 1])?, e.get(board.links[pic.a + 2])?))
+            }
+            shake_cel(job, move cel, before)
+        },
+        .Info { den, sums, alpha } => {
+            let cel = e.get(pic.a)?
+            e.notes.push(info_line(cel, pic.x, fx_time(pic.y, den), sums, alpha))
             cel
         },
         .Text { layer } => {

@@ -161,8 +161,9 @@ W, H = 320, 180
 PLAIN = "24,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1"
 
 
-def style(frame=1, border=2, shadow=0, bold=0, italic=0, fill="&H00FFFFFF", align=2, under=0, strike=0, spacing=0, back="&H00FF0000"):
-    return (f"24,{fill},&H0000FFFF,&H000000FF,{back},{bold},{italic},{under},{strike},100,100,{spacing},0,"
+def style(frame=1, border=2, shadow=0, bold=0, italic=0, fill="&H00FFFFFF", align=2, under=0, strike=0, spacing=0, back="&H00FF0000",
+          second="&H0000FFFF"):
+    return (f"24,{fill},{second},&H000000FF,{back},{bold},{italic},{under},{strike},100,100,{spacing},0,"
             f"{frame},{border},{shadow},{align},10,10,10,1")
 
 
@@ -307,6 +308,87 @@ def looks():
     burn("on a picture", script(["Hello\\Nthere"], style(shadow=2)), kind="testsrc2")
 
 
+BOX = "m 0 0 l 40 0 40 30 0 30"
+RING = "m 0 20 b 0 -6 40 -6 40 20 40 46 0 46 0 20 m 10 20 b 10 34 30 34 30 20 30 6 10 6 10 20"
+
+
+def drawings():
+    for name, text in (("box", "{\\p1}" + BOX), ("half units", "{\\p2}" + BOX), ("curve", "{\\p1}" + RING),
+                       ("spline", "{\\p1}m 0 0 s 40 0 40 40 0 40 c"), ("two shapes", "{\\p1}" + BOX + " m 60 0 l 90 0 75 30"),
+                       ("open", "{\\p1}m 0 0 l 40 0 40 40 n 0 60 l 40 60"), ("between", "ab{\\p1}" + BOX + "{\\p0}cd"),
+                       ("low", "ab{\\pbo15\\p1}" + BOX + "{\\p0}cd"), ("scaled", "{\\fscx150\\fscy50\\p1}" + BOX),
+                       ("placed", "{\\an7\\pos(50,40)\\p1}" + BOX), ("negative", "{\\an5\\pos(160,90)\\p1}m -20 -20 l 20 -20 20 20 -20 20")):
+        burn(f"draw {name}", script([text], style(border=0)))
+        burn(f"draw {name} edge", script([text], style(border=3, shadow=4)))
+    burn("draw wide", script(["{\\p1}" + RING], style()), w=640)
+    burn("draw double", script(["a{\\p1}" + RING], style()), w=640, h=360)
+
+
+def clips():
+    for name, tag in (("clip", "\\clip(130,140,170,165)"), ("iclip", "\\iclip(130,140,170,165)"), ("reversed", "\\clip(170,140,130,165)"),
+                      ("shape", "\\clip(m 130 130 l 200 140 150 180)"), ("not shape", "\\iclip(m 130 130 l 200 140 150 180)"),
+                      ("half shape", "\\clip(2,m 260 260 l 400 280 300 360)"), ("both", "\\clip(130,140,180,180)\\iclip(m 140 130 l 160 130 160 180 140 180)")):
+        burn(f"{name}", script([f"{{{tag}}}Hello"], style(shadow=3)))
+        burn(f"{name} double", script([f"{{{tag}}}Hello"], style(shadow=3)), w=640, h=360)
+    burn("clip box", script(["{\\clip(130,140,170,175)}Hello"], style(4)))
+
+
+def soft():
+    for name, tag in (("blur", "\\blur2"), ("blur big", "\\blur6"), ("be", "\\be1"), ("be more", "\\be4"), ("both", "\\be2\\blur1")):
+        burn(f"{name}", script([f"{{{tag}}}Hello"], style(border=0)))
+        burn(f"{name} edge", script([f"{{{tag}}}Hello"], style(shadow=4)))
+        burn(f"{name} box", script([f"{{{tag}}}Hello"], style(3)))
+    burn("blur double", script(["{\\blur2}Hello"], style()), w=640, h=360)
+    burn("blur half", script(["{\\blur2\\1a&H80&}Hello"], style()))
+    burn("blur out", script(["{\\an7\\pos(-20,-10)\\blur5}Hello"], style()))
+
+
+def turns():
+    for name, tag in (("frz", "\\frz30"), ("frz back", "\\frz-120"), ("frx", "\\frx40"), ("fry", "\\fry40"), ("all", "\\frx20\\fry-30\\frz15"),
+                      ("fax", "\\fax0.4"), ("fay", "\\fay0.3"), ("org", "\\org(60,60)\\frz20"), ("org placed", "\\pos(160,100)\\org(100,20)\\frz-15")):
+        burn(f"{name}", script([f"{{{tag}}}Hello"], style(border=0)))
+        burn(f"{name} lines", script([f"{{{tag}}}Hello\\Nyou"], style(border=0, under=-1)))
+    burn("frz edge", script(["{\\frz30}Hello"], style(shadow=4)))
+    burn("frz box", script(["{\\frz30}Hello"], style(3, shadow=4)))
+    burn("frz drawing", script(["{\\an5\\pos(160,90)\\frz30\\p1}" + BOX], style()))
+    burn("frz double", script(["{\\frz30}Hello"], style()), w=640, h=360)
+    burn("frz wide", script(["{\\frz30}Hello"], style()), w=640)
+    burn("frz two", script(["{\\frz10}Hello", "World"], style()))
+    burn("part turned", script(["He{\\frz20}llo{\\frz0}x"], style()))
+    burn("style angle", script(["Hello"]), ":force_style='Angle=25'")
+    burn("xbord", script(["{\\xbord6\\ybord1}Hello"], style()))
+    burn("xbord only", script(["{\\xbord6\\ybord0}Hello"], style()))
+    burn("xshad", script(["{\\xshad-6\\yshad3}Hello"], style()))
+
+
+def karaoke():
+    def sing(name, text, look=None, **more):
+        burn(f"sing {name}", script([text], look or style(second="&H0000FF00")), frames=10, **more)
+    sing("k", "{\\k20}one {\\k30}two {\\k20}three")
+    sing("kf", "{\\kf40}wide one {\\K40}two")
+    sing("ko", "{\\ko20}one {\\ko40}two")
+    sing("kt", "{\\kt30\\k10}one {\\kt10\\k30}two")
+    sing("lines", "{\\kf60}one two\\Nthree")
+    sing("looks", "{\\k30}one{\\1c&HFF0000&}two")
+    sing("half", "{\\1a&H80&\\kf50}one two")
+    sing("shadow", "{\\ko30}one {\\ko30}two", style(second="&H0000FF00", shadow=4))
+    sing("box", "{\\ko30}one {\\kf30}two", style(3, second="&H0000FF00"))
+    sing("turned", "{\\frz15\\kf80}one two")
+
+
+def moving():
+    def move(name, text, **more):
+        burn(name, script([text], style()), frames=12, **more)
+    move("move", "{\\move(60,60,220,150)}Hi")
+    move("move part", "{\\move(60,60,220,150,300,800)}Hi")
+    move("fade 7", "{\\fade(255,32,224,0,500,600,1100)}Hi")
+    move("grow", "{\\t(\\fs60)}Hi")
+    move("t times", "{\\t(200,800,\\frz40\\1c&H0000FF&)}Hi")
+    move("t power", "{\\t(0,1000,2,\\fscx200\\alpha&H80&)}Hi")
+    move("t clip", "{\\clip(100,100,120,180)\\t(0,1000,\\clip(100,100,220,180))}Hello")
+    move("t edge", "{\\t(0,500,\\bord8\\blur3)}Hi")
+
+
 def times():
     def event(start, end, text, layer=0):
         return f"Dialogue: {layer},0:00:{start:05.2f},0:00:{end:05.2f},Default,,0,0,0,,{text}"
@@ -334,8 +416,8 @@ def other_formats():
     result = bmpeg("-i", picture("black", W, H, 1), "-vf", f"ass={script(['Hello'])}", work / "ass.y4m")
     assert result.returncode == 0 and re.search(rb"ass: using the font \S+ for 'DejaVu Sans'", result.stderr), result.stderr
     (work / "ass.y4m").unlink()
-    result = bmpeg("-i", picture("black", W, H, 1), "-vf", f"subtitles={script([chr(0x65e5) + '{\\frz30}x'])}", work / "ass.y4m")
-    assert result.returncode == 0 and b"lacks some characters" in result.stderr and b"\\frz" in result.stderr, result.stderr
+    result = bmpeg("-i", picture("black", W, H, 1), "-vf", f"subtitles={script([chr(0x65e5) + 'x'])}", work / "ass.y4m")
+    assert result.returncode == 0 and b"lacks some characters" in result.stderr, result.stderr
 
 
 # ---- refusals ----
@@ -385,7 +467,10 @@ def hostile():
     texts = ["{" * 30000, "{\\" * 20000 + "}", "{\\fs1e9}A", "{\\fs99999}AAAA", "{\\bord1000}" + "x" * 3000, "{\\fscx100000\\fscy100000}A",
              "{\\pos(1e30,-99999999)}A", "{\\pos(nan,nan)}A", "\\N" * 5000, "a " * 20000, "{\\fsp-9999}abc", "{\\an99\\a99\\q99}x",
              "{\\fad(-5,99999999)}x", "{\\fs0\\fscx0}x", "{\\c&HZZ&\\alpha&\\r(}x", "\\", "{\\", "{}", "", "\u202eabc\u0301\ufeff", "{\\shad1000}x",
-             "{\\fad(0,0)}x", "{\\t(0,1,\\fs5)\\clip(0,0,1,1)}x"]
+             "{\\fad(0,0)}x", "{\\t(0,1,\\fs5)\\clip(0,0,1,1)}x",
+             "{\\p1}m 0 0 l 1e30 0 -1e30 nan b 1 2 3", "{\\p1}m 0 0 " + "s 5 5 9 9 1 1 c " * 3000, "{\\p99}m 0 0 l 9 9 0 9",
+             "{\\clip(1,m 0 0 b)\\iclip(99999999,-9,nan,1)}x", "{\\blur1e9\\be99999}x", "{\\frx90\\fry90\\frz1e9}x", "{\\fax1e9\\fay-1e9}x",
+             "{\\k1e30\\kf-5\\kt-9}x{\\ko0}y", "{\\org(1e30,-1e30)\\frz1}x", "{\\t(" * 5000, "{\\t(5,1,-3,\\fs9)\\move(1,2,3,4,9,-9)}x"]
     for text in texts:
         for more in ("ScaledBorderAndShadow: yes", "PlayResX: 1\nPlayResY: 1\nScaledBorderAndShadow: yes", "PlayResX: 0\nPlayResY: -7"):
             target = work / "hostile.y4m"
@@ -409,6 +494,12 @@ def main():
         layout()
         looks()
         times()
+        drawings()
+        clips()
+        soft()
+        turns()
+        karaoke()
+        moving()
         other_formats()
         for failure in failures:
             print("FAIL", *failure)
