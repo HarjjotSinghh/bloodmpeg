@@ -124,4 +124,13 @@ for mode in ("auto", "disabled", "make_zero", "make_non_negative", "1"):
     run(*args, "out.mp4")
     assert packets("out.mp4") == packets("ref.mp4"), (mode, packets("out.mp4"), packets("ref.mp4"))
 run("-i", "keys.mp4", "-c", "copy", "-tag:v", "hev1", "bad.mp4", refusal="-tag:v")
+
+for ext in ("mov", "mp4"):
+    args = ["-i", "plain.mp4", "-c", "copy", "-aspect", "4:3", "-timecode", "01:00:00:00"]
+    ff(*args, "ref." + ext)
+    run(*args, "out." + ext)
+    ref = streams_of("ref." + ext)
+    out = streams_of("out." + ext)
+    assert out[0]["display_aspect_ratio"] == ref[0]["display_aspect_ratio"] == "4:3"
+    assert out[1]["tags"]["timecode"] == ref[1]["tags"]["timecode"] == "01:00:00:00"
 print(f"{checks} cases passed")
