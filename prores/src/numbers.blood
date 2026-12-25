@@ -1,0 +1,243 @@
+namespace prores
+
+// The numbers of a slice: coefficients as Rice and exponential Golomb codes, and alpha samples as
+// differences and runs.
+
+/// The code of the first DC value, and of the others by the size of the difference before.
+const FIRST_DC: u64 = 0xB8
+const DC_CODES: [u64; 7] = [0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70]
+/// The different codes of runs and levels, and which of them follows a run or a level.
+const RUN_CODES: [u64; 6] = [0x04, 0x05, 0x06, 0x28, 0x29, 0x4C]
+const RUN_NEXT: [u32; 16] = [2, 2, 1, 1, 0, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 5]
+const LEVEL_CODES: [u64; 6] = [0x04, 0x05, 0x06, 0x0A, 0x28, 0x4C]
+const LEVEL_NEXT: [u32; 10] = [0, 3, 1, 2, 0, 4, 4, 4, 4, 5]
+
+/// How many bits the tables below look at.
+const QUICK_BITS: u64 = 10
+
+/// What the next bits stand for, for each code of runs and of levels with their sign. An entry has
+/// the value in the low 16 bits, then 8 bits for its length, then the code that comes next. It is 0
+/// where the number is longer than `QUICK_BITS`.
+struct Quick {
+    runs: [u32; 6144] = [0; 6144]
+    levels: [u32; 6144] = [0; 6144]
+}
+
+fn quick_new() -> Quick {
+    let q = Quick {}
+    for kind in 0u64..6 {
+        for bits in 0u64..1024 {
+            let start = Flow { hold: bits << (64 - QUICK_BITS), count: 64 }
+            let at = kind * 1024 + bits
+            let b = start
+            if (try b.number([], RUN_CODES[kind])) is .Ok(run) {
+                let long = 64 - b.count
+                if long <= QUICK_BITS { q.runs[at] = quick_entry(run, long, RUN_NEXT[std.num.min(run, 15)]) }
+            }
+            b = start
+            if (try b.number([], LEVEL_CODES[kind])) is .Ok(less) {
+                let long = 65 - b.count
+                if long > QUICK_BITS { continue }
+                let level = if b.get(1) == 1 { 0xFFFF - (less & 0xFFFF) } else { less + 1 }
+                q.levels[at] = quick_entry(level, long, LEVEL_NEXT[std.num.min(less + 1, 9)])
+            }
+        }
+    }
+    q
+}
+
+fn quick_entry(value: u64, long: u64, next: u32) -> u32 {
+    (value & 0xFFFF).to_u32() | ((long & 255).to_u32() << 16) | (next << 24)
+}
+
+/// Reads bits from the highest of `hold` down. Past the end of the data it supplies zero bits, so
+/// loops always end and the caller can compare `used` with what there was.
+@derive(Copy)
+struct Flow {
+    at: u64 = 0
+    hold: u64 = 0
+    count: u64 = 0
+}
+
+/// Tops up to at least 56 bits.
+@inline(always)
+@overflow(wrap)
+fn Flow.more(mut b: Flow, d: [u8]) {
+    if b.at + 8 > d.len() {
+        b.crawl(d)
+        return
+    }
+    let next = std.bytes.load_u64_be(d, b.at)
+    b.hold = b.hold | (next >> b.count)
+    let taken = (63 - b.count) >> 3
+    b.at += taken
+    b.count += taken * 8
+}
+
+/// Tops up byte by byte at the end of the data.
+@inline(never)
+fn Flow.crawl(mut b: Flow, d: [u8]) {
+    while b.count < 56 {
+        if b.at < d.len() { b.hold = b.hold | (d[b.at].to_u64() << (56 - b.count)) }
+        b.at += 1
+        b.count += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn Flow.skip(mut b: Flow, n: u64) {
+    b.hold = b.hold << n
+    b.count -= n
+}
+
+/// Takes `n` bits, 1 to 32, that `more` has made ready.
+@inline(always)
+@overflow(wrap)
+fn Flow.get(mut b: Flow, n: u64) -> u64 {
+    let v = b.hold >> (64 - n)
+    b.skip(n)
+    v
+}
+
+/// Number of bits taken so far.
+@inline(always)
+@overflow(wrap)
+fn Flow.used(b: Flow) -> u64 {
+    b.at * 8 - b.count
+}
+
+/// Reads one number. The two lowest bits of `code` say after how many zero bits the Rice code, whose
+/// order is in the highest three bits, gives way to an exponential Golomb code, whose order is in
+/// between. No number is longer than 31 bits, so a sign bit is ready behind it.
+@inline(always)
+@overflow(wrap)
+fn Flow.number(mut b: Flow, d: [u8], code: u64) -> u64 fails { Error } {
+    b.more(d)
+    let zeros = std.u64.leading_zeros(b.hold | 0xFFFFFFFF)
+    let switch = code & 3
+    let rice = code >> 5
+    if zeros <= switch {
+        // The bit that ends the zeros is part of what is read, and stands for 1 << rice.
+        return b.get(zeros + 1 + rice) + (zeros << rice) - (1u64 << rice)
+    }
+    let order = (code >> 2) & 7
+    let bits = order + zeros * 2 - switch
+    if bits > 31 { fail Error { reason: "damaged coefficients" } }
+    b.get(bits) + ((switch + 1) << rice) - (1u64 << order)
+}
+
+/// The low 16 bits of a product as a coefficient.
+@overflow(wrap)
+@inline(always)
+fn scaled(v: i32, factor: i32) -> i16 {
+    low16(v * factor).to_i16()
+}
+
+/// Reads the coefficients of `blocks` blocks, a power of two up to 32, from the whole of `d`. They
+/// come mixed: first every DC value, then the coefficients of the same frequency of all blocks.
+/// Each is multiplied by its entry in `factors` and goes to the place that `scan` gives, both in
+/// coding order. The result has a bit for every block with more than a DC value.
+@overflow(wrap)
+fn coefficients(d: [u8], blocks: u64, scan: [u8; 64], factors: [i32; 64], q: Quick, mut out: [[i16; 64]; 32]) -> u32 fails { Error } {
+    let b = Flow {}
+    let code = b.number(d, FIRST_DC)?
+    let half = (code >> 1).to_i64()
+    let dc = if code & 1 == 1 { -half - 1 } else { half }
+    out[0][0] = scaled(low16((dc & 0xFFFF).to_i32()), factors[0])
+    code = 5
+    let negative = false
+    for i in 1u64..blocks {
+        code = b.number(d, DC_CODES[std.num.min(code, 6)])?
+        if code == 0 { negative = false } else if code & 1 == 1 { negative = !negative }
+        let step = ((code + 1) >> 1).to_i64()
+        dc = if negative { dc - step } else { dc + step }
+        out[i & 31][0] = scaled(low16((dc & 0xFFFF).to_i32()), factors[0])
+    }
+    let shift: u64 = 0
+    while (1u64 << shift) < blocks { shift += 1 }
+    let total = d.len() * 8
+    let end = blocks * 64
+    let mask: u32 = 0
+    let run_kind: u64 = 0
+    let level_kind: u64 = 1
+    let at = blocks - 1
+    loop {
+        b.more(d)
+        let used = b.used()
+        if used + 32 > total {
+            refuse(used > total, "damaged coefficients")?
+            if b.hold >> 32 == 0 { return mask }
+        }
+        let seen = q.runs[((run_kind & 7) << QUICK_BITS) | (b.hold >> (64 - QUICK_BITS))]
+        if seen != 0 {
+            b.skip(((seen >> 16) & 15).to_u64())
+            at += (seen & 0xFFFF).to_u64() + 1
+            run_kind = (seen >> 24).to_u64()
+        } else {
+            let run = b.number(d, RUN_CODES[run_kind])?
+            at += run + 1
+            run_kind = RUN_NEXT[std.num.min(run, 15)].to_u64()
+        }
+        refuse(at >= end, "damaged coefficients")?
+        let value: i32 = 0
+        seen = q.levels[((level_kind & 7) << QUICK_BITS) | (b.hold >> (64 - QUICK_BITS))]
+        if seen != 0 {
+            b.skip(((seen >> 16) & 15).to_u64())
+            value = low16((seen & 0xFFFF).to_i32())
+            level_kind = (seen >> 24).to_u64()
+        } else {
+            let level = b.number(d, LEVEL_CODES[level_kind])?
+            let size = ((level + 1) & 0xFFFF).to_i32()
+            value = if b.get(1) == 1 { -size } else { size }
+            level_kind = LEVEL_NEXT[std.num.min(level + 1, 9)].to_u64()
+        }
+        let k = (at >> shift) & 63
+        let block = at & (blocks - 1) & 31
+        out[block][scan[k].to_u64() & 63] = scaled(value, factors[k])
+        mask = mask | (1u32 << block.to_u32())
+    }
+}
+
+/// Reads the alpha samples of a slice into `out`: `size` bits each, 8 or 16, as differences and runs
+/// of equal samples. They are stored with `depth` bits. Where the data ends early the rest repeats
+/// what zero bits stand for, as in FFmpeg.
+fn alphas(d: [u8], size: u64, depth: u64, mut out: [u16]) {
+    let b = Flow {}
+    let mask = (1u64 << size) - 1
+    let value = mask
+    let small: u64 = if size == 16 { 7 } else { 4 }
+    let total = d.len() * 8
+    let n: u64 = 0
+    while n < out.len() {
+        loop {
+            b.more(d)
+            if b.get(1) == 1 {
+                value = (value + b.get(size)) & mask
+            } else {
+                let step = b.get(small)
+                let by = (step + 2) >> 1
+                value = (if step & 1 == 1 { value + mask + 1 - by } else { value + by }) & mask
+            }
+            out[n] = alpha_sample(value, size, depth)
+            n += 1
+            if n >= out.len() || b.used() >= total || b.get(1) == 0 { break }
+        }
+        b.more(d)
+        let run = b.get(4)
+        if run == 0 { run = b.get(11) }
+        let end = std.num.min(n + run, out.len())
+        let v = alpha_sample(value, size, depth)
+        while n < end {
+            out[n] = v
+            n += 1
+        }
+    }
+}
+
+/// An alpha value of `size` bits as one of `depth` bits.
+@inline
+fn alpha_sample(v: u64, size: u64, depth: u64) -> u16 {
+    if size == 16 { return (v >> (16 - depth)).to_u16() }
+    ((v << (depth - 8)) | (v >> (16 - depth))).to_u16()
+}

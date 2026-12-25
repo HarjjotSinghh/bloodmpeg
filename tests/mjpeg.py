@@ -2,11 +2,13 @@
 
 Usage: python3 tests/mjpeg.py /absolute/path/to/bmpeg [CHECK]
 
-4:2:0 pictures have to come out exactly as FFmpeg decodes and converts them to limited range. 4:2:2
-and 4:4:4 chroma is made smaller with the average of two lines, where FFmpeg uses a bicubic filter,
-so there only luma is exact and chroma has to be close. FFmpeg has to read what bmpeg writes, and
+A Y4M file keeps the chroma layout and the full range of the pictures, and has to be the one FFmpeg
+writes, line for line. For the encoders 4:2:0 pictures have to come out exactly as FFmpeg decodes and
+converts them to limited range. There 4:2:2 and 4:4:4 chroma is made smaller with the average of two
+lines, where FFmpeg uses a bicubic filter, so only luma is exact and chroma has to be close. FFmpeg has to read what bmpeg writes, and
 the error against the source may not be larger than that of FFmpeg's own encoder by more than a fifth.
 """
+from images import make_jpeg
 from old_tools import (TONE, bmpeg, damage, difference, ffmpeg, frames, main, picture, raw, same_frames, streams,
                        survives)
 
@@ -25,11 +27,61 @@ def decoded(folder):
             same_frames(frames(out), frames(source, video=LIMITED), (size, kind))
 
 
+def same_file(source, folder, name):
+    """bmpeg makes the same Y4M file as FFmpeg, apart from words in the first line about the shape of a pixel."""
+    out, want = folder / "same.y4m", folder / "want.y4m"
+    for path in (out, want):
+        path.unlink(missing_ok=True)
+    bmpeg("-i", source, out)
+    ffmpeg("-i", source, "-fps_mode", "passthrough", "-strict", "-1", want)
+    (a, x), (b, y) = (path.read_bytes().split(b"\n", 1) for path in (out, want))
+    words = [[w for w in line.split() if w[:1] != b"A"] for line in (a, b)]
+    assert words[0] == words[1], (name, a, b)
+    assert len(x) == len(y) and x == y, (name, len(x), len(y), "samples differ")
+
+
+def native(folder):
+    source = folder / "a.avi"
+    for pixels in ("yuvj420p", "yuvj422p", "yuvj444p"):
+        for size in ("160x96", "162x98", "35x21"):
+            ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={size}:rate=25:duration=0.4,noise=alls=20:allf=t:all_seed=5",
+                   *JPEG, "-pix_fmt", pixels, source)
+            same_file(source, folder, (pixels, size))
+
+
+def joined(folder, pictures):
+    """An AVI file with the JPEG pictures given."""
+    for old in folder.glob("p*.jpg"):
+        old.unlink()
+    for i, data in enumerate(pictures):
+        (folder / f"p{i}.jpg").write_bytes(data)
+    ffmpeg("-f", "image2", "-framerate", "25", "-i", folder / "p%d.jpg", "-c", "copy", folder / "joined.avi")
+    return folder / "joined.avi"
+
+
+def progressive(folder):
+    """Progressive pictures with refinement scans, and restart markers in both kinds."""
+    for sampling in ((2, 2), (2, 1), (1, 1)):
+        for kind in ("progressive", "baseline"):
+            pictures = [make_jpeg(70, 45, kind, sampling=sampling, restart=n) for n in (0, 1, 3, 7)]
+            same_file(joined(folder, pictures), folder, (sampling, kind))
+
+
+def deep_samples(folder):
+    """12-bit pictures are refused with the reason."""
+    data = make_jpeg(64, 48, "baseline")
+    at = data.index(b"\xFF\xC0") + 4
+    assert data[at] == 8
+    source = joined(folder, [data[:at] + bytes([12]) + data[at + 1:]])
+    bmpeg("-i", source, folder / "x.y4m", reject="8-bit")
+    bmpeg("-i", source, folder / "x.mp4", reject="8-bit")
+
+
 def wider_chroma(folder):
     for pixels in ("yuvj422p", "yuvj444p"):
         source, out = folder / f"{pixels}.avi", folder / f"{pixels}.y4m"
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=0.4", *JPEG, "-pix_fmt", pixels, source)
-        bmpeg("-i", source, out)
+        bmpeg("-i", source, "-pix_fmt", "yuv420p", out)
         got, want = raw(out), raw(source, video=LIMITED)
         whole, luma = 160 * 96 * 3 // 2, 160 * 96
         assert len(got) == len(want) == whole * 10, (pixels, len(got), len(want))
@@ -93,4 +145,4 @@ def damaged(folder):
 
 
 if __name__ == "__main__":
-    main([decoded, wider_chroma, gaps, encoded, filtered, refusals, damaged], __doc__)
+    main([decoded, native, progressive, deep_samples, wider_chroma, gaps, encoded, filtered, refusals, damaged], __doc__)
