@@ -27,14 +27,18 @@ struct OldDecoder {
     mpeg2: mpeg2.Decoder
     mpeg4: mpeg4.Decoder
     unpacker: mpeg4.Unpacker
-    /// Why a unit could not be decoded, kept until the frames before it have been taken.
-    failure: Option<str>
+    /// The next units as far as they are prepared on all threads: unpacked chunks of MPEG-4, or
+    /// pictures that stand alone. `turn` counts the ones that were taken.
+    chunks: Vec<Vec<u8>>
+    stills: Vec<OldStill>
+    turn: u64
 }
 
 fn OldDecoder.new(t: OldTrack) -> OldDecoder needs { std.tasks.Tasks } fails { Problem } {
     let v = OldDecoder {
         kind: t.kind, released: t.released, ordered: t.ordered, seen: .None, lines: t.height, width: 0, height: 0
-        mpeg2: mpeg2.Decoder.new(), mpeg4: mpeg4.Decoder.new(t.tag), unpacker: mpeg4.Unpacker.new(), failure: .None
+        mpeg2: mpeg2.Decoder.new(), mpeg4: mpeg4.Decoder.new(t.tag), unpacker: mpeg4.Unpacker.new()
+        chunks: [], stills: [], turn: 0
     }
     // The headers of the file come before those in the stream, and hold no pictures.
     if !t.head.is_empty() {
@@ -143,51 +147,39 @@ fn OldDecoder.keep(mut v: OldDecoder, move s: OldStill, time: Option<i64>, mut o
     out.push(OldFrame { pixels, time, fields: 2 })
 }
 
-/// Decodes the units from `at` on that are due next and adds their frames to `out`: one unit, or as
-/// many as keep all threads busy where pictures stand alone. Returns how many units that were.
-fn OldDecoder.advance(mut v: OldDecoder, data: [u8], units: [OldUnit], at: u64, mut out: Vec<OldFrame>) -> u64
+/// Decodes the first of `units` and adds the frames that are due to `out`. The units after it are
+/// prepared at the same time, so the calls must go through the units in order.
+fn OldDecoder.advance(mut v: OldDecoder, data: [u8], units: [OldUnit], mut out: Vec<OldFrame>)
     needs { std.tasks.Tasks } fails { Problem } {
-    if v.failure is .Some(message) { fail Problem { message: message.clone() } }
+    let first = out.len()
     let width = std.tasks.Tasks.width()
-    if v.kind is .Mpeg4 && width > 1 { return v.advance4(data, units[at..std.num.min(at + width * 3, units.len())], mut out)? }
-    if !old_alone(v.kind) || width == 1 {
-        let u = units[at]
-        v.feed(data[u.at..u.at + u.size], u.time, mut out)?
-        return 1
-    }
-    let some = units[at..std.num.min(at + width * 2, units.len())]
-    let (kind, lines) = (v.kind, v.lines)
-    let done = std.tasks.par_map_dynamic(some, 1, |u| old_still(kind, data[u.at..u.at + u.size], lines))
-    let n: u64 = 0
-    for s in move done {
-        let first = out.len()
-        v.keep(move s, some[n].time, mut out)?
-        v.retime(first, some[n].time, mut out)
-        n += 1
-    }
-    n
-}
-
-/// Decodes the MPEG-4 units in `some`, whose macroblocks are read on all threads first. Returns how
-/// many units that were. A failure comes with the next call when there are frames before it.
-fn OldDecoder.advance4(mut v: OldDecoder, data: [u8], some: [OldUnit], mut out: Vec<OldFrame>) -> u64
-    needs { std.tasks.Tasks } fails { Problem } {
-    let chunks = [v.unpacker.next(data[u.at..u.at + u.size]) for u in some]
-    v.mpeg4.ahead(chunks)
-    for i in 0..some.len() {
-        let first = out.len()
-        match try v.chunk4(chunks[i], some[i].time, mut out) {
-            .Ok(_) => {},
-            .Err(Problem { message }) => {
-                if i == 0 { fail Problem { message } }
-                v.failure = .Some(message)
-                out.truncate(first)
-                return i
-            },
+    let time = units[0].time
+    if width > 1 && v.kind is .Mpeg4 {
+        if v.turn == v.chunks.len() {
+            v.chunks = [v.unpacker.next(data[u.at..u.at + u.size]) for u in units[..std.num.min(width * 3, units.len())]]
+            v.mpeg4.ahead(v.chunks)
+            v.turn = 0
         }
-        v.retime(first, some[i].time, mut out)
+        let chunk = std.mem.take(mut v.chunks[v.turn])
+        v.turn += 1
+        v.chunk4(chunk, time, mut out)?
+        v.retime(first, time, mut out)
+        return
     }
-    some.len()
+    if width > 1 && old_alone(v.kind) {
+        if v.turn == v.stills.len() {
+            let (kind, lines) = (v.kind, v.lines)
+            let some = units[..std.num.min(width, units.len())]
+            v.stills = std.tasks.par_map_dynamic(some, 1, |u| old_still(kind, data[u.at..u.at + u.size], lines))
+            v.turn = 0
+        }
+        let still = std.mem.replace(mut v.stills[v.turn], OldStill { pixels: [], width: 0, height: 0, failure: .None })
+        v.turn += 1
+        v.keep(move still, time, mut out)?
+        v.retime(first, time, mut out)
+        return
+    }
+    v.feed(data[units[0].at..units[0].at + units[0].size], time, mut out)?
 }
 
 /// Decodes one unpacked chunk of MPEG-4 video.
@@ -198,7 +190,7 @@ fn OldDecoder.chunk4(mut v: OldDecoder, d: [u8], time: Option<i64>, mut out: Vec
 }
 
 /// Adds the frame that waits at the end of the stream; `time` is when the next unit would come.
-fn OldDecoder.finish(mut v: OldDecoder, time: i64, mut out: Vec<OldFrame>) fails { Problem } {
+fn OldDecoder.finish(mut v: OldDecoder, time: i64, mut out: Vec<OldFrame>) needs { std.tasks.Tasks } fails { Problem } {
     let first = out.len()
     if v.kind is .Mpeg2 {
         let frames: Vec<mpeg2.Frame> = []
@@ -247,39 +239,63 @@ fn OldQueue.when(q: OldQueue, f: OldFrame) -> i64 {
     if t <= q.time { after } else { t }
 }
 
-/// Decodes the whole track into the encoder. `audio` is the finished sound.
+/// How many decoded frames may wait for the filters and the encoder.
+const OLD_AHEAD: u64 = 4
+
+/// Decodes the whole track into the encoder. `audio` is the finished sound. A second thread decodes a
+/// few frames ahead of the encoder.
 fn old_frames(data: [u8], t: OldTrack, o: Options, move audio: Option<mp4read.Audio>) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
     fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
     let (src, step) = old_measure(data, t)?
     let output = sink(o, src, step, move audio)?
     defer Sink.close(move output)
-    let v = OldDecoder.new(t)?
-    let q = OldQueue { held: .None, time: 0, fields: 2, step }
-    let ready: Vec<OldFrame> = []
-    let next: i64 = 0
-    let i: u64 = 0
-    while i <= t.units.len() {
-        if i < t.units.len() {
-            let taken = v.advance(data, t.units, i, mut ready)?
-            for u in t.units[i..i + taken] { next = (u.time ?? next) + step.to_i64() }
-            i += taken
-        } else {
-            v.finish(next, mut ready)?
-            i += 1
+    let shown = std.sync.Channel.new<OldFrame>(OLD_AHEAD)
+    defer std.sync.Channel.release(move shown)
+    let failed = std.sync.Channel.new<Problem>(1)
+    defer std.sync.Channel.release(move failed)
+    scope {
+        let decoding = fork {
+            // The failure must be there before the end of the frames is.
+            try { old_ahead(data, t, step, shown)? } catch { e => { let _ = failed.try_send(move e) } }
+            std.sync.Channel.close(shown)
         }
-        for f in mut ready {
+        defer std.tasks.Task.join_ok(move decoding)
+        // Whatever happens below, the decoder must not wait for room that never comes.
+        defer std.sync.Channel.close(shown)
+        let q = OldQueue { held: .None, time: 0, fields: 2, step }
+        loop {
+            let f = try { shown.recv()? } catch { std.sync.ChannelClosed => break }
             let now = q.when(f)
             if q.held.take() is .Some(pixels) { old_push(mut output, move pixels, q.time, now - q.time)? }
             q.held = .Some(std.mem.take(mut f.pixels))
             q.time = now
             q.fields = f.fields
+            // Damage behind the last wanted frame is no failure.
+            if output.stop != 0 && now > 0 && now.to_u64() >= output.stop { return output.finish()? }
         }
-        ready.clear()
-        if output.stop != 0 && q.time > 0 && q.time.to_u64() >= output.stop { return output.finish()? }
+        if failed.try_recv() is .Ok(e) { fail move e }
+        if q.held.take() is .Some(pixels) { old_push(mut output, move pixels, q.time, (step * q.fields / 2).to_i64())? }
     }
-    if q.held.take() is .Some(pixels) { old_push(mut output, move pixels, q.time, (step * q.fields / 2).to_i64())? }
     output.finish()?
+}
+
+/// Decodes the track into `shown` until its end or until the channel is closed.
+fn old_ahead(data: [u8], t: OldTrack, step: u64, shown: std.sync.Channel<OldFrame>)
+    needs { std.tasks.Tasks } fails { Problem } {
+    let v = OldDecoder.new(t)?
+    let ready: Vec<OldFrame> = []
+    let next: i64 = 0
+    for i in 0..t.units.len() + 1 {
+        if i < t.units.len() {
+            v.advance(data, t.units[i..], mut ready)?
+            next = (t.units[i].time ?? next) + step.to_i64()
+        } else {
+            v.finish(next, mut ready)?
+        }
+        let due = std.mem.take(mut ready)
+        for f in move due { if shown.send(move f).is_err() { return } }
+    }
 }
 
 /// Gives a frame to the encoder. What a file shows before time zero is left out. The first frame is

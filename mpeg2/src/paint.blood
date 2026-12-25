@@ -1,7 +1,7 @@
 namespace mpeg2
 
-// Rebuilds a coded picture from its slices. Neighbouring slices form a job with macroblock rows of its
-// own, so the jobs run at the same time; the picture is put together from their rows afterwards.
+// Rebuilds a coded picture from its slices. The frame keeps all lines of a macroblock row together,
+// so the jobs, each with some rows of its own, write to it at the same time.
 
 /// Where a slice lies in the bytes of the picture, after its start code, and its macroblock row.
 @derive(Copy)
@@ -11,105 +11,87 @@ struct Span {
     end: u64
 }
 
-/// Slices that are decoded one after the other into rows that no other job writes.
-struct Job {
-    spans: Vec<Span>
-    strip: Strip
+/// What became of the slices of a job.
+struct Done {
+    job: u64
     /// The first macroblock of the job, and the one after its last.
     from: u64
     to: u64
     /// A slice went on into the rows of the next job.
     spilled: bool
     failure: Option<str>
-    block: [i16; 64]
 }
 
-fn Job.run(mut j: Job, d: [u8], last: [u8], next: [u8], own: [u8], s: Scene, t: Tables) fails { Error } {
-    for i in 0..j.spans.len() {
-        let p = j.spans[i]
-        let r = decode_slice(d[p.start..p.end], mut j.strip, last, next, own, s, t, mut j.block, p.row)?
-        if i == 0 { j.from = r.from } else { refuse(r.from != j.to, "slices are missing or out of order")? }
-        j.to = r.to
-        j.spilled = r.spilled
+/// How the rows of a picture are shared out.
+@derive(Copy)
+struct Sizes {
+    /// Macroblock rows of the picture in one job.
+    height: u64
+    /// Bytes of the frame that hold them.
+    bytes: u64
+    jobs: u64
+}
+
+/// Decodes the slices among `spans` that begin in the rows of `p` into `cells`, one after the other.
+fn paint_strip(mut cells: [u8], p: Strip, d: [u8], spans: [Span], last: [u8], next: [u8], own: [u8], s: Scene, t: Tables, mut to: Done) fails { Error } {
+    let block: [i16; 64] = [0; 64]
+    let first = true
+    for i in 0..spans.len() {
+        let at = spans[i]
+        if at.row < p.row || at.row >= p.row + p.rows { continue }
+        let r = decode_slice(d[at.start..at.end], mut cells, p, last, next, own, s, t, mut block, at.row)?
+        if first { to.from = r.from } else { refuse(r.from != to.to, "slices are missing or out of order")? }
+        first = false
+        to.to = r.to
+        to.spilled = r.spilled
         if r.spilled { return }
     }
 }
 
-/// Runs all jobs. A job keeps its own failure.
-fn run_jobs(mut jobs: [Job], d: [u8], last: [u8], next: [u8], own: [u8], s: Scene, t: Tables) needs { std.tasks.Tasks } {
-    if jobs.len() == 1 { return run_job(mut jobs[0], d, last, next, own, s, t) }
-    std.tasks.par_for_chunks_mut(mut jobs, 1, |_, mut c| { run_job(mut c[0], d, last, next, own, s, t) })
-}
-
-fn run_job(mut j: Job, d: [u8], last: [u8], next: [u8], own: [u8], s: Scene, t: Tables) {
-    j.spilled = false
-    j.failure = .None
-    j.block = [0; 64]
-    try { j.run(d, last, next, own, s, t)? } catch { Error { reason } => { j.failure = .Some(reason) } }
-}
-
-/// Splits `spans`, of which the rows never go down, into at most `most` jobs of about as many rows each.
-/// The first job begins at row 0 and the last one ends at row `rows`. Keeps the memory of the jobs in
-/// `out` for the new ones.
-fn share_slices(mut out: Vec<Job>, spans: [Span], g: Layout, rows: u64, most: u64) {
-    let height = (rows + most - 1) / most
-    let count: u64 = 0
-    let due: u64 = 0
-    for i in 0..spans.len() {
-        let row = spans[i].row
-        if i == 0 || (row >= due && row != spans[i - 1].row) {
-            if out.len() == count {
-                let strip = Strip { row: 0, layout: g, cells: [] }
-                out.push(Job { spans: [], strip, from: 0, to: 0, spilled: false, failure: .None, block: [0; 64] })
-            }
-            out[count].spans.clear()
-            out[count].strip.row = if i == 0 { 0 } else { row }
-            due = out[count].strip.row + height
-            count += 1
+/// Runs all jobs on the frame `cur`. A job keeps its own failure.
+fn paint_all(mut cur: [u8], z: Sizes, d: [u8], spans: [Span], last: [u8], next: [u8], own: [u8], s: Scene, t: Tables) -> Vec<Done> needs { std.tasks.Tasks } {
+    let ended = std.sync.Channel.new<Done>(z.jobs)
+    defer std.sync.Channel.release(move ended)
+    std.tasks.par_for_chunks_mut(mut cur, z.bytes, |i, mut cells| {
+        if i < z.jobs {
+            let p = Strip { row: i * z.height, rows: std.num.min(z.height, s.rows() - i * z.height) }
+            let to = Done { job: i, from: 0, to: 0, spilled: false, failure: .None }
+            try { paint_strip(mut cells, p, d, spans, last, next, own, s, t, mut to)? } catch { Error { reason } => { to.failure = .Some(reason) } }
+            // There is room for one message of every job.
+            let _ = ended.try_send(move to)
         }
-        out[count - 1].spans.push(spans[i])
+    })
+    let out: Vec<Done> = []
+    for _ in 0..z.jobs {
+        if ended.try_recv() is .Ok(r) { out.push(move r) }
     }
-    out.truncate(count)
-    for i in 0..count {
-        let end = if i + 1 < count { out[i + 1].strip.row } else { rows }
-        out[i].strip.layout = layout_new(g.columns, end - out[i].strip.row, g.halve)
-    }
+    std.slice.sort_by(mut out, |a, b| -> std.Ordering { if a.job < b.job { .Less } else { .Greater } })
+    out
 }
 
-/// Makes room for the samples of every job.
-fn open_strips(mut jobs: [Job]) {
-    for i in 0..jobs.len() {
-        let size = jobs[i].strip.layout.size()
-        if jobs[i].strip.cells.len() != size { jobs[i].strip.cells = Vec.filled<u8>(size, 0) }
+/// How many rows a job gets: `least` or a few more, so that a slice begins where each job does. All
+/// `rows` when there is no such number.
+fn job_height(spans: [Span], rows: u64, least: u64) -> u64 {
+    for height in least..rows {
+        let due: u64 = 0
+        for i in 0..spans.len() { if spans[i].row == due { due += height } }
+        if due >= rows { return height }
     }
+    rows
 }
 
-/// Copies the rows of a job into the frame, or into every second line of it for a field.
-fn Strip.place_in(p: Strip, mut frame: [u8], g: Layout, structure: u64) {
-    for i in 0u64..3 {
-        let from = p.layout.source(i, WHOLE)
-        let into = g.source(i, structure)
-        let first = into.offset + ((p.row * 16) >> (if i == 0 { 0 } else { g.halve })) * into.stride
-        if structure == WHOLE {
-            let count = from.stride * from.height
-            std.slice.copy_from(mut frame[first..first + count], p.cells[from.offset..from.offset + count])
-            continue
-        }
-        for y in 0..from.height {
-            let at = first + y * into.stride
-            let row = from.offset + y * from.stride
-            std.slice.copy_from(mut frame[at..at + from.width], p.cells[row..row + from.width])
-        }
-    }
+fn sizes_of(g: Layout, s: Scene, height: u64) -> Sizes {
+    let lines = if s.head.structure == WHOLE { height * 16 } else { height * 32 }
+    Sizes { height, bytes: g.stride * lines, jobs: (s.rows() + height - 1) / height }
 }
 
-fn spilled(jobs: [Job]) -> bool {
+fn spilled(jobs: [Done]) -> bool {
     for i in 0..jobs.len() { if jobs[i].spilled { return true } }
     false
 }
 
 /// Checks that the slices of the jobs follow each other from the first macroblock to the last.
-fn check_jobs(jobs: [Job], count: u64) fails { Error } {
+fn check_jobs(jobs: [Done], count: u64) fails { Error } {
     let at: u64 = 0
     for i in 0..jobs.len() {
         if jobs[i].failure is .Some(reason) { fail Error { reason: reason.clone() } }
@@ -122,35 +104,25 @@ fn check_jobs(jobs: [Job], count: u64) fails { Error } {
 /// Decodes the slices of the picture in progress, which lie in `d`, into the current frame.
 fn Decoder.paint(mut v: Decoder, d: [u8]) needs { std.tasks.Tasks } fails { Error } {
     let s = v.scene
-    let g = s.layout
     let rows = s.rows()
     for i in 0..v.spans.len() {
         refuse(v.spans[i].row >= rows, "a slice lies below the picture")?
         refuse(i > 0 && v.spans[i].row < v.spans[i - 1].row, "slices are missing or out of order")?
     }
+    // The second field of a P frame may look at the first one, which shares its rows.
+    v.own.clear()
+    if s.second && s.head.kind == FORWARD_PICTURE { v.own.push_bytes(v.cur) }
     let width = std.tasks.Tasks.width()
-    share_slices(mut v.jobs, v.spans, g, rows, if width < 2 || rows < 4 { 1 } else { std.num.min(width * 2, rows / 2) })
-    v.run_shared(d, s)
-    if spilled(v.jobs) {
-        share_slices(mut v.jobs, v.spans, g, rows, 1)
-        v.run_shared(d, s)
-    }
-    check_jobs(v.jobs, g.columns * rows)?
+    let height = if width < 2 || rows < 4 { rows } else { job_height(v.spans, rows, std.num.max(2, rows / (width * 2))) }
+    let jobs = v.run_jobs(d, s, height)
+    if spilled(jobs) { jobs = v.run_jobs(d, s, rows) }
+    check_jobs(jobs, s.layout.columns * rows)?
 }
 
-/// Runs the jobs and puts their rows into the frame. One job for a whole frame writes to it directly.
-fn Decoder.run_shared(mut v: Decoder, d: [u8], s: Scene) needs { std.tasks.Tasks } {
-    let direct = v.jobs.len() == 1 && s.head.structure == WHOLE
-    if direct { std.mem.swap(mut v.jobs[0].strip.cells, mut v.cur) } else { open_strips(mut v.jobs) }
+/// Runs the jobs of the picture with `height` rows each.
+fn Decoder.run_jobs(mut v: Decoder, d: [u8], s: Scene, height: u64) -> Vec<Done> needs { std.tasks.Tasks } {
+    let z = sizes_of(s.layout, s, height)
     // A P picture has one reference, the frame that a B picture has after it.
-    if v.both {
-        run_jobs(mut v.jobs, d, v.last, v.next, v.cur, s, v.tables)
-    } else {
-        run_jobs(mut v.jobs, d, v.next, v.next, v.cur, s, v.tables)
-    }
-    if direct {
-        std.mem.swap(mut v.jobs[0].strip.cells, mut v.cur)
-        return
-    }
-    for i in 0..v.jobs.len() { v.jobs[i].strip.place_in(mut v.cur, s.layout, s.head.structure) }
+    if v.both { return paint_all(mut v.cur, z, d, v.spans, v.last, v.next, v.own, s, v.tables) }
+    paint_all(mut v.cur, z, d, v.spans, v.next, v.next, v.own, s, v.tables)
 }
