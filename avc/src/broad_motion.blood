@@ -1,0 +1,494 @@
+namespace avc
+
+// Vectors and reference indices of the general decoder (7.3.5.1, 7.3.5.2 and 8.4.1).
+//
+// The cache holds the 4x4 blocks of the macroblock with one row above and one column on either side.
+// Block (x, y) of list l is at l * 40 + (y + 1) * 8 + x + 1. A reference of -2 means that the block is
+// not available, -1 that it does not use the list. The neighbours are already scaled to the frame or
+// field kind of the macroblock.
+
+fn broad_cell(list: u64, x: u64, y: u64) -> u64 { list * 40 + y * 8 + x + 9 }
+
+/// 3 when the current macroblock is a frame one, otherwise the field it belongs to.
+fn broad_parity(w: BroadWork) -> u8 { if w.field { (w.row % 2).to_u8() + 1 } else { w.parity } }
+
+/// How many entries reference list `list` has for the current macroblock.
+fn broad_count(w: BroadWork, list: u64) -> u64 {
+    if w.field { w.half_lists[w.row % 2 * 2 + list].len() } else { w.lists[list].len() }
+}
+
+fn broad_ref(w: BroadWork, list: u64, i: u64) -> BroadRef {
+    if w.field { w.half_lists[w.row % 2 * 2 + list][i] } else { w.lists[list][i] }
+}
+
+/// Puts one block of another macroblock into the cache.
+priv fn broad_fetch(mut w: BroadWork, list: u64, mb: u64, x: u64, y: u64, to: u64) {
+    let ref = w.frames[w.slot].refs[mb * 4 + y / 2 * 2 + x / 2][list].to_i32()
+    let v = w.frames[w.slot].mv[mb * 16 + y * 4 + x]
+    let h = v[list * 2].to_i32()
+    let down = v[list * 2 + 1].to_i32()
+    let other = w.mbs[mb].field
+    if ref >= 0 && w.field != other {
+        if w.field {
+            ref *= 2
+            down /= 2
+        } else {
+            ref /= 2
+            down *= 2
+        }
+    }
+    w.cache_ref[to] = ref
+    w.cache_mv[to] = if ref >= 0 { [h, down] } else { [0; 2] }
+}
+
+/// Fills the cache around the macroblock and empties it inside.
+priv fn broad_cache(mut w: BroadWork) {
+    let n = w.near
+    for list in 0..(if w.b { 2u64 } else { 1u64 }) {
+        let from = list * 40
+        std.slice.fill(mut w.cache_ref[from..from + 40], -2)
+        std.slice.fill(mut w.cache_mv[from..from + 40], [0; 2])
+        if n.corner { broad_fetch(mut w, list, n.d[0], 3, n.dy[0], from) }
+        if n.above { for x in 0..4u64 { broad_fetch(mut w, list, n.b, x, 3, from + 1 + x) } }
+        if n.right { broad_fetch(mut w, list, n.c, 0, 3, from + 5) }
+        if n.left { for y in 0..4u64 { broad_fetch(mut w, list, n.a[y], 3, n.ay[y], from + 8 + 8 * y) } }
+    }
+}
+
+/// Block C of a partition at (x, y) that is `wide` blocks wide, or block D when C is not available.
+priv fn broad_third(mut w: BroadWork, list: u64, x: u64, y: u64, wide: u64) -> (i32, [i32; 2]) {
+    let at = list * 40 + y * 8 + x + 1
+    if w.cache_ref[at + wide] != -2 { return (w.cache_ref[at + wide], w.cache_mv[at + wide]) }
+    if x > 0 || y == 0 || !w.paired { return (w.cache_ref[at - 1], w.cache_mv[at - 1]) }
+    if !w.near.left { return (-2, [0; 2]) }
+    // Beside a pair of the other kind, the block above the left one is not always the one before it.
+    let spare = list * 40 + 7
+    broad_fetch(mut w, list, w.near.d[y], 3, w.near.dy[y], spare)
+    let found = (w.cache_ref[spare], w.cache_mv[spare])
+    w.cache_ref[spare] = -2
+    found
+}
+
+/// Predicts the vector of a partition (8.4.1.3). `shape` is 1 for a 16x8 and 2 for an 8x16 one.
+priv fn broad_guess_mv(mut w: BroadWork, list: u64, x: u64, y: u64, wide: u64, ref: i32, shape: u64) -> [i32; 2] {
+    let at = broad_cell(list, x, y)
+    let a = w.cache_ref[at - 1]
+    let b = w.cache_ref[at - 8]
+    let va = w.cache_mv[at - 1]
+    let vb = w.cache_mv[at - 8]
+    if shape == 1 && y == 0 && b == ref { return vb }
+    if shape == 1 && y > 0 && a == ref { return va }
+    if shape == 2 && x == 0 && a == ref { return va }
+    let (c, vc) = broad_third(mut w, list, x, y, wide)
+    if shape == 2 && x > 0 && c == ref { return vc }
+    if b == -2 && c == -2 && a != -2 { return va }
+    match (a == ref, b == ref, c == ref) {
+        (true, false, false) => va
+        (false, true, false) => vb
+        (false, false, true) => vc
+        _ => [middle(va[0], vb[0], vc[0]), middle(va[1], vb[1], vc[1])]
+    }
+}
+
+priv fn broad_put(mut w: BroadWork, list: u64, p: BroadPart, ref: i32, v: [i32; 2]) {
+    for y in p.y..p.y + p.h { for x in p.x..p.x + p.w {
+        w.cache_ref[broad_cell(list, x, y)] = ref
+        w.cache_mv[broad_cell(list, x, y)] = v
+    } }
+}
+
+/// Copies the cache to the frame, once all vectors of the macroblock are known.
+@overflow(wrap)
+priv fn broad_store(mut w: BroadWork) {
+    let at = w.at
+    let slot = w.slot
+    w.frames[slot].fields[at] = w.field || w.parity != 3
+    for i in 0..16u64 {
+        let v: [i16; 4] = [0; 4]
+        for list in 0..(if w.b { 2u64 } else { 1u64 }) {
+            let from = w.cache_mv[broad_cell(list, i % 4, i / 4)]
+            v[list * 2] = from[0].to_i16()
+            v[list * 2 + 1] = from[1].to_i16()
+        }
+        w.frames[slot].mv[at * 16 + i] = v
+    }
+    for q in 0..4u64 {
+        let refs: [i8; 2] = [-1; 2]
+        let keys: [i32; 2] = [-1; 2]
+        for list in 0..(if w.b { 2u64 } else { 1u64 }) {
+            let ref = w.cache_ref[broad_cell(list, q % 2 * 2, q / 2 * 2)]
+            if ref < 0 { continue }
+            refs[list] = ref.to_i8()
+            keys[list] = broad_ref(w, list, ref.to_u64()).key
+        }
+        w.frames[slot].refs[at * 4 + q] = refs
+        w.frames[slot].keys[at * 4 + q] = keys
+    }
+}
+
+/// Marks an intra macroblock as one without vectors.
+fn broad_no_motion(mut w: BroadWork) {
+    let slot = w.slot
+    w.frames[slot].fields[w.at] = w.field || w.parity != 3
+    for i in w.at * 16..w.at * 16 + 16 { w.frames[slot].mv[i] = [0; 4] }
+    for q in w.at * 4..w.at * 4 + 4 {
+        w.frames[slot].refs[q] = [-1; 2]
+        w.frames[slot].keys[q] = [-1; 2]
+    }
+}
+
+/// The motion of a P_Skip macroblock.
+fn broad_skip_motion(mut w: BroadWork) fails { Error } {
+    if broad_count(w, 0) == 0 { fail Error { reason: "missing reference picture" } }
+    broad_cache(mut w)
+    let v: [i32; 2] = [0; 2]
+    let still = false
+    for i in [8u64, 1] {
+        if w.cache_ref[i] == -2 || (w.cache_ref[i] == 0 && w.cache_mv[i] == [0; 2]) { still = true }
+    }
+    if !still { v = broad_guess_mv(mut w, 0, 0, 0, 4, 0, 0) }
+    broad_put(mut w, 0, BroadPart { x: 0, y: 0, w: 4, h: 4, group: 0, mask: 1 }, 0, v)
+    broad_store(mut w)
+}
+
+/// The motion of B_Skip and B_Direct_16x16.
+fn broad_direct_whole(mut w: BroadWork, s: avchead.Slice) fails { Error } {
+    broad_cache(mut w)
+    broad_direct(mut w, s)?
+    w.mbs[w.at].straight = 15
+    for q in 0..4u64 { broad_take_direct(mut w, q) }
+    broad_store(mut w)
+}
+
+/// Puts the direct prediction of one 8x8 block into the cache.
+priv fn broad_take_direct(mut w: BroadWork, q: u64) {
+    for list in 0..2u64 { for k in 0..4u64 {
+        let x = q % 2 * 2 + k % 2
+        let y = q / 2 * 2 + k / 2
+        w.cache_ref[broad_cell(list, x, y)] = w.direct_ref[list][q]
+        w.cache_mv[broad_cell(list, x, y)] = w.direct_mv[list][y * 4 + x]
+    } }
+}
+
+/// A part of the macroblock with its own vectors, in 4x4 blocks. `group` counts the parts with their
+/// own references.
+@derive(Copy)
+struct BroadPart { x: u64, y: u64, w: u64, h: u64, group: u64, mask: u64 }
+
+/// The partitions of an inter macroblock, with the lists each uses in `mask`: 0 for a direct one.
+struct BroadParts {
+    parts: Vec<BroadPart> = []
+    /// 1 for 16x8, 2 for 8x16.
+    shape: u64 = 0
+    /// The macroblock has sub-macroblock types.
+    split: bool = false
+}
+
+priv fn broad_parts(mut w: BroadWork, s: avchead.Slice, kind: u64) -> BroadParts fails { Error, cabac.Error } {
+    let out = BroadParts {}
+    if kind == (if s.is_b { 22u64 } else { 3 }) || kind == 4 && s.is_p {
+        out.split = true
+        let subs: [u64; 4] = [0; 4]
+        for i in 0..4u64 {
+            subs[i] = if w.c.cabac { cabac.sub_type(mut w.wide.main, s.data, s.is_b)? } else { ue(s.data, mut w.pos)? }
+            if subs[i] > (if s.is_b { 12u64 } else { 3 }) { fail Error { reason: "invalid sub-macroblock type" } }
+        }
+        w.can_eight = true
+        for i in 0..4u64 { broad_sub(mut w, mut out, i, subs[i], s.is_b) }
+        return out
+    }
+    w.can_eight = true
+    if kind == 0 || (s.is_b && kind < 4) {
+        out.parts.push(BroadPart { x: 0, y: 0, w: 4, h: 4, group: 0, mask: if s.is_b { kind } else { 1 } })
+        return out
+    }
+    let first: [u64; 9] = [1, 2, 1, 2, 1, 2, 3, 3, 3]
+    let last: [u64; 9] = [1, 2, 2, 1, 3, 3, 1, 2, 3]
+    let flat = if s.is_b { kind % 2 == 0 } else { kind == 1 }
+    let k = if s.is_b { (kind - 4) / 2 } else { 0 }
+    let wide: u64 = if flat { 4 } else { 2 }
+    out.shape = if flat { 1 } else { 2 }
+    out.parts.push(BroadPart { x: 0, y: 0, w: wide, h: 6 - wide, group: 0, mask: first[k] })
+    out.parts.push(BroadPart { x: 4 - wide, y: wide - 2, w: wide, h: 6 - wide, group: 1, mask: last[k] })
+    out
+}
+
+priv fn broad_sub(mut w: BroadWork, mut out: BroadParts, i: u64, sub: u64, b: bool) {
+    let mask = if !b { 1u64 } else if sub <= 3 { sub } else if sub < 10 { 1 + (sub - 4) / 2 } else { sub - 9 }
+    let shape = if !b { sub } else if sub <= 3 { 0u64 } else if sub < 10 { 1 + sub % 2 } else { 3 }
+    if b && sub == 0 {
+        w.mbs[w.at].straight |= 1u8 << i.to_u8()
+        if !w.c.direct8 { w.can_eight = false }
+    }
+    if shape != 0 { w.can_eight = false }
+    let wide = 2 - shape / 2
+    let high = 2 - shape % 2
+    for k in 0..4 / (wide * high) {
+        let (col, row) = if wide == 2 { (0u64, k) } else { (k % 2, k / 2) }
+        out.parts.push(BroadPart {
+            x: i % 2 * 2 + col * wide, y: i / 2 * 2 + row * high, w: wide, h: high, group: i, mask: mask
+        })
+    }
+}
+
+/// Reads the motion of a macroblock of type `kind` that is not skipped.
+fn broad_motion(mut w: BroadWork, s: avchead.Slice, kind: u64) fails { Error, cabac.Error } {
+    broad_cache(mut w)
+    if s.is_b && kind == 0 {
+        w.mbs[w.at].direct = true
+        w.can_eight = w.c.direct8
+        broad_direct(mut w, s)?
+        w.mbs[w.at].straight = 15
+        for q in 0..4u64 { broad_take_direct(mut w, q) }
+        broad_store(mut w)
+        return
+    }
+    let shape = broad_parts(mut w, s, kind)?
+    w.mbs[w.at].large = true
+    w.mbs[w.at].skipped = false
+    if w.mbs[w.at].straight != 0 { broad_direct(mut w, s)? }
+    let lists: u64 = if s.is_b { 2 } else { 1 }
+    // References of the 8x8 blocks: all of list 0, then all of list 1, before any vector.
+    let picked: [[i32; 4]; 2] = [[-1; 4]; 2]
+    for list in 0..lists {
+        let last: u64 = 9
+        for p in shape.parts {
+            if p.group == last { continue }
+            last = p.group
+            if p.mask >> list & 1 == 0 { continue }
+            let q = p.y / 2 * 2 + p.x / 2
+            let ref = if kind == 4 && s.is_p { 0i32 } else { broad_read_ref(mut w, s, list, q, picked[list])? }
+            let (qw, qh) = if shape.split { (1u64, 1u64) } else { (p.w / 2, p.h / 2) }
+            for y in 0..qh { for x in 0..qw { picked[list][q + y * 2 + x] = ref } }
+        }
+    }
+    for list in 0..lists {
+        for p in shape.parts {
+            let q = p.y / 2 * 2 + p.x / 2
+            if p.mask == 0 {
+                if p.x % 2 == 0 && p.y % 2 == 0 { broad_take_direct_list(mut w, list, q) }
+                continue
+            }
+            if p.mask >> list & 1 == 0 {
+                broad_put(mut w, list, p, -1, [0; 2])
+                continue
+            }
+            let ref = picked[list][q]
+            let v = broad_guess_mv(mut w, list, p.x, p.y, p.w, ref, shape.shape)
+            let d = broad_read_mvd(mut w, s.data, list, p)?
+            broad_put(mut w, list, p, ref, broad_sum(v, d))
+        }
+    }
+    broad_store(mut w)
+}
+
+/// Vectors wrap at 16 bits.
+@overflow(wrap)
+priv fn broad_sum(v: [i32; 2], d: [i32; 2]) -> [i32; 2] {
+    [(v[0] + d[0]).to_i16().to_i32(), (v[1] + d[1]).to_i16().to_i32()]
+}
+
+priv fn broad_take_direct_list(mut w: BroadWork, list: u64, q: u64) {
+    for k in 0..4u64 {
+        let x = q % 2 * 2 + k % 2
+        let y = q / 2 * 2 + k / 2
+        w.cache_ref[broad_cell(list, x, y)] = w.direct_ref[list][q]
+        w.cache_mv[broad_cell(list, x, y)] = w.direct_mv[list][y * 4 + x]
+    }
+}
+
+/// Reads the reference index of the partition that starts at 8x8 block `q`.
+priv fn broad_read_ref(mut w: BroadWork, s: avchead.Slice, list: u64, q: u64, own: [i32; 4]) -> i32 fails { Error, cabac.Error } {
+    let active = broad_count(w, list)
+    if active == 0 { fail Error { reason: "missing reference picture" } }
+    if active == 1 { return 0 }
+    let ref = if w.c.cabac {
+        let ctx: u64 = 0
+        let left = if q % 2 == 1 { own[q - 1] > 0 } else {
+            w.near.left && broad_far(w, list, w.near.a[q], w.near.ay[q] / 2 * 2 + 1)
+        }
+        let top = if q >= 2 { own[q - 2] > 0 } else { w.near.above && broad_far(w, list, w.near.b, 2 + q) }
+        if left { ctx += 1 }
+        if top { ctx += 2 }
+        cabac.wide_ref_idx(mut w.wide.main, s.data, ctx)?
+    } else if active == 2 { 1 - bits(s.data, mut w.pos, 1)? } else { ue(s.data, mut w.pos)? }
+    if ref >= active { fail Error { reason: "reference index out of range" } }
+    ref.to_i32()
+}
+
+/// Whether 8x8 block `q` of a neighbour refers to something other than the first picture.
+priv fn broad_far(w: BroadWork, list: u64, mb: u64, q: u64) -> bool {
+    let m = w.mbs[mb]
+    if m.kind != INTER || m.straight >> q.to_u8() & 1 == 1 { return false }
+    let most: i8 = if m.field && !w.field { 1 } else { 0 }
+    w.frames[w.slot].refs[mb * 4 + q][list] > most
+}
+
+/// Reads a vector difference and keeps its size for the contexts of later ones.
+priv fn broad_read_mvd(mut w: BroadWork, data: [u8], list: u64, p: BroadPart) -> [i32; 2] fails { Error, cabac.Error } {
+    if !w.c.cabac {
+        let h = difference(data, mut w.pos)?
+        return [h, difference(data, mut w.pos)?]
+    }
+    let out: [i32; 2] = [0; 2]
+    let sizes: [u8; 2] = [0; 2]
+    for k in 0..2u64 {
+        let sum = broad_size(w, list * 2 + k, p.x, p.y, true) + broad_size(w, list * 2 + k, p.x, p.y, false)
+        out[k] = cabac.mvd(mut w.wide.main, data, k == 1, sum)?.to_i32()
+        let size = if out[k] < 0 { -out[k] } else { out[k] }
+        sizes[k] = std.num.min(size, 80).to_u8()
+    }
+    for y in p.y..p.y + p.h { for x in p.x..p.x + p.w {
+        w.mbs[w.at].mvd[y * 4 + x][list * 2] = sizes[0]
+        w.mbs[w.at].mvd[y * 4 + x][list * 2 + 1] = sizes[1]
+    } }
+    out
+}
+
+/// Size of component `k` of the difference to the left of a block, or above it.
+priv fn broad_size(w: BroadWork, k: u64, x: u64, y: u64, left: bool) -> u64 {
+    if left && x > 0 { return w.mbs[w.at].mvd[y * 4 + x - 1][k].to_u64() }
+    if !left && y > 0 { return w.mbs[w.at].mvd[y * 4 + x - 4][k].to_u64() }
+    if !(if left { w.near.left } else { w.near.above }) { return 0 }
+    let mb = if left { w.near.a[y] } else { w.near.b }
+    let size = w.mbs[mb].mvd[if left { w.near.ay[y] * 4 + 3 } else { 12 + x }][k].to_u64()
+    if k % 2 == 0 || w.mbs[mb].field == w.field { size } else if w.field { size / 2 } else { size * 2 }
+}
+
+// Direct prediction (8.4.1.2).
+
+/// The block of the first picture of list 1 at the same place as one of ours.
+struct BroadTwin {
+    /// References of the block, vector and the key of what it refers to. -1 for an intra block.
+    ref: i32 = -1
+    key: i32 = -1
+    v: [i32; 2] = [0; 2]
+    /// 1 when the block is a frame one and ours is a field one, 2 the other way around.
+    change: u64 = 0
+}
+
+/// Finds the direct prediction of the whole macroblock. The cache holds only the neighbours yet.
+priv fn broad_direct(mut w: BroadWork, s: avchead.Slice) fails { Error } {
+    if broad_count(w, 0) == 0 || broad_count(w, 1) == 0 { fail Error { reason: "missing reference picture" } }
+    if s.direct_spatial { broad_spatial(mut w) } else { broad_temporal(mut w)? }
+}
+
+priv fn broad_twin(w: BroadWork, x: u64, y: u64) -> BroadTwin {
+    let first = broad_ref(w, 1, 0)
+    let ours = w.field || w.parity != 3
+    // With 8x8 inference the outer corner of the macroblock stands for the whole 8x8 block.
+    let bx = if w.c.direct8 { x / 2 * 3 } else { x }
+    let by = if w.c.direct8 { y / 2 * 3 } else { y }
+    let pair = w.row / 2 * 2
+    let mb = w.at
+    let line = by
+    let change: u64 = 0
+    let col = w.frames[first.slot]
+    if !w.c.frame_only {
+        let theirs = col.fields[pair * w.cols + w.col]
+        if ours && theirs {
+            let half = if col.split || w.field { first.parity } else { w.parity }
+            mb = (pair + (half - 1).to_u64()) * w.cols + w.col
+        } else if ours {
+            // Two frame macroblocks lie under a field one.
+            change = 1
+            mb = (pair + y / 2) * w.cols + w.col
+            line = y / 2 * 2
+        } else if theirs {
+            change = 2
+            mb = (pair + broad_nearer(w, first)) * w.cols + w.col
+            line = w.row % 2 * 2 + y / 2
+        }
+    }
+    let q = line / 2 * 2 + bx / 2
+    let refs = col.refs[mb * 4 + q]
+    let v = col.mv[mb * 16 + line * 4 + bx]
+    for list in 0..2u64 {
+        if refs[list] >= 0 {
+            return BroadTwin {
+                ref: refs[list].to_i32(), key: col.keys[mb * 4 + q][list], change
+                v: [v[list * 2].to_i32(), v[list * 2 + 1].to_i32()]
+            }
+        }
+    }
+    BroadTwin { change }
+}
+
+/// Which field of `r` is nearer to the current frame: 0 for the top one.
+priv fn broad_nearer(w: BroadWork, r: BroadRef) -> u64 {
+    let now = std.num.min(w.pocs[0], w.pocs[1])
+    let top = r.pocs[0] - now
+    let bottom = r.pocs[1] - now
+    if (if top < 0 { -top } else { top }) >= (if bottom < 0 { -bottom } else { bottom }) { 1 } else { 0 }
+}
+
+priv fn broad_spatial(mut w: BroadWork) {
+    let ref: [i32; 2] = [-1; 2]
+    let v: [[i32; 2]; 2] = [[0; 2]; 2]
+    for list in 0..2u64 {
+        let (c, _) = broad_third(mut w, list, 0, 0, 4)
+        for r in [w.cache_ref[list * 40 + 8], w.cache_ref[list * 40 + 1], c] {
+            if r >= 0 && (ref[list] < 0 || r < ref[list]) { ref[list] = r }
+        }
+        if ref[list] >= 0 { v[list] = broad_guess_mv(mut w, list, 0, 0, 4, ref[list], 0) }
+    }
+    let none = ref == [-1; 2]
+    if none { ref = [0; 2] }
+    let short = !broad_ref(w, 1, 0).long
+    for list in 0..2u64 { w.direct_ref[list] = [ref[list]; 4] }
+    for i in 0..16u64 {
+        let still = none
+        if !none && short && (ref[0] == 0 || ref[1] == 0) {
+            let t = broad_twin(w, i % 4, i / 4)
+            still = t.ref == 0 && t.v[0] >= -1 && t.v[0] <= 1 && t.v[1] >= -1 && t.v[1] <= 1
+        }
+        for list in 0..2u64 {
+            w.direct_mv[list][i] = if ref[list] < 0 || none || (still && ref[list] == 0) { [0; 2] } else { v[list] }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn broad_temporal(mut w: BroadWork) fails { Error } {
+    let own = broad_parity(w)
+    let now = if own == 3 { std.num.min(w.pocs[0], w.pocs[1]) } else { w.pocs[(own - 1).to_u64()] }
+    let count = broad_count(w, 0)
+    for i in 0..16u64 {
+        let t = broad_twin(w, i % 4, i / 4)
+        let ref: u64 = 0
+        if t.ref >= 0 {
+            let key = if own == 3 { t.key | 3 } else if t.key & 3 == 3 { t.key - 3 + own.to_i32() } else { t.key }
+            for k in 0..count {
+                if broad_ref(w, 0, k).key == key {
+                    ref = k
+                    break
+                }
+            }
+        }
+        let v = t.v
+        if t.change == 1 { v[1] = v[1] / 2 }
+        if t.change == 2 { v[1] = v[1] * 2 }
+        let first = v
+        let second: [i32; 2] = [0; 2]
+        if broad_distance(now, broad_ref(w, 0, ref), broad_ref(w, 1, 0)) is .Some(scale) {
+            for k in 0..2u64 {
+                first[k] = ((scale.to_i32() * v[k] + 128) >> 8).to_i16().to_i32()
+                second[k] = (first[k] - v[k]).to_i16().to_i32()
+            }
+        }
+        w.direct_ref[0][i / 8 * 2 + i % 4 / 2] = ref.to_i32()
+        w.direct_ref[1][i / 8 * 2 + i % 4 / 2] = 0
+        w.direct_mv[0][i] = first
+        w.direct_mv[1][i] = second
+    }
+}
+
+/// DistScaleFactor of a picture at `now` between `a` and `b`, if it has one.
+fn broad_distance(now: i64, a: BroadRef, b: BroadRef) -> Option<i64> {
+    let td = std.num.clamp(b.poc() - a.poc(), -128, 127)
+    if td == 0 || a.long { return .None }
+    let tb = std.num.clamp(now - a.poc(), -128, 127)
+    let half = (if td < 0 { -td } else { td }) / 2
+    let tx = (16384 + half) / td
+    .Some(std.num.clamp((tb * tx + 32) >> 6, -1024, 1023))
+}
