@@ -1,0 +1,268 @@
+namespace app
+
+// Split one packet stream in decode order. The reference stream decides when
+// to close a file. Every other stream advances only once across that boundary.
+struct SegJob {
+    parts: (str, u64, str)
+    format: str
+    step: u64 = 180000
+    times: Vec<u64> = []
+    first: u64 = 0
+    reset: bool = false
+    list: str = ""
+    style: str = ""
+    args: Vec<str> = []
+    maps: Vec<CarryMap> = []
+    direct: bool = false
+    overwrite: bool = false
+}
+
+fn seg_call(args: [str]) -> bool { stream_value(args, "-f") == "segment" }
+
+fn seg_parse(args: [str]) -> SegJob fails { Problem } {
+    let path = args[args.len() - 1]
+    let .Some(parts) = pattern_parts(path) else { fail Problem { message: "segment output needs a number pattern such as %03d" } }
+    let fields = path.split(".")
+    let s = SegJob { parts, format: fields[fields.len() - 1].clone(), direct: stream_value(args, "-c") == "copy" && cli_inputs(args).len() == 1 }
+    let i: u64 = 0
+    let interval = false
+    while i + 1 < args.len() {
+        let k = args[i]
+        i += 1
+        if cli_flag(k) { s.args.push(k.clone()); s.direct = false; continue }
+        let v = args[i]
+        i += 1
+        if k == "-f" && v == "segment" { continue }
+        if k == "-segment_time" {
+            interval = true
+            s.step = carry_ticks(time_ns(v)?)
+            if s.step == 0 { fail Problem { message: "-segment_time must be positive" } }
+        } else if k == "-segment_times" {
+            let last: u64 = 0
+            for item in v.split(",") {
+                let at = carry_ticks(time_ns(item)?)
+                if at <= last { fail Problem { message: "-segment_times must be positive and increasing" } }
+                last = at
+                s.times.push(at)
+            }
+        } else if k == "-segment_format" { s.format = v.clone() }
+        else if k == "-segment_start_number" {
+            s.first = number(v)?
+            if s.first > 2147483647 { fail Problem { message: "-segment_start_number too large" } }
+        } else if k == "-reset_timestamps" {
+            if v != "0" && v != "1" { fail Problem { message: "expected -reset_timestamps 0 or 1" } }
+            s.reset = v == "1"
+        } else if k == "-segment_list" { s.list = v.clone() }
+        else if k == "-segment_list_type" { s.style = v.clone() }
+        else if k.starts_with("-segment_") { fail Problem { message: "unsupported segment option $k" } }
+        else {
+            if k == "-map" {
+                if carry_map(v) is .Some(m) { s.maps.push(m) } else { s.direct = false }
+            } else if k != "-i" && k != "-c" { s.direct = false }
+            s.args.push(k.clone())
+            s.args.push(v.clone())
+        }
+    }
+    if interval && !s.times.is_empty() { fail Problem { message: "choose -segment_time or -segment_times" } }
+    if s.format == "matroska" { s.format = "mkv" }
+    if s.format == "mpegts" { s.format = "ts" }
+    if s.format == "ipod" { s.format = "m4a" }
+    if s.style.is_empty() {
+        s.style = "flat"
+        for ext in ["csv", "m3u8", "ffconcat"] { if s.list.ends_with(".$ext") { s.style = ext.clone() } }
+    }
+    if !seg_has(["flat", "csv", "ffconcat", "m3u8"], s.style) { fail Problem { message: "unsupported -segment_list_type ${s.style}" } }
+    if !seg_has(["mp4", "m4a", "mkv", "ts", "wav", "mp3", "flac"], s.format) { fail Problem { message: "unsupported segment format ${s.format}" } }
+    s
+}
+
+fn SegJob.target(s: SegJob, n: u64) -> u64 {
+    if !s.times.is_empty() { return if n < s.times.len() { s.times[n] } else { LONGEST_NS } }
+    if n + 1 > LONGEST_NS / s.step { LONGEST_NS } else { (n + 1) * s.step }
+}
+
+priv struct SegEntry { name: str, start: i64, end: i64 }
+
+priv fn seg_path(s: SegJob, n: u64) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = frame_path(s.parts, s.first + n)
+    if !s.list.is_empty() && cli_same_file(path, s.list) { fail Problem { message: "segment list is also an output piece: $path" } }
+    seg_check(s, path)?
+    path
+}
+
+priv fn seg_check(s: SegJob, path: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    for input in cli_inputs(s.args) {
+        if cli_same_file(path, input) { fail Problem { message: "output $path is the same file as input $input" } }
+    }
+    if !s.overwrite { fail Problem { message: "output already exists: $path" } }
+    if std.sys.Fs.stat(path)?.kind is .Dir { fail Problem { message: "output is a directory: $path" } }
+}
+
+// Copy just this range and the codec setup, leaving packet data in the source.
+priv fn seg_track(t: CarryTrack, a: u64, b: u64, shift: i64) -> CarryTrack {
+    let units: Vec<CarryUnit> = []
+    for k in a..b {
+        let u = t.units[k]
+        units.push(CarryUnit { pts: u.pts + shift, dts: u.dts + shift, ..u })
+    }
+    CarryTrack { kind: t.kind, sort: t.sort, codec: t.codec.clone(), source: t.source, config: t.config.clone(),
+        width: t.width, height: t.height, rate: t.rate, channels: t.channels, layer: t.layer,
+        language: t.language.clone(), main: t.main, timed: t.timed, projection: t.projection.clone(),
+        padding_ns: if b == t.units.len() { t.padding_ns } else { 0 }, units }
+}
+
+priv fn seg_piece(s: SegJob, p: CarryPlan, from: CarryFrom, a: [u64], b: [u64], path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let shift = if s.reset && a[0] != 0 { -p.tracks[0].units[a[0]].pts } else { p.early.to_i64() }
+    let tracks: Vec<CarryTrack> = []
+    let low: i64 = 0
+    for i in 0..p.tracks.len() {
+        if a[i] == b[i] { continue }
+        let track = seg_track(p.tracks[i], a[i], b[i], shift)
+        low = std.num.min(low, track.units[0].dts)
+        tracks.push(move track)
+    }
+    let piece = CarryPlan { tracks, early: (-low).to_u64() }
+    if s.format == "ts" { let _ = carry_to_ts(piece, from, path, false)? }
+    else if s.format == "mkv" { carry_to_mkv(piece, from, path)? }
+    else { carry_to_mp4(piece, from, path, false)? }
+}
+
+priv fn seg_media(s: SegJob, move input: CarryInput) -> Vec<SegEntry>
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let p = carry_plan(mut input, s.maps, true, Options {})?
+    if s.format == "m4a" && p.pictures() { fail Problem { message: "M4A needs sound only" } }
+    let entries: Vec<SegEntry> = []
+    let next = [0u64 for _ in p.tracks]
+    let begin = [0u64 for _ in p.tracks]
+    let zero = p.tracks[0].units[0].pts
+    let start: i64 = 0
+    let end: i64 = 0
+    while carry_next(p, next) is .Some(i) {
+        let u = p.tracks[i].units[next[i]]
+        if i == 0 {
+            let at = u.pts + p.early.to_i64()
+            if next[0] > 0 && u.key && u.pts - zero >= s.target(entries.len()).to_i64() {
+                let name = seg_path(s, entries.len())?
+                seg_piece(s, p, input.from, begin, next, name)?
+                entries.push(SegEntry { name, start, end })
+                begin = next.clone()
+                start = at
+                end = at
+            }
+            end = std.num.max(end, at + u.dur.to_i64())
+        }
+        next[i] += 1
+    }
+    let name = seg_path(s, entries.len())?
+    seg_piece(s, p, input.from, begin, next, name)?
+    entries.push(SegEntry { name, start, end })
+    entries
+}
+
+// WAV, FLAC and MP3 have no container timestamps. Give the existing sound
+// writer disjoint spans, with the encoder delay only on the first piece.
+priv fn seg_raw(s: SegJob, path: str) -> Vec<SegEntry> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let file = raw_track("source.${s.format}", load(path)?)?
+    let spans = std.mem.replace(mut file.tracks[0].spans, [])
+    let deltas = std.mem.replace(mut file.tracks[0].deltas, [])
+    let rate = file.tracks[0].scale
+    let delay = file.tracks[0].start
+    let length = file.tracks[0].length
+    let entries: Vec<SegEntry> = []
+    let first: u64 = 0
+    let begin: u64 = 0
+    let samples: u64 = 0
+    for k in 1..deltas.len() + 1 {
+        samples += deltas[k - 1]
+        let at = (samples * 90000 + rate / 2) / rate
+        if k < deltas.len() && at < s.target(entries.len()) { continue }
+        let name = seg_path(s, entries.len())?
+        file.tracks[0].spans = spans[first..k].to_vec()
+        file.tracks[0].deltas = deltas[first..k].to_vec()
+        file.tracks[0].start = if first == 0 { delay } else { 0 }
+        file.tracks[0].length = if k == deltas.len() && length > 0 && delay + length > begin {
+            delay + length - begin - file.tracks[0].start
+        } else { 0 }
+        if s.format == "flac" && file.tracks[0].setup.len() >= 42 {
+            let total = samples - begin
+            file.tracks[0].setup[21] = file.tracks[0].setup[21] & 0xF0 | (total >> 32 & 15).to_u8()
+            for j in 0..4 { file.tracks[0].setup[22 + j] = (total >> (24 - 8 * j) & 255).to_u8() }
+            for j in 26..42 { file.tracks[0].setup[j] = 0 }
+        }
+        cli_write_file(name, sound_raw(file, 0)?.data)?
+        entries.push(SegEntry { name, start: ((begin * 90000 + rate / 2) / rate).to_i64(), end: at.to_i64() })
+        begin = samples
+        first = k
+    }
+    entries
+}
+
+priv fn seg_split(s: SegJob, path: str) -> Vec<SegEntry> needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if s.format == "mp3" || s.format == "wav" || s.format == "flac" { return seg_raw(s, path)? }
+    let input = if carry_is_ts(path) { carry_from_ts(path)? }
+        else if path.ends_with(".mkv") { carry_from_mkv(path)? }
+        else if carry_is_sound(path) { carry_open_sound(path)? }
+        else { carry_open_tracks(path)? }
+    seg_media(s, move input)?
+}
+
+priv fn seg_seconds(t: i64) -> str { survey_fixed(t.to_f64() / 90000.0, 6) }
+
+priv fn seg_list(s: SegJob, entries: [SegEntry]) -> str {
+    let out = ""
+    if s.style == "ffconcat" { out.push("ffconcat version 1.0\n") }
+    if s.style == "m3u8" {
+        let target: i64 = 0
+        for e in entries { target = std.num.max(target, (e.end - e.start + 89999) / 90000) }
+        out.push("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-ALLOW-CACHE:YES\n#EXT-X-TARGETDURATION:$target\n")
+    }
+    for e in entries {
+        let parts = e.name.split("/")
+        let name = parts[parts.len() - 1]
+        if s.style == "csv" {
+            if name.contains(",") || name.contains("\"") {
+                let escaped = name.replace("\"", "\"\"")
+                out.push("\"$escaped\"")
+            } else { out.push(name) }
+            out.push(",${seg_seconds(e.start)},${seg_seconds(e.end)}\n")
+        } else if s.style == "ffconcat" {
+            let escaped = name.replace("\\", "\\\\").replace(" ", "\\ ").replace("'", "\\'")
+            out.push("file $escaped\n")
+        } else {
+            if s.style == "m3u8" { out.push("#EXTINF:${seg_seconds(e.end - e.start)},\n") }
+            out.push("$name\n")
+        }
+    }
+    if s.style == "m3u8" { out.push("#EXT-X-ENDLIST\n") }
+    out
+}
+
+priv fn seg_has(values: [str], key: str) -> bool {
+    for v in values { if v == key { return true } }
+    false
+}
+
+fn seg_run(args: [str], overwrite: bool, level: i64) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let s = seg_parse(args)?
+    s.overwrite = overwrite
+    let inputs = cli_inputs(s.args)
+    if inputs.is_empty() { fail Problem { message: "segment needs an input" } }
+    if !s.list.is_empty() { seg_check(s, s.list)? }
+    let path = inputs[0]
+    let raw = s.format == "wav" || s.format == "mp3" || s.format == "flac"
+    let entries: Vec<SegEntry> = []
+    if s.direct && (if raw { path.ends_with(".${s.format}") } else { mov_family(path) || path.ends_with(".m4a") || carry_is_ts(path) || path.ends_with(".mkv") }) {
+        entries = seg_split(s, path)?
+    } else {
+        let temp = carry_temp(Options { output: frame_path(s.parts, s.first) }, s.format)?
+        defer remove_quiet(temp)
+        let job = s.args.clone()
+        job.push(temp.clone())
+        cli_ready(job, level)?
+        s.maps = [CarryMap { sort: 0, number: .None, optional: false }]
+        entries = seg_split(s, temp)?
+    }
+    if !s.list.is_empty() { cli_write_file(s.list, std.bytes.of_str(seg_list(s, entries)))? }
+}
