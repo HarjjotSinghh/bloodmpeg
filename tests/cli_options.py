@@ -178,6 +178,12 @@ for i, names in enumerate([["-c:v", "h264", "-c:a", "aac"], ["-vcodec", "libx264
     got = Path(f"alias{i}.mp4").read_bytes()
     want = want or got
     assert got == want, names
+# Thread and queue counts change nothing in the file.
+ok("-threads", "2", "-thread_queue_size", "512", "-i", "av.mp4", "-t", "0.4", "-c:a", "aac", "-threads", "auto",
+   "-filter_threads", "1", "-max_muxing_queue_size", "1024", "threads.mp4")
+assert Path("threads.mp4").read_bytes() == want
+ok("-threads", "1", "-i", "av.mp4", "-c", "copy", "-hls_time", "1", "threads.m3u8")
+refuse("-threads", "many", "-i", "av.mp4", "x.mp4", output="x.mp4", say=b"-threads")
 ok("-i", "av.mp4", "-c", "copy", "-c:a", "aac", "-b:a", "96k", "mixed.mp4")
 
 
