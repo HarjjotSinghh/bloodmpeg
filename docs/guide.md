@@ -315,6 +315,17 @@ Y4M files and stdin (`-` or `pipe:0`) are read one frame at a time. Send Annex B
 
 Raw Annex B video is read from `.h264`, `.264`, `.avc`, `.h26l`, `.hevc` and `.h265` files, or from any file or pipe with `-f h264` or `-f hevc` before `-i`. The frame rate comes from the stream. `-framerate 30` before `-i` sets it when the stream names none (25 otherwise), and `-r 30` before `-i` always sets it. The input has to start with an IDR picture and its parameter sets, and stay below 256 MiB.
 
+Programs that draw or read pictures themselves can use raw pixels. Name the format, size and rate before `-i`, because the data has no header:
+
+```sh
+bmpeg -f rawvideo -pix_fmt bgr24 -s 640x480 -r 30 -i pipe:0 out.mp4
+bmpeg -i talk.mp4 -f rawvideo -pix_fmt rgb24 -s 640x360 pipe:1
+bmpeg -framerate 25 -f image2pipe -c:v png -i pipe:0 slides.mp4
+bmpeg -i talk.mp4 -r 1 -f image2pipe -c:v mjpeg pipe:1
+```
+
+The formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p and nv12. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
+
 HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory. Use `-hls_segment_type fmp4` for fragmented MP4 segments, `-hls_playlist_type vod` for a finished playlist, or `-hls_list_size N` to keep only the last segments in it. Serve those files with a separate HTTP server. Segments start at IDR pictures, so use a regular keyframe interval close to `-hls_time` (1–60 seconds, default 2). An unexpectedly long keyframe gap can exceed the published target duration and stop the stream. Each segment is limited to 64 MiB, with up to 100,000 segments. MPEG-TS and HLS stop with the video. Fragmented MP4 keeps the full audio track. They can leave partial output if a later frame fails.
 
 `-var_stream_map` writes several HLS playlists from one input, with `%v` in the output name, and `-master_pl_name` adds the master playlist. `agroup:NAME` makes a group of separate sound. `-hls_key_info_file` encrypts MPEG-TS segments with AES-128. The rate of a variant in the master playlist includes the sound of its group.

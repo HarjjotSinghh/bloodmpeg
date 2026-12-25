@@ -898,6 +898,10 @@ def joins():
     suite("joins.py")
 
 
+def raw_pixels():
+    suite("raw_pixels.py")
+
+
 def segments():
     suite("segments.py")
 
@@ -994,6 +998,7 @@ with tempfile.TemporaryDirectory() as tmp:
     opus_decode()
     ffprobe_output()
     joins()
+    raw_pixels()
     segments()
     sound_copies()
     stream_choice()
