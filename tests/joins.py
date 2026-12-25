@@ -170,6 +170,7 @@ def pictures_copied_sound_encoded():
     ok(*LIST, "-c:v", "copy", "-c:a", "aac", "o.mkv")
     ffmpeg(*LIST, "-c:v", "copy", "-an", "o.ff.mkv")
     assert [x[1] for x in shown("o.mkv")] == [x[1] for x in shown("o.ff.mkv")]
+    near(sound("o.mkv")[0] / 44100, len(shown("o.mkv")) / 25, 0.06, "sound")
 
 
 def nothing_is_heard_where_files_meet():
@@ -200,7 +201,10 @@ def sounds_in_a_list():
 
 def copied_sounds():
     ok("-f", "concat", "-i", "mp3.txt", "-c", "copy", "o.mp3")
-    near(sound("o.mp3")[0] / 44100, 4, 0.12, "MP3")
+    ffmpeg("-f", "concat", "-i", "mp3.txt", "-c", "copy", "o.ff.mp3")
+    assert [p[1] for p in packets("o.mp3")] == [p[1] for p in packets("o.ff.mp3")]
+    # Without the frame that names the padding of the encoder, a player starts up to two frames earlier.
+    near(sound("o.mp3")[0], sound("o.ff.mp3")[0], 2 * 1152, "MP3")
     ok("-f", "concat", "-i", "wav.txt", "-c", "copy", "o.wav")
     near(sound("o.wav")[0], 4 * 44100, 0, "WAV")
 
