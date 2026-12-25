@@ -37,7 +37,7 @@ def choices():
 def plain():
     for name, spec in [("vf_rate", "framerate=fps=50"), ("vf_mix", "minterpolate=fps=50:mi_mode=blend")]:
         base.ffmpeg(*i("a.mp4"), "-vf", spec, "-an", "-c:v", "ffv1", f"ref_{name}.mkv")
-        base.convert(*i("a.mp4"), "-vf", spec, "-an", f"out_{name}.mkv")
+        base.convert(*i("a.mp4"), "-vf", spec, "-an", "-c:v", "ffv1", f"out_{name}.mkv")
         base.same_video(name, f"out_{name}.mkv", f"ref_{name}.mkv")
     print("PASS 2 rate filters as -vf", flush=True)
 
