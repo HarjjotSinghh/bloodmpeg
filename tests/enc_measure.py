@@ -150,14 +150,13 @@ def _bark(hertz):
 
 
 def noise_to_mask(sound, back, rate):
-    """The noise to mask ratio of the first two channels: its mean over time in decibels, lower is better,
-    and the share of the bands with audible noise.
+    """The noise to mask ratio: its mean over time and all channels in decibels, lower is better, and the
+    share of the bands with audible noise.
 
     The mask is the sound spread over the Bark scale, 27 dB per Bark down and 12 dB per Bark up, 12 dB
     lower, and at least the threshold in quiet when a full-scale sine plays at 96 dB.
     """
-    if len(sound) == 1:
-        sound, back = sound * 2, back * 2
+    pairs = [(c, min(c + 1, len(sound) - 1)) for c in range(0, len(sound), 2)]
     hertz = rate / SPAN
     edges = [0]
     for k in range(1, SPAN // 2):
@@ -174,18 +173,20 @@ def noise_to_mask(sound, back, rate):
     total, heard, cells, frames = 0.0, 0, 0, 0
     count = min(len(sound[0]), len(back[0]))
     for at in range(0, count - SPAN + 1, SPAN // 2):
-        cut = [line[at:at + SPAN] for line in sound[:2]]
-        wrong = [[v - w for v, w in zip(line, other[at:at + SPAN])] for line, other in zip(cut, back)]
-        for own, noise in zip(_powers(*cut), _powers(*wrong)):
-            level = [sum(own[a:b]) for a, b in bands]
-            ratio = []
-            for (a, b), row, least in zip(bands, spread, quiet):
-                mask = max(10 ** -1.2 * sum(s * v for s, v in zip(row, level)), least)
-                ratio.append(sum(noise[a:b]) / mask)
-            total += 10 * math.log10(sum(ratio) / len(ratio) + 1e-6)
-            heard += sum(r > 1 for r in ratio)
-            cells += len(ratio)
-            frames += 1
+        for a, b in pairs:
+            cut = [sound[c][at:at + SPAN] for c in (a, b)]
+            wrong = [[v - w for v, w in zip(line, back[c][at:at + SPAN])] for line, c in zip(cut, (a, b))]
+            # The last channel of an odd number is in its pair twice and counts once.
+            for own, noise in list(zip(_powers(*cut), _powers(*wrong)))[:b - a + 1]:
+                level = [sum(own[low:high]) for low, high in bands]
+                ratio = []
+                for (low, high), row, least in zip(bands, spread, quiet):
+                    mask = max(10 ** -1.2 * sum(s * v for s, v in zip(row, level)), least)
+                    ratio.append(sum(noise[low:high]) / mask)
+                total += 10 * math.log10(sum(ratio) / len(ratio) + 1e-6)
+                heard += sum(r > 1 for r in ratio)
+                cells += len(ratio)
+                frames += 1
     return total / frames, heard / cells
 
 
