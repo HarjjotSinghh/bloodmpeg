@@ -46,7 +46,9 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping, scaling matrices, long-term references, order count types 0 to 2, frame number gaps and lossless 4:2:0 work. No PAFF, MBAFF, 10-bit, 4:2:2 or 4:4:4. About as fast as one-thread FFmpeg when using 4 threads. 2.5 to 3.3 times slower than FFmpeg on all threads at 720p and above |
+| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping, scaling matrices, long-term references, order count types 0 to 2, frame number gaps and lossless 4:2:0 work. Damaged pictures are refused. About as fast as one-thread FFmpeg when using 4 threads. 2.5 to 3.3 times slower than FFmpeg on all threads at 720p and above |
+| H.264 decoding, interlaced (PAFF and MBAFF) | done | `h264_interlaced.py` | Field pairs, single fields and frames that mix both, also with 10 bits |
+| H.264 decoding, High 10, 4:2:2 and 4:4:4 | partial | `h264_interlaced.py` | Exact in Y4M output. Other outputs convert to 8-bit 4:2:0, which is close to swscale but not equal. No depth above 10 bits and no unequal luma and chroma depth |
 | H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | File size is about level with x264 at equal PSNR for the same preset name: 13% smaller to 7% larger on three 720p clips. The same CRF number does not give the same quality as x264. 2 to 10 times slower than x264 at 720p, and slower still on noisy video with ultrafast. 8-bit 4:2:0 progressive only |
 | `-maxrate` and `-bufsize` | done | `h264_encode.py` | Native H.264 with CABAC |
 | Two passes with `-pass` and `-passlogfile` | done | `h264_encode.py` | Native H.264 with CABAC. The log is not x264's |
