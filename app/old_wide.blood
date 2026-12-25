@@ -4,7 +4,8 @@ namespace app
 // JPEG in full range with its own chroma layout, 4:2:2 MPEG-2, and the 10-bit and 12-bit samples of
 // ProRes, which `-pix_fmt` has to ask for by name.
 
-/// Largest Y4M file made here, since it is put together in memory.
+/// Largest Y4M file made here where it is put together in memory. One that goes to the file as the
+/// pictures come has no limit.
 const OLD_WIDE: u64 = 2147483648
 
 /// The names of `-pix_fmt` that this file takes. The last one is 8-bit 4:4:4 with alpha, the only
@@ -13,7 +14,8 @@ fn old_deep(name: str) -> bool { name == "yuv422p10le" || name == "yuv444p12le" 
 
 /// A picture as it stands in the file.
 struct OldWide {
-    body: Vec<u8>
+    /// The samples, in pieces that follow each other in the file.
+    body: Vec<Vec<u8>>
     width: u64
     height: u64
     /// The scan letter, chroma layout and range in the words of Y4M.
@@ -83,13 +85,13 @@ fn old_wide_prores(d: [u8], name: str) -> OldWide fails { Problem } {
         old_wide_bytes(mut body, p.cr, p.width, false)
         if p.alpha.is_empty() { body.append_move(Vec.filled<u8>(p.y.len(), 255)) }
         else { old_wide_bytes(mut body, p.alpha, p.width, true) }
-        return OldWide { body, width: p.width, height: p.height, layout: "$scan A0:0 C444alpha XYSCSS=444", failure: .None }
+        return OldWide { body: [move body], width: p.width, height: p.height, layout: "$scan A0:0 C444alpha XYSCSS=444", failure: .None }
     }
     old_wide_words(mut body, p.y)
     old_wide_words(mut body, p.cb)
     old_wide_words(mut body, p.cr)
     let chroma = if p.full { "C444p12 XYSCSS=444P12" } else { "C422p10 XYSCSS=422P10" }
-    OldWide { body, width: p.width, height: p.height, layout: "$scan A0:0 $chroma", failure: .None }
+    OldWide { body: [move body], width: p.width, height: p.height, layout: "$scan A0:0 $chroma", failure: .None }
 }
 
 /// The chroma layout of a JPEG picture in Y4M. None where Y4M has no name for it.
@@ -105,10 +107,7 @@ fn old_wide_jpeg(d: [u8], lines: u64) -> OldWide fails { Problem } {
     let p = old_jpeg_picture(d, lines)?
     let .Some(chroma) = old_wide_chroma(p) else { fail Problem { message: "the chroma layout changes in the video" } }
     let (width, height) = (p.width, p.height)
-    let body = std.mem.take(mut p.y)
-    body.reserve(p.cb.len() * 2)
-    body.push_bytes(p.cb)
-    body.push_bytes(p.cr)
+    let body: Vec<Vec<u8>> = [std.mem.take(mut p.y), std.mem.take(mut p.cb), std.mem.take(mut p.cr)]
     OldWide { body, width, height, layout: "Ip A0:0 $chroma XCOLORRANGE=FULL", failure: .None }
 }
 
@@ -122,51 +121,88 @@ fn old_wide_alone(kind: OldKind, d: [u8], lines: u64, name: str) -> OldWide {
 
 /// The file as far as it is done.
 struct OldY4m {
-    out: Vec<u8>
+    file: RawFile
     width: u64
     height: u64
     layout: str
     frame_ns: u64
 }
 
-fn OldY4m.add(mut y: OldY4m, w: OldWide) fails { Problem } {
+fn OldY4m.new(o: Options, frame_ns: u64) -> OldY4m {
+    OldY4m { file: raw_file(o), width: 0, height: 0, layout: "", frame_ns }
+}
+
+fn OldY4m.add(mut y: OldY4m, w: OldWide) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     if w.failure is .Some(message) { fail Problem { message: message.clone() } }
-    if y.out.is_empty() {
+    if y.file.size == 0 {
         let rate = probe_rate(y.frame_ns)
-        y.out.push_str("YUV4MPEG2 W${w.width} H${w.height} F${rate.num}:${rate.den} ${w.layout}\n")
+        y.file.add(std.bytes.of_str("YUV4MPEG2 W${w.width} H${w.height} F${rate.num}:${rate.den} ${w.layout}\n"))?
         y.width = w.width
         y.height = w.height
         y.layout = w.layout.clone()
     }
     old_refuse(y.width != w.width || y.height != w.height, "the picture size changes in the video")?
     old_refuse(y.layout != w.layout, "the kind of picture changes in the video")?
-    old_refuse(y.out.len() + w.body.len() + 6 > OLD_WIDE, "Y4M output of this kind is limited to 2 GiB")?
-    y.out.push_str("FRAME\n")
-    y.out.push_bytes(w.body)
+    let size = y.file.size + Y4M_MARK.len()
+    for part in w.body { size += part.len() }
+    old_refuse(!y.file.direct() && size > OLD_WIDE, "Y4M output of this kind is limited to 2 GiB")?
+    y.file.add(std.bytes.of_str(Y4M_MARK))?
+    for part in w.body { y.file.add(part)? }
 }
 
-/// Decodes a track of pictures that stand alone, as many at once as there are threads.
-fn old_wide_pictures(data: [u8], t: OldTrack, name: str) -> Vec<u8> needs { std.tasks.Tasks } fails { Problem } {
+/// Closes the file, and removes it if it is not finished.
+fn OldY4m.close(move y: OldY4m) needs { std.sys.Fs } {
+    let OldY4m { file, .. } = move y
+    RawFile.close(move file)
+}
+
+/// Writes a track of pictures that stand alone. A second thread decodes ahead of the file.
+fn old_wide_pictures(data: [u8], t: OldTrack, o: Options, name: str) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     old_refuse(t.units.is_empty(), "the video has no complete picture")?
-    let y = OldY4m { out: [], width: 0, height: 0, layout: "", frame_ns: t.frame_ns }
+    let y = OldY4m.new(o, t.frame_ns)
+    defer OldY4m.close(move y)
+    let shown = std.sync.Channel.new<OldWide>(std.tasks.Tasks.width())
+    defer std.sync.Channel.release(move shown)
+    scope {
+        let decoding = fork {
+            old_wide_ahead(data, t, name, shown)
+            std.sync.Channel.close(shown)
+        }
+        defer std.tasks.Task.join_ok(move decoding)
+        // After a failure below, the other thread must not wait for room that never comes.
+        defer std.sync.Channel.close(shown)
+        loop {
+            let w = try { shown.recv()? } catch { std.sync.ChannelClosed => break }
+            y.add(w)?
+        }
+    }
+    y.file.finish()?
+}
+
+/// Decodes the pictures into `shown`, as many at once as there are threads, until the channel is
+/// closed or a picture fails.
+fn old_wide_ahead(data: [u8], t: OldTrack, name: str, shown: std.sync.Channel<OldWide>) needs { std.tasks.Tasks } {
     let (kind, lines) = (t.kind, t.height)
-    let step = std.tasks.Tasks.width() * 2
     let at: u64 = 0
     while at < t.units.len() {
-        let some = t.units[at..std.num.min(at + step, t.units.len())]
+        let some = t.units[at..std.num.min(at + std.tasks.Tasks.width(), t.units.len())]
         let done = std.tasks.par_map_dynamic(some, 1, |u| old_wide_alone(kind, data[u.at..u.at + u.size], lines, name))
-        for w in done { y.add(w)? }
+        for w in move done {
+            let failed = w.failure.is_some()
+            if shown.send(move w).is_err() || failed { return }
+        }
         at += some.len()
     }
-    let OldY4m { out, .. } = move y
-    out
 }
 
 /// Writes 4:2:2 MPEG-2 frames as they are. The first one says whether the file is interlaced, since Y4M
 /// has one scan for all.
-fn old_wide_mpeg2(data: [u8], t: OldTrack, frame_ns: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Problem } {
+fn old_wide_mpeg2(data: [u8], t: OldTrack, o: Options, frame_ns: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let v = OldDecoder.new(t)?
-    let y = OldY4m { out: [], width: 0, height: 0, layout: "", frame_ns }
+    let y = OldY4m.new(o, frame_ns)
+    defer OldY4m.close(move y)
     let frames: Vec<mpeg2.Frame> = []
     let scan = ""
     for i in 0..t.units.len() + 1 {
@@ -181,14 +217,13 @@ fn old_wide_mpeg2(data: [u8], t: OldTrack, frame_ns: u64) -> Vec<u8> needs { std
             old_refuse(!f.tall, "the kind of picture changes in the video")?
             if scan.is_empty() { scan = if !f.interlaced { "Ip" } else if f.top_first { "It" } else { "Ib" } }
             y.add(OldWide {
-                body: std.mem.take(mut f.pixels), width: s.width, height: s.height
+                body: [std.mem.take(mut f.pixels)], width: s.width, height: s.height
                 layout: "$scan A0:0 C422 XYSCSS=422", failure: .None
             })?
         }
         frames.clear()
     }
-    let OldY4m { out, .. } = move y
-    out
+    y.file.finish()?
 }
 
 /// Whether the first picture of a Motion JPEG track can go into a Y4M file as it is.
@@ -201,17 +236,18 @@ fn old_wide_fits(data: [u8], t: OldTrack) -> bool {
 
 /// The Y4M file of a track that keeps its samples. None when the output is another one or its usual
 /// 8-bit 4:2:0 samples are the ones to write.
-fn old_wide(data: [u8], t: OldTrack, o: Options) -> Option<Vec<u8>> needs { std.tasks.Tasks } fails { Problem } {
+fn old_wide(data: [u8], t: OldTrack, o: Options) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     if !o.old.deep.is_empty() {
         old_refuse(!(t.kind is .Prores), "-pix_fmt ${o.old.deep} needs ProRes video")?
-        return .Some(old_wide_pictures(data, t, o.old.deep)?)
+        return .Some(old_wide_pictures(data, t, o, o.old.deep)?)
     }
     if o.old.small || !old_untouched(o) { return .None }
-    if t.kind is .Mjpeg && old_wide_fits(data, t) { return .Some(old_wide_pictures(data, t, "")?) }
+    if t.kind is .Mjpeg && old_wide_fits(data, t) { return .Some(old_wide_pictures(data, t, o, "")?) }
     if t.kind is .Mpeg2 {
         if !old_wide_tall(data, t)? { return .None }
         let (_, step) = old_measure(data, t)?
-        return .Some(old_wide_mpeg2(data, t, step)?)
+        return .Some(old_wide_mpeg2(data, t, o, step)?)
     }
     .None
 }
