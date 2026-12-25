@@ -1,0 +1,365 @@
+namespace app
+
+// `showwaves` and `showwavespic`: 16-bit sound in, pictures of its wave out. A picture of showwaves
+// shows the last samples up to its own time and nothing else decides it, so any picture can be drawn
+// alone. FFmpeg draws them in RGBA on an empty ground.
+
+enum WaveShape { Point, Line, Joined, Centred }
+
+enum WaveScale { Linear, Log, Square, Cubic }
+
+/// Sound that a filter shows. `ink` has four bytes for each channel. `samples` are little endian
+/// 16-bit numbers, one channel after the other.
+struct WaveShow {
+    w: u64
+    h: u64
+    shape: WaveShape
+    scale: WaveScale
+    /// Channels below each other instead of on top of each other.
+    split: bool
+    /// Every sample paints its colour. Without it samples add a share of it.
+    full: bool
+    ink: Vec<u8>
+    channels: u64
+    samples: Vec<u8>
+    /// Samples of all channels in the window of one picture, or 0 for one picture of everything.
+    window: u64
+    /// Samples of each channel in one column.
+    column: u64
+    /// Takes the loudest sample of a column instead of the mean.
+    peak: bool
+    /// Where the chroma samples go, see `wave_sited`.
+    site: i64
+}
+
+/// The smallest and the largest side of a picture.
+priv const WAVE_SIDE: (u64, u64) = (1, 4096)
+
+priv const WAVE_COLORS: str = "red|green|blue|yellow|orange|lime|pink|magenta|brown"
+
+/// Samples of a window at most, one minute of stereo sound at 192 kHz.
+priv const WAVE_WINDOW: u64 = 23040000
+
+/// True for a filter that takes sound and makes pictures.
+fn wave_is(name: str) -> bool { name == "showwaves" || name == "showwavespic" }
+
+priv fn wave_choice(filter: str, key: str, text: str, names: [str]) -> u64 fails { Problem } {
+    for i in 0..names.len() { if names[i] == text || "$i" == text { return i } }
+    fail Problem { message: "$filter: $key must be one of ${std.text.join([n.clone() for n in names], ", ")}, got $text" }
+}
+
+// How many samples a column stands for: `3`, `3/2` or `1.5`.
+priv fn wave_share(text: str) -> TimingRate fails { Problem } {
+    let bad = Problem { message: "showwaves: invalid n '$text'" }
+    let parts = text.replace(":", "/").split("/")
+    if parts.len() == 2 {
+        let r = TimingRate { num: number(parts[0])?, den: number(parts[1])? }
+        if r.den == 0 || r.num > 1000000 || r.den > 1000000 { fail bad }
+        return r
+    }
+    let v = try { std.num.parse_f64(text)? } catch { _ => fail bad }
+    if !(v >= 0.0 && v <= 1000000.0) { fail bad }
+    let den: u64 = 1
+    while std.f64.trunc(v * den.to_f64()) != v * den.to_f64() && den < 1000 { den *= 10 }
+    TimingRate { num: std.f64.round_ties_even(v * den.to_f64()).to_u64(), den }
+}
+
+priv fn wave_reduced(num: u64, den: u64) -> TimingRate {
+    let g = std.num.max(timing_gcd(num, den), 1)
+    TimingRate { num: num / g, den: den / g }
+}
+
+// The colour each sample of a channel adds, `share` out of 255 of the channel's own. A channel
+// without a colour takes the one before it.
+priv fn wave_ink(text: str, channels: u64, share: u64) -> Vec<u8> fails { Problem } {
+    let names: Vec<str> = [n.clone() for n in text.replace(" ", "|").split("|") if !n.is_empty()]
+    let ink: Vec<u8> = []
+    let c = Rgba { r: 255, g: 255, b: 255, a: 255 }
+    for k in 0..channels {
+        if k < names.len() { c = color_parts(names[k])? }
+        for v in [c.r, c.g, c.b, c.a] { ink.push((v.to_u64() * share / 255).to_u8()) }
+    }
+    ink
+}
+
+/// Plans the pictures of `item` for a sound.
+fn wave_reel(mut board: Board, name: str, text: str, move pcm: sound.Pcm) -> Reel fails { Problem } {
+    let single = name == "showwavespic"
+    let keys: Vec<str> = if single { ["size|s", "split_channels", "colors", "scale", "draw", "filter"] }
+        else { ["size|s", "mode", "n", "rate|r", "split_channels", "colors", "scale", "draw"] }
+    let a = parse_args(name, text, keys)?
+    let (w, h) = cli_size(a.text("size", "600x240"))?
+    if w < WAVE_SIDE.0 || h < WAVE_SIDE.0 || w > WAVE_SIDE.1 || h > WAVE_SIDE.1 { fail Problem { message: "$name: invalid size ${w}x$h" } }
+    let shape: WaveShape = match wave_choice(name, "mode", a.text("mode", if single { "cline" } else { "point" }), ["point", "line", "p2p", "cline"])? {
+        0 => .Point, 1 => .Line, 2 => .Joined, _ => .Centred
+    }
+    let scale: WaveScale = match wave_choice(name, "scale", a.text("scale", "lin"), ["lin", "log", "sqrt", "cbrt"])? {
+        0 => .Linear, 1 => .Log, 2 => .Square, _ => .Cubic
+    }
+    let full = wave_choice(name, "draw", a.text("draw", "scale"), ["scale", "full"])? == 1
+    let peak = wave_choice(name, "filter", a.text("filter", "average"), ["average", "peak"])? == 1
+    let split = video_flag(a, "split_channels")?
+    let channels = pcm.channels
+    if channels == 0 || pcm.rate == 0 { fail Problem { message: "$name needs sound" } }
+    if split && h < channels { fail Problem { message: "$name: $h rows cannot hold $channels channels" } }
+    let rate = if single { TimingRate { num: 1, den: 1 } } else { timing_rate(a.text("rate", "25"))? }
+    let n = if single { rate } else { wave_share(a.text("n", "0"))? }
+    if !single && n.num == 0 { n = wave_reduced(pcm.rate * rate.den, w * rate.num) }
+    else if !single {
+        n = wave_reduced(n.num, n.den)
+        rate = wave_reduced(pcm.rate * n.den, w * n.num)
+    }
+    // FFmpeg keeps this share in one byte, whatever its size.
+    let share = if full { 255 } else { n.den * 255 / ((if split { 1 } else { channels }) * n.num) % 256 }
+    let all = pcm.bytes.len() / 2 / channels
+    let show = WaveShow {
+        w, h, shape, scale, split, full, ink: wave_ink(a.text("colors", WAVE_COLORS), channels, share)?, channels, samples: std.mem.replace(mut pcm.bytes, []),
+        window: 0, column: 0, peak, site: SITE_CENTRE
+    }
+    if single {
+        show.column = all / w
+        if show.column == 0 { fail Problem { message: "showwavespic: too few samples" } }
+        let shots: Vec<Shot> = [Shot { t: 0, dur: 1, pic: wave_pic(mut board, move show, [0])? }]
+        return Reel { shots, tb: rate, rate, end: 1, endless: false, w, h, alpha: true }
+    }
+    show.window = (w * channels * 2 * n.num + n.den / 2) / n.den
+    if show.window == 0 || show.window > WAVE_WINDOW { fail Problem { message: "showwaves: invalid n or rate" } }
+    show.column = (n.num + n.den - 1) / n.den
+    wave_film(mut board, move show, pcm.rate, rate, n, all)?
+}
+
+// Adds a recipe for the picture that ends at each of `ends`, and gives the first.
+priv fn wave_pic(mut board: Board, move show: WaveShow, ends: [u64]) -> u64 fails { Problem } {
+    let op = board.op(.Wave { show: board.waves.len() })
+    board.waves.push(move show)
+    let first = board.pics.len()
+    for end in ends { board.pic(BoardPic { op, a: REEL_NONE, b: REEL_NONE, p: 0.0, x: end.to_i64(), y: 0 })? }
+    first
+}
+
+// Lays out the pictures. Each takes the samples of one frame time, and the rest of a sample goes on to
+// the next one. FFmpeg gives a picture the time of the sample behind its last column, which is up to a
+// window later than the picture's sound.
+priv fn wave_film(mut board: Board, move show: WaveShow, hz: u64, rate: TimingRate, n: TimingRate, all: u64) -> Reel fails { Problem } {
+    let (w, h) = (show.w, show.h)
+    let tb = TimingRate { num: rate.den, den: rate.num }
+    let late = if show.column * w > show.window { -1 } else { (show.window - show.column * w).to_i64() }
+    let times: Vec<i64> = []
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    // What is left of a sample, in parts of `n.den`.
+    let rest: i64 = 0
+    while at < all {
+        let q = rest + (w * n.num).to_i64()
+        let take = (q + (n.den / 2).to_i64()) / n.den.to_i64()
+        rest = q - take * n.den.to_i64()
+        if take <= 0 { fail Problem { message: "showwaves: the rate is above the samples of the sound" } }
+        if ends.len() >= REEL_FRAMES { fail Problem { message: "showwaves makes at most $REEL_FRAMES pictures" } }
+        times.push(reel_near(at.to_i64() + late, TimingRate { num: 1, den: hz }, tb))
+        at = std.num.min(at + take.to_u64(), all)
+        ends.push(at)
+    }
+    let first = wave_pic(mut board, move show, ends)?
+    let shots = [Shot { t: times[i], dur: 1, pic: first + i } for i in 0..times.len()]
+    let end = if times.is_empty() { 0 } else { times[times.len() - 1] + 1 }
+    Reel { shots, tb, rate, end, endless: false, w, h, alpha: true }
+}
+
+/// Puts the chroma of the waves where a film in the same graph has it, as FFmpeg does. Without a film it
+/// stays in the centre.
+fn wave_sited(mut board: Board, asks: [GraphAsk]) {
+    let film = false
+    for op in board.ops { if op is .Source { input } { if film_named(asks[input].path) { film = true } } }
+    if film { for show in mut board.waves { show.site = SITE_LEFT } }
+}
+
+/// `v * to / 32767`, halves away from 0.
+priv fn wave_part(v: i64, to: i64) -> i64 {
+    let p = (v.abs() * to + 16383) / 32767
+    if v < 0 { -p } else { p }
+}
+
+// The size of a sample on a scale from 0 to 1.
+priv fn wave_size(scale: WaveScale, v: f64, to: f64) -> f64 {
+    match scale {
+        .Linear => v * to / 32767.0,
+        .Log => std.f64.log10(1.0 + v) * to / std.f64.log10(32768.0),
+        .Square => std.f64.sqrt(v) * to / std.f64.sqrt(32767.0),
+        .Cubic => wave_cube_root(v) * to / wave_cube_root(32767.0),
+    }
+}
+
+/// The cube root of a number that is not negative. One Newton step takes the last error off `pow`.
+priv fn wave_cube_root(v: f64) -> f64 {
+    if v == 0.0 { return 0.0 }
+    let r = std.f64.pow(v, 1.0 / 3.0)
+    r - (r * r * r - v) / (3.0 * r * r)
+}
+
+// Where sample `v` lies in a channel `h` rows high: a row, or a length for the centred shape.
+priv fn WaveShow.place(s: WaveShow, v: i64, h: i64) -> i64 {
+    if s.shape is .Centred {
+        if s.scale is .Linear { return wave_part(v.abs(), h) }
+        return wave_size(s.scale, v.abs().to_f64(), h.to_f64()).to_i64()
+    }
+    if s.scale is .Linear { return h / 2 - wave_part(v, h / 2) }
+    let size = wave_size(s.scale, v.abs().to_f64(), (h / 2).to_f64())
+    ((h / 2).to_f64() - (if v < 0 { -size } else if v > 0 { size } else { 0.0 })).to_i64()
+}
+
+// Draws rows `from..to` of column `x`, counted from row `top`.
+priv fn WaveShow.rows(s: WaveShow, mut out: Vec<u8>, x: u64, top: u64, channel: u64, from: i64, to: i64) {
+    for y in std.num.max(from, 0)..to {
+        let at = ((top + y.to_u64()) * s.w + x) * 4
+        for k in 0u64..4 {
+            let c = s.ink[channel * 4 + k]
+            out[at + k] = if s.full { c } else { ((out[at + k].to_u64() + c.to_u64()) & 255).to_u8() }
+        }
+    }
+}
+
+// Draws sample `v` of `channel` in column `x`. `last` is the row of the sample before it in the picture.
+priv fn WaveShow.dot(s: WaveShow, mut out: Vec<u8>, x: u64, channel: u64, v: i64, last: i64) -> i64 {
+    let h = if s.split { s.h / s.channels } else { s.h }
+    let top = if s.split { channel * h } else { 0 }
+    let high = h.to_i64()
+    let y = s.place(v, high)
+    let inside = y >= 0 && y < high
+    match s.shape {
+        .Point => { if inside { s.rows(mut out, x, top, channel, y, y + 1) } },
+        .Line => {
+            let end = std.num.clamp(y, 0, high - 1)
+            s.rows(mut out, x, top, channel, std.num.min(high / 2, end), std.num.max(high / 2, end))
+        },
+        .Joined => {
+            if inside {
+                s.rows(mut out, x, top, channel, y, y + 1)
+                // FFmpeg takes row 0 for no row.
+                if last != 0 && last != y {
+                    s.rows(mut out, x, top, channel, std.num.min(last, y) + 1, std.num.min(std.num.max(last, y), high))
+                }
+            }
+        },
+        .Centred => {
+            let from = (high - y) / 2
+            s.rows(mut out, x, top, channel, from, std.num.min(from + y, high))
+        },
+    }
+    y
+}
+
+priv fn WaveShow.sample(s: WaveShow, i: u64) -> i64 {
+    let v = s.samples[i * 2].to_i64() | s.samples[i * 2 + 1].to_i64() << 8
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+/// The picture that ends before sample `end`, as RGBA.
+fn WaveShow.picture(s: WaveShow, end: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(s.w * s.h * 4, 0)
+    if s.window == 0 { s.total(mut out); return move out }
+    // The window goes back past the start of the sound, where it is silent. Its size need not be a
+    // whole number of samples of all channels, and then the channels change places as in FFmpeg.
+    let last = Vec.filled<i64>(s.channels, 0)
+    let k: u64 = 0
+    let turn: u64 = 0
+    for x in 0..s.w {
+        for _ in 0..s.column {
+            if turn == s.window { return move out }
+            turn += 1
+            for c in 0..s.channels {
+                let at = end * s.channels + k
+                let v = if at < s.window { 0 } else { s.sample(at - s.window) }
+                k = (k + 1) % s.window
+                last[c] = s.dot(mut out, x, c, v, last[c])
+            }
+        }
+    }
+    out
+}
+
+// Draws the whole sound. The last column takes the samples that are left over.
+priv fn WaveShow.total(s: WaveShow, mut out: Vec<u8>) {
+    let all = s.samples.len() / 2 / s.channels
+    for x in 0..s.w {
+        let from = x * s.column
+        let to = if x + 1 == s.w { all } else { from + s.column }
+        for c in 0..s.channels {
+            let sum: i64 = 0
+            for i in from..to {
+                let v = s.sample(i * s.channels + c).abs()
+                sum = if s.peak { std.num.max(sum, v) } else { sum + v }
+            }
+            let v = if s.peak { sum } else { sum / (to - from).to_i64() }
+            s.dot(mut out, x, c, v, 0)
+        }
+    }
+}
+
+/// RGBA as a picture of a graph. `raw` keeps it for a PNG file straight behind the filter.
+fn wave_cel(move rgba: Vec<u8>, w: u64, h: u64, site: i64) -> Cel {
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    let alpha: Vec<u8> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        rgb.push_bytes(rgba[i * 4..i * 4 + 3])
+        alpha.push(rgba[i * 4 + 3])
+    }
+    cel_packed_alpha(mut alpha)
+    let cel = cel_from_rgb(rgb, move alpha, w, h, site)
+    cel.raw = move rgba
+    cel
+}
+
+/// RGBA as a PNG file.
+fn wave_png(rgba: [u8], w: u64, h: u64) -> Vec<u8> fails { Problem } {
+    try { png.encode_samples(w, h, 4, false, rgba, 6)? } catch { png.Error { reason } => fail Problem { message: "PNG: $reason" } }
+}
+
+priv fn wave_test(move shape: WaveShape, samples: [i64], window: u64, column: u64) -> WaveShow {
+    let bytes: Vec<u8> = []
+    for v in samples { let u = (v + 65536) % 65536; bytes.push((u % 256).to_u8()); bytes.push((u / 256).to_u8()) }
+    WaveShow { w: 4, h: 8, shape, scale: .Linear, split: false, full: false, ink: [100, 0, 0, 100], channels: 1, samples: bytes, window, column, peak: false, site: SITE_CENTRE }
+}
+
+// The red bytes of column `x` from the top down.
+priv fn wave_column(rgba: [u8], x: u64) -> Vec<u8> { [rgba[(y * 4 + x) * 4] for y in 0..8] }
+
+test "showwaves draws the samples before a picture in each shape" {
+    let samples: Vec<i64> = [0, 32767, -32767, 16384]
+    let point = wave_test(.Point, samples, 4, 1).picture(4)
+    assert wave_column(point, 0) == [0, 0, 0, 0, 100, 0, 0, 0]
+    assert wave_column(point, 1) == [100, 0, 0, 0, 0, 0, 0, 0]
+    // The lowest sample lies one row below the picture.
+    assert wave_column(point, 2) == [0, 0, 0, 0, 0, 0, 0, 0]
+    assert wave_column(point, 3) == [0, 0, 100, 0, 0, 0, 0, 0]
+    let line = wave_test(.Line, samples, 4, 1).picture(4)
+    assert wave_column(line, 1) == [100, 100, 100, 100, 0, 0, 0, 0]
+    assert wave_column(line, 2) == [0, 0, 0, 0, 100, 100, 100, 0]
+    let joined = wave_test(.Joined, samples, 4, 1).picture(4)
+    assert wave_column(joined, 1) == [100, 100, 100, 100, 0, 0, 0, 0]
+    let centred = wave_test(.Centred, samples, 4, 1).picture(4)
+    assert wave_column(centred, 3) == [0, 0, 100, 100, 100, 100, 0, 0]
+    // Before the start of the sound there is silence.
+    assert wave_column(wave_test(.Point, samples, 4, 1).picture(1), 3) == [0, 0, 0, 0, 100, 0, 0, 0]
+}
+
+test "showwaves adds samples up in one byte" {
+    let twice = wave_test(.Point, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 12, 3).picture(12)
+    assert wave_column(twice, 0)[4] == 44
+}
+
+test "showwavespic takes the mean or the peak of a column" {
+    let s = wave_test(.Centred, [32767, 1, 8192, 8192, 0, 0, 0, 32767, 32767], 0, 2)
+    let mean = s.picture(0)
+    assert wave_column(mean, 0) == [0, 0, 100, 100, 100, 100, 0, 0]
+    assert wave_column(mean, 1) == [0, 0, 0, 100, 100, 0, 0, 0]
+    s.peak = true
+    assert wave_column(s.picture(0), 0)[0] == 100
+}
+
+test "showwaves refuses broken options" {
+    for text in ["s=0x10", "mode=x", "n=1/0", "n=-1", "rate=0", "colors=nocolor", "scale=2x", "split_channels=1:s=20x1", "s=9000x16", "size=16"] {
+        let board = Board.new()
+        let refused = try { wave_reel(mut board, "showwaves", text, sound.Pcm { rate: 8000, channels: 2, bytes: Vec.filled<u8>(32000, 0) })?; false } catch { Problem { .. } => true }
+        assert refused
+    }
+}
