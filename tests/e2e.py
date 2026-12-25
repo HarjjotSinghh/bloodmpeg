@@ -670,6 +670,10 @@ def av1_decode():
     suite("av1_decode.py")
 
 
+def vp9_decode():
+    suite("vp9_decode.py")
+
+
 def mkv_codecs():
     suite("mkv_codecs.py")
 
@@ -819,6 +823,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ts_input()
     mkv_codecs()
     av1_decode()
+    vp9_decode()
     large_ts()
     hls_fmp4()
     mkv_subtitles()
