@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import graphs
-from graphs import base, i, table
+from graphs import SCALED, base, i, table
 
 threaded = base.ffmpeg
 base.ffmpeg = lambda *args: threaded("-filter_threads", "1", "-filter_complex_threads", "1", *args)
@@ -22,6 +22,40 @@ negation or overlay phoenix pinlight reflect screen softlight softdifference sta
 CORNERS = "x0=5:y0=3:x1=W-4:y1=6:x2=2:y2=H-3:x3=W:y3=H-8"
 # A cosine of FFmpeg's `interpolate` table rounds the other way in one pixel of 9000.
 ROUNDS = {"interpolate": {"floor": 80}}
+# For lutrgb, geq in RGB and colorkey FFmpeg turns the picture into RGB and back. bmpeg does it as the x86
+# code of FFmpeg's scaler does. The C code for other processors gives RGB samples that are up to 3 away, and
+# the tables make more of that. So there, and only there, each case has its own limits: the largest errors of
+# luma and chroma, and the most samples of a frame that may be over 1 away, of 15360 and 7680. FFmpeg without
+# its x86 code has 35 and 74 in lutrgb, 24 and 70 in lutrgb_one, 629 and 17 in lut_enable (in the frames
+# without the table). In geq_rgb, `b(X,Y)+T*20` passes 255 and the byte starts again at 0, on one side
+# earlier: 1596 and 1400 samples in the worst frame, by up to 26 and 126, as only blue does it. geq_low has
+# the same reads and stays below 255: 69 samples and 1.
+RGB_LIMITS = {"lutrgb": (2, 5, 45, 95), "lutrgb_one": (2, 2, 32, 90), "lut_enable": (2, 2, 800, 25),
+              "geq_rgb": (30, 135, 1750, 1550), "geq_low": (2, 2, 90, 5)}
+
+
+def near_rgb(label, out, ref, most, noise=False):
+    """`near_chroma`, with the limits of RGB_LIMITS for the cases it names."""
+    if label not in RGB_LIMITS:
+        return near_chroma(label, out, ref, most, noise)
+    base.differ_times(label, base.times(out), base.times(ref))
+    width, height = base.size(ref)
+    a, b = base.pixels(out), base.pixels(ref)
+    assert len(a) == len(b), (label, "length", len(a), len(b))
+    luma, frame = width * height, width * height * 3 // 2
+    large, many = RGB_LIMITS[label][:2], RGB_LIMITS[label][2:]
+    for at in range(0, len(b), frame):
+        for k, (start, end) in enumerate(((at, at + luma), (at + luma, at + frame))):
+            away = [abs(x - y) for x, y in zip(a[start:end], b[start:end])]
+            got = max(away), sum(d > 1 for d in away)
+            assert got[0] <= large[k] and got[1] <= many[k], (
+                label, ("luma", "chroma")[k], "largest error and samples over 1 away", got, "allowed", (large[k], many[k]),
+                "in frame", at // frame)
+
+
+near_chroma = graphs.near_chroma
+if not graphs.SAME_ROUNDING:
+    graphs.near_chroma = near_rgb
 
 
 def blends():
@@ -55,18 +89,20 @@ def single(title, specs):
 
 def over(title, specs):
     """The transparent result of a chain on top of another film."""
-    table(title, [(name, i("a.mp4", "b.mp4"), f"[0:v]{spec}[x];[1:v][x]overlay=format=yuv420") for name, spec in specs])
+    table(title, [(name, i("a.mp4", "b.mp4"), f"[0:v]{spec}[x];[1:v][x]overlay=format=yuv420", rest[0] if rest else {})
+                  for name, spec, *rest in specs])
 
 
 def tables():
     single("lut, lutrgb, lutyuv and geq", [
         ("lut", "lut=c0=negval:c1=val/2+30:c2=maxval-val+minval"), ("lut_named", "lut=y=val*0.8"),
         ("lutyuv", "lutyuv=u=128"), ("lutyuv_gamma", "lutyuv=y=gammaval(0.6):v=val+10"),
-        ("lutrgb", "lutrgb=r=negval:g=val*0.7:b=gammaval(0.6)"), ("lutrgb_one", "lutrgb=b=0"),
-        ("lut_enable", "lutrgb=r=negval:enable='lt(t,0.4)'"),
+        ("lutrgb", "lutrgb=r=negval:g=val*0.7:b=gammaval(0.6)", SCALED), ("lutrgb_one", "lutrgb=b=0", SCALED),
+        ("lut_enable", "lutrgb=r=negval:enable='lt(t,0.4)'", SCALED),
         ("geq", "geq=lum='p(X,Y)*0.5+X':cb='cb(X,Y)+10':cr='cr(X+1,Y)'"),
         ("geq_between", "geq=lum='lum(X+0.3,Y*0.7)':cb='cb(X/2,Y)'"), ("geq_nearest", "geq='lum(X+0.6,Y*0.7)':i=n"),
-        ("geq_wave", "geq='p(X+3*sin(Y/4),Y)'"), ("geq_rgb", "geq=r='r(X,Y)/2':g='g(W-X,Y)':b='b(X,Y)+T*20'"),
+        ("geq_wave", "geq='p(X+3*sin(Y/4),Y)'"), ("geq_rgb", "geq=r='r(X,Y)/2':g='g(W-X,Y)':b='b(X,Y)+T*20'", SCALED),
+        ("geq_low", "geq=r='r(X,Y)/2':g='g(W-X,Y)':b='b(X,Y)/2+T*20'", SCALED),
         ("geq_over", "geq='X*Y+300-N*900'"), ("geq_sum", "geq='lumsum(X,Y)/((X+1)*(Y+1))'"),
         ("geq_enable", "geq='255-p(X,Y)':enable='gt(t,0.3)'"),
     ])
@@ -76,7 +112,8 @@ def tables():
 
 def keys():
     over("colorkey and chromakey", [
-        ("color", "colorkey=0x808080:0.3:0.2"), ("color_hard", "colorkey=red:0.4"), ("color_plain", "colorkey"),
+        ("color", "colorkey=0x808080:0.3:0.2", SCALED), ("color_hard", "colorkey=red:0.4", SCALED),
+        ("color_plain", "colorkey", SCALED),
         ("chroma", "chromakey=0x40a040:0.2:0.1"), ("chroma_hard", "chromakey=green:0.35"),
         ("chroma_yuv", "chromakey=0x806050:0.3:0:yuv=1"), ("chroma_blend", "chromakey=blue:0.1:0.5")])
 
@@ -121,7 +158,8 @@ def steadied():
 
 def ranges():
     """Compared with the samples that FFmpeg writes without a container: it marks an FFV1 file as full
-    range, which bmpeg does not do, and turns the samples of a marked file back to limited range."""
+    range, which bmpeg does not do, and turns the samples of a marked file back to limited range.
+    On processors other than x86 the two that change the size may be 1 away: see SCALED in graphs.py."""
     cases = [("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
              ("narrow", "scale=320:192:in_range=pc:out_range=tv:flags=bilinear")]
     bad = []
@@ -130,7 +168,8 @@ def ranges():
                            "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
         base.convert("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", f"out_{name}.mkv")
         base.differ_times(name, base.times(f"out_{name}.mkv"), base.times("a.mp4"))
-        if base.pixels(f"out_{name}.mkv") != want:
+        got, most = base.pixels(f"out_{name}.mkv"), 0 if graphs.SAME_ROUNDING or name == "wide_same" else 1
+        if len(got) != len(want) or any(abs(x - y) > most for x, y in zip(got, want)):
             bad.append(name)
     assert not bad, f"{bad} differ from FFmpeg"
     print(f"PASS {len(cases)} graphs: scale from one range to another", flush=True)
