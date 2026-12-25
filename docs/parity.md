@@ -22,9 +22,11 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 do not go to MP4 |
 | WebM with VP9, AV1 and Opus | partial | `new_video.py`, `webm_audio.py` | Opt-in, needs codec libraries |
 | AVI input and output | partial | `avi.py` | Up to 256 MiB. Output needs a constant frame rate and takes H.264 or MJPEG without B-frames, with PCM or MP3 |
-| FLV, Ogg video | missing | | |
-| PNG, JPEG, BMP and PPM, single and numbered | partial | `images.py` | Even sizes from 16 to 4096, BT.601. JPEG is within 0.75 dB of FFmpeg |
-| GIF | partial | `images.py` | Output only |
+| FLV input and output | partial | `flv.py` | H.264, HEVC, AAC and MP3, copied or converted, also through pipes. Output always holds video. No live output over the network |
+| Ogg video input | partial | `ogv.py` | Theora in `.ogv` files, 4:2:0 with even sizes, with Vorbis sound. Up to 256 MiB. No copy and no output |
+| PNG, JPEG, BMP, PPM, PGM and PAM, single and numbered | partial | `images.py` | Any size, 16 bits and transparency between lossless pictures. Video and JPEG need even sizes from 16 to 4096. JPEG is within 0.75 dB of FFmpeg |
+| TIFF and WebP input | partial | `images.py` | TIFF raw, PackBits, LZW and Deflate. WebP lossless only, no animation |
+| GIF input and output | partial | `gif_input.py`, `images.py` | `-ss` and `-t` apply before `fps` filters |
 
 ## Streaming
 

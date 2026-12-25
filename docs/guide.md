@@ -91,6 +91,16 @@ bmpeg -i clip.mp4 -c:a mp3 clip.avi
 
 `bmpeg` reads Motion JPEG, MPEG-1, MPEG-2, MPEG-4 Part 2 (Xvid and DivX) and ProRes 422, up to 256 MiB per file. It always encodes them again; `-c:v copy` is refused. AVI output holds H.264 or Motion JPEG at a constant frame rate without B-frames, and PCM or MP3 sound. Pixels are treated as square. `-pix_fmt yuv422p10le` writes the 10-bit samples of a ProRes file to Y4M.
 
+### Work with FLV and Ogg video
+
+```sh
+bmpeg -i recording.flv -c copy recording.mp4
+bmpeg -i clip.mp4 -c copy clip.flv
+bmpeg -i lecture.ogv -crf 20 lecture.mp4
+```
+
+FLV holds H.264 or HEVC with AAC or MP3, and FLV output always needs a video track. Converting to FLV writes a temporary MP4 file next to the output. Ogg video is input only: Theora with Vorbis sound in an `.ogv` file, up to 256 MiB, always encoded again.
+
 ### Save and read pictures
 
 ```sh
@@ -98,9 +108,12 @@ bmpeg -i clip.mp4 -ss 2 -frames:v 1 poster.png
 bmpeg -i clip.mp4 -vf fps=1 -q:v 3 shot-%03d.jpg
 bmpeg -framerate 24 -i frame-%04d.png -crf 20 frames.mp4
 bmpeg -i clip.mp4 -vf fps=10,scale=320:-2 clip.gif
+bmpeg -i sticker.gif -crf 20 sticker.mp4
+bmpeg -i scan.tiff scan.png
+bmpeg -pattern_type glob -framerate 5 -i 'shots/*.png' shots.mp4
 ```
 
-PNG, JPEG, BMP and PPM work in both directions, GIF is output only. Pictures need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg. `-frames:v` also ends a video made from pictures.
+PNG, JPEG, BMP, PPM, PGM, PAM and GIF work in both directions. TIFF and lossless WebP are input only. Lossless pictures convert to each other at any size and keep 16-bit samples and transparency where the output format can hold them. Video and JPEG need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg. `-frames:v` also ends a video made from pictures.
 
 ### Work with other codecs
 
