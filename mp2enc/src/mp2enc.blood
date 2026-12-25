@@ -118,7 +118,7 @@ fn Encoder.size(e: Encoder) -> u64 {
 
 /// Runs the hearing model on each third of the frame, and picks the scale factors.
 fn Encoder.weigh(mut e: Encoder, mut p: Plan) {
-    let hides: Vec<f64> = Vec.filled(192, 1.0)
+    let heard: Vec<f64> = Vec.filled(192, 1.0)
     let left: Vec<f64> = Vec.filled(SPAN / 2, 0.0)
     let right: Vec<f64> = Vec.filled(SPAN / 2, 0.0)
     for part in 0u64..3 {
@@ -127,7 +127,7 @@ fn Encoder.weigh(mut e: Encoder, mut p: Plan) {
         e.fourier.powers(e.held[0][from..from + SPAN], e.held[1][from..from + SPAN], mut left, mut right)
         for c in 0..e.set.channels {
             let to = (c * 3 + part) * 32
-            e.hearing.hides(if c == 0 { left } else { right }, mut hides[to..to + 32])
+            e.hearing.hears(if c == 0 { left } else { right }, mut heard[to..to + 32])
         }
     }
     for c in 0..e.set.channels {
@@ -142,9 +142,9 @@ fn Encoder.weigh(mut e: Encoder, mut p: Plan) {
                     most = std.f64.max(most, std.f64.abs(v))
                     sum += v * v
                 }
-                worth[part] = 1.0 / hides[(c * 3 + part) * 32 + band]
+                worth[part] = heard[(c * 3 + part) * 32 + band]
                 p.scales[i * 3 + part] = scale_for(most, e.scales)
-                p.bare[i] = std.f64.max(p.bare[i], sum / 12.0 * worth[part])
+                p.bare[i] += sum / 36.0 * worth[part]
             }
             e.share(mut p, i, worth)
         }
@@ -163,14 +163,14 @@ fn scale_for(most: f64, scales: [f64]) -> u64 {
 /// `worth` says how much a unit of noise counts in each third.
 fn Encoder.share(e: Encoder, mut p: Plan, i: u64, worth: [f64; 3]) {
     let own: [u64; 3] = [p.scales[i * 3], p.scales[i * 3 + 1], p.scales[i * 3 + 2]]
-    let least = e.worst(own, worth)
+    let least = e.audible(own, worth)
     let all = std.num.min(own[0], std.num.min(own[1], own[2]))
     let first = std.num.min(own[0], own[1])
     let last = std.num.min(own[1], own[2])
     let ways: [(u64, [u64; 3]); 4] = [(2, [all, all, all]), (1, [first, first, own[2]]), (3, [own[0], last, last]), (0, own)]
     for (way, codes) in ways {
-        let noise = e.worst(codes, worth)
-        if noise > least * 1.3 { continue }
+        let noise = e.audible(codes, worth)
+        if noise > least * 1.15 { continue }
         for part in 0u64..3 { p.scales[i * 3 + part] = codes[part] }
         p.ways[i] = way
         p.ratio[i] = noise
@@ -178,14 +178,14 @@ fn Encoder.share(e: Encoder, mut p: Plan, i: u64, worth: [f64; 3]) {
     }
 }
 
-/// The noise to mask ratio of a quantizer with one level, in the third where it is highest.
-fn Encoder.worst(e: Encoder, codes: [u64; 3], worth: [f64; 3]) -> f64 {
-    let most = 0.0
+/// The noise to mask ratio of a quantizer with one level, as the mean of the thirds.
+fn Encoder.audible(e: Encoder, codes: [u64; 3], worth: [f64; 3]) -> f64 {
+    let sum = 0.0
     for part in 0u64..3 {
         let scale = e.scales[codes[part]]
-        most = std.f64.max(most, scale * scale / 3.0 * worth[part])
+        sum += scale * scale / 9.0 * worth[part]
     }
-    most
+    sum
 }
 
 /// The bits of 36 samples with a step number.
@@ -194,35 +194,61 @@ fn step_cost(step: u64) -> u64 {
     12 * (if bits != 0 { 3 * bits } else if step == 0 { 5 } else if step == 1 { 7 } else { 10 })
 }
 
-/// Hands out `size` bits, always to the band whose noise is heard most.
+/// The bits that band `i` takes with an allocation code, without the code itself.
+fn Encoder.cost(e: Encoder, p: Plan, i: u64, code: u64) -> u64 {
+    if code == 0 { return 0 }
+    // The two bits of the way, and six for each scale factor that it sends.
+    let factors: [u64; 4] = [20, 14, 8, 14]
+    step_cost(mp2dec.step_of(e.table, i & 31, code)) + factors[p.ways[i]]
+}
+
+/// The noise to mask ratio of band `i` with an allocation code.
+fn Encoder.left(e: Encoder, p: Plan, i: u64, code: u64) -> f64 {
+    if code == 0 { return p.bare[i] }
+    let levels = mp2dec.STEPS[mp2dec.step_of(e.table, i & 31, code)].to_f64()
+    p.ratio[i] / (levels * levels)
+}
+
+/// A better allocation code for one band, and how much noise each of its bits takes away.
+@derive(Copy)
+struct Offer { code: u64, gain: f64 }
+
+/// The best offer for band `i` that costs at most `room` more bits. The gain is 0 when there is none.
+fn Encoder.offer(e: Encoder, p: Plan, i: u64, room: u64) -> Offer {
+    let best = Offer { code: 0, gain: 0.0 }
+    let paid = e.cost(p, i, p.codes[i])
+    let noise = e.left(p, i, p.codes[i])
+    for code in p.codes[i] + 1..1 << mp2dec.code_bits(e.table, i & 31) {
+        let more = e.cost(p, i, code) - paid
+        if more > room { break }
+        let gain = (noise - e.left(p, i, code)) / more.to_f64()
+        if gain > best.gain { best = Offer { code, gain } }
+    }
+    best
+}
+
+/// Hands out `size` bits, always where a bit takes away the most noise that is heard.
 fn Encoder.allot(e: Encoder, mut p: Plan, size: u64) {
     let room = size
-    let noise: [f64; 64] = [-1.0; 64]
-    for band in 0..e.bands {
-        for c in 0..e.set.channels {
-            room -= mp2dec.code_bits(e.table, band)
+    for band in 0..e.bands { room -= e.set.channels * mp2dec.code_bits(e.table, band) }
+    let offers: Vec<Offer> = Vec.filled(64, Offer { code: 0, gain: 0.0 })
+    for c in 0..e.set.channels {
+        for band in 0..e.bands {
+            let i = c * 32 + band
             // Bands that hold nothing stay without bits.
-            if p.bare[c * 32 + band] > 0.0000000001 { noise[c * 32 + band] = p.bare[c * 32 + band] }
+            if p.bare[i] > 0.0000000001 { offers[i] = e.offer(p, i, room) }
         }
     }
-    let factors: [u64; 4] = [20, 14, 8, 14]
     loop {
-        let best: u64 = 64
-        let most = 0.0
-        for i in 0u64..64 { if noise[i] > most { most = noise[i]; best = i } }
-        if best == 64 { return }
-        let band = best & 31
-        let code = p.codes[best]
-        let bits = mp2dec.code_bits(e.table, band)
-        if code + 1 == 1 << bits { noise[best] = -1.0; continue }
-        let step = mp2dec.step_of(e.table, band, code + 1)
-        let cost = step_cost(step) + if code == 0 { factors[p.ways[best]] } else { 0 }
-        let paid = if code == 0 { 0 } else { step_cost(mp2dec.step_of(e.table, band, code)) }
-        if cost - paid > room { noise[best] = -1.0; continue }
-        room -= cost - paid
-        p.codes[best] = code + 1
-        let levels = mp2dec.STEPS[step].to_f64()
-        noise[best] = p.ratio[best] / (levels * levels)
+        let best: u64 = 0
+        for i in 1u64..64 { if offers[i].gain > offers[best].gain { best = i } }
+        if offers[best].gain <= 0.0 { return }
+        let more = e.cost(p, best, offers[best].code) - e.cost(p, best, p.codes[best])
+        if more <= room {
+            room -= more
+            p.codes[best] = offers[best].code
+        }
+        offers[best] = e.offer(p, best, room)
     }
 }
 
