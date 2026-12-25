@@ -96,6 +96,13 @@ def test_opus_copy(tmp):
     bmpeg("-i", film(tmp, "mp3"), "-c:v", "vp9", "-c:a", "copy", tmp / "x.webm", reject="WebM audio copy requires Opus")
 
 
+def test_mixed_to_mono(tmp):
+    """FFmpeg mixes floats and samples of more than 16 bits 3 dB louder than 16-bit ones."""
+    for kind in KINDS:
+        both(tmp, kind, "mono.webm", "-c:v", "vp9", "-b:v", "200k", "-c:a", "libopus", "-ac", "1")
+        both(tmp, kind, "mono.opus", "-vn", "-c:a", "libopus", "-ac", "1")
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
