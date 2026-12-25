@@ -133,6 +133,26 @@ def shown(path):
     return streams, [command("ffmpeg", "-v", "error", "-i", path, "-map", f"0:{n}", "-f", "md5", "-") for n in range(len(streams))]
 
 
+def test_cuts_of_and_into_transport_streams(tmp):
+    """Another program packs these streams in other ways, so only what a player sees is the same."""
+    files(tmp)
+    ffmpeg("-i", tmp / "f.mp4", "-c", "copy", tmp / "f.ts")
+    ffmpeg("-i", tmp / "f.ts", "-vf", "scale=96:64", "-c:v", "libx264", "-bf", "0", "-g", "25", "-c:a", "mp2", tmp / "plain.ts")
+    failed = []
+    for line in ("-ss 1.3 -i f.ts -c copy a.ts", "-ss 0.7 -i f.ts -c copy a.ts", "-ss 1 -i f.ts -c copy a.ts", "-ss 1.3 -i f.ts -c copy a.mkv",
+                 "-ss 2.1 -t 1.2 -i f.ts -c copy a.mkv", "-ss 1 -i plain.ts -c copy a.mkv", "-ss 1.5 -i plain.ts -c copy a.ts",
+                 "-i f.ts -ss 1.3 -c copy a.mkv", "-i f.ts -frames:v 30 -c copy a.mkv", "-i f.ts -t 1.5 -c copy a.ts",
+                 "-ss 1.3 -i f.mp4 -c copy a.ts", "-ss 1.3 -i f.mkv -c copy a.ts", "-i f.mp4 -frames:v 30 -c copy a.ts",
+                 "-i f.mp4 -ss 1.3 -c copy a.ts", "-i f.mkv -t 1.5 -c copy a.ts"):
+        ours, theirs = (shown(p) for p in both(tmp, line))
+        for n, (x, y) in enumerate(zip(ours[0], theirs[0])):
+            if x != y:
+                failed.append((line, n, len(x), len(y), next(((i, a, b) for i, (a, b) in enumerate(zip(x, y)) if a != b), None)))
+        if ours[1] != theirs[1]:
+            failed.append((line, "decoded", [a == b for a, b in zip(ours[1], theirs[1])]))
+    assert not failed, "\n".join(map(str, failed))
+
+
 def test_shortest(tmp):
     copies(files(tmp), "-i f.mkv -i s.m4a -map 0:v -map 1:a -c copy -shortest a.mkv", "-i f.mp4 -i s.m4a -map 0:v -map 1:a -c copy -shortest b.mkv",
            "-i f.webm -i s.opus -map 0:v -map 1:a -c copy -shortest c.webm")
