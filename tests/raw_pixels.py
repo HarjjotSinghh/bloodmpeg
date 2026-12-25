@@ -103,8 +103,25 @@ def inputs():
         run(bmpeg, *raw, *opts, "-i", "-", *raw, "-", data=data, bad=True)
 
 
+def image_outputs():
+    for codec in ("mjpeg", "png", "bmp"):
+        args = ["-i", "film.mp4", "-frames:v", "3", "-c:v", codec, "-f", "image2pipe"]
+        data = run(bmpeg, *args, "pipe:1")
+        run(bmpeg, *args, codec + ".stream")
+        compare(data, Path(codec + ".stream").read_bytes(), codec + " stream")
+        decoded = ff("-f", "image2pipe", "-c:v", codec, "-i", "-", "-pix_fmt", "rgb24",
+                     "-f", "rawvideo", "-", data=data)
+        check(len(decoded) == 3 * 96 * 64 * 3, codec)
+        if codec != "mjpeg":
+            compare(decoded, Path("rgb24.bin").read_bytes()[:len(decoded)], codec + " samples")
+    one = run(bmpeg, "-i", "film.mp4", "-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "pipe:1")
+    check(one.startswith(b"\xff\xd8") and one.endswith(b"\xff\xd9")
+          and Path("mjpeg.stream").read_bytes().startswith(one), "one JPEG")
+
+
 with tempfile.TemporaryDirectory() as folder:
     os.chdir(folder)
     outputs()
     inputs()
+    image_outputs()
 print(f"{cases} cases passed")
