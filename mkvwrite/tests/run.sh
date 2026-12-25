@@ -42,13 +42,19 @@ make longtrim 25 50 44100 2 88200 2112 1500
 make untrimmed 25 50 48000 2 96000 0 0
 make longaudio 25 5 48000 2 576000 1024 auto
 
-# The driver is an application, so it gets a workspace of its own beside a copy of the module.
+# The driver is an application, so it gets a workspace of its own beside copies of the
+# module and of avchead, which it needs.
 w="$f/workspace"
-mkdir -p "$w/mkvwrite/src" "$w/silence"
-cp "$here/package.blood" "$w/mkvwrite/"
-cp "$here/src/mkvwrite.blood" "$w/mkvwrite/src/"
+mkdir -p "$w/silence"
+for n in mkvwrite avchead; do
+    mkdir -p "$w/$n/src"
+    cp "$here/../$n/package.blood" "$w/$n/"
+    for src in "$here/../$n/src/"*.blood; do
+        case $src in *_tests.blood) ;; *) cp "$src" "$w/$n/src/" ;; esac
+    done
+done
 cp "$here/tests/silence.blood" "$w/silence/"
-echo 'Workspace { toolchain: "0.0.21", members: ["mkvwrite", "silence"] }' > "$w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.21", members: ["mkvwrite", "avchead", "silence"] }' > "$w/workspace.blood"
 echo 'Package { name: "silence", entry: "silence.main", deps: [Dep { name: "mkvwrite" }] }' > "$w/silence/package.blood"
 (cd "$w" && "$blood" build silence.main --release -o "$f/driver")
 "$f/driver" "$f"

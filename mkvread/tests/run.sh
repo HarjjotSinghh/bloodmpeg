@@ -67,7 +67,7 @@ make_aac_fixture untrimmed 6 48000 stereo 11264 -use_editlist 0
 # The driver is an application, so it gets a workspace of its own beside copies of the modules.
 w="$f/workspace"
 mkdir -p "$w/roundtrip"
-for n in mkvread mkvwrite mp4read; do
+for n in mkvread mkvwrite mp4read avchead; do
     mkdir -p "$w/$n/src"
     cp "$here/../$n/package.blood" "$w/$n/"
     # Every source file of the module, because mp4read has more than one. The tests stay out.
@@ -77,7 +77,7 @@ for n in mkvread mkvwrite mp4read; do
 done
 cp "$here/../package.lock" "$w/"
 cp "$here/tests/roundtrip.blood" "$w/roundtrip/"
-echo 'Workspace { toolchain: "0.0.21", members: ["mkvread", "mkvwrite", "mp4read", "roundtrip"] }' > "$w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.21", members: ["mkvread", "mkvwrite", "mp4read", "avchead", "roundtrip"] }' > "$w/workspace.blood"
 echo 'Package { name: "roundtrip", entry: "roundtrip.main", deps: [Dep { name: "mkvread" }, Dep { name: "mkvwrite" }, Dep { name: "mp4read" }] }' \
     > "$w/roundtrip/package.blood"
 (cd "$w" && "$blood" build roundtrip.main --release -o "$f/driver")
