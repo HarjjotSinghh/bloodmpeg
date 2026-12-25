@@ -104,7 +104,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | lut, lutrgb, lutyuv, geq, colorkey, chromakey, noise, lenscorrection, perspective, deshake | done | `pixel_filters.py` | `perspective` with `eval=frame` is refused |
 | blend, tblend, xstack | done | `pixel_filters.py`, `graphs.py` | |
 | showinfo | done | `show_info.py` | |
-| `-f lavfi` sources | partial | `sources.py` | `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2`. No sound sources such as `sine` or `anullsrc`, and no other pictures |
+| `-f lavfi` sources | partial | `sources.py`, `sound_sources.py` | Pictures: `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2`. Sound: `sine` and `anullsrc`, with samples equal to FFmpeg's. No other sources, and no picture and sound from one source text |
 | yadif, bwdif, interlace, tinterlace, setfield, fieldorder | done | `interlace.py` | Exact on yuv420p. `interlace` refuses interlaced input, `fieldorder` refuses odd heights |
 | framerate, thumbnail | done | `rate_filters.py` | Exact on yuv420p |
 | minterpolate | partial | `rate_filters.py` | `mi_mode=dup` and `blend`. No motion search |
