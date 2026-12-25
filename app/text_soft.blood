@@ -11,19 +11,23 @@ priv const SOFT_DIRECT: f64 = 8.0
 @derive(Copy)
 struct SubSoft { across: f64, down: f64, rounds: u64 }
 
-/// The softness that `s` asks for. `\blur` scales with the outlines, `\be` does not.
-fn sub_soft(s: AssStyle, scale: SubScale) -> SubSoft {
+/// The softness that `s` asks for, in pixels of the picture. libass scales it only when the video was
+/// stored in another size than the one it draws on, which is never so here.
+fn sub_soft(s: AssStyle) -> SubSoft {
     // libass takes the number as a width at 1/256 of the peak: 2 / sqrt(ln 256).
     let width = s.blur * 2.0 / std.f64.sqrt(std.f64.ln(256.0))
-    SubSoft { across: std.f64.min(width * scale.edge_x, SOFT_MAX), down: std.f64.min(width * scale.edge_y, SOFT_MAX), rounds: s.soft }
+    SubSoft { across: std.f64.min(width, SOFT_MAX), down: std.f64.min(width, SOFT_MAX), rounds: s.soft }
 }
 
 fn SubSoft.none(s: SubSoft) -> bool { s.across <= 0.0 && s.down <= 0.0 && s.rounds == 0 }
 
 priv fn soft_reach(width: f64) -> u64 { std.f64.ceil(3.0 * width).to_u64() }
 
+// How far the `\be` passes reach. Rounding keeps many of them from reaching further.
+priv fn SubSoft.rim(s: SubSoft) -> u64 { if s.rounds <= 3 { s.rounds } else if s.rounds <= 7 { 4 } else { 5 } }
+
 /// The pixels around a mask that its softened form may touch.
-fn SubSoft.reach(s: SubSoft) -> u64 { std.num.max(soft_reach(s.across), soft_reach(s.down)) + s.rounds }
+fn SubSoft.reach(s: SubSoft) -> u64 { std.num.max(soft_reach(s.across), soft_reach(s.down)) + s.rim() }
 
 /// Half of a Gaussian's weights, from the middle outwards. They add up to 1 with the other half.
 priv fn soft_weights(width: f64) -> Vec<f32> {
@@ -68,7 +72,7 @@ priv fn soft_box(src: [f32], whole: u64, part: f64, mut dst: Vec<f32>) {
 }
 
 /// Filters every row of a plane that is `w` pixels wide.
-priv fn soft_rows(plane: Vec<f32>, w: u64, width: f64, rounds: u64) -> Vec<f32> {
+priv fn soft_rows(plane: Vec<f32>, w: u64, width: f64) -> Vec<f32> {
     let now = plane.clone()
     let h = plane.len() / w
     if width > 0.0 && width <= SOFT_DIRECT {
@@ -85,13 +89,40 @@ priv fn soft_rows(plane: Vec<f32>, w: u64, width: f64, rounds: u64) -> Vec<f32> 
             now = move next
         }
     }
-    let edge: [f32; 2] = [0.5, 0.25]
-    for _ in 0..rounds {
-        let next = Vec.with_capacity<f32>(now.len())
-        for y in 0..h { soft_row(now[y * w..(y + 1) * w], edge, mut next) }
-        now = move next
-    }
     now
+}
+
+/// One `\be` pass, a [1 2 1] filter in both directions that rounds down.
+priv fn soft_pass(data: [u8], w: u64, h: u64) -> Vec<u8> {
+    let rows: Vec<u64> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let left: u64 = if x > 0 { data[y * w + x - 1].to_u64() } else { 0 }
+            let right: u64 = if x + 1 < w { data[y * w + x + 1].to_u64() } else { 0 }
+            rows.push(left + 2 * data[y * w + x].to_u64() + right)
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let above: u64 = if y > 0 { rows[(y - 1) * w + x] } else { 0 }
+            let below: u64 = if y + 1 < h { rows[(y + 1) * w + x] } else { 0 }
+            out.push(((above + 2 * rows[y * w + x] + below) >> 4).to_u8())
+        }
+    }
+    out
+}
+
+/// All `\be` passes. Like libass, those before the last one work on values from 0 to 64.
+priv fn soft_passes(data: Vec<u8>, w: u64, h: u64, rounds: u64) -> Vec<u8> {
+    if rounds == 0 { return data.clone() }
+    let now = data.clone()
+    if rounds > 1 {
+        for v in mut now { v = ((v.to_u64() + 1) >> 2).to_u8() }
+        for _ in 1..rounds { now = soft_pass(now, w, h) }
+        for v in mut now { v = (v.to_u64() * 4 - (if v > 32 { 1 } else { 0 })).to_u8() }
+    }
+    soft_pass(now, w, h)
 }
 
 priv fn soft_flip(plane: Vec<f32>, w: u64) -> Vec<f32> {
@@ -103,18 +134,18 @@ priv fn soft_flip(plane: Vec<f32>, w: u64) -> Vec<f32> {
 
 /// The softened mask, larger than `m` on each side by what the filter reaches.
 fn SubSoft.apply(s: SubSoft, m: glyph.Mask) -> glyph.Mask {
-    let pad_x = soft_reach(s.across) + s.rounds
-    let pad_y = soft_reach(s.down) + s.rounds
+    let pad_x = soft_reach(s.across) + s.rim()
+    let pad_y = soft_reach(s.down) + s.rim()
     if m.data.is_empty() { return glyph.Mask { left: m.left, top: m.top, width: m.width, height: m.height, data: [] } }
     let w = m.width + 2 * pad_x
     let h = m.height + 2 * pad_y
     let plane = Vec.filled<f32>(w * h, 0.0)
     for y in 0..m.height { for x in 0..m.width { plane[(y + pad_y) * w + x + pad_x] = m.data[y * m.width + x].to_f32() } }
-    plane = soft_rows(plane, w, s.across, s.rounds)
+    plane = soft_rows(plane, w, s.across)
     plane = soft_flip(plane, w)
-    plane = soft_rows(plane, h, s.down, s.rounds)
+    plane = soft_rows(plane, h, s.down)
     plane = soft_flip(plane, h)
     let data = Vec.with_capacity<u8>(w * h)
     for v in plane { data.push(std.num.min((v.to_f64() + 0.5).to_u64(), 255).to_u8()) }
-    glyph.Mask { left: m.left - pad_x.to_i64(), top: m.top - pad_y.to_i64(), width: w, height: h, data }
+    glyph.Mask { left: m.left - pad_x.to_i64(), top: m.top - pad_y.to_i64(), width: w, height: h, data: soft_passes(data, w, h, s.rounds) }
 }
