@@ -55,7 +55,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | HEVC decoding, 8-bit 4:2:0 | done | `hevc_decode.py`, `hevc_inter.py` | Intra, P and B pictures |
 | HEVC Main 10 decoding | done | `hevc_main10.py` | 4:2:0. Stays 10-bit in Y4M, becomes 8-bit for filters and encoders |
 | HEVC encoding | partial | `hevc_encode.py` | Main profile, 8-bit 4:2:0, with CRF, QP, average bitrate, rate limits, two passes, levels and ten presets. No 10-bit or HRD parameters. About 2 to 4 times slower than x265 at 720p |
-| AV1 decoding | partial | `av1_decode.py` | 8 and 10-bit 4:2:0 with film grain, from IVF, WebM and MKV, every picture equal to dav1d's. No 12-bit, monochrome, 4:2:2, 4:4:4 or spatial layers, and not from MP4. Slower than FFmpeg |
+| AV1 decoding | partial | `av1_decode.py` | 8 and 10-bit 4:2:0 with film grain, from IVF, WebM, MKV, MP4 and MOV, every picture equal to dav1d's. No 12-bit, monochrome, 4:2:2, 4:4:4 or spatial layers, and no `-c:v copy` from MP4. Slower than FFmpeg |
 | AV1 encoding | partial | `encode_next.py` | Opt-in, through SVT-AV1 |
 | VP9 decoding | partial | `vp9_decode.py` | Profiles 0 to 3 from IVF, WebM and MKV, every picture equal to FFmpeg's. 4:2:2, 4:4:0 and 4:4:4 only to Y4M, no picture size that changes, and not from MP4 |
 | VP9 encoding | partial | `new_video.py`, `encode_next.py` | Opt-in, through libvpx |
