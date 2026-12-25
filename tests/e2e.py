@@ -666,6 +666,10 @@ def ts_input():
     suite("ts_input.py")
 
 
+def av1_decode():
+    suite("av1_decode.py")
+
+
 def mkv_codecs():
     suite("mkv_codecs.py")
 
@@ -814,6 +818,7 @@ with tempfile.TemporaryDirectory() as tmp:
     edit_cuts()
     ts_input()
     mkv_codecs()
+    av1_decode()
     large_ts()
     hls_fmp4()
     mkv_subtitles()
