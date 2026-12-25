@@ -1,0 +1,464 @@
+namespace avcquant
+
+// The deblocking filter (clause 8.7) of pictures without B macroblocks. Every macroblock of such a
+// picture has one vector and one reference, and both filter offsets are 0, so a short note for each
+// macroblock says all there is to know. 16 samples along an edge are filtered at once, and U and V
+// share the lanes. The arithmetic stays in bytes: rounded averages stand in for shifts.
+
+/// What the filter has to know of a macroblock.
+@derive(Copy)
+struct SmoothNote {
+    intra: bool
+    /// Luma QP, 0 for I_PCM.
+    qp: u8
+    /// The luma blocks with coefficients, one bit each in raster order.
+    coded: u64
+    motion: Motion
+}
+
+/// The limits of an edge. A lane with `live` 0 is not filtered, the others have 1.
+@derive(Copy)
+priv struct SmoothLimits {
+    alpha: u8
+    beta: u8
+    live: simd<u8, 16>
+    tc: simd<u8, 16>
+}
+
+/// Table 8-16, from index 16. Below that nothing is filtered.
+const SMOOTH_ALPHA: [u8; 36] = [
+    4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28, 32, 36,
+    40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226, 255, 255,
+]
+const SMOOTH_BETA: [u8; 36] = [
+    2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9, 9,
+    10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+]
+/// Table 8-17, from index 16, for the strengths 0 to 3. Strength 0 is never looked up in earnest.
+const SMOOTH_TC: [[u8; 36]; 4] = [
+    [0; 36],
+    [
+        0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2,
+        2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13,
+    ],
+    [
+        0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2,
+        2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
+    ],
+    [
+        0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3,
+        4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25,
+    ],
+]
+/// Table 8-15, from index 30. Lower QPs stay the same.
+const SMOOTH_CHROMA: [u8; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
+
+/// The strengths of the parts of an edge are held in 4 bits each, the first part lowest.
+const SMOOTH_STRONG: u64 = 0x4444
+const SMOOTH_INNER: u64 = 0x3333
+
+/// Four bits, each moved to 4 bits of its own.
+@inline(always)
+priv fn smooth_apart(bits: u64) -> u64 { bits & 1 | (bits & 2) << 3 | (bits & 4) << 6 | (bits & 8) << 9 }
+
+/// Column `x` of 4x4 bits.
+@inline(always)
+priv fn smooth_column_bits(coded: u64, x: u64) -> u64 {
+    let c = coded >> x
+    c & 1 | (c >> 3) & 2 | (c >> 6) & 4 | (c >> 9) & 8
+}
+
+/// The strengths between two macroblocks. `coded` has the parts with coefficients on either side.
+@overflow(wrap)
+priv fn smooth_border(p: SmoothNote, q: SmoothNote, coded: u64) -> u64 {
+    if p.intra || q.intra { return SMOOTH_STRONG }
+    let moved = smooth_far(p.motion.x - q.motion.x) || smooth_far(p.motion.y - q.motion.y)
+    smooth_apart(coded) * 2 | (if moved { smooth_apart(coded ^ 15) } else { 0 })
+}
+
+/// A whole sample or more.
+@inline(always)
+priv fn smooth_far(v: i64) -> bool { v >= 4 || v <= -4 }
+
+@inline(always)
+priv fn smooth_chroma_qp(qp: u8) -> u64 { if qp < 30 { qp.to_u64() } else { SMOOTH_CHROMA[std.num.min(qp.to_u64() - 30, 21)].to_u64() } }
+
+/// The limits for the strengths of an edge at a QP of 16 to 51. `narrow` is for chroma, where a part
+/// has 2 samples and the edge of V follows that of U.
+@inline(always)
+priv fn smooth_limits(qp: u64, strengths: u64, narrow: bool) -> SmoothLimits {
+    let i = std.num.min(qp - 16, 35)
+    let on: [u8; 4] = [0; 4]
+    let tc: [u8; 4] = [0; 4]
+    for k in 0u64..4 {
+        let s = strengths >> (k * 4) & 7
+        on[k] = if s == 0 { 0 } else { 1 }
+        tc[k] = SMOOTH_TC[s & 3][i]
+    }
+    SmoothLimits {
+        alpha: SMOOTH_ALPHA[i], beta: SMOOTH_BETA[i]
+        live: if narrow { smooth_twos(on) } else { smooth_fours(on) }
+        tc: if narrow { smooth_twos(tc) } else { smooth_fours(tc) }
+    }
+}
+
+@inline(always)
+priv fn smooth_fours(v: [u8; 4]) -> simd<u8, 16> {
+    std.simd.u8x16.from_array([v[0], v[0], v[0], v[0], v[1], v[1], v[1], v[1], v[2], v[2], v[2], v[2], v[3], v[3], v[3], v[3]])
+}
+
+@inline(always)
+priv fn smooth_twos(v: [u8; 4]) -> simd<u8, 16> {
+    std.simd.u8x16.from_array([v[0], v[0], v[1], v[1], v[2], v[2], v[3], v[3], v[0], v[0], v[1], v[1], v[2], v[2], v[3], v[3]])
+}
+
+/// 255 - v.
+@inline(always)
+priv fn smooth_not(v: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(255), v) }
+
+/// The averages rounded down.
+@inline(always)
+priv fn smooth_floor(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { smooth_not(deep_mean_lanes(smooth_not(a), smooth_not(b))) }
+
+/// How far `limit` is above the distance of `a` and `b`, or 0.
+@inline(always)
+priv fn smooth_room(a: simd<u8, 16>, b: simd<u8, 16>, limit: u8) -> simd<u8, 16> {
+    let d = std.simd.u8x16.wrapping_sub(std.simd.u8x16.max(a, b), std.simd.u8x16.min(a, b))
+    std.simd.u8x16.sat_sub(std.simd.u8x16.splat(limit), d)
+}
+
+/// 1 in the lanes that are filtered and 0 in the others.
+@inline(always)
+priv fn smooth_open(p1: simd<u8, 16>, p0: simd<u8, 16>, q0: simd<u8, 16>, q1: simd<u8, 16>, m: SmoothLimits) -> simd<u8, 16> {
+    let sides = std.simd.u8x16.min(smooth_room(p1, p0, m.beta), smooth_room(q1, q0, m.beta))
+    std.simd.u8x16.min(std.simd.u8x16.min(smooth_room(p0, q0, m.alpha), sides), m.live)
+}
+
+@inline(always)
+priv fn smooth_shut(open: simd<u8, 16>) -> bool { std.simd.boolx16.bitmask(std.simd.u8x16.in_range(open, 1, 255)) == 0 }
+
+/// `v` where `open` is 1, and 0 where it is 0.
+@inline(always)
+priv fn smooth_where(open: simd<u8, 16>, v: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.min(v, std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(0), open))
+}
+
+/// The samples next to the edge, 8.7.2.3, moved by no more than `most`.
+@inline(always)
+priv fn smooth_meet(p1: simd<u8, 16>, p0: simd<u8, 16>, q0: simd<u8, 16>, q1: simd<u8, 16>, most: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    // (p0 + q0) & 1, the part of the difference that halving loses.
+    let odd = std.simd.u8x16.wrapping_sub(deep_mean_lanes(p0, q0), smooth_floor(p0, q0))
+    // 66 + (p1 - q1 >> 2), then 33 and half of it with the lost part, and 128 + (q0 - p0 >> 1).
+    let outer = deep_mean_lanes(deep_mean_lanes(smooth_not(q1), p1), std.simd.u8x16.splat(3))
+    let inner = deep_mean_lanes(smooth_not(p0), q0)
+    let sum = std.simd.u8x16.sat_add(deep_mean_lanes(outer, odd), inner)
+    // The sum is 161 more than the change.
+    let zero = std.simd.u8x16.splat(161)
+    let down = std.simd.u8x16.min(std.simd.u8x16.sat_sub(zero, sum), most)
+    let up = std.simd.u8x16.min(std.simd.u8x16.sat_sub(sum, zero), most)
+    (
+        std.simd.u8x16.sat_add(std.simd.u8x16.sat_sub(p0, down), up),
+        std.simd.u8x16.sat_add(std.simd.u8x16.sat_sub(q0, up), down)
+    )
+}
+
+/// The second sample from the edge, from the third and the rounded average of the first two.
+@inline(always)
+priv fn smooth_second(p2: simd<u8, 16>, p1: simd<u8, 16>, middle: simd<u8, 16>, most: simd<u8, 16>) -> simd<u8, 16> {
+    let low = std.simd.u8x16.sat_sub(p1, most)
+    let high = std.simd.u8x16.sat_add(p1, most)
+    std.simd.u8x16.max(low, std.simd.u8x16.min(high, smooth_floor(p2, middle)))
+}
+
+/// The samples of a luma edge, from the fourth before it to the fourth after it.
+@derive(Copy)
+priv struct SmoothRows {
+    p3: simd<u8, 16>
+    p2: simd<u8, 16>
+    p1: simd<u8, 16>
+    p0: simd<u8, 16>
+    q0: simd<u8, 16>
+    q1: simd<u8, 16>
+    q2: simd<u8, 16>
+    q3: simd<u8, 16>
+}
+
+/// Strengths 1 to 3 on luma, 8.7.2.3.
+@inline(always)
+priv fn SmoothRows.soft(mut r: SmoothRows, m: SmoothLimits, open: simd<u8, 16>) {
+    let one = std.simd.u8x16.splat(1)
+    let before = std.simd.u8x16.min(smooth_room(r.p2, r.p0, m.beta), one)
+    let after = std.simd.u8x16.min(smooth_room(r.q2, r.q0, m.beta), one)
+    let most = std.simd.u8x16.wrapping_add(m.tc, std.simd.u8x16.wrapping_add(before, after))
+    let tc = smooth_where(open, m.tc)
+    let middle = deep_mean_lanes(r.p0, r.q0)
+    let (p0, q0) = smooth_meet(r.p1, r.p0, r.q0, r.q1, smooth_where(open, most))
+    r.p1 = smooth_second(r.p2, r.p1, middle, smooth_where(before, tc))
+    r.q1 = smooth_second(r.q2, r.q1, middle, smooth_where(after, tc))
+    r.p0 = p0
+    r.q0 = q0
+}
+
+/// One side of an edge of strength 4, 8.7.2.4, whose other side starts with `q0` and `q1`: the new
+/// samples from the edge on. `deep` has 1 where three samples change.
+@inline(always)
+@overflow(wrap)
+priv fn smooth_side(
+    p3: simd<u8, 16>, p2: simd<u8, 16>, p1: simd<u8, 16>, p0: simd<u8, 16>, q0: simd<u8, 16>, q1: simd<u8, 16>,
+    open: simd<u8, 16>, deep: simd<u8, 16>,
+) -> (simd<u8, 16>, simd<u8, 16>, simd<u8, 16>) {
+    let a3 = std.simd.u8x16.to_array(p3)
+    let a2 = std.simd.u8x16.to_array(p2)
+    let a1 = std.simd.u8x16.to_array(p1)
+    let a0 = std.simd.u8x16.to_array(p0)
+    let b0 = std.simd.u8x16.to_array(q0)
+    let b1 = std.simd.u8x16.to_array(q1)
+    let near: [u8; 16] = [0; 16]
+    let first: [u8; 16] = [0; 16]
+    let second: [u8; 16] = [0; 16]
+    let third: [u8; 16] = [0; 16]
+    for i in 0..16 { near[i] = ((2 * a1[i].to_u16() + a0[i].to_u16() + b1[i].to_u16() + 2) >> 2).to_u8() }
+    for i in 0..16 {
+        let sum = a1[i].to_u16() + a0[i].to_u16() + b0[i].to_u16()
+        first[i] = ((a2[i].to_u16() + 2 * sum + b1[i].to_u16() + 4) >> 3).to_u8()
+    }
+    for i in 0..16 { second[i] = ((a2[i].to_u16() + a1[i].to_u16() + a0[i].to_u16() + b0[i].to_u16() + 2) >> 2).to_u8() }
+    for i in 0..16 {
+        let sum = a1[i].to_u16() + a0[i].to_u16() + b0[i].to_u16()
+        third[i] = ((2 * a3[i].to_u16() + 3 * a2[i].to_u16() + sum + 4) >> 3).to_u8()
+    }
+    let on = std.simd.u8x16.in_range(open, 1, 255)
+    let far = std.simd.u8x16.in_range(deep, 1, 255)
+    (
+        std.simd.u8x16.select(far, std.simd.u8x16.from_array(first), std.simd.u8x16.select(on, std.simd.u8x16.from_array(near), p0)),
+        std.simd.u8x16.select(far, std.simd.u8x16.from_array(second), p1),
+        std.simd.u8x16.select(far, std.simd.u8x16.from_array(third), p2)
+    )
+}
+
+/// Strength 4 on luma.
+priv fn SmoothRows.strong(mut r: SmoothRows, m: SmoothLimits, open: simd<u8, 16>) {
+    let level = std.simd.u8x16.min(smooth_room(r.p0, r.q0, (m.alpha >> 2) + 2), open)
+    let before = std.simd.u8x16.min(smooth_room(r.p2, r.p0, m.beta), level)
+    let after = std.simd.u8x16.min(smooth_room(r.q2, r.q0, m.beta), level)
+    let (p0, p1, p2) = smooth_side(r.p3, r.p2, r.p1, r.p0, r.q0, r.q1, open, before)
+    let (q0, q1, q2) = smooth_side(r.q3, r.q2, r.q1, r.q0, r.p0, r.p1, open, after)
+    r = SmoothRows { p3: r.p3, p2, p1, p0, q0, q1, q2, q3: r.q3 }
+}
+
+/// Filters the samples of a luma edge. Returns false when they stay as they are.
+@inline(always)
+priv fn SmoothRows.filter(mut r: SmoothRows, m: SmoothLimits, strong: bool) -> bool {
+    let open = smooth_open(r.p1, r.p0, r.q0, r.q1, m)
+    if smooth_shut(open) { return false }
+    if strong { r.strong(m, open) } else { r.soft(m, open) }
+    true
+}
+
+/// The lanes of two vectors by turns, the first halves in the first result.
+@inline(always)
+priv fn smooth_zip(x: simd<u8, 16>, y: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let a = std.simd.u8x16.to_array(x)
+    let b = std.simd.u8x16.to_array(y)
+    (
+        std.simd.u8x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]]),
+        std.simd.u8x16.from_array([a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]])
+    )
+}
+
+/// The rows of a luma edge from its columns, or two halves of 8 rows from their columns: three turns
+/// of taking lanes from vectors 4 apart.
+@inline(always)
+priv fn SmoothRows.turn(mut r: SmoothRows) {
+    for _ in 0..3 {
+        let (a, b) = smooth_zip(r.p3, r.q0)
+        let (c, d) = smooth_zip(r.p2, r.q1)
+        let (e, f) = smooth_zip(r.p1, r.q2)
+        let (g, h) = smooth_zip(r.p0, r.q3)
+        r = SmoothRows { p3: a, p2: b, p1: c, p0: d, q0: e, q1: f, q2: g, q3: h }
+    }
+}
+
+/// The first 8 of the samples at `i` and at `j`, by turns.
+@inline(always)
+priv fn smooth_two(v: [u8], i: u64, j: u64) -> simd<u8, 16> {
+    let (both, _) = smooth_zip(std.simd.u8x16.load_slice(v, i), std.simd.u8x16.load_slice(v, j))
+    both
+}
+
+@inline(always)
+priv fn smooth_put(mut out: [u8], a: [u8; 16], from: u64) {
+    if out.len() == 8 && from <= 8 { for k in 0..8 { out[k] = a[from + k] } }
+}
+
+/// Stores the halves of a vector at `i` and at `j`.
+@inline(always)
+priv fn smooth_part(v: simd<u8, 16>, mut out: [u8], i: u64, j: u64) {
+    let a = std.simd.u8x16.to_array(v)
+    smooth_put(mut out[i..i + 8], a, 0)
+    smooth_put(mut out[j..j + 8], a, 8)
+}
+
+/// A luma edge above the 16 samples at `at`.
+priv fn smooth_level(mut v: [u8], stride: u64, at: u64, m: SmoothLimits, strong: bool) {
+    let r = SmoothRows {
+        p3: std.simd.u8x16.load_slice(v, at - 4 * stride), p2: std.simd.u8x16.load_slice(v, at - 3 * stride)
+        p1: std.simd.u8x16.load_slice(v, at - 2 * stride), p0: std.simd.u8x16.load_slice(v, at - stride)
+        q0: std.simd.u8x16.load_slice(v, at), q1: std.simd.u8x16.load_slice(v, at + stride)
+        q2: std.simd.u8x16.load_slice(v, at + 2 * stride), q3: std.simd.u8x16.load_slice(v, at + 3 * stride)
+    }
+    if !r.filter(m, strong) { return }
+    if strong {
+        std.simd.u8x16.store_slice(r.p2, mut v, at - 3 * stride)
+        std.simd.u8x16.store_slice(r.q2, mut v, at + 2 * stride)
+    }
+    std.simd.u8x16.store_slice(r.p1, mut v, at - 2 * stride)
+    std.simd.u8x16.store_slice(r.p0, mut v, at - stride)
+    std.simd.u8x16.store_slice(r.q0, mut v, at)
+    std.simd.u8x16.store_slice(r.q1, mut v, at + stride)
+}
+
+/// A luma edge to the left of the 16 samples below `at`. Reads 12 samples to the right of it.
+priv fn smooth_upright(mut v: [u8], stride: u64, at: u64, m: SmoothLimits, strong: bool) {
+    let i = at - 4
+    let half = 8 * stride
+    let r = SmoothRows {
+        p3: smooth_two(v, i, i + half), p2: smooth_two(v, i + stride, i + stride + half)
+        p1: smooth_two(v, i + 2 * stride, i + 2 * stride + half), p0: smooth_two(v, i + 3 * stride, i + 3 * stride + half)
+        q0: smooth_two(v, i + 4 * stride, i + 4 * stride + half), q1: smooth_two(v, i + 5 * stride, i + 5 * stride + half)
+        q2: smooth_two(v, i + 6 * stride, i + 6 * stride + half), q3: smooth_two(v, i + 7 * stride, i + 7 * stride + half)
+    }
+    r.turn()
+    if !r.filter(m, strong) { return }
+    r.turn()
+    smooth_part(r.p3, mut v, i, i + stride)
+    smooth_part(r.p2, mut v, i + 2 * stride, i + 3 * stride)
+    smooth_part(r.p1, mut v, i + 4 * stride, i + 5 * stride)
+    smooth_part(r.p0, mut v, i + 6 * stride, i + 7 * stride)
+    smooth_part(r.q0, mut v, i + 8 * stride, i + 9 * stride)
+    smooth_part(r.q1, mut v, i + 10 * stride, i + 11 * stride)
+    smooth_part(r.q2, mut v, i + 12 * stride, i + 13 * stride)
+    smooth_part(r.q3, mut v, i + 14 * stride, i + 15 * stride)
+}
+
+/// The two samples next to a chroma edge of either side, or `.None` when they stay as they are.
+@inline(always)
+priv fn smooth_color(p1: simd<u8, 16>, p0: simd<u8, 16>, q0: simd<u8, 16>, q1: simd<u8, 16>, m: SmoothLimits, strong: bool) -> Option<(simd<u8, 16>, simd<u8, 16>)> {
+    let open = smooth_open(p1, p0, q0, q1, m)
+    if smooth_shut(open) { return .None }
+    if strong {
+        let none = std.simd.u8x16.splat(0)
+        let (p, _, _) = smooth_side(p1, p1, p1, p0, q0, q1, open, none)
+        let (q, _, _) = smooth_side(q1, q1, q1, q0, p0, p1, open, none)
+        return .Some((p, q))
+    }
+    let most = std.simd.u8x16.wrapping_add(m.tc, std.simd.u8x16.splat(1))
+    .Some(smooth_meet(p1, p0, q0, q1, smooth_where(open, most)))
+}
+
+/// The chroma edges above the 8 samples at `u` and at `w`, which is at least 8 after `u`.
+priv fn smooth_color_level(mut v: [u8], stride: u64, u: u64, w: u64, m: SmoothLimits, strong: bool) {
+    let p1 = deep_beside(v, u - 2 * stride, w - 2 * stride)
+    let p0 = deep_beside(v, u - stride, w - stride)
+    if smooth_color(p1, p0, deep_beside(v, u, w), deep_beside(v, u + stride, w + stride), m, strong) is .Some((p, q)) {
+        smooth_part(p, mut v, u - stride, w - stride)
+        smooth_part(q, mut v, u, w)
+    }
+}
+
+/// The chroma edges to the left of the 8 samples below `u` and `w`.
+priv fn smooth_color_upright(mut v: [u8], stride: u64, u: u64, w: u64, m: SmoothLimits, strong: bool) {
+    let far: [u8; 16] = [0; 16]
+    let near: [u8; 16] = [0; 16]
+    let next: [u8; 16] = [0; 16]
+    let last: [u8; 16] = [0; 16]
+    for k in 0u64..16 {
+        let i = (if k < 8 { u } else { w }) + (k & 7) * stride
+        let s = v[i - 2..i + 2]
+        far[k] = s[0]
+        near[k] = s[1]
+        next[k] = s[2]
+        last[k] = s[3]
+    }
+    let p1 = std.simd.u8x16.from_array(far)
+    let p0 = std.simd.u8x16.from_array(near)
+    let q0 = std.simd.u8x16.from_array(next)
+    let q1 = std.simd.u8x16.from_array(last)
+    if smooth_color(p1, p0, q0, q1, m, strong) is .Some((p, q)) {
+        let a = std.simd.u8x16.to_array(p)
+        let b = std.simd.u8x16.to_array(q)
+        for k in 0u64..16 {
+            let i = (if k < 8 { u } else { w }) + (k & 7) * stride
+            v[i - 1] = a[k]
+            v[i] = b[k]
+        }
+    }
+}
+
+/// The strengths of the edges of a macroblock, the upright ones and the level ones, each from the
+/// first to the last.
+priv fn smooth_strengths(notes: [SmoothNote], cols: u64, mx: u64, my: u64) -> ([u64; 4], [u64; 4]) {
+    let q = notes[my * cols + mx]
+    let upright: [u64; 4] = [0; 4]
+    let level: [u64; 4] = [0; 4]
+    if mx > 0 {
+        let p = notes[my * cols + mx - 1]
+        upright[0] = smooth_border(p, q, smooth_column_bits(q.coded, 0) | smooth_column_bits(p.coded, 3))
+    }
+    if my > 0 {
+        let p = notes[(my - 1) * cols + mx]
+        level[0] = smooth_border(p, q, (q.coded | p.coded >> 12) & 15)
+    }
+    if !q.intra && q.coded == 0 { return (upright, level) }
+    for e in 1u64..4 {
+        let across = smooth_column_bits(q.coded | q.coded << 1, e)
+        let down = (q.coded | q.coded << 4) >> (e * 4) & 15
+        upright[e] = if q.intra { SMOOTH_INNER } else { smooth_apart(across) * 2 }
+        level[e] = if q.intra { SMOOTH_INNER } else { smooth_apart(down) * 2 }
+    }
+    (upright, level)
+}
+
+/// Deblocks a packed 4:2:0 picture of `cols` by `rows` macroblocks in place. `notes` has one entry
+/// for each of them. Nothing happens when the sizes do not fit together.
+fn smooth_picture(mut v: [u8], cols: u64, rows: u64, notes: [SmoothNote]) {
+    if notes.len() != cols * rows || v.len() != notes.len() * 384 { return }
+    let stride = cols * 16
+    let area = notes.len() * 256
+    for my in 0..rows {
+        for mx in 0..cols {
+            let own = notes[my * cols + mx].qp
+            let left = if mx > 0 { notes[my * cols + mx - 1].qp } else { own }
+            let above = if my > 0 { notes[(my - 1) * cols + mx].qp } else { own }
+            let (upright, level) = smooth_strengths(notes, cols, mx, my)
+            let at = my * 16 * stride + mx * 16
+            for e in 0u64..4 {
+                let qp = if e == 0 { (own.to_u64() + left.to_u64() + 1) >> 1 } else { own.to_u64() }
+                if upright[e] == 0 || qp < 16 { continue }
+                smooth_upright(mut v, stride, at + e * 4, smooth_limits(qp, upright[e], false), upright[e] == SMOOTH_STRONG)
+            }
+            for e in 0u64..4 {
+                let qp = if e == 0 { (own.to_u64() + above.to_u64() + 1) >> 1 } else { own.to_u64() }
+                if level[e] == 0 || qp < 16 { continue }
+                smooth_level(mut v, stride, at + e * 4 * stride, smooth_limits(qp, level[e], false), level[e] == SMOOTH_STRONG)
+            }
+            // Edges 1 and 3 lie between chroma samples where no transform block ends.
+            let u = area + my * 8 * (stride / 2) + mx * 8
+            let w = u + area / 4
+            let color = smooth_chroma_qp(own)
+            for e in 0u64..2 {
+                let qp = if e == 0 { (color + smooth_chroma_qp(left) + 1) >> 1 } else { color }
+                let s = upright[e * 2]
+                if s == 0 || qp < 16 { continue }
+                smooth_color_upright(mut v, stride / 2, u + e * 4, w + e * 4, smooth_limits(qp, s, true), s == SMOOTH_STRONG)
+            }
+            for e in 0u64..2 {
+                let qp = if e == 0 { (color + smooth_chroma_qp(above) + 1) >> 1 } else { color }
+                let s = level[e * 2]
+                if s == 0 || qp < 16 { continue }
+                let down = e * 4 * (stride / 2)
+                smooth_color_level(mut v, stride / 2, u + down, w + down, smooth_limits(qp, s, true), s == SMOOTH_STRONG)
+            }
+        }
+    }
+}
