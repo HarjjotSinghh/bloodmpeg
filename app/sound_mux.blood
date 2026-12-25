@@ -1,0 +1,127 @@
+namespace app
+
+// Decoders for packet descriptions that do not have a stand-alone file reader.
+// Keep wide samples until the output codec or the user's filters choose a precision.
+
+/// The two Vorbis headers the decoder needs. Xiph lacing gives the first two lengths,
+/// counting each 255 as a continuation. The third header takes the rest.
+priv fn smux_headers(d: [u8]) -> (Vec<u8>, Vec<u8>) fails { Problem } {
+    let bad = Problem { message: "invalid Vorbis header lengths" }
+    if d.is_empty() || d[0] != 2 { fail bad }
+    let at: u64 = 1
+    let sizes: Vec<u64> = []
+    for _ in 0..2 {
+        let size: u64 = 0
+        loop {
+            if at == d.len() { fail bad }
+            let b = d[at]
+            at += 1
+            size += b.to_u64()
+            if b != 255 { break }
+        }
+        sizes.push(size)
+    }
+    let third = at + sizes[0] + sizes[1]
+    if sizes[0] == 0 || third >= d.len() { fail bad }
+    (d[at..at + sizes[0]].to_vec(), d[third..].to_vec())
+}
+
+priv fn smux_vorbis(config: [u8], packets: [Vec<u8>]) -> sound.Wide fails { Problem } {
+    let (first, third) = smux_headers(config)?
+    try {
+        let decoder = vorbis.Decoder.new(first, third)?
+        let channels = decoder.info.channels
+        let bytes: Vec<u8> = []
+        for packet in packets {
+            let samples = decoder.decode(packet)?
+            if samples.len() > (LIMIT - 128 - bytes.len()) / 4 { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+            for v in samples { bytes.push_u32_le(sound.float_bits(v.to_f64())) }
+        }
+        sound.Wide { rate: decoder.info.rate, channels, mask: vorbis.channel_mask(channels), coding: .Float32, bytes }
+    } catch { vorbis.Error { reason } => fail Problem { message: "Vorbis: $reason" }, _ => ? }
+}
+
+/// Matroska stores integers in either byte order. A WAV file takes the low byte first.
+priv fn smux_pcm(codec: str, bits: u64, rate: u64, channels: u64, move bytes: Vec<u8>) -> sound.Wide fails { Problem } {
+    let coding = if codec == "A_PCM/FLOAT/IEEE" && bits == 32 { sound.Coding.Float32 }
+        else if codec == "A_PCM/INT/BIG" || codec == "A_PCM/INT/LIT" {
+            if bits == 16 { sound.Coding.Int16 } else if bits == 24 { sound.Coding.Int24 }
+            else if bits == 32 { sound.Coding.Int32 } else { fail Problem { message: "unsupported PCM width" } }
+        } else { fail Problem { message: "unsupported PCM format" } }
+    let width = bits / 8
+    if channels == 0 || channels > 8 || rate == 0 || bytes.len() % (channels * width) != 0 {
+        fail Problem { message: "invalid PCM track or partial sample" }
+    }
+    if codec == "A_PCM/INT/BIG" {
+        let at: u64 = 0
+        while at < bytes.len() {
+            for i in 0..width / 2 {
+                let b = bytes[at + i]
+                bytes[at + i] = bytes[at + width - 1 - i]
+                bytes[at + width - 1 - i] = b
+            }
+            at += width
+        }
+    }
+    sound.Wide { rate, channels, mask: sound.default_mask(channels), coding, bytes }
+}
+
+priv fn smux_wav(w: sound.Wide) -> Vec<u8> fails { Problem } {
+    try { sound.wide_to_wav(w)? } catch { e => fail Problem { message: "decoded audio: $e" } }
+}
+
+/// CodecPrivate in Matroska contains the ALAC configuration without the MP4 box header.
+priv fn smux_lossless(t: mkvread.MkvTrack, packets: [Vec<u8>]) -> sound.Wide fails { Problem } {
+    let places: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for p in packets { places.push((at, p.len())); at += p.len() }
+    let config = if t.private.len() == 36 && raw_tag(t.private, 4, "alac") { t.private[8..].to_vec() } else { t.private.clone() }
+    let track = CodecMp4 { kind: "alac", config, packets: places, clock: t.rate, each: 0, total: 0, start: 0, end: 0 }
+    codec_alac(sound_joined(packets), track)?
+}
+
+priv fn smux_mkv_file(m: mkvread.Mkv, i: u64) -> MkvTrackFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = m.tracks[i]
+    if t.codec == "A_MPEG/L2" { return MkvTrackFile { name: "track.mp2", data: mkv_raw_file(m, i)? } }
+    let w = if t.codec == "A_VORBIS" { smux_vorbis(t.private, mkv_all_packets(m, i)?)? }
+        else if t.codec == "A_ALAC" { smux_lossless(t, mkv_all_packets(m, i)?)? }
+        else if t.codec.starts_with("A_PCM/") { smux_pcm(t.codec, t.bit_depth, t.rate, t.channels, mkv_raw_file(m, i)?)? }
+        else { fail Problem { message: "Matroska audio codec ${t.codec} is not supported here, use AAC or -an" } }
+    MkvTrackFile { name: "track.wav", data: smux_wav(w)? }
+}
+
+/// The ordinary file readers handle Opus pre-skip, Layer III delay and FLAC metadata.
+/// Leave AAC to the packet route when the job does not need a decode.
+priv fn smux_embedded(all: Options) -> Option<mp4read.Audio>
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    if all.no_audio || all.audio == "copy" || netinput.is_url(all.input) { return .None }
+    if all.format != "mp4" && all.format != "mkv" && all.format != "mpegts" { return .None }
+    let web = all.input.ends_with(".webm")
+    if !web && !mkv_audio_job(all)? { return .None }
+    let m = smux_open(all.input)?
+    let .Some(i) = mkv_pick_one(m, all)? else { return .None }
+    let t = m.tracks[i]
+    if t.codec == MKV_AAC { return .None }
+    let o = cli_sound(all)
+    let file = smux_file(m, i)?
+    let wav = if file.name.ends_with(".wav") { file.data.clone() }
+        else if file.name.ends_with(".flac") { smux_wav(af_read(file.data, true)?)? }
+        else if codec_wav(file.data, file.name, o)? is .Some(decoded) { decoded }
+        else { audio_wav(file.name, file.data)? }
+    let start = if t.frames.is_empty() { 0u64 } else { t.frames[0].time_ns }
+    let origin = mkv_origin(m) * 1000000
+    let wait = start - std.num.min(start, origin)
+    .Some(compressed_track(sound_late(move wav, wait)?, "decoded.wav", o)?)
+}
+
+priv fn smux_open(path: str) -> mkvread.Mkv needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    try { mkvread.open_webm(path)? }
+    catch { mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" }, _ => ? }
+}
+
+/// MPEG layers II and III share a sample description in MP4. Check the packet header.
+priv fn smux_mpeg(packets: [Vec<u8>], codec: str) -> Vec<u8> needs { mp3.Native, opus.Native } fails { Problem } {
+    let first = packets[0]
+    let layer2 = first.len() >= 2 && first[0] == 255 && first[1] >> 1 & 3 == 2
+    audio_wav(if layer2 || codec == "mp2" { "track.mp2" } else { "track.mp3" }, sound_joined(packets))?
+}
