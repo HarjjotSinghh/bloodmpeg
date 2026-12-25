@@ -3,8 +3,7 @@ filters of bmpeg with FFmpeg.
 
 Usage: python3 tests/xfade.py /absolute/path/to/bmpeg
 Both programs write FFV1 in MKV. Packet times must be equal to the millisecond, and pixels equal
-unless a case states the smallest accepted PSNR. FFmpeg crossfades in 4:4:4, so chroma is resampled
-twice there: the luma of a crossfade must be equal, and its chroma may be CHROMA levels away.
+unless a case states the smallest accepted PSNR. The chroma of a crossfade may be CHROMA levels away.
 Processors other than x86 round blends in another way: see `near_chroma` in graphs.py.
 """
 import sys
