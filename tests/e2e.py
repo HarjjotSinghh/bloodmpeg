@@ -78,7 +78,7 @@ def video():
         ("reference.mkv", "negate", "negate", 160, 96),
     ]):
         target = f"{index}.mkv"
-        convert("-i", source, "-vf", spec, target)
+        convert("-i", source, "-vf", spec, "-c:v", "ffv1", target)
         streams, pts = probe(target)
         assert streams == [dict(width=width, height=height, pix_fmt="yuv420p", codec_name="ffv1")]
         assert pts == timestamps, (source, pts[:5], timestamps[:5])
@@ -101,7 +101,7 @@ def h264():
         types = command("ffprobe", "-v", "error", "-show_entries", "frame=pict_type",
                         "-of", "csv=p=0", source).splitlines()
         assert (b"P" in types) == (name != "intra"), name
-        convert("-i", source, *(["-vf", spec] if spec else []), target)
+        convert("-i", source, *(["-vf", spec] if spec else []), "-c:v", "ffv1", target)
         streams, pts = probe(target)
         w, h = map(int, size.split("x"))
         assert streams == [dict(width=w, height=h, pix_fmt="yuv420p", codec_name="ffv1")]
@@ -139,7 +139,7 @@ def advanced():
         if profile != "baseline":
             assert original != sorted(original), "fixture needs reordered pictures"
         spec = "hflip" if i == 4 else ""
-        convert("-i", source, *(["-vf", spec] if spec else []), target)
+        convert("-i", source, *(["-vf", spec] if spec else []), "-c:v", "ffv1", target)
         displayed = [float(p["pts_time"]) for p in packets(target, "v")]
         assert len(original) == 50 and sorted(original) == displayed, profile
         assert pixels(target) == pixels(source, spec or "null"), (profile, params)
@@ -165,9 +165,9 @@ def mp4_errors():
     data[-12:] = bytes(12)
     Path("broken.mp4").write_bytes(data)
     for name in ["constrained", "slices"]:
-        convert("-i", name + ".mp4", name + ".mkv")
+        convert("-i", name + ".mp4", "-c:v", "ffv1", name + ".mkv")
         assert pixels(name + ".mkv") == pixels(name + ".mp4"), name
-    convert("-i", "alac.mp4", "alac.mkv")
+    convert("-i", "alac.mp4", "-c:v", "ffv1", "alac.mkv")
     assert pixels("alac.mkv") == pixels("alac.mp4")
     assert [s["codec_name"] for s in probe("alac.mkv")[0]] == ["ffv1", "aac"]
     convert("-i", "broken.mp4", "bad.mkv", reject=True)
@@ -223,7 +223,7 @@ def mp4():
             assert len(before) == len(after) and max(abs(a-b) for a, b in zip(before, after)) < .0011
         # Decode our new bitstream in Blood too, including cropped macroblocks and IDR resets.
         restored = f"decode{i}.mkv"
-        convert("-i", output, restored)
+        convert("-i", output, "-c:v", "ffv1", restored)
         assert pixels(restored) == frames
         if i >= 2:
             verify_copy(source, output, "a")
@@ -263,7 +263,7 @@ def quantized():
         error = sum(errors) / len(errors)
         psnr = 10 * math.log10(255**2 / error)
         results.append((Path(output).stat().st_size, psnr))
-        convert("-i", output, output + ".mkv")
+        convert("-i", output, "-c:v", "ffv1", output + ".mkv")
         assert pixels(output + ".mkv") == decoded
     assert results[2][0] < results[1][0] < results[0][0] < len(original), results
     assert results[0][1] > results[1][1] > results[2][1] > 20 and results[0][1] > 30, results
@@ -316,7 +316,7 @@ def aac():
     assert Path("other.wav").read_bytes() == Path("av2.mp4.wav").read_bytes()
     # Test AAC via both the new MP4 muxer and the FFV1/AAC Matroska path.
     convert("-i", "av2.mp4", "-i", "data2-44100.m4a", "-c", "copy", "replace.mp4")
-    convert("-i", "replace.mp4", "-vf", "vflip", "with-audio.mkv")
+    convert("-i", "replace.mp4", "-vf", "vflip", "-c:v", "ffv1", "with-audio.mkv")
     convert("-i", "with-audio.mkv", "-qp", "23", "roundtrip.mp4")
     for path in ["replace.mp4", "with-audio.mkv", "roundtrip.mp4"]:
         verify_copy("data2-44100.m4a", path, "a")
@@ -477,7 +477,7 @@ def rate_control():
         keys = command("ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
                        "packet=flags", "-of", "json", path)
         assert [i for i, x in enumerate(json.loads(keys)["packets"]) if "K" in x["flags"]] == list(range(0, 125, 25))
-        convert("-i", path, path + ".mkv")
+        convert("-i", path, "-c:v", "ffv1", path + ".mkv")
         assert pixels(path) == pixels(path + ".mkv")
     assert sizes[1] > sizes[0]
     print("PASS native H.264 average bitrate and GOP", sizes, "kb/s")

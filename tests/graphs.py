@@ -70,7 +70,7 @@ def case(label, args, graph, extra=(), floor=None, chroma=None, sound=False, noi
     ref, out = f"ref_{label}.mkv", f"out_{label}.mkv"
     base.ffmpeg(*reference, *args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)),
                 "-c:v", "ffv1", "-pix_fmt", "yuv420p", *(("-c:a", "aac", "-b:a", "128k") if sound else ()), ref)
-    base.convert(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)), out)
+    base.convert(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)), "-c:v", "ffv1", out)
     if chroma is not None:
         near_chroma(label, out, ref, chroma, noise)
     elif floor is None:
@@ -320,7 +320,7 @@ def several():
     base.ffmpeg(*i("a.mp4", "b.mp4"), "-filter_complex", graph, "-c:v", "ffv1", "ref_several.mkv")
     base.ffmpeg("-i", "a.mp4", "-t", "0.4", "-c:v", "ffv1", "ref_second.mkv")
     Path("first.mkv").write_bytes(b"old")
-    base.convert("-y", *i("a.mp4", "b.mp4"), "-filter_complex", graph, "first.mkv", "-t", "0.4", "-map", "0:v", "second.mkv")
+    base.convert("-y", *i("a.mp4", "b.mp4"), "-filter_complex", graph, "-c:v", "ffv1", "first.mkv", "-t", "0.4", "-map", "0:v", "-c:v", "ffv1", "second.mkv")
     base.same_video("first of two", "first.mkv", "ref_several.mkv")
     base.same_video("second of two", "second.mkv", "ref_second.mkv")
     print("PASS a graph next to a second output", flush=True)
