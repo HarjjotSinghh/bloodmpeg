@@ -1,0 +1,660 @@
+namespace app
+
+// Raw samples (`-f s16le -ar 16000 -ac 1 -i x.raw`), WAV files with the codings of older telephone and
+// studio tools (8-bit, G.711, 64-bit floats), and files that come through standard input. The rest of
+// bmpeg reads and writes files by name and knows four codings of samples. So such an input is first
+// turned into an ordinary file next to the output, and such an output is made from one at the end.
+// The command line in between names those files, and messages are turned back to the real names.
+
+/// An option of the command line. `alone` when it has no value.
+priv struct PcmOption { key: str, value: str = "", alone: bool = false }
+
+/// The options in front of an input or an output, and its name.
+priv struct PcmPart { options: Vec<PcmOption>, name: str, input: bool }
+
+/// A temporary file and what the user calls it. `output` when it is still to be turned into that.
+priv struct PcmTemp { name: str, real: str, output: Option<PcmOut> = .None }
+
+/// How an output is written: raw samples, or a WAV file when `wav`.
+@derive(Copy)
+priv struct PcmOut { coding: PcmCoding, wav: bool }
+
+/// Where the samples of a WAV file are, and how they are coded.
+priv struct PcmWav { rate: u64, channels: u64, mask: u64, coding: PcmCoding, from: u64, size: u64 }
+
+/// The command line while its parts are replaced.
+priv struct PcmLine {
+    parts: Vec<PcmPart>
+    rest: Vec<PcmOption>
+    temps: Vec<PcmTemp>
+    /// The start of standard input, when it has been read but is not in a file.
+    first: Vec<u8>
+}
+
+/// How much of a file is held at a time.
+priv const PCM_STEP: u64 = 1 << 20
+/// How much of standard input is looked at to tell what it is.
+priv const PCM_PEEK: u64 = 4096
+/// What a size field of a WAV file holds when the size was not known.
+priv const PCM_OPEN: u64 = 0xffff_ffff
+/// The end of the GUIDs that stand for the old format tags.
+priv const PCM_GUID_END: [u8; 14] = [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+
+/// File names that say raw samples, as in FFmpeg.
+priv const PCM_ENDS: [(str, str); 5] = [(".sw", "s16le"), (".al", "alaw"), (".ul", "mulaw"), (".sb", "s8"), (".ub", "u8")]
+
+/// Names of `-f` for an input, and the end of a file name that says the same.
+priv const PCM_FORMATS: [(str, str); 25] = [
+    ("wav", "wav"), ("mp3", "mp3"), ("flac", "flac"), ("ogg", "ogg"), ("aac", "aac"), ("ac3", "ac3"), ("eac3", "eac3"),
+    ("mp4", "mp4"), ("m4a", "m4a"), ("mov", "mov"), ("mov,mp4,m4a,3gp,3g2,mj2", "mp4"), ("matroska", "mkv"),
+    ("webm", "webm"), ("matroska,webm", "mkv"), ("avi", "avi"), ("gif", "gif"), ("h264", "h264"), ("hevc", "hevc"),
+    ("ivf", "ivf"), ("mpeg", "mpg"), ("mpegvideo", "m2v"), ("webp_pipe", "webp"), ("png_pipe", "png"), ("jpeg_pipe", "jpg"),
+    ("opus", "opus"),
+]
+
+/// Options that say what raw samples are, which a file says by itself.
+priv const PCM_SHAPE: [str; 6] = ["-ar", "-sample_rate", "-ac", "-channels", "-ch_layout", "-channel_layout"]
+
+priv fn pcm_parts(args: [str]) -> PcmLine {
+    let parts: Vec<PcmPart> = []
+    let options: Vec<PcmOption> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i].clone()
+        i += 1
+        if key == "-i" && i < args.len() {
+            parts.push(PcmPart { options: std.mem.replace(mut options, []), name: args[i].clone(), input: true })
+            i += 1
+        } else if cli_is_output(key) {
+            parts.push(PcmPart { options: std.mem.replace(mut options, []), name: key, input: false })
+        } else if i == args.len() || cli_global(key) || cli_idle(key) || cli_flag(cli_key(key)) || key == "-re" || key == "-copyts" {
+            options.push(PcmOption { key, alone: true })
+        } else {
+            options.push(PcmOption { key, value: args[i].clone() })
+            i += 1
+        }
+    }
+    PcmLine { parts, rest: options, temps: [], first: [] }
+}
+
+priv fn pcm_put(options: [PcmOption], mut out: Vec<str>) {
+    for o in options {
+        out.push(o.key.clone())
+        if !o.alone { out.push(o.value.clone()) }
+    }
+}
+
+priv fn pcm_args(line: PcmLine) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in line.parts {
+        pcm_put(p.options, mut out)
+        if p.input { out.push("-i") }
+        out.push(p.name.clone())
+    }
+    pcm_put(line.rest, mut out)
+    out
+}
+
+/// The last value given for `key`, empty without one.
+priv fn pcm_value(options: [PcmOption], key: str) -> str {
+    let value = ""
+    for o in options { if !o.alone && cli_key(o.key) == key { value = o.value.clone() } }
+    value
+}
+
+/// The options without those in `keys`.
+priv fn pcm_without(options: [PcmOption], keys: [str]) -> Vec<PcmOption> {
+    let out: Vec<PcmOption> = []
+    for o in options {
+        let drop = false
+        for key in keys { if cli_key(o.key) == key { drop = true } }
+        if !drop { out.push(o.clone()) }
+    }
+    out
+}
+
+/// The coding of raw samples that `-f` or the end of the file name asks for.
+priv fn pcm_raw(format: str, name: str) -> Option<PcmCoding> {
+    if !format.is_empty() { return pcm_named(format) }
+    for (end, coding) in PCM_ENDS { if name.ends_with(end) { return pcm_named(coding) } }
+    .None
+}
+
+/// The end of a file name for a value of `-f`. Empty for a format that must stay on the line.
+priv fn pcm_ending(format: str) -> str {
+    for (name, end) in PCM_FORMATS { if name == format { return end.clone() } }
+    ""
+}
+
+/// Whether a name is a place without a folder where temporary files can go.
+priv fn pcm_nowhere(name: str) -> bool {
+    name == "-" || name.starts_with("pipe:") || name.contains("://") || name.starts_with("/dev/") || name.contains("%")
+}
+
+/// A name no file has, next to the first output.
+priv fn pcm_temp(line: PcmLine, ext: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let base = "bmpeg"
+    for p in line.parts {
+        if p.input { continue }
+        if !pcm_nowhere(p.name) { base = p.name.clone() }
+        break
+    }
+    for n in 0..100u64 {
+        let name = "$base.$n.tmp.$ext"
+        let used = std.sys.Fs.exists(name)?
+        for t in line.temps { if t.name == name { used = true } }
+        if !used { return name }
+    }
+    fail Problem { message: "no free name for a temporary file next to $base" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WAV files
+
+priv fn pcm_le(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size { v = v | d[at + i].to_u64() << (i * 8) }
+    v
+}
+
+/// The coding for a format tag of a WAV file. Nothing for one that is not plain samples.
+priv fn pcm_tagged(tag: u64, bits: u64) -> Option<PcmCoding> {
+    if tag == 6 && bits == 8 { return pcm_named("alaw") }
+    if tag == 7 && bits == 8 { return pcm_named("mulaw") }
+    if tag == 1 && bits == 8 { return pcm_named("u8") }
+    if tag == 1 && bits < 64 { return pcm_named("s${bits}le") }
+    if tag == 3 { return pcm_named("f${bits}le") }
+    .None
+}
+
+/// Finds the samples of a WAV file. Nothing for any other file, and for a WAV file with other sound.
+priv fn pcm_wav(fd: std.os.Fd) -> Option<PcmWav> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = std.sys.Fs.stat_fd(fd)?.len
+    let head = bare_bytes(fd, 0, 12)?
+    if head.len() < 12 || (!std.bytes.eq(head[0..4], b"RIFF") && !std.bytes.eq(head[0..4], b"RF64")) || !std.bytes.eq(head[8..12], b"WAVE") { return .None }
+    let shape: Option<PcmWav> = .None
+    let long: u64 = 0
+    let at: u64 = 12
+    while at + 8 <= len {
+        let d = bare_bytes(fd, at, 48)?
+        if d.len() < 8 { return .None }
+        let size = pcm_le(d, 4, 4)
+        let left = len - at - 8
+        if std.bytes.eq(d[0..4], b"data") {
+            let .Some(w) = shape else { return .None }
+            let whole = if size == PCM_OPEN && long > 0 { long } else { size }
+            return .Some(PcmWav { from: at + 8, size: std.num.min(whole, left), ..w })
+        }
+        if std.bytes.eq(d[0..4], b"ds64") && d.len() >= 24 { long = pcm_le(d, 16, 8) }
+        if std.bytes.eq(d[0..4], b"fmt ") {
+            if size < 16 || d.len() < 24 { return .None }
+            let tag = pcm_le(d, 8, 2)
+            let channels = pcm_le(d, 10, 2)
+            let rate = pcm_le(d, 12, 4)
+            let bits = pcm_le(d, 22, 2)
+            let mask: u64 = 0
+            if tag == 0xfffe && size >= 40 && d.len() == 48 && std.bytes.eq(d[34..48], PCM_GUID_END) {
+                mask = pcm_le(d, 28, 4)
+                tag = pcm_le(d, 32, 2)
+            }
+            if channels == 0 || channels > 8 || rate == 0 { return .None }
+            let .Some(coding) = pcm_tagged(tag, bits) else { return .None }
+            if pcm_le(d, 20, 2) != channels * coding.width { return .None }
+            shape = .Some(PcmWav { rate, channels, mask, coding, from: 0, size: 0 })
+        }
+        at += 8 + size + size % 2
+    }
+    .None
+}
+
+/// The header FFmpeg writes for samples that `sound.wide_header` does not know.
+priv fn pcm_wav_header(w: PcmWav, bytes: u64) -> Vec<u8> fails { Problem } {
+    let c = w.coding
+    let tag: u16 = match c.kind { .Alaw => 6, .Mulaw => 7, .Float => 3, _ => 1 }
+    let wide = w.channels > 2 || w.rate > 48000
+    let fmt: u64 = if wide { 40 } else if tag == 1 { 16 } else { 18 }
+    let align = w.channels * c.width
+    let size = 4 + 8 + fmt + (if tag == 1 { 0u64 } else { 12 }) + 8 + bytes + bytes % 2
+    if size >= PCM_OPEN { fail Problem { message: "a WAV file of 8-bit samples or 64-bit floats must stay below 4 GiB" } }
+    let v = std.bytes.Bytes.with_capacity(80)
+    v.push_str("RIFF")
+    v.push_u32_le(size.to_u32())
+    v.push_str("WAVEfmt ")
+    v.push_u32_le(fmt.to_u32())
+    v.push_u16_le(if wide { 0xfffe } else { tag })
+    v.push_u16_le(w.channels.to_u16())
+    v.push_u32_le(w.rate.to_u32())
+    v.push_u32_le((w.rate * align).to_u32())
+    v.push_u16_le(align.to_u16())
+    v.push_u16_le((c.width * 8).to_u16())
+    if wide {
+        v.push_u16_le(22)
+        v.push_u16_le((c.width * 8).to_u16())
+        v.push_u32_le(w.mask.to_u32())
+        v.push_u16_le(tag)
+        v.push_bytes(PCM_GUID_END)
+    } else if tag != 1 { v.push_u16_le(0) }
+    if tag != 1 {
+        v.push_str("fact")
+        v.push_u32_le(4)
+        v.push_u32_le((bytes / align).to_u32())
+    }
+    v.push_str("data")
+    v.push_u32_le(bytes.to_u32())
+    v.into_vec()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inputs
+
+/// The header of a temporary WAV file with `bytes` bytes of samples in the plain coding of `w`.
+priv fn pcm_head(w: PcmWav, bytes: u64, real: str) -> Vec<u8> fails { Problem } {
+    let mask = if w.mask == 0 { sound.default_mask(w.channels) } else { w.mask }
+    try { sound.wide_header(sound.Shape { rate: w.rate, channels: w.channels, mask, coding: pcm_plain(w.coding) }, bytes)? } catch {
+        sound.Error.Empty => fail Problem { message: "$real holds no sound" }
+        _ => fail Problem { message: "$real: sound with ${w.channels} channels at ${w.rate} Hz is not supported" }
+    }
+}
+
+/// Copies the samples of an input into a new WAV file that the rest of bmpeg reads. They come from
+/// `file`, or from standard input without one. A part of a sample at the end is dropped, as in FFmpeg.
+priv fn pcm_unpack(w: PcmWav, file: Option<str>, real: str, temp: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let t = pcm_tables(w.coding.kind)
+    let frame = w.channels * w.coding.width
+    let plain = w.channels * pcm_plain(w.coding).bytes()
+    let piped = file.is_none()
+    let source = std.sys.Fs.open(file ?? "/dev/null", .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let out = std.sys.Fs.open(temp, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move out)
+    let head = pcm_head(w, plain, real)?
+    std.sys.Fs.write_all(out, head)?
+    let held = std.bytes.Bytes.with_capacity(PCM_STEP + frame)
+    let at = w.from
+    let end = w.from + w.size
+    let total: u64 = 0
+    while true {
+        let got: u64 = 0
+        if piped {
+            got = std.sys.Stdio.read_in_max(mut held, PCM_STEP)?
+        } else if at < end { got = std.sys.Fs.read_at(source, at, std.num.min(PCM_STEP, end - at), mut held)? }
+        if got == 0 { break }
+        at += got
+        let ready = held.len() - held.len() % frame
+        let samples = pcm_decode(w.coding, t, held.view_of()[0..ready])
+        std.sys.Fs.write_all(out, samples)?
+        total += samples.len()
+        let left = held.view_of()[ready..held.len()].to_vec()
+        held = std.bytes.Bytes.with_capacity(PCM_STEP + frame)
+        held.push_bytes(left)
+    }
+    if total % 2 == 1 { std.sys.Fs.write_all(out, [0u8])? }
+    let known = pcm_head(w, total, real)?
+    if known.len() != head.len() { fail Problem { message: "$real: more than 4 GiB of samples are not supported" } }
+    let _ = std.sys.Fs.write_at(out, 0, known)?
+}
+
+/// The number an option gives, or `other` without the option.
+priv fn pcm_count(options: [PcmOption], keys: [str], other: u64) -> u64 fails { Problem } {
+    let out = other
+    for key in keys {
+        let value = pcm_value(options, key)
+        if value.is_empty() { continue }
+        if value == "mono" { out = 1; continue }
+        if value == "stereo" { out = 2; continue }
+        let .Some(n) = pcm_whole(value) else { fail Problem { message: "bad value for $key: $value" } }
+        out = n
+    }
+    out
+}
+
+priv fn pcm_whole(value: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(value)?) } catch { _ => .None }
+}
+
+/// What the start of a file says it is, as the end of a file name. Empty when that is unknown.
+fn pcm_sniff(d: [u8]) -> str {
+    if d.len() < 12 { return "" }
+    let four = d[0..4]
+    if std.bytes.eq(four, b"RIFF") || std.bytes.eq(four, b"RF64") {
+        if std.bytes.eq(d[8..12], b"WAVE") { return "wav" }
+        if std.bytes.eq(d[8..12], b"AVI ") { return "avi" }
+        return if std.bytes.eq(d[8..12], b"WEBP") { "webp" } else { "" }
+    }
+    if std.bytes.eq(four, b"YUV4") { return "y4m" }
+    if std.bytes.eq(four, b"fLaC") { return "flac" }
+    if std.bytes.eq(four, b"OggS") { return if pcm_holds(d, b"OpusHead") { "opus" } else { "ogg" } }
+    if std.bytes.eq(four, b"DKIF") { return "ivf" }
+    if std.bytes.eq(four, b"GIF8") { return "gif" }
+    if std.bytes.eq(four, [0x89u8, 80, 78, 71]) { return "png" }
+    if std.bytes.eq(four, [0x1Au8, 0x45, 0xDF, 0xA3]) { return if pcm_holds(d, b"webm") { "webm" } else { "mkv" } }
+    if std.bytes.eq(d[0..3], b"FLV") { return "flv" }
+    if std.bytes.eq(d[0..3], b"ID3") { return "mp3" }
+    if d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff { return "jpg" }
+    if d[0] == 0x0b && d[1] == 0x77 { return if d[5] >> 3 > 10 { "eac3" } else { "ac3" } }
+    let name = d[4..8]
+    if std.bytes.eq(name, b"ftyp") { return if std.bytes.eq(d[8..12], b"M4A ") { "m4a" } else if std.bytes.eq(d[8..12], b"qt  ") { "mov" } else { "mp4" } }
+    for box in ["moov", "mdat", "wide", "free", "skip"] { if std.bytes.eq(name, std.bytes.of_str(box)) { return "mov" } }
+    if d[0] == 0x47 && d.len() > 188 && d[188] == 0x47 { return "ts" }
+    if d[0] == 0 && d[1] == 0 && d[2] == 1 && d[3] == 0xba { return "mpg" }
+    if d[0] == 0 && d[1] == 0 && d[2] == 1 && d[3] == 0xb3 { return "m2v" }
+    // An MPEG sound frame has a layer, which an ADTS frame leaves at zero.
+    if d[0] == 0xff && d[1] & 0xf6 == 0xf0 { return "aac" }
+    if d[0] == 0xff && d[1] & 0xe0 == 0xe0 && d[1] & 6 != 0 && d[2] >> 4 != 15 { return "mp3" }
+    let start: u64 = if d[0] == 0 && d[1] == 0 && d[2] == 1 { 3 } else if d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 1 { 4 } else { 0 }
+    if start == 0 { return "" }
+    // A parameter set, a delimiter or an SEI message comes first: types 32 to 39 of HEVC, 6 to 9 of H.264.
+    let nal = d[start]
+    if nal & 0x81 == 0 && nal >> 1 >= 32 && nal >> 1 <= 39 && d[start + 1] == 1 { return "hevc" }
+    if nal & 0x80 == 0 && nal & 31 >= 6 && nal & 31 <= 9 { return "h264" }
+    ""
+}
+
+priv fn pcm_holds(d: [u8], text: [u8]) -> bool {
+    let i: u64 = 0
+    while i + text.len() <= d.len() {
+        if std.bytes.eq(d[i..i + text.len()], text) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Reads the start of standard input: enough to tell what it is, and no more of a live Y4M stream.
+priv fn pcm_peek() -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let first = std.bytes.Bytes.with_capacity(PCM_PEEK)
+    while first.len() < PCM_PEEK {
+        if std.sys.Stdio.read_in_max(mut first, PCM_PEEK - first.len())? == 0 { break }
+        if first.len() >= 4 && std.bytes.eq(first.view_of()[0..4], b"YUV4") { break }
+    }
+    first.into_vec()
+}
+
+/// Moves standard input, of which `first` has been read, into a new file.
+priv fn pcm_spool(first: [u8], path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, first)?
+    while true {
+        let part = std.bytes.Bytes.with_capacity(PCM_STEP)
+        if std.sys.Stdio.read_in_max(mut part, PCM_STEP)? == 0 { break }
+        std.sys.Fs.write_all(fd, part.view_of())?
+    }
+}
+
+/// Makes a file of standard input if the rest of bmpeg cannot read it as it comes.
+priv fn pcm_stdin(mut line: PcmLine, i: u64, format: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if format == "yuv4mpegpipe" {
+        line.parts[i].options = pcm_without(line.parts[i].options, ["-f"])
+        line.parts[i].name = "-"
+        return
+    }
+    let ext = pcm_ending(format)
+    if !format.is_empty() && ext.is_empty() { return }
+    let first = pcm_peek()?
+    let seen = pcm_sniff(first)
+    if format.is_empty() && seen == "y4m" {
+        line.first = first
+        line.parts[i].name = "-"
+        return
+    }
+    if !seen.is_empty() { ext = seen }
+    if ext.is_empty() { fail Problem { message: if first.is_empty() { "standard input is empty" } else { "cannot tell what standard input holds: name it with -f" } } }
+    let temp = pcm_temp(line, ext)?
+    line.temps.push(PcmTemp { name: temp.clone(), real: "standard input" })
+    pcm_spool(first, temp)?
+    line.parts[i].options = pcm_without(line.parts[i].options, ["-f"])
+    line.parts[i].name = temp
+}
+
+/// Replaces input `i` by a file the rest of bmpeg reads, if it is not one. Gives the coding of its
+/// samples when it has plain ones.
+priv fn pcm_input(mut line: PcmLine, i: u64) -> Option<PcmCoding> needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let format = pcm_value(line.parts[i].options, "-f")
+    let name = line.parts[i].name.clone()
+    let stdin = carry_is_stdin(name)
+    let real = if stdin { "standard input" } else { name.clone() }
+    if !stdin && netinput.is_url(name) { return .None }
+    if pcm_raw(format, name) is .Some(coding) {
+        let rate = pcm_count(line.parts[i].options, ["-ar", "-sample_rate"], 44100)?
+        let channels = pcm_count(line.parts[i].options, ["-ac", "-channels", "-ch_layout", "-channel_layout"], 1)?
+        if channels == 0 || channels > 8 { fail Problem { message: "raw sound needs 1 to 8 channels, not $channels" } }
+        let size: u64 = if stdin { 0 } else { std.sys.Fs.stat(name)?.len }
+        let temp = pcm_temp(line, "wav")?
+        line.temps.push(PcmTemp { name: temp.clone(), real: real.clone() })
+        pcm_unpack(PcmWav { rate, channels, mask: 0, coding, from: 0, size }, if stdin { .None } else { .Some(name) }, real, temp)?
+        line.parts[i].options = pcm_without(pcm_without(line.parts[i].options, PCM_SHAPE), ["-f"])
+        line.parts[i].name = temp
+        return .Some(coding)
+    }
+    if stdin {
+        pcm_stdin(mut line, i, format)?
+        name = line.parts[i].name.clone()
+        if name == "-" || carry_is_stdin(name) { return .None }
+    }
+    // Pipes and devices with a name give their bytes only once.
+    if !std.sys.Fs.exists(name)? || !(std.sys.Fs.stat(name)?.kind is .File) { return .None }
+    let ending = pcm_ending(format)
+    if !stdin && !ending.is_empty() && name.ends_with(".$ending") { line.parts[i].options = pcm_without(line.parts[i].options, ["-f"]) }
+    let .Some(w) = pcm_wav_of(name)? else { return .None }
+    let coding = w.coding
+    if pcm_is_plain(coding) { return .Some(coding) }
+    let temp = pcm_temp(line, "wav")?
+    line.temps.push(PcmTemp { name: temp.clone(), real: real.clone() })
+    pcm_unpack(w, .Some(name), real, temp)?
+    line.parts[i].options = pcm_without(line.parts[i].options, ["-f"])
+    line.parts[i].name = temp
+    .Some(coding)
+}
+
+priv fn pcm_wav_of(path: str) -> Option<PcmWav> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    pcm_wav(fd)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outputs
+
+/// What output `i` must be made of at the end. Nothing when the rest of bmpeg writes it.
+priv fn pcm_wanted(p: PcmPart, source: Option<PcmCoding>, inputs: u64) -> Option<PcmOut> fails { Problem } {
+    let format = pcm_value(p.options, "-f")
+    let raw = pcm_raw(format, p.name)
+    let wav = format == "wav" || (format.is_empty() && sub_lower(p.name).ends_with(".wav"))
+    let codec = pcm_value(p.options, "-c:a")
+    if codec.is_empty() { codec = pcm_value(p.options, "-c") }
+    if codec == "copy" {
+        if raw.is_none() && !wav {
+            if source is .Some(c) { if !pcm_is_plain(c) { fail Problem { message: "-c copy cannot put this sound into ${p.name}: name a codec with -c:a" } } }
+            return .None
+        }
+        let .Some(c) = source else {
+            if wav { return .None }
+            fail Problem { message: "-c copy to raw sound needs an input with PCM sound" }
+        }
+        if wav && pcm_is_plain(c) { return .None }
+        if inputs != 1 { fail Problem { message: "-c copy to ${p.name} needs exactly one input" } }
+        if wav && (c.big || c.kind is .Signed || (c.kind is .Unsigned && c.width > 1)) { fail Problem { message: "a WAV file cannot hold this sound without converting it: name a codec with -c:a" } }
+        if c.width == 8 { fail Problem { message: "-c copy of 64-bit floats is not supported: use -c:a pcm_f64le" } }
+        return .Some(PcmOut { coding: c, wav })
+    }
+    let named: Option<PcmCoding> = .None
+    if codec.starts_with("pcm_") { named = pcm_named(codec[4..codec.len()].clone()) }
+    if wav {
+        let .Some(c) = named else { return .None }
+        if pcm_is_plain(c) || !(codec == "pcm_u8" || codec == "pcm_alaw" || codec == "pcm_mulaw" || codec == "pcm_f64le") { return .None }
+        return .Some(PcmOut { coding: c, wav })
+    }
+    let .Some(own) = raw else { return .None }
+    if codec.is_empty() { return .Some(PcmOut { coding: own, wav }) }
+    let .Some(c) = named else { fail Problem { message: "raw sound output needs a PCM codec, not $codec" } }
+    .Some(PcmOut { coding: c, wav })
+}
+
+/// Refuses an output that must not be written, before any work is done for it.
+priv fn pcm_check(line: PcmLine, name: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if name == "-" || name.starts_with("pipe:") || !std.sys.Fs.exists(name)? { return }
+    let kind = std.sys.Fs.stat(name)?.kind
+    if kind is .Dir { fail Problem { message: "output is a directory: $name" } }
+    if !(kind is .File) { return }
+    for p in line.parts { if p.input && cli_same_file(p.name, name) { fail Problem { message: "output $name is the same file as input ${p.name}" } } }
+    let over = false
+    let all = pcm_args(line)
+    for key in all { if key == "-n" { over = false; break } else if key == "-y" { over = true } }
+    if !over { fail Problem { message: "output already exists: $name" } }
+}
+
+/// Has output `i` written to a temporary WAV file.
+priv fn pcm_output(mut line: PcmLine, i: u64, want: PcmOut) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let temp = pcm_temp(line, "wav")?
+    let real = line.parts[i].name.clone()
+    line.temps.push(PcmTemp { name: temp.clone(), real, output: .Some(want) })
+    let options = pcm_without(line.parts[i].options, ["-f", "-c", "-c:a", "-vn"])
+    let codec = match pcm_plain(want.coding) { .Int16 => "pcm_s16le", .Int24 => "pcm_s24le", .Int32 => "pcm_s32le", .Float32 => "pcm_f32le" }
+    options.push(PcmOption { key: "-vn", alone: true })
+    options.push(PcmOption { key: "-c:a", value: codec.clone() })
+    line.parts[i].options = options
+    line.parts[i].name = temp
+}
+
+/// Writes the real output from the temporary WAV file. Gives its size.
+priv fn pcm_finish(temp: str, real: str, want: PcmOut) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(temp, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(w) = pcm_wav(fd)? else { fail Problem { message: "no sound for $real" } }
+    let t = pcm_tables(want.coding.kind)
+    let bytes = w.size / w.coding.width * want.coding.width
+    let head: Vec<u8> = []
+    if want.wav {
+        let mask = if w.mask == 0 { sound.default_mask(w.channels) } else { w.mask }
+        head = pcm_wav_header(PcmWav { rate: w.rate, channels: w.channels, mask, coding: want.coding, from: 0, size: 0 }, bytes)?
+    }
+    let odd = want.wav && bytes % 2 == 1
+    if real == "-" || real.starts_with("pipe:") {
+        if head.len() > 0 { std.sys.Stdio.write_out(head)? }
+        pcm_pour(fd, w, want.coding, t, fd, true)?
+        if odd { std.sys.Stdio.write_out([0u8])? }
+        return head.len() + bytes + (if odd { 1u64 } else { 0 })
+    }
+    let out = std.sys.Fs.open(real, if std.sys.Fs.exists(real)? { .Truncate } else { .CreateNew })?
+    defer std.sys.Fs.close_quiet(move out)
+    try {
+        std.sys.Fs.write_all(out, head)?
+        pcm_pour(fd, w, want.coding, t, out, false)?
+        if odd { std.sys.Fs.write_all(out, [0u8])? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let regular = try { std.sys.Fs.stat_fd(out)?.kind is .File } catch { std.sys.IoError { .. } => false }
+            if regular { carry_remove(real) }
+            fail std.sys.IoError { path, kind }
+        }
+    }
+    head.len() + bytes + (if odd { 1u64 } else { 0 })
+}
+
+/// Codes all samples of the WAV file `fd` as `c` and writes them to `out`, or to standard output if `piped`.
+priv fn pcm_pour(fd: std.os.Fd, w: PcmWav, c: PcmCoding, t: PcmTables, out: std.os.Fd, piped: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let step = PCM_STEP - PCM_STEP % w.coding.width
+    let at: u64 = 0
+    while at < w.size {
+        let part = bare_bytes(fd, w.from + at, std.num.min(step, w.size - at))?
+        if part.is_empty() { fail std.sys.io(.UnexpectedEof, "temporary file") }
+        let data = pcm_encode(c, t, part)
+        if piped { std.sys.Stdio.write_out(data)? } else { std.sys.Fs.write_all(out, data)? }
+        at += part.len()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run
+
+/// Text with the names of temporary files turned back into what the user calls them.
+priv fn pcm_real(temps: [PcmTemp], text: str) -> str {
+    let out = text.clone()
+    for t in temps { out = out.replace(t.name, t.real) }
+    out
+}
+
+/// Names files as the user does and drops what is said about writing a temporary one. The first read
+/// of standard input gives the part of it that has been looked at.
+priv layer std.sys.Stdio.PcmTalk(temps: Vec<PcmTemp>, first: Vec<u8>, taken: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let from = taken.fetch_add(first.len(), std.sync.Ordering.Relaxed)
+        if from >= first.len() { return std.sys.Stdio.read_in(mut into)? }
+        into.push_bytes(first[from..first.len()])
+        first.len() - from
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let from = taken.fetch_add(max, std.sync.Ordering.Relaxed)
+        if from >= first.len() { return std.sys.Stdio.read_in_max(mut into, max)? }
+        let size = std.num.min(max, first.len() - from)
+        into.push_bytes(first[from..from + size])
+        size
+    }
+    fn eprintln(s: str) {
+        for t in temps { if s.starts_with("wrote ${t.name} ") { return } }
+        std.sys.Stdio.eprintln(pcm_real(temps, s))
+    }
+    ..
+}
+
+/// Replaces the parts of the command line that need it, and says whether any did.
+priv fn pcm_plan(mut line: PcmLine) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let source: Option<PcmCoding> = .None
+    let inputs: u64 = 0
+    let before = pcm_args(line)
+    // An output that cannot be written is refused before an input is copied.
+    for p in line.parts {
+        if p.input { continue }
+        if !pcm_raw(pcm_value(p.options, "-f"), p.name).is_none() { pcm_check(line, p.name)? }
+    }
+    for i in 0..line.parts.len() {
+        if !line.parts[i].input { continue }
+        let coding = pcm_input(mut line, i)?
+        if inputs == 0 { source = coding }
+        inputs += 1
+    }
+    for i in 0..line.parts.len() {
+        if line.parts[i].input { continue }
+        let .Some(want) = pcm_wanted(line.parts[i], source, inputs)? else { continue }
+        pcm_check(line, line.parts[i].name)?
+        pcm_output(mut line, i, want)?
+    }
+    pcm_args(line) != before || line.first.len() > 0
+}
+
+priv fn pcm_inner(args: Vec<str>, temps: Vec<PcmTemp>, first: Vec<u8>, taken: std.sync.Atomic<u64>) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    provide { std.sys.Stdio.PcmTalk(temps, first, taken) } { bare_run(args)? }
+}
+
+priv fn pcm_work(mut line: PcmLine, args: Vec<str>) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let quiet = cli_silent(args)
+    if !pcm_plan(mut line)? { bare_run(args)?; return }
+    let taken = std.sync.Atomic.new(0u64)
+    pcm_inner(pcm_args(line), line.temps.clone(), line.first.clone(), taken)?
+    for t in line.temps {
+        let .Some(want) = t.output else { continue }
+        let bytes = pcm_finish(t.name, t.real, want)?
+        if !quiet { std.sys.Stdio.eprintln("wrote ${t.real} ($bytes bytes)") }
+    }
+}
+
+/// Runs a command line, with raw samples and standard input taken care of.
+fn pcm_run(args: Vec<str>) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    if ffprobe_wanted(args) { bare_run(args)?; return }
+    let line = pcm_parts(args)
+    try { pcm_work(mut line, args)? } catch {
+        Problem { message } => {
+            pcm_clean(line.temps)
+            fail Problem { message: pcm_real(line.temps, message) }
+        }
+        std.sys.IoError { path, kind } => {
+            pcm_clean(line.temps)
+            fail std.sys.IoError { path: pcm_real(line.temps, path), kind }
+        }
+    }
+    pcm_clean(line.temps)
+}
+
+priv fn pcm_clean(temps: [PcmTemp]) needs { std.sys.Fs } {
+    for t in temps { carry_remove(t.name) }
+}
