@@ -200,7 +200,7 @@ Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and exp
 
 Live capture starts with the last three listed segments and writes each segment as it arrives. Use `-f mpegts -` to pipe it. With `-t` capture stops after the segment that reaches the requested duration. Otherwise it follows updates until the playlist ends. A missing sequence number or stalled stream stops capture with an error and leaves complete segments on disk.
 
-Captions convert between standalone SRT, WebVTT and ASS files. Tags such as `title`, `artist`, `album` and `comment` are written to regular MP4 or M4A output. Encoding to MP4, MOV, M4A or MKV keeps the tags, chapters, languages and track titles of the input, as FFmpeg does, and `-metadata` adds to them or replaces them. Video graphs can split one input, filter the branches and combine them with `hstack`, `vstack` or `overlay`. Use one output and map it as `[out]`.
+Captions convert between standalone SRT, WebVTT and ASS files. Tags such as `title`, `artist`, `album` and `comment` are written to regular MP4, M4A, MP3, FLAC, Ogg Vorbis and Opus output. Encoding to these files, MOV or MKV keeps the tags, chapters, languages and track titles of the input, as FFmpeg does, and `-metadata` adds to them or replaces them. Video graphs can split one input, filter the branches and combine them with `hstack`, `vstack` or `overlay`. Use one output and map it as `[out]`.
 
 ```sh
 bmpeg -i main.mp4 -i logo.mp4 -filter_complex "[0:v][1:v]overlay=10:10" marked.mp4

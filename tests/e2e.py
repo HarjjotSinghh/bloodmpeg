@@ -898,6 +898,10 @@ def joins():
     suite("joins.py")
 
 
+def sound_tags():
+    suite("sound_tags.py")
+
+
 def raw_pixels():
     suite("raw_pixels.py")
 
@@ -1003,6 +1007,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sound_copies()
     stream_choice()
     made_tags()
+    sound_tags()
     raw_sound()
     colour_tags()
     raw_video()

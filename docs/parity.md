@@ -105,7 +105,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py`, `graphs.py` | MP4, MOV, MKV, TS, PNG and JPEG inputs. Odd and moving overlay positions, `enable` |
 | concat with audio | done | `multi_input.py`, `graphs.py` | |
 | `-f concat` lists, `-stream_loop` | partial | `joins.py` | MP4, MOV, MKV, TS and sound files with equal codec settings, copied or encoded. No pictures, URLs, `inpoint` or `outpoint` |
-| `-c copy` of MP3, FLAC, WAV, AC-3, Opus and Ogg Vorbis files | partial | `sound_copies.py` | To a file of the same kind, whole or cut. Vorbis only whole. A cut FLAC or Opus file loses its tags |
+| `-c copy` of MP3, FLAC, WAV, AC-3, Opus and Ogg Vorbis files | partial | `sound_copies.py` | To a file of the same kind, whole or cut, with its tags. Vorbis only whole |
 | amix | done | `mixing.py`, `graphs.py` | Also next to pictures in one graph |
 | Graphs with only sound | done | `sound_graphs.py` | Into every sound format, and into MP4 and MKV. 24-bit inputs become 16-bit, and the tags of the input are not copied |
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |
@@ -143,7 +143,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | `-threads`, `-filter_threads`, `-thread_queue_size`, `-max_muxing_queue_size` | partial | `cli_options.py` | Accepted and checked. bmpeg chooses its own threads and queues |
 | `-strict`, `-tune`, `-x264-params`, `-x265-params`, `-fps_mode`, `-vsync`, `-level`, `-refs`, `-bsf`, `-map_metadata 0`, `-copyts` | partial | `cli_options.py` | Accepted when they ask for what bmpeg does anyway or match another option, and refused by name otherwise. The level written is the lowest that fits, and the native encoders place no key frames at scene cuts |
 | `-map 0:a?`, `-map -0:s`, `-map 0:2`, `-map_metadata -1`, `-map_chapters -1` | done | `stream_choice.py` | `-map 0` with a negative map drops an MKV's attachments. Maps by language or program are refused |
-| Tags, chapters and languages when encoding, and from MKV to MP4 | partial | `made_tags.py` | For MP4, MOV, M4A and H.264 or HEVC in MKV, with track titles and the default flag. Not for FFV1 in MKV, MP3, FLAC and Ogg output |
+| Tags, chapters and languages when encoding, and from MKV to MP4 | partial | `made_tags.py` | For MP4, MOV, M4A and H.264 or HEVC in MKV, with track titles and the default flag. Not for FFV1 in MKV |
+| Tags and chapters in MP3, FLAC, Ogg Vorbis and Opus files | done | `sound_tags.py` | Kept from any input or set with `-metadata`, when encoding and with `-c copy`. Chapters go into MP3 and Opus files. The input's tags may take up to 16 MiB. WAV output gets no tags, and a graph with only sound drops them |
 | `-f tee` | partial | `cli_options.py` | Each output is made in turn. Only `f=` works in brackets |
 | `-f null -` | done | `null_output.py` | Pictures and sound are read one after the other, so their reports are not interleaved. Subtitles are not decoded |
 | Several outputs from one command | done | `cli_options.py` | A `-filter_complex` graph runs again for each output |
