@@ -666,11 +666,12 @@ def check_option_sides(work):
     bmpeg("-start_number", "7", "-i", video, "-frames:v", "2", str(bad / "%03d.png"), reject=True)
     bmpeg("-start_number", "7", "-i", pattern, "-start_number", "7", str(bad / "a.mp4"), reject=True)
     bmpeg("-loop", "1", "-i", video, "-t", "1", str(bad / "b.gif"), reject=True)
-    bmpeg("-i", video, "-t", "1", "-loop", "1", str(bad / "c.gif"), reject=True)
     bmpeg("-i", still, "-loop", "1", "-t", "1", str(bad / "d.mp4"), reject=True)
     bmpeg("-framerate", "10", "-i", video, "-frames:v", "2", str(bad / "%03d.png"), reject=True)
     bmpeg("-start_number", "7", "-i", pattern, "-framerate", "10", str(bad / "e.mp4"), reject=True)
     assert not list(bad.iterdir()), list(bad.iterdir())
+    # A GIF takes its number of repeats as an output option, which palette_gif.py compares with FFmpeg.
+    bmpeg("-i", video, "-t", "1", "-loop", "1", str(work / "sides_once.gif"))
     # The usual way to write "repeat for ever", next to a held picture.
     held = work / "sides.gif"
     bmpeg("-loop", "1", "-framerate", "10", "-i", still, "-t", "2", "-loop", "0", str(held))
