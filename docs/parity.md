@@ -59,7 +59,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0 and 4:2:2 with D pictures, in elementary, program and transport streams and MKV. No scalable streams. AC-3 in program streams is refused. Slower than FFmpeg |
 | MPEG-4 Part 2 decoding | partial | `mpeg4.py` | Xvid and DivX in AVI, MP4 and MKV, with global motion, data partitions and short headers. Slower than FFmpeg |
 | ProRes decoding | partial | `prores.py` | All 422 profiles and 4444 with alpha, 8-bit 4:2:0 for encoders or full depth in Y4M |
-| MPEG-2, MPEG-4 Part 2 and ProRes encoding | missing | | |
+| MPEG-1, MPEG-2 and MPEG-4 Part 2 encoding | partial | `mpeg2_encode.py`, `mpeg4_encode.py` | 8-bit 4:2:0 with B pictures, `-q:v`, `-b:v` and `-maxrate`. Progressive only, no quarter samples. Smaller files than FFmpeg at equal PSNR, but about 3 times slower |
+| ProRes encoding | partial | `prores_encode.py` | 422 Proxy, LT, Standard and HQ in MOV. No 4444. 10-bit only from ProRes or HEVC Main 10 without filters |
 
 ## Audio codecs
 
@@ -89,13 +90,15 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | amix | done | `mixing.py`, `graphs.py` | Also next to pictures in one graph |
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |
 | fps, setpts, fade, trim | partial | `timing_filters.py`, `graphs.py` | In `-vf` and in graphs. Fades to black, or in alpha |
-| xfade and acrossfade | partial | `xfade.py` | 12 of the transitions. Chroma within 2 levels |
+| xfade and acrossfade | done | `xfade.py` | Every transition and `custom` expressions. Pictures equal FFmpeg |
 | reverse, loop, tpad, select, tile, zoompan | done | `xfade.py` | A graph holds up to 1 GiB of pictures |
 | curves, colorchannelmixer, vignette, hqdn3d | done | `more_filters.py`, `xfade.py` | Within a few levels, as they work on RGB in FFmpeg |
 | rotate | partial | `more_filters.py`, `graphs.py` | No transparent `fillcolor` |
-| yadif | partial | `more_filters.py` | Progressive pictures pass through. Interlaced pictures are not supported |
+| yadif, bwdif, interlace, tinterlace, setfield, fieldorder | done | `interlace.py` | Exact on yuv420p |
+| framerate, thumbnail | done | `rate_filters.py` | Exact on yuv420p |
+| minterpolate | partial | `rate_filters.py` | `mi_mode=dup` and `blend`. No motion search |
 | hue, gblur, unsharp, lutyuv | done | `timing_filters.py` | Exact on yuv420p |
-| drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Not in `-filter_complex`. Clips, blur, rotation, karaoke and drawings in ASS are left out with a warning |
+| drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py`, `graph_text.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Clips, blur, rotation, karaoke and drawings in ASS are left out with a warning |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |
 | loudnorm, atempo, acompressor, dynaudnorm, agate, alimiter | done | `audio_dynamics.py` | Within 1 step of FFmpeg. loudnorm away from 192 kHz is within 0.1 LU |
 | silenceremove, aecho, channelmap, volumedetect, ebur128 | done | `audio_dynamics.py` | |

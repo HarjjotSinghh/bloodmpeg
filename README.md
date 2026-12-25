@@ -19,7 +19,7 @@ bmpeg -show_streams -of json clip.mp4
 | Area | Supported today |
 | --- | --- |
 | Containers | MP4, MOV, MKV, MPEG-TS, HLS, AVI, FLV. WebM with optional libraries |
-| Video | H.264 decoding and encoding with CRF, presets and B-frames. HEVC, MPEG-1, MPEG-2, MPEG-4, ProRes, Theora, VP9 and AV1 decoding. Motion JPEG and FFV1 both ways |
+| Video | H.264 decoding and encoding with CRF, presets and B-frames. HEVC, Theora, VP9 and AV1 decoding. MPEG-1, MPEG-2, MPEG-4, ProRes, Motion JPEG and FFV1 both ways |
 | Audio | AAC, ALAC, FLAC and WAV both ways. HE-AAC, AC-3, E-AC-3 and Vorbis decoding |
 | Filters | Scaling, overlays, crossfades, text, subtitles, color, speed, mixing and loudness, in chains or in `-filter_complex` graphs |
 | Pictures and text | PNG, JPEG, GIF, BMP and PPM both ways, TIFF and lossless WebP input, and SRT, WebVTT and ASS subtitles |
