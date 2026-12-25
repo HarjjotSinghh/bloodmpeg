@@ -141,6 +141,13 @@ def graph():
     compare(got, rgb, "graph order and samples", 4)
 
 
+def wide():
+    for name in ("yuv422p", "yuv444p"):
+        path = name + ".y4m"
+        run(bmpeg, "-i", "film.mp4", "-pix_fmt", name, path)
+        compare(ff("-i", path, "-f", "rawvideo", "-"), Path(name + ".bin").read_bytes(), name)
+
+
 with tempfile.TemporaryDirectory() as folder:
     os.chdir(folder)
     outputs()
@@ -148,4 +155,5 @@ with tempfile.TemporaryDirectory() as folder:
     image_outputs()
     image_inputs()
     graph()
+    wide()
 print(f"{cases} cases passed")
