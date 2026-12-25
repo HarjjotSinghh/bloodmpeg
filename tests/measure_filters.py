@@ -4,6 +4,7 @@ Usage: python3 tests/measure_filters.py /absolute/path/to/bmpeg
 Every line must be equal from the first letter to the last, apart from the part in brackets in
 front, and the pictures must pass through unchanged.
 """
+import functools
 import re
 import subprocess
 import sys
@@ -99,15 +100,65 @@ def black_frames():
     print(f"PASS {len(cases) + 2} reports of blackframe", flush=True)
 
 
+@functools.cache
+def pairs():
+    """Two copies of one film, a short copy, and one at another rate."""
+    film = "testsrc2=s=162x122:r=25"
+    make("fine.mp4", film, "-crf", "18")
+    make("poor.mp4", film, "-crf", "42", "-bf", "2")
+    make("brief.mp4", film, "-crf", "36", seconds=1)
+    make("slow.mp4", "testsrc2=s=162x122:r=10", "-crf", "30")
+
+
+def compared(filter_, extra):
+    """The cases that all filters with a reference share, and `extra` options of this one."""
+    both_in = [*i("poor.mp4"), *i("fine.mp4")]
+    short = [*i("poor.mp4"), *i("brief.mp4")]
+    cases = [("plain", both_in, ""), ("same", [*i("fine.mp4"), *i("fine.mp4")], ""), ("short", short, ""),
+             ("stop", short, "=shortest=1"), ("all", short, "=eof_action=endall"), ("pass", short, "=eof_action=pass"),
+             ("once", short, "=repeatlast=0"), ("when", both_in, "=enable='between(t,1,2)'"), ("slow", [*i("fine.mp4"), *i("slow.mp4")], "")]
+    cases += [(f"more{n}", both_in, spec) for n, spec in enumerate(extra)]
+    for name, inputs, spec in cases:
+        both(f"{filter_}_{name}", filter_, inputs, "-filter_complex", f"[0:v][1:v]{filter_}{spec}")
+    both(f"{filter_}_split", filter_, i("poor.mp4"), "-filter_complex", f"[0:v]split[a][b];[b]hflip[c];[a][c]{filter_}")
+    print(f"PASS {len(cases) + 1} reports of {filter_}", flush=True)
+
+
+def stats(filter_, option, inputs, graph):
+    """Compares the file with a line for each frame."""
+    for name, run in (("ref", base.ffmpeg), ("out", base.bmpeg)):
+        done = run(*inputs, "-filter_complex", graph.replace("FILE", f"{name}_{option}.log"), *written(f"{name}_{option}"))
+        assert name == "ref" or done.returncode == 0, (option, done.stderr[-600:])
+    ours, theirs = (Path(f"{n}_{option}.log").read_text().splitlines() for n in ("out", "ref"))
+    assert len(theirs) > 5
+    for a, b in zip(ours, theirs):
+        assert a == b, (option, "ours", a, "FFmpeg", b)
+    assert len(ours) == len(theirs), (option, len(ours), len(theirs))
+    print(f"PASS the stats file {option}", flush=True)
+
+
+def noise_ratio():
+    pairs()
+    two = [*i("poor.mp4"), *i("fine.mp4")]
+    compared("psnr", ["=stats_version=2"])
+    both("psnr_alpha", "psnr", two, "-filter_complex", "[0:v]format=yuva420p[a];[1:v]format=yuva420p[b];[a][b]psnr")
+    stats("psnr", "psnr_one", two, "[0:v][1:v]psnr=f=FILE")
+    stats("psnr", "psnr_two", two, "[0:v][1:v]psnr=stats_file=FILE:stats_version=2:output_max=1")
+    base.refuse(*two, "-filter_complex", "[0:v][1:v]psnr=f=fine.mp4", "bad.mkv", output="bad.mkv")
+    assert Path("fine.mp4").stat().st_size > 1000
+    for spec in ("psnr=stats_version=3", "psnr=f=x.log:output_max=1", "psnr=eof_action=never", "[1:v]scale=80:60[s];[0:v][s]psnr"):
+        base.refuse(*two, "-filter_complex", spec if "[" in spec else "[0:v][1:v]" + spec, "bad.mkv", output="bad.mkv")
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
              "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
              "blackdetect=enable=1", "freezedetect=d=x", "freezedetect=n=2", "blackframe=amount=101",
-             "blackframe=threshold=256"]
+             "blackframe=threshold=256", "psnr"]
     for spec in wrong:
         base.refuse(*i("a.mp4"), "-vf", spec, "bad.mkv", output="bad.mkv")
     print(f"PASS {len(wrong)} wrong options are refused", flush=True)
 
 
 if __name__ == "__main__":
-    graphs.main((crops, blacks, freezes, black_frames, refusals))
+    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, refusals))
