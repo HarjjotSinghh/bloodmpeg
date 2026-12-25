@@ -7,7 +7,6 @@ bytes, key frame flags and times. Conversions are compared by pictures and sound
 must end with an answer and not with a crash.
 """
 import json
-import resource
 import subprocess
 
 import old_tools
@@ -226,8 +225,7 @@ def large(folder):
     assert source.stat().st_size > 256 << 20, source.stat().st_size
     flv, back = folder / "a.flv", folder / "b.mp4"
     for args in (["-i", source, "-c", "copy", flv], ["-i", flv, "-c", "copy", back]):
-        subprocess.run([old_tools.binary, *args], check=True, capture_output=True, stdin=subprocess.DEVNULL,
-                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_DATA, (200 << 20, 200 << 20)))
+        old_tools.small_memory(200 << 20, *args)
     same_packets(packets(back), packets(source), "large", 1.01)
 
 
