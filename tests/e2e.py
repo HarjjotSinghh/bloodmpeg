@@ -642,6 +642,10 @@ def rate_filters():
     suite("rate_filters.py")
 
 
+def measure_filters():
+    suite("measure_filters.py")
+
+
 def interlace():
     suite("interlace.py")
 
@@ -902,6 +906,7 @@ with tempfile.TemporaryDirectory() as tmp:
     xfade()
     more_filters()
     rate_filters()
+    measure_filters()
     interlace()
     graph_text()
     graph_sound_in()
