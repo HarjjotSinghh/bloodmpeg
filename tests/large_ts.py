@@ -164,7 +164,10 @@ def test_ts_to_mp4(tmp):
         assert decoded(ours, "v") == decoded(theirs, "v") and decoded(ours, "a") == decoded(theirs, "a")
         head = ours.read_bytes()[:4096]
         assert b"moov" in head and b"mdat" not in head[:head.index(b"moov")]
-    bmpeg("-i", source(tmp), "-map", "0:v", "-map", "0:a:1", "-c", "copy", tmp / "mp2.mp4", reject="MP4")
+    # MP2 and AC-3 beside the pictures.
+    for i in (1, 2):
+        ours, theirs = both(tmp, source(tmp), f"sound{i}.mp4", "-map", "0:v", "-map", f"0:a:{i}")
+        assert decoded(ours, "a") == decoded(theirs, "a")
 
 
 def test_cuts_at_key_frames(tmp):
@@ -227,9 +230,9 @@ def test_damage_is_refused(tmp):
 
 
 @functools.cache
-def large(tmp, ext):
+def large(tmp, ext, first="mkv"):
     """More than 256 MiB of real packets: two seconds of noise at a high rate, forty times over."""
-    seed = tmp / "seed.mkv"
+    seed = tmp / f"seed.{first}"
     if not seed.exists():
         ffmpeg("-f", "lavfi", "-i", "nullsrc=size=640x480:rate=25,geq=random(1)*255:128:128", "-f", "lavfi", "-i",
                "sine=440:sample_rate=48000", "-t", "2", *X264, "-qp", "6", "-g", "25", "-c:a", "aac", seed)
@@ -253,6 +256,25 @@ def test_large_files_use_bounded_memory(tmp):
         same(ours, theirs, slack=0.017 if jumps else 0.0015, dts=out != "mkv")
         if jumps:
             same_stamps(ours, large(tmp, src))
+        ours.unlink()
+        theirs.unlink()
+
+
+def test_large_fragmented_playlist_uses_bounded_memory(tmp):
+    folder = tmp / "hls"
+    folder.mkdir()
+    ffmpeg("-i", large(tmp, "mp4", "mp4"), "-c", "copy", "-hls_time", "2", "-hls_segment_type", "fmp4", "-hls_playlist_type", "vod", folder / "in.m3u8")
+    # Linux counts the memory of this script at the start of a program as its own, so all sizes are
+    # taken before the pictures are decoded into it.
+    for out in ("mp4", "ts"):
+        used = peak("-i", folder / "in.m3u8", "-c", "copy", tmp / f"hls-ours.{out}")
+        print(f"  fragmented playlist to {out}: {used >> 20} MiB of memory")
+        assert used < MEMORY, (out, used)
+    for out in ("mp4", "ts"):
+        ours, theirs = tmp / f"hls-ours.{out}", tmp / f"hls-theirs.{out}"
+        ffmpeg("-i", folder / "in.m3u8", "-c", "copy", theirs)
+        assert [len(s[2]) for s in streams(ours)] == [len(s[2]) for s in streams(theirs)]
+        assert decoded(ours, "v") == decoded(theirs, "v")
         ours.unlink()
         theirs.unlink()
 
