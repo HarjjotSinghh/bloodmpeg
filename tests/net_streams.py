@@ -8,6 +8,7 @@ import random
 import socket
 import subprocess
 import time
+from pathlib import Path
 
 import hls_fmp4 as base
 from hls_fmp4 import ENV, bmpeg, decoded, ffmpeg, packets, same, source
@@ -41,14 +42,23 @@ def stream(tmp):
     return path
 
 
+def bound(n, tcp):
+    """Whether a socket on this machine receives on the port. The port is only looked up: binding it here could get in the way."""
+    table = Path("/proc/net/tcp" if tcp else "/proc/net/udp")
+    if table.exists():
+        lines = [line.split() for line in table.read_text().splitlines()[1:]]
+        return any(int(f[1].split(":")[1], 16) == n and (not tcp or f[3] == "0A") for f in lines)
+    # macOS has no /proc.
+    what = [f"-iTCP:{n}", "-sTCP:LISTEN"] if tcp else [f"-iUDP:{n}"]
+    return subprocess.run(["lsof", "-nP", *what], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
 def heard(n, tcp=False):
     """Waits until somebody has bound the port."""
-    table = "/proc/net/tcp" if tcp else "/proc/net/udp"
     end = time.time() + 20
     while time.time() < end:
-        with open(table) as f:
-            if any(int(line.split()[1].split(":")[1], 16) == n and (not tcp or line.split()[3] == "0A") for line in f.readlines()[1:]):
-                return
+        if bound(n, tcp):
+            return
         time.sleep(0.02)
     raise AssertionError("nobody listens")
 
