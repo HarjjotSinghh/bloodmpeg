@@ -1,0 +1,309 @@
+/// Subtitle tracks on their way from one file to another: what a track holds, how it is read out of a
+/// file of subtitles, a Matroska file or an MP4 or MOV file, and how one codec turns into another.
+///
+/// Codecs turn into each other by way of ASS events, as in FFmpeg. A track that is only copied keeps its
+/// packets. All of one track is in memory, up to `MKV_SUBS_MAX` bytes.
+namespace app
+
+/// One subtitle. The times are nanoseconds of the output. `id` and `tail` are what SubRip and WebVTT put
+/// around the text: the name of a cue, and its place or its settings.
+struct SubsPacket { start: u64, end: u64, data: Vec<u8>, id: str = "", tail: str = "" }
+
+struct SubsText {
+    /// "srt", "webvtt", "ass" or "mov_text", or the name that Matroska has for any other codec.
+    codec: str
+    /// The head of an ASS script, the sample entry of timed text, or what Matroska keeps for the codec.
+    private: Vec<u8> = []
+    /// Ticks per second in MP4.
+    scale: u64 = SUBS_TX3G_SCALE
+    packets: Vec<SubsPacket> = []
+    /// Three letters, or empty when nothing says.
+    language: str = ""
+    title: str = ""
+    /// The handler name of MP4.
+    name: str = ""
+    main: bool = false
+    forced: bool = false
+}
+
+/// The part of an input that is wanted, in nanoseconds from its start.
+@derive(Copy)
+struct SubsWindow { from: u64 = 0, until: u64 = 0xFFFFFFFFFFFFFFFF }
+
+fn subs_window(start_ns: u64, length_ns: u64) -> SubsWindow fails { Problem } {
+    if start_ns > LONGEST_NS || length_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
+    if length_ns == 0 { SubsWindow { from: start_ns } } else { SubsWindow { from: start_ns, until: start_ns + length_ns } }
+}
+
+/// Keeps what starts inside the window and counts its times from there. Nothing is made shorter, as in
+/// FFmpeg.
+fn SubsText.cut(mut t: SubsText, w: SubsWindow) {
+    let vtt = t.codec == "webvtt"
+    let kept: Vec<SubsPacket> = []
+    for p in move std.mem.take(mut t.packets) {
+        if p.start < w.from || p.start >= w.until { continue }
+        let data = p.data.clone()
+        if vtt && w.from > 0 {
+            // Times inside the text count from the start of the file too.
+            let text = std.text.from_utf8_slice(data) ?? ""
+            if !text.is_empty() { data = subs_bytes(vtt_shift_text(text, sub_ms(w.from), sub_ms(p.start))) }
+        }
+        kept.push(SubsPacket { start: p.start - w.from, end: p.end - w.from, data, id: p.id.clone(), tail: p.tail.clone() })
+    }
+    t.packets = kept
+}
+
+// ---- reading ----
+
+/// A codec name of Matroska as the names here have it.
+fn subs_codec_mkv(codec: str) -> str {
+    if codec == "S_TEXT/UTF8" { return "srt" }
+    if codec == "S_TEXT/ASS" || codec == "S_ASS" || codec == "S_TEXT/SSA" || codec == "S_SSA" { return "ass" }
+    if codec == "S_TEXT/WEBVTT" || codec.starts_with("D_WEBVTT/") { return "webvtt" }
+    codec.clone()
+}
+
+/// Whether a codec is text that can turn into another one.
+fn subs_is_known(codec: str) -> bool { codec == "srt" || codec == "webvtt" || codec == "ass" || codec == "mov_text" }
+
+priv fn subs_bytes(text: str) -> Vec<u8> { std.slice.to_vec(std.bytes.of_str(text)) }
+
+/// The text of a packet without the zero bytes that some writers end it with.
+priv fn SubsPacket.words(p: SubsPacket) -> str fails { Problem } { mkv_subs_text(p.data)? }
+
+/// The track of a file that holds nothing but subtitles.
+fn subs_read_file(data: [u8]) -> SubsText fails { Problem } {
+    let subs = sub_read(data)?
+    let t = SubsText { codec: if subs.ass { "ass" } else if subs.vtt { "webvtt" } else { "srt" } }
+    if subs.ass { t.private = subs_bytes(subs_script_head(subs.head)) }
+    for i in 0..subs.cues.len() {
+        let c = subs.cues[i]
+        let text = if subs.ass { "$i,${c.id},${c.tail},${c.text}" } else { c.text.clone() }
+        // The layer and the style of an event are part of its packet already.
+        let id = if subs.ass { "" } else { c.id.clone() }
+        let tail = if subs.ass { "" } else { c.tail.clone() }
+        t.packets.push(SubsPacket { start: c.start * 1000000, end: c.end * 1000000, data: subs_bytes(text), id, tail })
+    }
+    t.sort()
+    t
+}
+
+/// The lines before the events as Matroska keeps them.
+priv fn subs_script_head(lines: [str]) -> str {
+    let out = ""
+    for line in lines { out.push("$line\n") }
+    out
+}
+
+/// Puts the packets in the order in which they start. Those that start together keep their order.
+fn SubsText.sort(mut t: SubsText) { t.packets.sort_by({ a, b => mkv_subs_order(a.start, b.start) }) }
+
+/// Track `i` of a Matroska file. Times count from the start of its clock, and text before that is left out.
+fn subs_read_mkv(m: mkvread.Mkv, i: u64) -> SubsText needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let s = m.tracks[i]
+    let origin = mkv_subs_origin(m)
+    let t = SubsText {
+        codec: subs_codec_mkv(s.codec), private: s.private.clone(), language: carry_language(s.language),
+        title: s.name.clone(), main: s.main, forced: s.forced,
+    }
+    let size: u64 = 0
+    for k in 0..s.frames.len() {
+        let at = mkv_subs_at(s, k) - origin
+        if at < 0 { continue }
+        size += m.packet_len(i, k)
+        if size > MKV_SUBS_MAX { fail Problem { message: "subtitle track exceeds 64 MiB" } }
+        let data = try { m.packet(i, k)? } catch {
+            mkvread.Error { at: byte, reason } => fail Problem { message: "Matroska byte $byte: $reason" },
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let start = at.to_u64() * 1000000
+        let length = if s.frames[k].duration_ns != 0 { s.frames[k].duration_ns } else { s.default_ns }
+        let p = SubsPacket { start, end: start + length, data }
+        if s.codec.starts_with("D_WEBVTT/") {
+            // The name and the settings of the cue are the first two lines.
+            let c = Cue { text: p.words()? }
+            mkv_subs_split(mut c)
+            p.id = c.id.clone()
+            p.tail = c.tail.clone()
+            p.data = subs_bytes(c.text)
+        } else if s.codec == "S_TEXT/WEBVTT" {
+            let c = Cue { text: "" }
+            mkv_subs_more(m, i, k, mut c)?
+            p.id = c.id.clone()
+            p.tail = c.tail.clone()
+        }
+        t.packets.push(p)
+    }
+    t.sort()
+    t
+}
+
+/// When the pictures and the sound of an MP4 file start, or zero for a file without any.
+priv fn subs_film_start(files: [mp4read.TrackFile]) -> u64 fails { Problem } {
+    let base = LONGEST_NS
+    for i in 0..files[0].tracks.len() {
+        if files[0].tracks[i].spans.is_empty() { continue }
+        let pick = try { mp4write.copy_pick(files, 0, i)? } catch { mp4write.Error { reason } => fail Problem { message: "MP4: $reason" } }
+        base = std.num.min(base, mp4write.copy_begin(files, pick))
+    }
+    if base == LONGEST_NS { 0 } else { base }
+}
+
+/// Subtitle track `i` of `others` in an MP4 or MOV file, the only one in `files`. Samples that only fill
+/// time are left out.
+fn subs_read_mp4(files: [mp4read.TrackFile], i: u64) -> SubsText needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let s = files[0].others[i]
+    let known = std.bytes.eq(s.kind, b"tx3g") || std.bytes.eq(s.kind, b"text")
+    let t = SubsText {
+        codec: if known { "mov_text" } else { std.text.from_utf8_lossy(s.kind) }, private: s.entry.clone(), scale: s.scale,
+        language: carry_letters(s.language), title: std.text.from_utf8_lossy(s.title), name: std.text.from_utf8_lossy(s.name),
+        main: s.enabled, forced: s.forced,
+    }
+    if !known { return t }
+    let base = subs_film_start(files)?
+    // Text starts at zero in most files, as an empty sample. Less than a second of it moves the clock.
+    if base < 1000000000 { base = 0 }
+    let size: u64 = 0
+    let at: u64 = s.wait
+    for k in 0..s.spans.len() {
+        let from = at
+        at += s.deltas[k]
+        let span = s.spans[k]
+        if from < s.start || span.size <= 2 { continue }
+        size += span.size
+        if size > MKV_SUBS_MAX { fail Problem { message: "subtitle track exceeds 64 MiB" } }
+        let data = try { files[0].bytes(span.at, span.size)? } catch {
+            mp4read.Error { at: byte, reason } => fail Problem { message: "MP4 byte $byte: $reason" },
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let start = copy_time(from - s.start, s.scale)
+        if start < base { continue }
+        t.packets.push(SubsPacket { start: start - base, end: copy_time(at - s.start, s.scale) - base, data })
+    }
+    t
+}
+
+// ---- turning ----
+
+/// The track as ASS events with exact times.
+fn SubsText.events(t: SubsText) -> Subtitles fails { Problem } {
+    if t.codec == "ass" { return t.script()? }
+    let cues: Vec<Cue> = []
+    if t.codec == "mov_text" {
+        let d = subs_tx3g_read(t.private)
+        for p in t.packets {
+            let .Some(text) = d.text(p.data)? else { continue }
+            cues.push(Cue { id: "0", start: sub_ms(p.start), end: sub_ms(p.end), tail: "Default,,0,0,0,", text })
+        }
+        return Subtitles { vtt: false, ass: true, head: d.head(), cues }
+    }
+    if !subs_is_known(t.codec) { fail Problem { message: "subtitle codec ${t.codec} cannot be decoded" } }
+    for p in t.packets { cues.push(Cue { id: p.id.clone(), start: sub_ms(p.start), end: sub_ms(p.end), tail: p.tail.clone(), text: p.words()? }) }
+    ass_from(Subtitles { vtt: t.codec == "webvtt", head: [], cues })
+}
+
+/// ASS packets, which are `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`.
+priv fn SubsText.script(t: SubsText) -> Subtitles fails { Problem } {
+    let head = mkv_subs_text(t.private)?
+    if !head.contains("[Events]") { head = "$head\n[Events]\nFormat: $ASS_EVENT_FORMAT\n" }
+    let subs = read_ass(sub_lines(head))?
+    subs.cues = []
+    subs.foot = []
+    for p in t.packets {
+        let text = p.words()?
+        let commas: Vec<u64> = []
+        for i in 0..text.len() { if text.byte(i) == 44 && commas.len() < 8 { commas.push(i) } }
+        if commas.len() < 8 { fail Problem { message: "damaged ASS subtitle" } }
+        let words = sub_lines(text[commas[7] + 1..text.len()])
+        subs.cues.push(Cue {
+            id: text[commas[0] + 1..commas[1]].clone(), start: sub_ms(p.start), end: sub_ms(p.end),
+            tail: text[commas[1] + 1..commas[7]].clone(), text: std.text.join(words, "\\N"),
+        })
+    }
+    subs
+}
+
+/// Whether tracks can be made in this codec. `name` is a value of `-c:s`.
+fn subs_encoder(name: str) -> Option<str> {
+    if name == "srt" || name == "subrip" { return .Some("srt") }
+    if name == "ass" || name == "ssa" { return .Some("ass") }
+    if name == "webvtt" || name == "mov_text" { return .Some(name.clone()) }
+    .None
+}
+
+/// Turns the track into `codec`, one of the names that `subs_encoder` gives. Its language, title and
+/// flags stay.
+fn SubsText.turn(mut t: SubsText, codec: str) fails { Problem } {
+    let subs = t.events()?
+    let packets: Vec<SubsPacket> = []
+    let private: Vec<u8> = []
+    if codec == "mov_text" {
+        let script = ass_script(subs)?
+        let d = subs_tx3g_from(script)
+        private = d.entry()
+        for c in subs.cues {
+            let comma = c.tail.find(",") ?? c.tail.len()
+            packets.push(SubsPacket { start: c.start * 1000000, end: c.end * 1000000, data: d.sample(script, c.tail[0..comma], c.text)? })
+        }
+    } else if codec == "ass" {
+        private = subs_bytes(subs_script_head(subs.head))
+        for i in 0..subs.cues.len() {
+            let c = subs.cues[i]
+            packets.push(SubsPacket { start: c.start * 1000000, end: c.end * 1000000, data: subs_bytes("$i,${c.id},${c.tail},${c.text}") })
+        }
+    } else {
+        for c in ass_to(move subs, codec == "webvtt")?.cues {
+            packets.push(SubsPacket { start: c.start * 1000000, end: c.end * 1000000, data: subs_bytes(c.text) })
+        }
+    }
+    t.codec = codec.clone()
+    t.private = private
+    t.packets = packets
+    t.scale = SUBS_TX3G_SCALE
+}
+
+// ---- writing ----
+
+/// The track as a file of its own, of the kind that belongs to its codec.
+fn SubsText.file(t: SubsText) -> std.bytes.Bytes fails { Problem } {
+    let cues: Vec<Cue> = []
+    for p in t.packets { cues.push(Cue { id: p.id.clone(), start: sub_ms(p.start), end: sub_ms(p.end), tail: p.tail.clone(), text: p.words()? }) }
+    if t.codec == "ass" { return mkv_subs_ass(mkv_subs_text(t.private)?, cues)? }
+    if t.codec == "srt" { write_srt(Subtitles { vtt: false, head: [], cues }) } else { write_vtt(Subtitles { vtt: true, head: [mkv_subs_vtt(t.private)?], cues }) }
+}
+
+/// A `mov_text` track as a file in memory that starts at zero. Empty samples fill the time between the
+/// subtitles. One that starts during another ends it, as only one sample can show.
+fn SubsText.held(t: SubsText) -> mp4read.TrackFile fails { Problem } {
+    let held: Vec<u8> = []
+    let spans: Vec<mp4read.Span> = []
+    let begins: Vec<u64> = []
+    // When the subtitle before is over.
+    let over: u64 = 0
+    for p in t.packets {
+        let start = copy_ticks(p.start, t.scale)
+        let length = copy_ticks(p.end, t.scale) - start
+        if !begins.is_empty() && start <= begins[begins.len() - 1] { start = begins[begins.len() - 1] + 1 }
+        if start > over {
+            begins.push(over)
+            spans.push(mp4read.Span { at: held.len(), size: 2 })
+            subs_put(mut held, 0, 2)
+        }
+        begins.push(start)
+        spans.push(mp4read.Span { at: held.len(), size: p.data.len() })
+        held.push_bytes(p.data)
+        over = start + length
+    }
+    begins.push(over)
+    spans.push(mp4read.Span { at: held.len(), size: 2 })
+    subs_put(mut held, 0, 2)
+    let deltas: Vec<u64> = [if i + 1 < begins.len() { begins[i + 1] - begins[i] } else { 0 } for i in 0..begins.len()]
+    let info = mp4read.TrackInfo {
+        sound: false, scale: t.scale, language: ts_in_language(t.language), name: subs_bytes(t.name), entry: t.private.clone(),
+        kind: std.slice.to_vec(b"tx3g"), setup: [], setup_kind: [], rate: 0, channels: 0, pcm: .None, mask: 0,
+        matrix: std.slice.to_vec(b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00"),
+        shown_width: 0, shown_height: 0, enabled: t.main, spans, deltas, shifts: [], keys: [], wait: 0, start: 0, length: 0,
+        handler: std.slice.to_vec(b"sbtl"), title: subs_bytes(t.title), forced: t.forced,
+    }
+    try { mp4read.track_held(info, held)? } catch { mp4read.Error { at: _, reason } => fail Problem { message: reason } }
+}
