@@ -52,7 +52,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | HEVC encoding | partial | `encode_next.py` | macOS only, not verified on Linux |
 | AV1 decoding | partial | `av1_decode.py` | 8 and 10-bit 4:2:0 with film grain, from IVF, WebM and MKV, every picture equal to dav1d's. No 12-bit, monochrome, 4:2:2, 4:4:4 or spatial layers, and not from MP4. Slower than FFmpeg |
 | AV1 encoding | partial | `encode_next.py` | Opt-in, through SVT-AV1 |
-| VP9 | partial | `new_video.py`, `encode_next.py` | Opt-in, through libvpx |
+| VP9 decoding | partial | `vp9_decode.py` | Profiles 0 to 3 from IVF, WebM and MKV, every picture equal to FFmpeg's. 4:2:2, 4:4:0 and 4:4:4 only to Y4M, no picture size that changes, and not from MP4 |
+| VP9 encoding | partial | `new_video.py`, `encode_next.py` | Opt-in, through libvpx |
 | FFV1 | done | `e2e.py` video | |
 | MJPEG decoding and encoding | partial | `mjpeg.py` | In AVI and MOV. Always limited range. 4:2:2 and 4:4:4 chroma is averaged to 4:2:0. Slower than FFmpeg |
 | MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0, in elementary and program streams. No D pictures or scalable streams |
