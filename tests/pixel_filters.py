@@ -166,7 +166,7 @@ def ranges():
     for name, spec in cases:
         want = base.ffmpeg("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", "-fps_mode", "passthrough",
                            "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
-        base.convert("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", f"out_{name}.mkv")
+        base.convert("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", "-c:v", "ffv1", f"out_{name}.mkv")
         base.differ_times(name, base.times(f"out_{name}.mkv"), base.times("a.mp4"))
         got, most = base.pixels(f"out_{name}.mkv"), 0 if graphs.SAME_ROUNDING or name == "wide_same" else 1
         if len(got) != len(want) or any(abs(x - y) > most for x, y in zip(got, want)):

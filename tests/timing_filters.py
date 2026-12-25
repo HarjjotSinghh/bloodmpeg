@@ -98,7 +98,7 @@ def compare_mkv(source, spec, label):
     want = reference(source, spec, "want.mkv")
     target = work / "got.mkv"
     target.unlink(missing_ok=True)
-    bmpeg("-i", str(source), "-vf", spec, str(target))
+    bmpeg("-i", str(source), "-vf", spec, "-c:v", "ffv1", str(target))
     want_times, got_times = times_ms(want), times_ms(target)
     assert got_times == want_times, (label, spec, "times", got_times, want_times)
     assert pixels(target) == pixels(want), (label, spec, "pixels")
@@ -167,7 +167,7 @@ def reordered_input():
                  "trim=start_frame=5:end_frame=30", "fade=in:st=0:d=0.5", "fade=out:st=1.5:d=0.5"]:
         want = reference(source, spec, "want.mkv")
         stamps = times_ms(want)
-        for suffix, extra in (("mkv", []), ("mp4", ["-c:v", "h264", "-qp", "0"])):
+        for suffix, extra in (("mkv", ["-c:v", "ffv1"]), ("mp4", ["-c:v", "h264", "-qp", "0"])):
             target = work / f"got.{suffix}"
             target.unlink(missing_ok=True)
             bmpeg("-i", str(source), "-vf", spec, *extra, str(target))
@@ -215,7 +215,7 @@ def rate_option():
             want = reference(source, spec, "rate-want.mkv")
             target = work / "rate-got.mkv"
             target.unlink(missing_ok=True)
-            bmpeg("-i", str(source), *args, "-r", rate, str(target))
+            bmpeg("-i", str(source), *args, "-r", rate, "-c:v", "ffv1", str(target))
             assert times_ms(target) == times_ms(want), (name, rate, extra, "times")
             assert pixels(target) == pixels(want), (name, rate, extra, "pixels")
             if not extra:

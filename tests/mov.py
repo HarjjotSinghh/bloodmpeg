@@ -186,7 +186,7 @@ def check_aac_wav(work, source, label):
 
 def check_ffv1(work, source, label):
     out = work / f"{label}.mkv"
-    bmpeg("-i", str(source), "-an", str(out))
+    bmpeg("-i", str(source), "-c:v", "ffv1", "-an", str(out))
     assert probe(out)[0]["codec_name"] == "ffv1"
     assert pixels(out) == pixels(source), "FFV1 pixels differ from the decoded source"
 
@@ -238,7 +238,7 @@ def check_rotation(work, source, label):
     same_video(out, ref, pixels_too=False)
     # Decoding turns the picture, as FFmpeg does by itself.
     turned = work / f"{label}.rot.mkv"
-    bmpeg("-i", str(rotated), "-an", str(turned))
+    bmpeg("-i", str(rotated), "-c:v", "ffv1", "-an", str(turned))
     size = probe(turned)[0]
     assert (size["width"], size["height"]) == (96, 160), (size["width"], size["height"])
     assert pixels(turned) == pixels(rotated), "turned pixels differ"

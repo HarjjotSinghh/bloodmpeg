@@ -328,7 +328,7 @@ def layouts():
 
 def decode():
     """Decoding the H.264 of a Matroska file: filters, FFV1, re-encoding, audio extraction, --probe."""
-    convert("-i", "fixture.mkv", "-vf", "hflip", "flipped.mkv")
+    convert("-i", "fixture.mkv", "-vf", "hflip", "-c:v", "ffv1", "flipped.mkv")
     assert [s["codec_name"] for s in streams("flipped.mkv")][:1] == ["ffv1"]
     assert pixels("flipped.mkv") == pixels("fixture.mkv", "hflip")
     convert("-i", "fixture.mkv", "-vf", "crop=96:64:8:4,vflip", "-c:v", "h264", "-qp", "0", "cropped.mp4")
@@ -338,6 +338,13 @@ def decode():
     convert("-i", "fixture.mkv", "-c:v", "h264", "-qp", "0", "-c:a", "aac", "encoded.mkv")
     kinds = [s["codec_name"] for s in streams("encoded.mkv")]
     assert kinds == ["h264", "aac"], kinds
+    # Matroska output is H.264 when no encoder is named, as in FFmpeg.
+    ffmpeg("-i", "fixture.mkv", "-an", "bare.ref.mkv")
+    convert("-i", "fixture.mkv", "-an", "bare.mkv")
+    for key in ("codec_name", "width", "height", "pix_fmt"):
+        assert streams("bare.mkv")[0][key] == streams("bare.ref.mkv")[0][key], key
+    assert len(packets("bare.mkv", "v:0")) == len(packets("bare.ref.mkv", "v:0"))
+    convert("-i", "fixture.mkv", "-an", "-c:v", "ffv1", "-crf", "20", "tuned.mkv", reject=True)
     assert pixels("encoded.mkv") == pixels("fixture.mkv")
     wanted = len(ffmpeg("-i", "fixture.mkv", "-map", "0:a", "-f", "s16le", "-"))
     got = len(ffmpeg("-i", "encoded.mkv", "-map", "0:a", "-f", "s16le", "-"))
