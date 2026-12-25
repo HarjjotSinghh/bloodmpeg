@@ -180,6 +180,7 @@ CASES = [
     ("lutyuv=y=-5:u=1e3", None, 0, 0),
     ("lutyuv=y=min(val\\,w*2)+h", None, 0, 0),
     ("lutyuv=y=clip(val*2\\,40\\,200)", None, 0, 0),
+    ("lutyuv=y=val+60:u=val+90:v=val-90,lutyuv=u=val", None, 0, 0),
     ("lutyuv=c0=val:c1=negval:c2=val", None, 0, 0),
     ("lutyuv", None, 0, 0),
     ("hue", None, 0, 0),
