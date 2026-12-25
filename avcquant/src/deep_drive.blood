@@ -23,13 +23,10 @@ pub fn Encoder.set_depth(mut e: Encoder, level: u64, high: bool) fails { Error }
 /// Does what `push` does, on all threads where the encoder has work for them. The stream does not
 /// depend on their number.
 pub fn Encoder.push_tasks(mut e: Encoder, pixels: [u8], time: i64) -> Vec<Coded> needs { std.tasks.Tasks } fails { Error } {
-    if e.deep.depth == 0 { return e.push(pixels, time)? }
+    if e.deep.depth == 0 { return if e.bframes == 0 { e.push_strips(pixels, time)? } else { e.push(pixels, time)? } }
     if pixels.len() != e.width * e.height * 3 / 2 { fail Error { reason: "picture size does not match the H.264 encoder" } }
     let source = pad(pixels, e.width, e.height, e.w, e.h)
-    e.deep.ahead.waiting.push(DeepView {
-        source: move source, time, small: DeepFrame.none().luma, offsets: [], intra: [], inter: [], sides: [], past: [], future: []
-        one: DeepFound.none(), second: DeepFound.none(), mid: DeepFound.none()
-    })
+    e.deep.ahead.waiting.push(DeepView.new(move source, time))
     let out: Vec<Coded> = []
     e.advance(false, mut out)?
     out
@@ -46,16 +43,57 @@ pub fn Encoder.finish_tasks(mut e: Encoder) -> Vec<Coded> needs { std.tasks.Task
 
 /// Forms groups of the waiting pictures and codes those that have been looked past.
 priv fn Encoder.advance(mut e: Encoder, last: bool, mut out: Vec<Coded>) needs { std.tasks.Tasks } fails { Error } {
-    while e.gather(last) {}
+    if !e.survey(last) { return }
     let horizon = e.deep.spec.horizon()
-    while !e.deep.ahead.groups.is_empty() {
-        let held: u64 = 0
-        for g in e.deep.ahead.groups { held += g.views.len() }
-        if !last && held <= horizon { break }
-        e.launch()
-        e.deep.step(e.qp, mut out)?
-        while e.deep.again { e.deep.step(e.qp, mut out)? }
+    let more = true
+    while more {
+        more = e.gather(last)
+        while !e.deep.ahead.groups.is_empty() {
+            let held: u64 = 0
+            for g in e.deep.ahead.groups { held += g.views.len() }
+            if held <= horizon && (more || !last) { break }
+            e.launch()
+            e.deep.pace(e.qp, mut out)?
+        }
     }
+}
+
+/// Most pictures that the look ahead takes in one go. Their comparisons keep all threads busy.
+const DEEP_SURVEY: u64 = 16
+
+/// Looks at the waiting pictures once there are enough, and tries the predictions that their groups
+/// will most likely need. This only saves time, so what it guesses wrong is tried later.
+priv fn Encoder.survey(mut e: Encoder, last: bool) -> bool needs { std.tasks.Tasks } {
+    let spec = e.deep.spec
+    let aq = if e.steered() { e.aq } else { 0 }
+    let seen: u64 = 0
+    for v in e.deep.ahead.waiting { if !v.intra.is_empty() { seen += 1 } }
+    let have = e.deep.ahead.waiting.len()
+    if !last && have - seen < std.num.clamp(spec.horizon() / 2, 1, DEEP_SURVEY) { return false }
+    std.tasks.par_for_chunks_mut(mut e.deep.ahead.waiting[seen..], 1, |_, mut c| spec.view(mut c[0], aq))
+    let span = e.bframes + 1
+    let pairs: Vec<DeepPair> = []
+    let from: u64 = if e.deep.ahead.due { 1 } else { 0 }
+    while from + span <= have || (last && from < have) {
+        let n = std.num.min(span, have - from)
+        for p in spec.likely(n) {
+            pairs.push(DeepPair { at: p.at + from, past: p.past + from, future: if p.future is .Some(f) { .Some(f + from) } else { .None } })
+        }
+        from += n
+    }
+    let waiting = std.mem.take(mut e.deep.ahead.waiting)
+    e.learn(waiting, pairs)
+    e.deep.ahead.waiting = move waiting
+    true
+}
+
+/// The predictions that `scene`, `span` and `sort` try for a group of `n` pictures of one scene.
+priv fn DeepSpec.likely(s: DeepSpec, n: u64) -> Vec<DeepPair> {
+    let out = deep_pairs_of(n)
+    if s.depth < 2 { return out }
+    if n == 4 { out = deep_pairs_apart() }
+    for i in 0..n { if n > 1 { out.push(DeepPair { at: i, past: i, future: .None }) } }
+    out
 }
 
 /// Moves one group from the waiting pictures to the planned ones, if there are enough.
@@ -66,27 +104,21 @@ priv fn Encoder.gather(mut e: Encoder, last: bool) -> bool needs { std.tasks.Tas
     let span = if key { 1 } else { std.num.min(e.bframes + 1, e.gop - e.deep.ahead.since) }
     if have < span && !last { return false }
     let n = std.num.min(span, have)
-    let spec = e.deep.spec
-    let aq = if e.steered() { e.aq } else { 0 }
     let taken: Vec<DeepView> = []
     let rest: Vec<DeepView> = []
     for v in move std.mem.take(mut e.deep.ahead.waiting) { if taken.len() < n { taken.push(move v) } else { rest.push(move v) } }
-    let blank: Vec<u64> = []
-    for i in 0..n { if taken[i].intra.is_empty() { blank.push(i) } }
-    let fresh = std.tasks.par_map_dynamic(blank, 1, |i| spec.view(taken[i].source.clone(), taken[i].time, aq))
-    let next: u64 = 0
-    for v in move fresh { taken[blank[next]] = move v; next += 1 }
     if key {
         e.deep.ahead.waiting = move rest
         e.deep.ahead.anchor = std.mem.replace(mut taken[0].small, move DeepFrame.none().luma)
+        e.deep.ahead.forget(1)
         e.deep.ahead.since = 1
         e.deep.ahead.due = false
         e.deep.ahead.groups.push(DeepGroup { key: true, views: move taken })
         return true
     }
-    let scene = e.scene(mut taken)
-    let end = if scene == 4 && e.deep.depth > 1 { e.span(mut taken) } else { scene }
-    if end > 0 && (end != 4 || e.deep.depth < 2) { e.sort(mut taken, end) }
+    let scene = e.scene(taken)
+    let end = if scene == 4 && e.deep.depth > 1 { e.span(taken) } else { scene }
+    if end > 0 { e.sort(mut taken, end) }
     e.deep.ahead.since += end
     e.deep.ahead.due = scene < n
     if end < n {
@@ -101,6 +133,7 @@ priv fn Encoder.gather(mut e: Encoder, last: bool) -> bool needs { std.tasks.Tas
     if end > 0 {
         e.deep.ahead.anchor = std.mem.replace(mut taken[end - 1].small, move DeepFrame.none().luma)
         for i in 0..end - 1 { taken[i].small = DeepFrame.none().luma }
+        e.deep.ahead.forget(end)
         e.deep.ahead.groups.push(DeepGroup { key: false, views: move taken })
     }
     true
@@ -125,87 +158,112 @@ struct DeepPair {
     future: Option<u64>
 }
 
+/// The same prediction when the last anchor is picture `n`.
+priv fn DeepPair.later(p: DeepPair, n: u64) -> DeepPair {
+    DeepPair { at: p.at + n, past: p.past + n, future: if p.future is .Some(f) { .Some(f + n) } else { .None } }
+}
+
+priv fn DeepPair.same(p: DeepPair, q: DeepPair) -> bool {
+    p.at == q.at && p.past == q.past && (p.future ?? 0) == (q.future ?? 0)
+}
+
+/// How a group of `n` pictures is predicted: the anchor first, then the B pictures in order.
+priv fn deep_pairs_of(n: u64) -> Vec<DeepPair> {
+    let out: Vec<DeepPair> = [DeepPair { at: n - 1, past: 0, future: .None }]
+    for i in 0..n - 1 {
+        out.push(DeepPair { at: i, past: if n == 4 && i == 2 { 2 } else { 0 }, future: .Some(if n == 4 && i == 0 { 2 } else { n }) })
+    }
+    out
+}
+
+/// What decides how far apart anchors are: the fourth picture from the anchor, the second from
+/// both, the second and fourth from two pictures before, the first and third from their neighbours.
+priv fn deep_pairs_apart() -> Vec<DeepPair> {
+    [
+        DeepPair { at: 3, past: 0, future: .None }
+        DeepPair { at: 1, past: 0, future: .Some(4) }
+        DeepPair { at: 1, past: 0, future: .None }
+        DeepPair { at: 3, past: 2, future: .None }
+        DeepPair { at: 0, past: 0, future: .Some(2) }
+        DeepPair { at: 2, past: 2, future: .Some(4) }
+    ]
+}
+
 priv fn DeepAhead.half(a: DeepAhead, taken: [DeepView], n: u64) -> view Planes { if n == 0 { a.anchor } else { taken[n - 1].small } }
 
-priv fn Encoder.try_pairs(e: Encoder, taken: [DeepView], pairs: [DeepPair]) -> Vec<DeepFound> needs { std.tasks.Tasks } {
-    let spec = e.deep.spec
-    std.tasks.par_map_dynamic(pairs, 1, |p| {
-        if p.future is .Some(f) { spec.compare(taken[p.at], e.deep.ahead.half(taken, p.past), e.deep.ahead.half(taken, f), true) }
-        else { spec.compare(taken[p.at], e.deep.ahead.half(taken, p.past), e.deep.ahead.half(taken, p.past), false) }
-    })
+/// Counts `n` more pictures as gone and drops what was tried for them.
+priv fn DeepAhead.forget(mut a: DeepAhead, n: u64) {
+    a.gone += n
+    let known: Vec<(DeepPair, DeepFound)> = []
+    for k in move std.mem.take(mut a.known) { if k.0.at >= a.gone { known.push(move k) } }
+    a.known = move known
 }
-/// Returns how many pictures of a group belong to the scene of the last anchor.
-priv fn Encoder.scene(e: Encoder, mut taken: Vec<DeepView>) -> u64 needs { std.tasks.Tasks } {
-    let n = taken.len()
-    if e.deep.depth < 2 {
-        let whole = e.try_pairs(taken, [DeepPair { at: n - 1, past: 0, future: .None }])
-        if !deep_foreign(taken[n - 1], whole[0]) { return n }
+
+/// What a prediction gave that `learn` has tried.
+priv fn DeepAhead.tried(a: DeepAhead, p: DeepPair) -> view DeepFound {
+    let same = p.later(a.gone)
+    let at: u64 = 0
+    for i in 0..a.known.len() { if a.known[i].0.same(same) { at = i } }
+    a.known[at].1
+}
+
+/// Tries those predictions of the next pictures, `taken`, that have not been tried yet.
+priv fn Encoder.learn(mut e: Encoder, taken: [DeepView], pairs: [DeepPair]) needs { std.tasks.Tasks } {
+    let spec = e.deep.spec
+    let fresh: Vec<DeepPair> = []
+    for p in pairs {
+        let same = p.later(e.deep.ahead.gone)
+        let old = false
+        for k in e.deep.ahead.known { if k.0.same(same) { old = true } }
+        if !old { fresh.push(p) }
     }
-    let pairs: Vec<DeepPair> = []
-    for i in 0..n { if taken[i].one.inter.is_empty() { pairs.push(DeepPair { at: i, past: i, future: .None }) } }
+    let found = std.tasks.par_map_dynamic(fresh, 1, |p| {
+        let past = e.deep.ahead.half(taken, p.past)
+        if p.future is .Some(f) { spec.compare(taken[p.at], past, e.deep.ahead.half(taken, f), true) } else { spec.compare(taken[p.at], past, past, false) }
+    })
     let i: u64 = 0
-    for f in move e.try_pairs(taken, pairs) {
-        taken[pairs[i].at].one = move f
+    for f in move found {
+        e.deep.ahead.known.push((fresh[i].later(e.deep.ahead.gone), move f))
         i += 1
     }
-    for k in 0..n { if deep_foreign(taken[k], taken[k].one) { return k } }
+}
+
+/// Returns how many pictures of a group belong to the scene of the last anchor.
+priv fn Encoder.scene(mut e: Encoder, taken: [DeepView]) -> u64 needs { std.tasks.Tasks } {
+    let n = taken.len()
+    if e.deep.depth < 2 {
+        let whole = DeepPair { at: n - 1, past: 0, future: .None }
+        e.learn(taken, [whole])
+        if !deep_foreign(taken[n - 1], e.deep.ahead.tried(whole)) { return n }
+    }
+    let pairs: Vec<DeepPair> = []
+    for i in 0..n { pairs.push(DeepPair { at: i, past: i, future: .None }) }
+    e.learn(taken, pairs)
+    for i in 0..n { if deep_foreign(taken[i], e.deep.ahead.tried(pairs[i])) { return i } }
     n
 }
 
 /// Decides how far the next anchor is from the last one, from what four pictures cost with three
 /// B pictures, with one between two anchors, or with none.
-priv fn Encoder.span(e: Encoder, mut taken: Vec<DeepView>) -> u64 needs { std.tasks.Tasks } {
-    let pairs: Vec<DeepPair> = [DeepPair { at: 3, past: 0, future: .None }, DeepPair { at: 1, past: 0, future: .Some(4) }]
-    for i in [1u64, 3] { if taken[i].second.inter.is_empty() { pairs.push(DeepPair { at: i, past: i - 1, future: .None }) } }
-    for i in [0u64, 2] { if taken[i].mid.inter.is_empty() { pairs.push(DeepPair { at: i, past: i, future: .Some(i + 2) }) } }
-    let far = DeepFound.none()
-    let middle = DeepFound.none()
-    let i: u64 = 0
-    for f in move e.try_pairs(taken, pairs) {
-        let at = pairs[i].at
-        if i == 0 { far = move f } else if i == 1 { middle = move f } else if at % 2 == 1 { taken[at].second = move f } else { taken[at].mid = move f }
-        i += 1
-    }
+priv fn Encoder.span(mut e: Encoder, taken: [DeepView]) -> u64 needs { std.tasks.Tasks } {
+    let pairs = deep_pairs_apart()
+    for i in 0..4 { pairs.push(DeepPair { at: i, past: i, future: .None }) }
+    e.learn(taken, pairs)
+    let cost: Vec<i64> = []
+    for p in pairs { cost.push(e.deep.ahead.tried(p).total()) }
     // B pictures are coded with fewer bits than they seem to cost.
-    let sides = (taken[0].mid.total() + taken[2].mid.total()) * DEEP_BETWEEN / 8
-    let three = far.total() + middle.total() * DEEP_BETWEEN / 8 + sides
-    let single = taken[1].second.total() + taken[3].second.total() + sides
-    let none = taken[0].one.total() + taken[1].one.total() + taken[2].one.total() + taken[3].one.total()
-    if none < three && none < single {
-        let f = taken[0].one.clone()
-        taken[0].take(move f)
-        return 1
-    }
-    let first = taken[0].mid.clone()
-    taken[0].take(move first)
-    if single < three {
-        let f = taken[1].second.clone()
-        taken[1].take(move f)
-        return 2
-    }
-    let third = taken[2].mid.clone()
-    taken[2].take(move third)
-    taken[1].take(move middle)
-    taken[3].take(move far)
-    4
+    let sides = (cost[4] + cost[5]) * DEEP_BETWEEN / 8
+    let three = cost[0] + cost[1] * DEEP_BETWEEN / 8 + sides
+    let single = cost[2] + cost[3] + sides
+    let none = cost[6] + cost[7] + cost[8] + cost[9]
+    if none < three && none < single { 1 } else if single < three { 2 } else { 4 }
 }
 
-/// Compares the first `end` pictures of a group with their references.
-priv fn Encoder.sort(e: Encoder, mut taken: Vec<DeepView>, end: u64) needs { std.tasks.Tasks } {
-    if end == 1 && !taken[0].one.inter.is_empty() {
-        let f = taken[0].one.clone()
-        taken[0].take(move f)
-        return
-    }
-    let pairs: Vec<DeepPair> = [DeepPair { at: end - 1, past: 0, future: .None }]
-    for i in 0..end - 1 {
-        pairs.push(DeepPair { at: i, past: if end == 4 && i == 2 { 2 } else { 0 }, future: .Some(if end == 4 && i == 0 { 2 } else { end }) })
-    }
-    let i: u64 = 0
-    for f in move e.try_pairs(taken, pairs) {
-        taken[pairs[i].at].take(move f)
-        i += 1
-    }
+/// Settles how the first `end` pictures of a group are predicted.
+priv fn Encoder.sort(mut e: Encoder, mut taken: Vec<DeepView>, end: u64) needs { std.tasks.Tasks } {
+    let pairs = deep_pairs_of(end)
+    e.learn(taken, pairs)
+    for p in pairs { taken[p.at].take(e.deep.ahead.tried(p).to_owned()) }
 }
 
 /// Whether the look ahead moves the QP of macroblocks, and not only a constant quantizer.
@@ -220,9 +278,8 @@ priv fn Encoder.pitch(e: Encoder, slice: u64, kept: bool) -> i64 {
 /// a noticeable part of the bits.
 const DEEP_TALL: u64 = 36
 
-/// Slices of an anchor whose group has `n` pictures. Fewer pictures are coded side by side when
-/// groups are short, so more slices make up for that. The number of threads must not matter here.
-priv fn DeepSpec.cuts(s: DeepSpec, n: u64) -> u64 { if s.rows < DEEP_TALL { 1 } else if n == 1 { 4 } else { 2 } }
+/// Slices of an anchor. The number of threads must not matter here.
+priv fn DeepSpec.cuts(s: DeepSpec) -> u64 { if s.rows < DEEP_TALL { 1 } else { 2 } }
 
 /// Plans the pictures of the next group.
 priv fn Encoder.launch(mut e: Encoder) {
@@ -254,7 +311,7 @@ priv fn Encoder.launch(mut e: Encoder) {
         let poc = ((e.deep.ahead.place + i) * 2).to_i64()
         let source = std.mem.take(mut first[0].views[i].source)
         let time = first[0].views[i].time
-        e.deep.cuts = if slice == BETWEEN { 1 } else { spec.cuts(n) }
+        e.deep.cuts = if slice == BETWEEN { 1 } else { spec.cuts() }
         if slice == KEY {
             e.deep.key(move source, time, e.deep.ahead.keys, qp, move qps)
             e.deep.ahead.keys += 1

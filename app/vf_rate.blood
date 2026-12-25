@@ -1,0 +1,240 @@
+namespace app
+
+// Filters that make pictures between others or choose some of them: framerate, minterpolate
+// without motion search, and thumbnail. The times are worked out while the graph is planned.
+// Scene changes and the choice of thumbnail depend on pixels, so they are settled while the
+// pictures are drawn.
+
+/// Most pictures one choice of `thumbnail` may look at.
+const RATE_BATCH: u64 = 1000
+
+/// Mixes of two pictures. The second one gets a weight out of 1 << `shift`. At a scene change of
+/// at least `scene` percent the nearer picture is shown instead; 101 never finds one.
+@derive(Copy)
+struct RateMix { shift: u64, scene: f64 }
+
+priv fn rate_near(a: i64, b: i64, c: i64) -> i64 { reel_scale(a, b.to_u64(), c.to_u64(), .Near) }
+
+priv fn rate_read(text: str) -> TimingRate fails { Problem } {
+    let rate = timing_rate(text)?
+    if rate.num == 0 || rate.den == 0 { fail Problem { message: "'$text' is not a frame rate" } }
+    rate
+}
+
+// The time base of `framerate`: the longest unit that both the input and the output rate fit in.
+priv fn rate_base(tb: TimingRate, rate: TimingRate) -> TimingRate fails { Problem } {
+    let num = timing_gcd(tb.num * rate.num, tb.den * rate.den)
+    let den = tb.den * rate.num
+    let g = timing_gcd(num, den)
+    if den / g > 2147483647 { fail Problem { message: "framerate cannot join these frame rates" } }
+    TimingRate { num: num / g, den: den / g }
+}
+
+// Drops the alpha of every shot, for filters that work without it.
+priv fn rate_opaque(mut board: Board, r: Reel) -> Reel fails { Problem } {
+    let made = reel_clone(r)
+    if r.alpha { let _ = video_alpha_format(mut board, "yuv420p", mut made)? }
+    made
+}
+
+/// `framerate`: a new rate with mixed pictures in between.
+fn video_framerate(mut board: Board, text: str, given: Reel) -> Reel fails { Problem } {
+    let args = parse_args("framerate", text, ["fps", "interp_start", "interp_end", "scene", "flags"])?
+    let rate = rate_read(args.text("fps", "50"))?
+    let low = number(args.text("interp_start", "15"))?.to_i64()
+    let high = number(args.text("interp_end", "240"))?.to_i64()
+    if low > 255 || high > 255 { fail Problem { message: "framerate interp_start and interp_end go up to 255" } }
+    let scene = evaluate(args.text("scene", "8.2"), Vars.new())?
+    if !(scene >= 0.0 && scene <= 100.0) { fail Problem { message: "framerate scene goes from 0 to 100" } }
+    let flags = args.text("flags", "scene_change_detect")
+    if !graph_among(["scene_change_detect", "scd", "0"], flags) { fail Problem { message: "unknown framerate flags '$flags'" } }
+    if given.endless { fail Problem { message: "framerate needs an input that ends" } }
+    let r = rate_opaque(mut board, given)?
+    let op = board.op(.Ease { mix: RateMix { shift: 7, scene: if flags == "0" { 101.0 } else { scene } } })
+    let tb = rate_base(r.tb, rate)?
+    let made = reel_like(r, [], 0)
+    made.tb = tb
+    made.rate = rate
+    let n = r.shots.len()
+    if n == 0 { return made }
+    let times = [reel_near(s.t, r.tb, tb) for s in r.shots]
+    let step = TimingRate { num: rate.den, den: rate.num }
+    let long = std.num.max(reel_near(1, step, tb), 1)
+    let last = times[n - 1] + if n > 1 { times[n - 1] - times[n - 2] } else { 1 }
+    let pair: u64 = 1
+    let scored = (REEL_NONE, REEL_NONE)
+    let before = scored
+    let k: i64 = 0
+    while true {
+        let t = times[0] + reel_near(k, step, tb)
+        while pair < n && t >= times[pair] { pair += 1 }
+        if pair == n && t >= last { break }
+        let pic = r.shots[std.num.min(pair, n) - 1].pic
+        if pair < n && t > times[pair - 1] {
+            let gap = times[pair] - times[pair - 1]
+            let past = t - times[pair - 1]
+            let share = rate_near(past, 128, gap)
+            let fine = rate_near(past, 256, gap)
+            let next = r.shots[pair].pic
+            if share >= 128 || fine > high {
+                pic = next
+            } else if share > 0 && fine >= low {
+                if scored.0 != pic || scored.1 != next { before = scored; scored = (pic, next) }
+                pic = rate_mix(mut board, op, scored, before, share)?
+            }
+        }
+        reel_push(mut made.shots, Shot { t, dur: long, pic })?
+        k += 1
+    }
+    made.end = made.shots[made.shots.len() - 1].t + long
+    made
+}
+
+// Adds the mix of `pair` with `share` of its second picture. `before` is the pair scored last.
+priv fn rate_mix(mut board: Board, op: u64, pair: (u64, u64), before: (u64, u64), share: i64) -> u64 fails { Problem } {
+    let first = board.links.len()
+    board.links.push(pair.0)
+    board.links.push(pair.1)
+    board.links.push(before.0)
+    board.links.push(before.1)
+    board.pic(BoardPic { op, a: first, b: REEL_NONE, p: 0.0, x: share, y: 0 })?
+}
+
+/// `minterpolate` in its modes `dup` and `blend`. Like FFmpeg it stops at the last picture but
+/// one, and gives nothing for fewer than three.
+fn video_minterpolate(mut board: Board, text: str, r: Reel) -> Reel fails { Problem } {
+    let args = parse_args("minterpolate", text, ["fps", "mi_mode", "mc_mode", "me_mode", "me", "mb_size", "search_param", "vsbmc", "scd", "scd_threshold"])?
+    let rate = rate_read(args.text("fps", "60"))?
+    let mode = args.text("mi_mode", "mci")
+    if mode == "mci" || mode == "2" {
+        fail Problem { message: "minterpolate cannot follow motion yet, use mi_mode=blend or mi_mode=dup" }
+    }
+    let copy = mode == "dup" || mode == "0"
+    if !copy && mode != "blend" && mode != "1" { fail Problem { message: "unknown minterpolate mi_mode '$mode'" } }
+    for key in ["mc_mode", "me_mode", "me", "mb_size", "search_param", "vsbmc"] {
+        if args.get(key).is_some() { fail Problem { message: "minterpolate $key needs motion search, which is not supported" } }
+    }
+    let scd = args.text("scd", "fdiff")
+    if !graph_among(["fdiff", "none", "0", "1"], scd) { fail Problem { message: "unknown minterpolate scd '$scd'" } }
+    let limit = evaluate(args.text("scd_threshold", "10"), Vars.new())?
+    if !(limit >= 0.0 && limit <= 100.0) { fail Problem { message: "minterpolate scd_threshold goes from 0 to 100" } }
+    if r.endless { fail Problem { message: "minterpolate needs an input that ends" } }
+    let watch = scd == "fdiff" || scd == "1"
+    let op = board.op(.Ease { mix: RateMix { shift: 10, scene: if watch { limit } else { 101.0 } } })
+    let made = reel_like(r, [], 0)
+    made.tb = TimingRate { num: rate.den, den: rate.num }
+    made.rate = rate
+    if r.shots.len() < 3 { return made }
+    let parts = TimingRate { num: r.tb.num, den: r.tb.den * 1024 }
+    let before = (REEL_NONE, REEL_NONE)
+    let t = reel_near(r.shots[0].t, r.tb, made.tb)
+    for p in 1..r.shots.len() - 1 {
+        let from = r.shots[p - 1]
+        let to = r.shots[p]
+        let pair = (from.pic, to.pic)
+        while to.t > from.t && reel_convert(t, made.tb, r.tb, .Up) <= to.t {
+            let past = reel_near(t, made.tb, parts) - from.t * 1024
+            let share = std.num.clamp(past / (to.t - from.t), 0, 1024)
+            let pic = if share == 0 || (copy && share <= 512) { from.pic }
+                else if share == 1024 || copy { to.pic }
+                else { rate_mix(mut board, op, pair, before, share)? }
+            reel_push(mut made.shots, Shot { t, dur: 1, pic })?
+            t += 1
+        }
+        before = pair
+    }
+    if made.shots.len() > 0 { made.end = made.shots[made.shots.len() - 1].t + 1 }
+    made
+}
+
+/// `thumbnail`: the most typical picture out of every `n`. FFmpeg gives it its own time; here it
+/// gets the time of the first picture of its group, because times are settled before pixels.
+fn video_thumbnail(mut board: Board, text: str, r: Reel) -> Reel fails { Problem } {
+    let args = parse_args("thumbnail", text, ["n", "log"])?
+    let n = number(args.text("n", "100"))?
+    if n < 2 || n > RATE_BATCH { fail Problem { message: "thumbnail n goes from 2 to $RATE_BATCH" } }
+    if !graph_among(["quiet", "info", "verbose"], args.text("log", "info")) { fail Problem { message: "unknown thumbnail log level" } }
+    if r.endless { fail Problem { message: "thumbnail needs an input that ends" } }
+    let made = reel_like(r, [], r.end)
+    let i: u64 = 0
+    while i < r.shots.len() {
+        let count = std.num.min(n, r.shots.len() - i)
+        let first = board.links.len()
+        for k in i..i + count { board.links.push(r.shots[k].pic) }
+        let op = board.op(.Pick { count })
+        reel_push(mut made.shots, Shot { t: r.shots[i].t, dur: r.shots[i].dur, pic: board.pic(board_plain(op, first))? })?
+        i += count
+    }
+    made
+}
+
+// The mean difference of the luma of two pictures of one size, in percent of the full range.
+priv fn rate_change(a: Cel, b: Cel) -> f64 {
+    let size = a.w * a.h
+    let sum: u64 = 0
+    let left = a.pix[0..size]
+    let right = b.pix[0..size]
+    let at: u64 = 0
+    while at < size {
+        let end = std.num.min(at + 4096, size)
+        let part: u32 = 0
+        for i in at..end {
+            let d = left[i].to_i32() - right[i].to_i32()
+            part += d.abs().to_u32()
+        }
+        sum += part.to_u64()
+        at = end
+    }
+    sum.to_f64() * 100.0 / size.to_f64() / 256.0
+}
+
+/// Draws one mix. `before` is the pair of pictures that was compared last: a change counts as
+/// much as it differs from the change before it.
+fn rate_cel(mix: RateMix, move a: Cel, b: Cel, before: Option<(Cel, Cel)>, share: i64) -> Cel {
+    let whole: i64 = 1i64 << mix.shift.to_i64()
+    if mix.scene <= 100.0 {
+        let change = rate_change(a, b)
+        let last = if before is .Some(pair) { rate_change(pair.0, pair.1) } else { 0.0 }
+        let score = std.f64.min(change, (change - last).abs())
+        if score >= mix.scene { return if share * 2 > whole { b.duplicate() } else { move a } }
+    }
+    let up = share.to_u32()
+    let down = (whole - share).to_u32()
+    rate_blend(mut a.pix, b.pix, down, up, mix.shift.to_u32())
+    if a.alpha.len() == b.alpha.len() { rate_blend(mut a.alpha, b.alpha, down, up, mix.shift.to_u32()) }
+    a.wide = []
+    a
+}
+
+priv fn rate_blend(mut a: [u8], b: [u8], down: u32, up: u32, shift: u32) {
+    let half: u32 = (1u32 << shift) / 2
+    for i in 0..a.len() { a[i] = ((a[i].to_u32() * down + b[i].to_u32() * up + half) >> shift).to_u8() }
+}
+
+/// The number of the picture whose histograms are closest to the average of all. The first one
+/// wins a tie.
+fn rate_choice(parts: [Cel]) -> u64 {
+    let counts: Vec<Vec<u32>> = []
+    let sum = Vec.filled<f64>(768, 0.0)
+    for cel in parts {
+        let mine = Vec.filled<u32>(768, 0)
+        let luma = cel.w * cel.h
+        let chroma = (cel.pix.len() - luma) / 2
+        for v in cel.pix[0..luma] { mine[v.to_u64()] += 1 }
+        for v in cel.pix[luma..luma + chroma] { mine[256 + v.to_u64()] += 1 }
+        for v in cel.pix[luma + chroma..] { mine[512 + v.to_u64()] += 1 }
+        for i in 0..768 { sum[i] += mine[i].to_f64() }
+        counts.push(move mine)
+    }
+    let best: u64 = 0
+    let least: f64 = -1.0
+    for k in 0..counts.len() {
+        let error: f64 = 0.0
+        for i in 0..768 {
+            let d = sum[i] / parts.len().to_f64() - counts[k][i].to_f64()
+            error += d * d
+        }
+        if least < 0.0 || error < least { best = k; least = error }
+    }
+    best
+}

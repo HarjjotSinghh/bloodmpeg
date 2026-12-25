@@ -10,10 +10,13 @@ struct GraphAsk { path: str, start_ns: u64, duration_ns: u64, looped: bool, rate
 /// A film that is being decoded. An indexed file keeps its packets on disk, and `packets` is empty.
 struct GraphFilm {
     index: Option<mp4read.Index>
+    /// The track that the packets come from when neither `index` nor `packets` has them.
+    tape: Option<GraphTape>
     packets: Vec<Vec<u8>>
     times: Vec<u64>
     order: Vec<u64>
     decoder: avc.Decoder
+    /// The size of the pictures as they are coded.
     size: Geometry
     next: u64
     pending: Vec<Pending>
@@ -68,9 +71,10 @@ fn graph_open(ask: GraphAsk, mute: bool, site: i64, limit: u64) -> GraphInput
     if graph_still(ask.path) { graph_open_still(mut input, ask, site)?; return move input }
     if ask.looped { fail Problem { message: "-loop works on pictures only, not on ${ask.path}" } }
     if ask.rate.num != 0 { fail Problem { message: "-framerate works on pictures only, not on ${ask.path}" } }
+    if graph_sound_file(ask.path)? is .Some(wav) { input.wav = wav; return move input }
     if external_audio(ask.path) { input.wav = audio_wav(ask.path, load(ask.path)?)?; return move input }
     if ask.path.ends_with(".wav") {
-        input.wav = load(ask.path)?
+        input.wav = graph_narrow(load(ask.path)?, ask.path)?
         let _ = read_wav(input.wav)?
         return move input
     }
@@ -124,9 +128,11 @@ priv fn graph_window(r: Reel, ask: GraphAsk, origin: i64) -> Reel fails { Proble
     kept
 }
 
-priv fn graph_open_film(mut input: GraphInput, ask: GraphAsk, mute: bool, limit: u64) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn graph_open_film(mut input: GraphInput, ask: GraphAsk, mute: bool, limit: u64)
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
     let path = ask.path.clone()
     let index: Option<mp4read.Index> = .None
+    let tape: Option<GraphTape> = .None
     let packets: Vec<Vec<u8>> = []
     let times: Vec<u64> = []
     let config: Vec<u8> = []
@@ -135,7 +141,17 @@ priv fn graph_open_film(mut input: GraphInput, ask: GraphAsk, mute: bool, limit:
     let count: u64 = 0
     // Matroska keeps milliseconds, so its times are already exact.
     let coarse = path.ends_with(".mkv")
-    if mov_family(path) && !mov_has_fragments(path)? {
+    if graph_tape_wanted(path)? is .Some((file, video)) {
+        let t = file.tracks[video]
+        size = reader_size(t)?
+        times = graph_tape_times(reader_show(t, reader_base(file)?)?)
+        config = t.setup.clone()
+        frame_ns = reader_frame_ns(t)?
+        count = t.spans.len()
+        let turn = turn_plan(t.matrix, size)?
+        graph_tape_sound(mut input, file, mute)?
+        tape = .Some(GraphTape { file, video, turn })
+    } else if mov_family(path) && !mov_has_fragments(path)? {
         let found = file_index(path)?
         size = geometry(found.width, found.height)?
         times = found.times_ms.clone()
@@ -156,21 +172,22 @@ priv fn graph_open_film(mut input: GraphInput, ask: GraphAsk, mute: bool, limit:
     }
     if times.is_empty() { fail Problem { message: "$path has no video frames" } }
     if count != times.len() { fail Problem { message: "$path has an unexpected packet count" } }
-    let order = times.clone()
+    let order: Vec<u64> = [t for t in times if t != GRAPH_HIDDEN]
     order.sort_u64()
     for i in 1..order.len() {
         if order[i] == order[i - 1] { fail Problem { message: "$path has two pictures at the same time" } }
     }
     let ticks = path.ends_with(".ts") || path.ends_with(".m2ts")
     let reel = graph_film_reel(order, frame_ns, coarse, ticks)
-    reel.w = size.w
-    reel.h = size.h
+    let shown = if tape is .Some(t) { t.turn.dst } else { size }
+    reel.w = shown.w
+    reel.h = shown.h
     // FFmpeg starts a file at its first stream, for MPEG-TS at the first one that is used.
-    let origin = if input.track.is_some() && !(ticks && mute) { 0 } else { reel.shots[0].t }
+    let origin = if tape.is_some() || input.track.is_some() && !(ticks && mute) { 0 } else { reel.shots[0].t }
     input.reel = .Some(graph_window(reel, ask, origin)?)
     let decoder = try { avc.Decoder.new(config, size.w, size.h)? }
         catch { avc.Error { reason } => fail Problem { message: "H.264: $reason" } }
-    input.films.push(GraphFilm { index, packets, times, order, decoder, size, next: 0, pending: [], limit })
+    input.films.push(GraphFilm { index, tape, packets, times, order, decoder, size, next: 0, pending: [], limit })
 }
 
 // Reads a Matroska, MPEG-TS or fragmented film into memory.
@@ -233,7 +250,11 @@ fn GraphInput.advance(mut i: GraphInput, keep: bool) -> Cel needs { std.sys.Fs }
     }
     let pixels = graph_decode(mut i.films[0], i.given - 1)?
     if !keep { return cel_new(0, 0, [], SITE_LEFT) }
-    cel_new(i.films[0].size.w, i.films[0].size.h, move pixels, SITE_LEFT)
+    let size = i.films[0].size
+    if i.films[0].tape is .Some(t) {
+        return cel_new(t.turn.dst.w, t.turn.dst.h, apply(move pixels, size, t.turn)?, SITE_LEFT)
+    }
+    cel_new(size.w, size.h, move pixels, SITE_LEFT)
 }
 
 // Decodes until picture `n` in display order is ready.
@@ -255,10 +276,11 @@ priv fn graph_decode(mut f: GraphFilm, n: u64) -> Vec<u8> needs { std.sys.Fs } f
                 mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
                 std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
             }
-        } else { std.mem.replace(mut f.packets[f.next], []) }
+        } else if f.tape is .Some(tape) { tape.packet(f.next)? }
+        else { std.mem.replace(mut f.packets[f.next], []) }
         let frame = try { f.decoder.decode(owned.view_of())? }
             catch { avc.Error { reason } => fail Problem { message: "H.264 frame ${f.next}: $reason" } }
-        f.pending.push(Pending { time: f.times[f.next], pixels: frame })
+        if f.times[f.next] != GRAPH_HIDDEN { f.pending.push(Pending { time: f.times[f.next], pixels: frame }) }
         f.next += 1
         if f.pending.len() > 16 || f.pending.len() * f.size.bytes() > f.limit {
             fail Problem { message: "video reordering buffer exceeded" }

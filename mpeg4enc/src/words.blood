@@ -1,0 +1,142 @@
+namespace mpeg4enc
+
+// Code words of levels, vectors and macroblock types, and what they cost.
+
+/// Codes of levels by last * 4096 + run * 64 + level, as code * 32 + length without the sign, or 0
+/// where only the long escape is left.
+struct Words {
+    of: Vec<u32>
+    costs: mpeg2enc.Costs
+}
+
+/// Bits of a level with its last bit, run and value spelled out.
+const LONG: u64 = 30
+
+fn words(entries: [(u64, u64, u64)]) -> Words {
+    let plain: Vec<u32> = Vec.filled<u32>(8192, 0)
+    // The largest level of each run, and the longest run of each level. Both start with the last bit.
+    let level = [0u64; 128]
+    let run = [0u64; 128]
+    for (code, length, value) in entries {
+        if value == 8191 { continue }
+        plain[value] = (code * 32 + length).to_u32()
+        let after = value >> 6
+        let at = (value >> 12) * 64 + (value & 63)
+        level[after] = std.num.max(level[after], value & 63)
+        run[at] = std.num.max(run[at], after & 63)
+    }
+    let w = Words { of: Vec.filled<u32>(8192, 0), costs: mpeg2enc.Costs { more: Vec.filled<f32>(4096, LONG.to_f32()),
+        last: Vec.filled<f32>(4096, LONG.to_f32()), first: 0.0, empty: 0.0 } }
+    for value in 0u64..8192 {
+        let size = value & 63
+        if size == 0 { continue }
+        let after = value >> 6
+        let at = (value >> 12) * 64 + size
+        let word = plain[value]
+        if word == 0 && size > level[after] && plain[value - level[after]] != 0 {
+            // The escape code, 0, and the code of a smaller level.
+            let short = plain[value - level[after]]
+            word = ((3 << 1) << (short & 31) | short >> 5) * 32 + (short & 31) + 8
+        }
+        if word == 0 && after & 63 > run[at] {
+            let less = (run[at] + 1) * 64
+            if plain[value - less] != 0 {
+                // The escape code, 1 and 0, and the code of a shorter run.
+                let short = plain[value - less]
+                word = ((3 << 2 | 2) << (short & 31) | short >> 5) * 32 + (short & 31) + 9
+            }
+        }
+        w.of[value] = word
+        if word == 0 { continue }
+        let bits = ((word & 31) + 1).to_f32()
+        if value >= 4096 { w.costs.last[value - 4096] = bits } else { w.costs.more[value] = bits }
+    }
+    w
+}
+
+/// The place of the last level of a block, or 64 without any.
+fn last_of(levels: [i32; 64], first: u64) -> u64 {
+    let k: u64 = 64
+    while k > first { k -= 1; if levels[k] != 0 { return k } }
+    64
+}
+
+/// Bits of the levels of a block from place `first` on.
+fn Words.price(t: Words, levels: [i32; 64], first: u64) -> u64 {
+    let end = last_of(levels, first)
+    if end == 64 { return 0 }
+    let bits: u64 = 0
+    let run: u64 = 0
+    for k in first..end + 1 {
+        let size = levels[k].abs().to_u64()
+        if size == 0 { run += 1; continue }
+        let word = if size < 64 { t.of[(if k == end { 4096 } else { 0 }) + run * 64 + size].to_u64() } else { 0 }
+        bits += if word == 0 { LONG } else { (word & 31) + 1 }
+        run = 0
+    }
+    bits
+}
+
+/// Writes the levels of a block from place `first` on. There must be one.
+fn put_levels(mut w: mpeg2enc.Writer, t: Words, levels: [i32; 64], first: u64) {
+    let end = last_of(levels, first)
+    if end == 64 { return }
+    let run: u64 = 0
+    for k in first..end + 1 {
+        let l = levels[k]
+        if l == 0 { run += 1; continue }
+        let size = l.abs().to_u64()
+        let last: u64 = if k == end { 1 } else { 0 }
+        let word = if size < 64 { t.of[last * 4096 + run * 64 + size].to_u64() } else { 0 }
+        if word == 0 {
+            w.put(3 << 2 | 3, 9)
+            w.put(last << 6 | run, 7)
+            w.put(1 << 13 | (l & 0xFFF).to_u64() << 1 | 1, 14)
+        } else {
+            w.put(word >> 5 << 1 | (if l < 0 { 1 } else { 0 }), (word & 31) + 1)
+        }
+        run = 0
+    }
+}
+
+/// Writes a difference of DC values, with the marker that follows long ones.
+fn put_dc(mut w: mpeg2enc.Writer, d: i32, luma: bool) {
+    let size = 64 - d.abs().to_u64().leading_zeros()
+    let (code, length, _) = if luma { DC_LUMA[size] } else { DC_CHROMA[size] }
+    w.put(code, length)
+    if size > 0 { w.put((if d < 0 { d + (1i32 << size.to_i32()) - 1 } else { d }).to_u64(), size) }
+    if size > 8 { w.put(1, 1) }
+}
+
+fn dc_price(d: i32, luma: bool) -> u64 {
+    let size = 64 - d.abs().to_u64().leading_zeros()
+    let (_, length, _) = if luma { DC_LUMA[size] } else { DC_CHROMA[size] }
+    length + size
+}
+
+/// Brings a difference of vectors into the range that the code `f` covers.
+@inline
+fn wrapped(d: i64, f: u64) -> i64 {
+    let half = 16i64 << f.to_i64()
+    if d < -half { d + half * 2 } else if d >= half { d - half * 2 } else { d }
+}
+
+fn put_motion(mut w: mpeg2enc.Writer, d: i64, f: u64) {
+    let v = wrapped(d, f)
+    if v == 0 { w.put(1, 1); return }
+    let rest = v.abs().to_u64() - 1
+    let (code, length, _) = MOTION[(rest >> (f - 1)) + 1]
+    w.put(code << 1 | (if v < 0 { 1 } else { 0 }), length + 1)
+    w.put(rest & ((1u64 << (f - 1)) - 1), f - 1)
+}
+
+fn motion_price(d: i64, f: u64) -> u64 {
+    let v = wrapped(d, f)
+    if v == 0 { return 1 }
+    let (_, length, _) = MOTION[((v.abs().to_u64() - 1) >> (f - 1)) + 1]
+    length + f
+}
+
+fn put_kind(mut w: mpeg2enc.Writer, table: [(u64, u64, u64)], kind: u64) {
+    for (code, length, value) in table { if value == kind { w.put(code, length); return } }
+}

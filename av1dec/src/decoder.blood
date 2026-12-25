@@ -1,0 +1,258 @@
+/// AV1 decoding in pure Blood, from temporal units to pictures.
+namespace av1dec
+
+const INPUT_LIMIT: u64 = 256 * 1024 * 1024
+/// More than any frame header takes, tile sizes, segments and film grain included.
+const HEADER_LIMIT: u64 = 4096
+/// The largest picture: 8192x4352 and as many samples in other shapes.
+const AREA_LIMIT: u64 = 8192 * 4352
+const SIDE_LIMIT: u64 = 16384
+
+/// Where the coded bytes of a tile lie in the unit.
+@derive(Copy)
+struct Span {
+    start: u64
+    end: u64
+}
+
+/// Decodes one stream temporal unit by temporal unit.
+///
+/// Feed every unit, as a container stores it, to `unit` and call `take` until it is empty after
+/// each one. Main profile 4:2:0 with 8 or 10 bits and one spatial layer is decoded; anything else is
+/// refused. A picture has at most 8192x4352 samples. At most nine decoded frames are held.
+pub struct Decoder {
+    seq: Option<Seq> = .None
+    /// The header whose tiles are still coming, and the tiles found so far.
+    h: Option<Header> = .None
+    spans: Vec<Span> = []
+    /// What the reference slots hold: headers, and places in the store.
+    slots: [Option<Header>; 8] = [.None; 8]
+    places: [u64; 8] = [0; 8]
+    f: Frame = Frame {}
+    ready: std.VecDeque<Picture> = std.VecDeque.new()
+    spare: Vec<Picture> = []
+}
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+/// Whether decoding can start at this temporal unit: it holds a sequence header and then a key frame
+/// that is shown at once.
+pub fn starts(unit: [u8]) -> bool {
+    let at: u64 = 0
+    let sequence = false
+    while at < unit.len() {
+        let .Ok(u) = try read_obu(unit, at) else { return false }
+        at = u.end
+        sequence = sequence || u.kind == OBU_SEQUENCE
+        // The header starts with show_existing_frame, two bits of frame type and show_frame.
+        if u.kind == OBU_FRAME || u.kind == OBU_FRAME_HEADER { return sequence && u.start < u.end && unit[u.start] >> 4 == 1 }
+    }
+    false
+}
+
+/// The next picture to show, if there is one.
+pub fn Decoder.take(mut d: Decoder) -> Option<Picture> { d.ready.pop_front() }
+
+/// Gives back a picture that is no longer needed, so that its memory serves the next one.
+pub fn Decoder.reuse(mut d: Decoder, move p: Picture) {
+    if d.spare.len() < 2 { d.spare.push(move p) }
+}
+
+/// Decodes one temporal unit: the frames in it, of which one is normally shown. `tag` comes back
+/// with that picture.
+pub fn Decoder.unit(mut d: Decoder, data: [u8], tag: u64) needs { std.tasks.Tasks } fails { Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let u = read_obu(data, at)?
+        at = u.end
+        if u.kind == OBU_SEQUENCE {
+            d.sequence(data[u.start..u.end])?
+            continue
+        }
+        let .Some(s) = d.seq else { continue }
+        if u.layered && s.layers != 0 && !in_point(s.layers, u) { continue }
+        if u.kind == OBU_FRAME_HEADER || u.kind == OBU_FRAME { d.frame_header(data, u, tag)? }
+        else if u.kind == OBU_TILE_GROUP { d.tile_group(data, u.start, u.end, tag)? }
+        else { refuse(u.kind == OBU_TILE_LIST, "AV1 tile lists are not supported")? }
+    }
+    refuse(d.h is .Some(_), "truncated frame")?
+}
+
+// Whether a unit belongs to the operating point that is decoded.
+fn in_point(layers: u64, u: Obu) -> bool { (layers >> u.temporal) & 1 == 1 && (layers >> (u.spatial + 8)) & 1 == 1 }
+
+fn Decoder.sequence(mut d: Decoder, data: [u8]) fails { Error } {
+    refuse(d.h is .Some(_), "a sequence header inside a frame")?
+    let r = Bits { data: std.slice.to_vec(data), at: 0 }
+    let s = parse_seq(mut r)?
+    s.supported()?
+    d.seq = .Some(s)
+}
+
+fn Decoder.frame_header(mut d: Decoder, data: [u8], u: Obu, tag: u64) needs { std.tasks.Tasks } fails { Error } {
+    // A second header before the tiles are complete repeats the first.
+    if d.h is .Some(_) {
+        refuse(u.kind == OBU_FRAME, "a new frame before the last one was complete")?
+        return
+    }
+    let .Some(s) = d.seq else { return }
+    let r = Bits { data: std.slice.to_vec(data[u.start..std.num.min(u.end, u.start + HEADER_LIMIT)]), at: 0 }
+    let h = parse_header(mut r, s, d.slots, u.temporal, u.spatial)?
+    if h.show_existing is .Some(slot) {
+        refuse(u.kind == OBU_FRAME, "a repeated frame with tiles")?
+        d.show_again(slot, tag)?
+        return
+    }
+    refuse(h.w > SIDE_LIMIT || h.h > SIDE_LIMIT || h.up_w * h.h > AREA_LIMIT, "AV1 pictures above 8192x4352 are not supported")?
+    d.h = .Some(h)
+    d.spans.clear()
+    if u.kind == OBU_FRAME {
+        r.align()
+        d.tile_group(data, u.start + r.at / 8, u.end, tag)?
+    }
+}
+
+// Notes where the tiles of a group lie. The last one starts the decoding.
+fn Decoder.tile_group(mut d: Decoder, data: [u8], start: u64, end: u64, tag: u64) needs { std.tasks.Tasks } fails { Error } {
+    let .Some(h) = d.h else { fail Error { reason: "tiles without a frame header" } }
+    let count = h.tile_cols * h.tile_rows
+    let first: u64 = 0
+    let last = count - 1
+    let r = Bits { data: std.slice.to_vec(data[start..std.num.min(end, start + 8)]), at: 0 }
+    if count > 1 && r.flag()? {
+        first = r.take(h.tile_bits)?
+        last = r.take(h.tile_bits)?
+    }
+    r.align()
+    refuse(first != d.spans.len() || last < first || last >= count, "bad tile group")?
+    let at = start + r.at / 8
+    for i in first..last + 1 {
+        let size = end - at
+        if i < last {
+            refuse(size < h.tile_size_bytes, "truncated tile group")?
+            let coded: u64 = 0
+            for k in 0..h.tile_size_bytes { coded |= data[at + k].to_u64() << (8 * k) }
+            at += h.tile_size_bytes
+            size = coded + 1
+        }
+        refuse(size == 0 || size > end - at, "truncated tile")?
+        d.spans.push(Span { start: at, end: at + size })
+        at += size
+    }
+    if d.spans.len() == count {
+        d.h = .None
+        d.decode_frame(h, data, tag)?
+    }
+}
+
+// Shows a frame that was decoded before. A key frame then becomes every reference.
+fn Decoder.show_again(mut d: Decoder, slot: u64, tag: u64) needs { std.tasks.Tasks } fails { Error } {
+    let .Some(h) = d.slots[slot] else { fail Error { reason: "missing reference frame" } }
+    refuse(!h.showable, "a frame that cannot be shown again")?
+    let place = d.places[slot]
+    d.show(place, h, tag)
+    if h.kind == KEY_FRAME { d.refer(place, h, 0xff) }
+}
+
+// Puts a stored frame in the slots of the mask.
+fn Decoder.refer(mut d: Decoder, place: u64, h: Header, mask: u64) {
+    let shown = h
+    if h.kind == KEY_FRAME && mask == 0xff { shown.showable = false }
+    d.f.stores[place].users += 1
+    for i in 0..8 {
+        if (mask >> i) & 1 == 0 { continue }
+        if d.slots[i] is .Some(_) { d.f.stores[d.places[i]].users -= 1 }
+        d.f.stores[place].users += 1
+        d.slots[i] = .Some(shown)
+        d.places[i] = place
+    }
+    d.f.stores[place].users -= 1
+}
+
+// A place in the store that no slot uses.
+fn Decoder.free_place(mut d: Decoder) -> u64 {
+    for i in 0..d.f.stores.len() { if d.f.stores[i].users == 0 { return i } }
+    d.f.stores.push(Stored {})
+    d.f.stores.len() - 1
+}
+
+fn Decoder.show(mut d: Decoder, place: u64, h: Header, tag: u64) needs { std.tasks.Tasks } {
+    let .Some(s) = d.seq else { return }
+    let p = d.spare.pop() ?? Picture {}
+    p.width = h.up_w
+    p.height = h.h
+    p.bits = d.f.stores[place].bits
+    p.full_range = s.full_range
+    p.left_chroma = s.siting == 1
+    p.render_width = h.render_w
+    p.render_height = h.render_h
+    p.tag = tag
+    let from = d.f.stores[place]
+    if h.grain.apply { p.fill(add_grain(h.grain, from.planes, from.bits, s.matrix == 0, h.up_w, h.h)) }
+    else { p.fill(from.planes) }
+    d.ready.push_back(move p)
+}
+
+fn Decoder.decode_frame(mut d: Decoder, h: Header, data: [u8], tag: u64) needs { std.tasks.Tasks } fails { Error } {
+    let .Some(s) = d.seq else { return }
+    d.f.s = s
+    d.f.h = h
+    if d.f.tools.scans.is_empty() { d.f.tools = new_tools() }
+    if h.matrices { d.f.tools.need_matrices() }
+    let probs = d.first_probs(h)?
+    d.f.old_segs = []
+    if h.seg_on && h.primary != NO_PRIMARY { d.f.old_segs = d.old_segments(h) }
+    d.prepare_refs()?
+    let tiles = d.run_tiles(data, probs)?
+    if !h.no_cdf_save { probs = std.mem.replace(mut tiles[h.context_tile].sy.probs, []) }
+    clear_counters(mut probs)
+    let w = assemble(d.f, move tiles)
+    finish_frame(d.f, mut w)
+    let segs: Vec<u8> = if !h.seg_on { [] } else if h.seg_update_map { w.segment_ids(h) } else { d.f.old_segs.clone() }
+    let motion = save_motion(s, h, w.mi, w.stride)
+    let place = d.free_place()
+    d.f.stores[place] = Stored { planes: w.planes, h, bits: s.bits, segs, motion, probs }
+    if h.show { d.show(place, h, tag) }
+    d.refer(place, h, h.refresh)
+}
+
+// The probabilities at the start of every tile: the defaults, or what the primary reference left.
+fn Decoder.first_probs(d: Decoder, h: Header) -> Vec<u16> fails { Error } {
+    if h.primary == NO_PRIMARY { return default_probs(h.base_q) }
+    let slot = h.refs[h.primary]
+    refuse(d.slots[slot] is .None, "missing reference frame")?
+    d.f.stores[d.places[slot]].probs.clone()
+}
+
+// The segment ids of the primary reference, if it has the same size.
+fn Decoder.old_segments(d: Decoder, h: Header) -> Vec<u8> {
+    let r = d.f.stores[d.places[h.refs[h.primary]]]
+    if r.h.mi_cols != h.mi_cols || r.h.mi_rows != h.mi_rows { return [] }
+    r.segs.clone()
+}
+
+struct TileJob { t: Tile }
+
+fn Decoder.run_tiles(d: Decoder, data: [u8], probs: Vec<u16>) -> Vec<Tile> needs { std.tasks.Tasks } fails { Error } {
+    let h = d.f.h
+    let sb = if d.f.s.sb128 { 32u64 } else { 16u64 }
+    let jobs: Vec<TileJob> = []
+    for y in 0..h.tile_rows {
+        for x in 0..h.tile_cols {
+            let span = d.spans[jobs.len()]
+            let r1 = std.num.min(h.row_starts[y + 1] * sb, h.mi_rows)
+            let c1 = std.num.min(h.col_starts[x + 1] * sb, h.mi_cols)
+            let bytes = data[span.start..span.end]
+            jobs.push(TileJob { t: new_tile(d.f, bytes, probs.clone(), h.row_starts[y] * sb, r1, h.col_starts[x] * sb, c1) })
+        }
+    }
+    let f = d.f
+    std.tasks.par_for_chunks_mut(mut jobs, 1, |_, mut c| { c[0].t.run(f) })
+    let tiles: Vec<Tile> = []
+    for job in move jobs {
+        let TileJob { t } = move job
+        if t.error is .Some(reason) { fail Error { reason: reason.clone() } }
+        tiles.push(move t)
+    }
+    tiles
+}

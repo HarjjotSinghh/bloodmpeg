@@ -7,6 +7,8 @@ namespace mpeg4
 const WHOLE: u64 = 0
 const FOUR: u64 = 1
 const FIELDS: u64 = 2
+/// The macroblock follows the movement of the whole picture.
+const GLOBAL: u64 = 3
 
 /// The motion of a macroblock from one reference picture.
 @derive(Copy)
@@ -34,6 +36,7 @@ struct Mover {
     down: bool
     /// DivX rounded the chroma vectors of fields (1), and of quarter samples (2 and 4), its own way.
     quirks: u32
+    warp: Warp
 }
 
 /// A plane of the reference, or one of its fields.
@@ -44,11 +47,13 @@ struct Plane3 {
     select: u64
 }
 
-/// Plane `i` of a picture with whole macroblocks.
+/// Plane `i` of a picture with whole macroblocks. The lines of the chroma planes stand to the right
+/// of the luma, taking turns, so the lines of a row of macroblocks lie together in the picture.
+@inline(always)
 fn Mover.plane(m: Mover, i: u64) -> mpeg2.Source {
-    let luma = m.columns * m.rows * 256
-    if i == 0 { return mpeg2.Source { offset: 0, stride: m.columns * 16, width: m.columns * 16, height: m.rows * 16 } }
-    mpeg2.Source { offset: luma + (i - 1) * luma / 4, stride: m.columns * 8, width: m.columns * 8, height: m.rows * 8 }
+    let stride = m.columns * 24
+    if i == 0 { return mpeg2.Source { offset: 0, stride, width: m.columns * 16, height: m.rows * 16 } }
+    mpeg2.Source { offset: m.columns * 16 + (i - 1) * stride, stride: stride * 2, width: m.columns * 8, height: m.rows * 8 }
 }
 
 fn frame_of(s: mpeg2.Source) -> Plane3 {
@@ -83,30 +88,32 @@ fn reach(mut out: [u8; 576], src: [u8], p: Plane3, x: i64, y: i64, w: u64, h: u6
     let right = s.width.to_i64() - 1
     let bottom = s.height.to_i64() * 2 - 1
     for r in 0..h {
-        let line = std.num.clamp((y + r.to_i64()) * 2 + p.select.to_i64(), 0, bottom).to_u64()
+        let line = mpeg2.edge_near((y + r.to_i64()) * 2 + p.select.to_i64(), bottom)
         let row = s.offset - p.select * stride + line * stride
-        for c in 0..w { out[r * 24 + c] = src[row + std.num.clamp(x + c.to_i64(), 0, right).to_u64()] }
+        for c in 0..w { out[r * 24 + c] = src[row + mpeg2.edge_near(x + c.to_i64(), right)] }
     }
 }
 
-/// Predicts a block from (x, y) in half samples into rows of 16 bytes.
-fn half_block(mut out: [u8; 256], src: [u8], p: Plane3, x: i64, y: i64, k: mpeg2.Shape) {
+/// Predicts a block from (x, y) in half samples and writes it at `at`.
+fn half_block(mut dst: [u8], at: u64, stride: u64, src: [u8], p: Plane3, x: i64, y: i64, k: mpeg2.Shape) {
     let half = ((x & 1) | ((y & 1) << 1)).to_u64()
     let w = k.w + (half & 1)
     let h = k.h + (half >> 1)
     if !p.field || mpeg2.inside(p.s, x >> 1, y >> 1, w, h) {
-        mpeg2.gather(mut out, src, p.s, x, y, k)
+        mpeg2.predict(mut dst, at, stride, src, p.s, x, y, k)
         return
     }
     let edge: [u8; 576] = [0; 576]
     reach(mut edge, src, p, x >> 1, y >> 1, w, h)
-    mpeg2.interpolate(mut out, edge, 0, 24, half, k)
+    mpeg2.glide(mut dst, at, stride, edge, 0, 24, half, k)
 }
 
+/// The eight-tap filter over sums of samples that lie equally far from the middle.
 @overflow(wrap)
 @inline(always)
-fn tap(a: i32, b: i32, c: i32, d: i32, round: i32) -> u8 {
-    std.num.clamp((20 * a - 6 * b + 3 * c - d + round) >> 5, 0, 255).to_u8()
+fn tap(a: i16, b: i16, c: i16, d: i16, round: i16) -> u8 {
+    let v = (20 * a - 6 * b + 3 * c - d + round) >> 5
+    (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8()
 }
 
 /// The sample a filter over `n` + 1 samples takes for position i - 3: the block mirrors at its ends.
@@ -118,30 +125,71 @@ fn mirrored(i: u64, n: u64) -> u64 {
 
 /// Filters rows of 24 bytes to the half samples between their columns, into rows of 16.
 @overflow(wrap)
-fn across(mut out: [u8; 272], e: [u8; 576], n: u64, rows: u64, round: i32) {
-    let t: [i32; 24] = [0; 24]
+fn across(mut out: [u8; 272], e: [u8; 576], n: u64, rows: u64, round: i16) {
+    let t: [i16; 24] = [0; 24]
     for r in 0..rows {
-        for i in 0..n + 7 + 1 { t[i] = e[r * 24 + mirrored(i, n)].to_i32() }
-        for c in 0..n {
-            out[r * 16 + c] = tap(t[c + 3] + t[c + 4], t[c + 2] + t[c + 5], t[c + 1] + t[c + 6], t[c] + t[c + 7], round)
+        let row = e[r * 24..r * 24 + 17]
+        for i in 0u64..17 { t[i + 3] = row[i].to_i16() }
+        for i in 0u64..3 {
+            t[i] = t[5 - i]
+            t[n + 4 + i] = t[n + 3 - i]
         }
+        let to = r * 16
+        if n == 16 { across_16(mut out, to, t, round) } else { across_8(mut out, to, t, round) }
     }
+}
+
+@overflow(wrap)
+fn across_16(mut out: [u8; 272], to: u64, t: [i16; 24], round: i16) {
+    let line: [u8; 16] = [0; 16]
+    for c in 0u64..16 {
+        line[c] = tap(t[c + 3] + t[c + 4], t[c + 2] + t[c + 5], t[c + 1] + t[c + 6], t[c] + t[c + 7], round)
+    }
+    let _ = std.slice.copy_from(mut out[to..to + 16], line)
+}
+
+@overflow(wrap)
+fn across_8(mut out: [u8; 272], to: u64, t: [i16; 24], round: i16) {
+    let line: [u8; 8] = [0; 8]
+    for c in 0u64..8 {
+        line[c] = tap(t[c + 3] + t[c + 4], t[c + 2] + t[c + 5], t[c + 1] + t[c + 6], t[c] + t[c + 7], round)
+    }
+    let _ = std.slice.copy_from(mut out[to..to + 8], line)
+}
+
+/// A row of 16 samples as numbers.
+@inline(always)
+fn wide_row(m: [u8; 272], at: u64) -> [i16; 16] {
+    let out: [i16; 16] = [0; 16]
+    let row = m[at..at + 16]
+    for c in 0u64..16 { out[c] = row[c].to_i16() }
+    out
 }
 
 /// Filters `n` + 1 rows of 16 bytes to the half samples between them.
 @overflow(wrap)
-fn downward(mut out: [u8; 256], m: [u8; 272], n: u64, round: i32) {
+fn downward(mut out: [u8; 256], m: [u8; 272], n: u64, round: i16) {
     for r in 0..n {
-        let at: [u64; 8] = [0; 8]
-        for i in 0u64..8 { at[i] = mirrored(r + i, n) * 16 }
-        for c in 0..n {
-            let a = m[at[3] + c].to_i32() + m[at[4] + c].to_i32()
-            let b = m[at[2] + c].to_i32() + m[at[5] + c].to_i32()
-            let e = m[at[1] + c].to_i32() + m[at[6] + c].to_i32()
-            let f = m[at[0] + c].to_i32() + m[at[7] + c].to_i32()
-            out[r * 16 + c] = tap(a, b, e, f, round)
-        }
+        let line: [u8; 16] = [0; 16]
+        let a = wide_row(m, mirrored(r + 3, n) * 16)
+        let b = wide_row(m, mirrored(r + 4, n) * 16)
+        let c = wide_row(m, mirrored(r + 2, n) * 16)
+        let d = wide_row(m, mirrored(r + 5, n) * 16)
+        let e = wide_row(m, mirrored(r + 1, n) * 16)
+        let f = wide_row(m, mirrored(r + 6, n) * 16)
+        let g = wide_row(m, mirrored(r, n) * 16)
+        let h = wide_row(m, mirrored(r + 7, n) * 16)
+        for i in 0u64..16 { line[i] = tap(a[i] + b[i], c[i] + d[i], e[i] + f[i], g[i] + h[i], round) }
+        std.slice.copy_from(mut out[r * 16..r * 16 + 16], line)
     }
+}
+
+/// Averages 16 samples of `a` with those of `b`, rounding up when `up` is 1.
+@overflow(wrap)
+@inline(always)
+fn mean_16(mut to: [u8], a: [u8], b: [u8], up: u16) {
+    if to.len() != 16 || a.len() != 16 || b.len() != 16 { return }
+    for c in 0u64..16 { to[c] = ((a[c].to_u16() + b[c].to_u16() + up) >> 1).to_u8() }
 }
 
 /// Predicts `n` by `n` samples, 8 or 16, from (x, y) in quarter samples into rows of 16 bytes.
@@ -151,62 +199,68 @@ fn quarter_block(mut out: [u8; 256], src: [u8], p: Plane3, x: i64, y: i64, n: u6
     let m: [u8; 272] = [0; 272]
     let dx = (x & 3).to_u64()
     let dy = (y & 3).to_u64()
-    let round: i32 = if down { 15 } else { 16 }
-    let up: u32 = if down { 0 } else { 1 }
+    let round: i16 = if down { 15 } else { 16 }
+    let up: u16 = if down { 0 } else { 1 }
     let rows = if dy == 0 { n } else { n + 1 }
     reach(mut e, src, p, x >> 2, y >> 2, if dx == 0 { n } else { n + 1 }, rows)
     if dx != 0 { across(mut m, e, n, rows, round) }
     if dx != 2 {
         let side = dx >> 1
         for r in 0..rows {
-            for c in 0..n {
-                let whole = e[r * 24 + c + side].to_u32()
-                m[r * 16 + c] = if dx == 0 { whole.to_u8() } else { ((m[r * 16 + c].to_u32() + whole + up) >> 1).to_u8() }
+            let from = r * 24 + side
+            if dx == 0 {
+                std.slice.copy_from(mut m[r * 16..r * 16 + 16], e[from..from + 16])
+                continue
             }
+            let half: [u8; 16] = [0; 16]
+            std.slice.copy_from(mut half, m[r * 16..r * 16 + 16])
+            mean_16(mut m[r * 16..r * 16 + 16], half, e[from..from + 16], up)
         }
     }
     if dy == 0 {
-        for i in 0..n * 16 { out[i] = m[i] }
+        std.slice.copy_from(mut out, m[0..256])
         return
     }
     downward(mut out, m, n, round)
     if dy == 2 { return }
     let side = (dy >> 1) * 16
-    for i in 0..n * 16 { out[i] = ((out[i].to_u32() + m[i + side].to_u32() + up) >> 1).to_u8() }
+    for r in 0..n {
+        let half: [u8; 16] = [0; 16]
+        std.slice.copy_from(mut half, out[r * 16..r * 16 + 16])
+        mean_16(mut out[r * 16..r * 16 + 16], half, m[r * 16 + side..r * 16 + side + 16], up)
+    }
 }
 
 /// Predicts one luma block from (x, y) in the unit of the vectors and writes it at `at`.
 fn Mover.luma(m: Mover, mut dst: [u8], at: u64, stride: u64, src: [u8], p: Plane3, x: i64, y: i64, k: mpeg2.Shape) {
-    let out: [u8; 256] = [0; 256]
-    if !m.quarter {
-        half_block(mut out, src, p, x, y, k)
-        mpeg2.store(mut dst, at, stride, out, k)
+    if !m.quarter || (x & 3 == 0 && y & 3 == 0) {
+        // Without a fraction the filter changes nothing.
+        let (hx, hy) = if m.quarter { (x >> 1, y >> 1) } else { (x, y) }
+        half_block(mut dst, at, stride, src, p, hx, hy, k)
         return
     }
-    quarter_block(mut out, src, p, x, y, k.w, m.down)
+    let out: [u8; 256] = [0; 256]
     if k.h == k.w {
-        mpeg2.store(mut dst, at, stride, out, k)
+        quarter_block(mut out, src, p, x, y, k.w, m.down)
+        mpeg2.glide(mut dst, at, stride, out, 0, 16, 0, k)
         return
     }
     // A field of a macroblock: 16 by 8, filtered as two blocks of 8 by 8.
     let half = mpeg2.Shape { w: 8, h: 8, average: k.average, down: k.down }
     for i in 0u64..2 {
         quarter_block(mut out, src, p, x + i.to_i64() * 32, y, 8, m.down)
-        mpeg2.store(mut dst, at + i * 8, stride, out, half)
+        mpeg2.glide(mut dst, at + i * 8, stride, out, 0, 16, 0, half)
     }
 }
 
-/// Predicts one block in each chroma plane, `h` lines high, from (x, y) in half samples.
+/// Predicts one block in each chroma plane from (x, y) in half samples.
 fn Mover.chroma(m: Mover, mut dst: [u8], at: u64, src: [u8], field: Option<(u64, u64)>, x: i64, y: i64, k: mpeg2.Shape) {
-    let out: [u8; 256] = [0; 256]
     for i in 1u64..3 {
         let s = m.plane(i)
         if field is .Some((line, select)) {
-            half_block(mut out, src, field_of(s, select), x, y, k)
-            mpeg2.store(mut dst, s.offset + at + line * s.stride, s.stride * 2, out, k)
+            half_block(mut dst, s.offset + at + line * s.stride, s.stride * 2, src, field_of(s, select), x, y, k)
         } else {
-            half_block(mut out, src, frame_of(s), x, y, k)
-            mpeg2.store(mut dst, s.offset + at, s.stride, out, k)
+            half_block(mut dst, s.offset + at, s.stride, src, frame_of(s), x, y, k)
         }
     }
 }
@@ -251,11 +305,13 @@ fn limited(v: i64, shift: i64, top: i64) -> i64 {
     if v >> shift >= top { top << shift } else { v }
 }
 
-/// Predicts the macroblock at (x, y) of `dst` from `src`, averaged with what is there when `average`.
+/// Predicts the macroblock at (x, y) from `src`, averaged with what is there when `average`. `dst`
+/// has the lines of the macroblocks in row `y` only.
 fn Mover.predict(m: Mover, mut dst: [u8], src: [u8], x: u64, y: u64, g: Motion, average: bool) {
+    if g.shape == GLOBAL { return m.predict_global(mut dst, src, x, y) }
     let s = m.plane(0)
-    let at = y * 16 * s.stride + x * 16
-    let small = y * 8 * (s.stride / 2) + x * 8
+    let at = x * 16
+    let small = x * 8
     let unit: i64 = if m.quarter { 4 } else { 2 }
     let left = x.to_i64()
     let top = y.to_i64()

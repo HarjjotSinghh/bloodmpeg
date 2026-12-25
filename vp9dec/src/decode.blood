@@ -1,0 +1,326 @@
+namespace vp9dec
+
+// The decoder: it splits packets into frames, keeps what lasts from frame to frame, reads the tiles of
+// a frame side by side and rebuilds its rows of superblocks.
+
+/// A decoded picture: all of Y, then U and V, without padding. Above 8 bits each sample takes two
+/// bytes, the low one first.
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    pub format: Format
+    pub data: Vec<u8>
+}
+
+/// The stored pictures for one kind of samples. `slots` names the picture in each of the eight places.
+struct Store<S> {
+    pictures: Vec<Picture<S>>
+    slots: [u64; 8]
+}
+
+priv const NOWHERE: u64 = 99
+
+fn Store.new<S: Sample + std.Copy + std.Storable>() -> Store<S> {
+    let pictures: Vec<Picture<S>> = []
+    for _ in 0u64..9 { pictures.push(Picture.empty<S>()) }
+    Store { pictures: move pictures, slots: [NOWHERE; 8] }
+}
+
+/// A picture that no place names. There are nine pictures for eight places.
+priv fn Store.free<S: Sample + std.Copy + std.Storable>(s: Store<S>) -> u64 {
+    for i in 0..s.pictures.len() {
+        let used = false
+        for k in s.slots { if k == i { used = true } }
+        if !used { return i }
+    }
+    0
+}
+
+/// Decodes VP9 packets in order. A stream keeps one sample depth. Its pictures may change their size at
+/// any frame: each comes out at its own size, and frames may predict from references of other sizes.
+pub struct Decoder {
+    standing: Standing
+    /// The four saved sets of probabilities.
+    saved: Vec<Vec<u8>>
+    /// The motion of the last frame and its size.
+    before: Vec<Motion>
+    width: u64 = 0
+    height: u64 = 0
+    shown: bool = false
+    key: bool = false
+    /// The last segmentation map, empty when all of it is 0.
+    map: Vec<u8> = []
+    /// The size of the picture in each place, 0 when there is none.
+    sizes: [(u64, u64); 8]
+    /// Bits per sample, 0 before the first frame.
+    bits: u64 = 0
+    plain: Store<u8>
+    deep: Store<u16>
+}
+
+pub fn Decoder.new() -> Decoder {
+    let none = (0u64, 0u64)
+    Decoder {
+        standing: Standing { segments: Segments.none() }
+        saved: [default_probs(), default_probs(), default_probs(), default_probs()], before: []
+        sizes: [none, none, none, none, none, none, none, none], plain: Store.new<u8>(), deep: Store.new<u16>()
+    }
+}
+
+/// Decodes a packet, which is a frame or a superframe, and returns the pictures it shows.
+pub fn Decoder.packet(mut d: Decoder, data: [u8]) -> Vec<Image> needs { std.tasks.Tasks } fails { Error } {
+    let out: Vec<Image> = []
+    for part in frames_of(data)? {
+        if d.frame(data[part.0..part.1])? is .Some(image) { out.push(move image) }
+    }
+    move out
+}
+
+/// Where the frames of a packet start and end. A superframe has an index of sizes at its end.
+fn frames_of(data: [u8]) -> Vec<(u64, u64)> fails { Error } {
+    refuse(data.is_empty(), "empty VP9 packet")?
+    let mark = data[data.len() - 1].to_u64()
+    if mark & 0xE0 != 0xC0 { return [(0u64, data.len())] }
+    let count = (mark & 7) + 1
+    let bytes = (mark >> 3 & 3) + 1
+    let index = 2 + count * bytes
+    if index > data.len() || data[data.len() - index].to_u64() != mark { return [(0u64, data.len())] }
+    let end = data.len() - index
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for i in 0..count {
+        let size: u64 = 0
+        for k in 0..bytes { size = size | data[end + 1 + i * bytes + k].to_u64() << (k * 8) }
+        refuse(size == 0 || size > end - at, "bad VP9 superframe index")?
+        out.push((at, at + size))
+        at += size
+    }
+    move out
+}
+
+/// Decodes one frame. Returns its picture if it is shown.
+priv fn Decoder.frame(mut d: Decoder, data: [u8]) -> Option<Image> needs { std.tasks.Tasks } fails { Error } {
+    let h = read_header(data, mut d.standing, d.sizes)?
+    if h.again is .Some(i) {
+        refuse(d.sizes[i].0 == 0, "VP9 shows a picture that is not there")?
+        return .Some(d.image(i))
+    }
+    let format = d.standing.format
+    refuse(d.bits != 0 && d.bits != format.bits, "the bits per sample of VP9 change in the stream")?
+    d.bits = format.bits
+    let start = h.size + h.packed
+    refuse(start >= data.len(), "truncated VP9 frame")?
+    let context = d.reset(h)
+    let probs = d.saved[context].clone()
+    let choices = read_forward(data[h.size..start], h, mut probs)?
+    let same = d.width == h.width && d.height == h.height
+    if h.intra() || h.resilient || !same { d.map = [] }
+    let f = Shared {
+        s: d.standing.clone(), c: move choices, probs: move probs, cols: h.cols(), rows: h.rows()
+        before: if same && d.shown && !h.resilient { std.mem.replace(mut d.before, []) } else { [] }
+        map: std.mem.replace(mut d.map, []), steps: all_steps(h, d.standing), h: move h
+    }
+    f.pair_up()
+    let tiles = read_tiles_of(f, data[start..])?
+    d.adapt(f, tiles, context)
+    let shape = Shape.new(f.h.width, f.h.height, format)
+    let slot: u64 = if format.bits == 8 { d.plain.rebuild(f, shape, tiles)? } else { d.deep.rebuild(f, shape, tiles)? }
+    d.keep(f, tiles)
+    let image: Option<Image> = .None
+    if f.h.shown { image = .Some(if format.bits == 8 { d.plain.pictures[slot].image(format) } else { d.deep.pictures[slot].image(format) }) }
+    for i in 0u64..8 {
+        if f.h.refresh >> i & 1 == 0 { continue }
+        d.sizes[i] = (f.h.width, f.h.height)
+        if format.bits == 8 { d.plain.slots[i] = slot } else { d.deep.slots[i] = slot }
+    }
+    move image
+}
+
+/// Puts the default probabilities back where the frame asks for it, and says which set it starts from.
+priv fn Decoder.reset(mut d: Decoder, h: Header) -> u64 {
+    if !h.intra() && !h.resilient { return h.context }
+    if h.key || h.resilient || h.reset == 3 {
+        for i in 0u64..4 { d.saved[i] = default_probs() }
+    } else if h.reset == 2 {
+        d.saved[h.context] = default_probs()
+    }
+    0
+}
+
+/// Saves the probabilities of a frame for later ones, after they learned from its counts if they may.
+priv fn Decoder.adapt(mut d: Decoder, f: Shared, tiles: [Column], context: u64) {
+    if f.h.keep {
+        if f.h.resilient || f.h.parallel {
+            d.saved[context] = f.probs.clone()
+        } else {
+            let counts = tiles[0].tile.counts.clone()
+            for i in 1..tiles.len() {
+                for k in 0..counts.len() { counts[k] += tiles[i].tile.counts[k] }
+            }
+            let a = Adapt { now: f.probs.clone(), before: d.saved[context].clone(), counts: move counts }
+            a.coefs(if d.key && !f.h.intra() { 128 } else { 112 })
+            if !f.h.intra() { a.modes(f.h.filter == FILTER_CHOSEN, f.c.transform == TRANSFORM_CHOSEN, f.h.fine) }
+            d.saved[context] = std.mem.replace(mut a.now, [])
+        }
+    }
+    d.key = f.h.key
+}
+
+/// Keeps the motion and the segments of a frame for the next one.
+priv fn Decoder.keep(mut d: Decoder, f: Shared, tiles: [Column]) {
+    let motion = std.mem.replace(mut d.before, [])
+    if motion.len() != f.cols * f.rows { motion = Vec.filled<Motion>(f.cols * f.rows, Motion {}) }
+    let map = f.map.clone()
+    let renew = f.s.segments.on && (f.s.segments.update || f.h.intra())
+    if renew && map.is_empty() { map = Vec.zeroed_u8(f.cols * f.rows) }
+    for c in tiles {
+        let t = c.tile
+        let n = t.right - t.left
+        for b in t.blocks {
+            let m = Motion { ref0: b.ref0, ref1: b.ref1, mv0: b.mv[3], mv1: b.mv[7] }
+            let col = b.col.to_u64()
+            let row = b.row.to_u64()
+            let size = b.size.to_u64()
+            let end = std.num.min(col + WIDE[size].to_u64(), f.cols)
+            for r in row..std.num.min(row + HIGH[size].to_u64(), f.rows) {
+                std.slice.fill(mut motion.slice_mut(r * f.cols + col, r * f.cols + end), m)
+            }
+        }
+        if renew {
+            for r in 0..f.rows {
+                let to = r * f.cols + t.left
+                std.slice.copy_from(mut map.slice_mut(to, to + n), t.map[r * n..r * n + n])
+            }
+        }
+    }
+    d.before = move motion
+    d.map = move map
+    d.width = f.h.width
+    d.height = f.h.height
+    d.shown = f.h.shown
+}
+
+priv fn Decoder.image(d: Decoder, i: u64) -> Image {
+    if d.bits == 8 { d.plain.pictures[d.plain.slots[i]].image(d.standing.format) } else { d.deep.pictures[d.deep.slots[i]].image(d.standing.format) }
+}
+
+/// A column of tiles to read: the part of the frame's data for each tile and its rows.
+struct Column {
+    tile: Tile
+    parts: Vec<(u64, u64)>
+    failure: Option<str> = .None
+}
+
+/// Reads all tiles. Every tile but the last has its size in front.
+priv fn read_tiles_of(f: Shared, data: [u8]) -> Vec<Column> needs { std.tasks.Tasks } fails { Error } {
+    let cols = 1u64 << f.h.log_cols
+    let rows = 1u64 << f.h.log_rows
+    let columns: Vec<Column> = []
+    for c in 0..cols {
+        columns.push(Column { tile: Tile.new(f, tile_start(c, f.h.log_cols, f.cols), tile_start(c + 1, f.h.log_cols, f.cols)), parts: [] })
+    }
+    let at: u64 = 0
+    for r in 0..rows {
+        for c in 0..cols {
+            let size = data.len() - at
+            if r + 1 < rows || c + 1 < cols {
+                refuse(size < 4, "truncated VP9 tile")?
+                size = data[at].to_u64() << 24 | data[at + 1].to_u64() << 16 | data[at + 2].to_u64() << 8 | data[at + 3].to_u64()
+                at += 4
+            }
+            refuse(size == 0 || size > data.len() - at, "truncated VP9 tile")?
+            columns[c].parts.push((at, at + size))
+            at += size
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut columns, 1, |_, mut c| {
+        try { c[0].read(f, data)? } catch { Error { reason } => { c[0].failure = .Some(reason) } }
+    })
+    for c in columns { if c.failure is .Some(reason) { fail Error { reason: reason.clone() } } }
+    move columns
+}
+
+priv fn Column.read(mut c: Column, f: Shared, data: [u8]) fails { Error } {
+    for i in 0..c.parts.len() {
+        let part = c.parts[i]
+        c.tile.read(f, data[part.0..part.1], tile_start(i, f.h.log_rows, f.rows), tile_start(i + 1, f.h.log_rows, f.rows))?
+    }
+    c.tile.starts.push(c.tile.blocks.len().to_u32())
+}
+
+/// Rebuilds a frame in a free picture and says which one that is.
+priv fn Store.rebuild<S: Sample + std.Copy + std.Storable>(mut s: Store<S>, f: Shared, shape: Shape, tiles: [Column]) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let slot = s.free()
+    let p = Plan {
+        shape, top: (1i32 << f.s.format.bits.to_i32()) - 1, lossless: f.h.lossless(), deep: f.s.format.bits > 8, levels: Levels.new(f.h, f.s)
+    }
+    if !f.h.intra() {
+        for i in 0u64..3 {
+            p.refs[i] = s.slots[f.h.refs[i]]
+            p.scales[i] = Scale.new(s.pictures[p.refs[i]].shape, shape)
+            if !p.scales[i].fits { unused(tiles, i.to_i8() + 1)? }
+        }
+    }
+    let picture = std.mem.replace(mut s.pictures[slot], Picture.empty<S>())
+    picture.fit(shape)
+    let tasks = std.num.min(std.tasks.Tasks.width(), shape.rows)
+    if tasks > 1 {
+        rebuild_wide(mut picture, f, p, s.pictures, tiles, tasks)
+    } else {
+        rebuild_rows(mut picture, f, p, s.pictures, tiles)
+    }
+    s.pictures[slot] = move picture
+    slot
+}
+
+/// Refuses a frame that predicts from reference `r`, whose picture cannot serve it.
+priv fn unused(tiles: [Column], r: i8) fails { Error } {
+    for c in tiles {
+        for b in c.tile.blocks {
+            refuse(b.uses(r), "a reference of another format or of an unusable size")?
+        }
+    }
+}
+
+/// Rebuilds and filters the rows of superblocks from top to bottom. A row takes two things from the
+/// row above it: its last lines before the filter, for intra prediction, and its last `LEAD` lines
+/// after its own filter, which the filter of this row completes.
+priv fn rebuild_rows<S: Sample + std.Copy + std.Storable>(mut picture: Picture<S>, f: Shared, p: Plan, store: [Picture<S>], tiles: [Column]) {
+    let step = p.shape.step
+    let w = Row.new<S>(p.shape)
+    let lines = Vec.filled<S>(2 * step, Sample.cut<S>(0))
+    let tail = Vec.filled<S>(LEAD * step, Sample.cut<S>(0))
+    for r in 0..p.shape.rows {
+        Sample.lay<S>(mut w.data.slice_mut((LEAD - 2) * step, LEAD * step), lines)
+        for c in tiles { w.build(f, p, store, c.tile, c.tile.starts[r].to_u64(), c.tile.starts[r + 1].to_u64(), BUILD_ALL) }
+        Sample.lay<S>(mut lines, w.data[(LEAD + 62) * step..(LEAD + 64) * step])
+        Sample.lay<S>(mut w.data.slice_mut(0, LEAD * step), tail)
+        if p.levels.any {
+            for c in tiles {
+                let col = c.tile.left
+                while col < c.tile.right {
+                    w.deblock(f, p, c.tile, r * 8, col)
+                    col += 8
+                }
+            }
+        }
+        Sample.lay<S>(mut tail, w.data[64 * step..(64 + LEAD) * step])
+        Sample.lay<S>(mut picture.data.slice_mut(r * 64 * step, (r + 1) * 64 * step), w.data[0..64 * step])
+    }
+    let end = p.shape.rows * 64 * step
+    Sample.lay<S>(mut picture.data.slice_mut(end, end + LEAD * step), tail)
+}
+
+/// Copies the visible samples of a picture.
+fn Picture.image<S: Sample + std.Copy + std.Storable>(p: Picture<S>, format: Format) -> Image {
+    let s = p.shape
+    let total = s.width * s.height + 2 * s.wide(1) * s.high(1)
+    let out: Vec<u8> = Vec.with_capacity<u8>(if format.bits > 8 { total * 2 } else { total })
+    for plane in 0u64..3 {
+        for y in 0..s.high(plane) {
+            let at = s.origin(plane) + y * s.stride(plane)
+            Sample.put<S>(mut out, p.data[at..at + s.wide(plane)])
+        }
+    }
+    Image { width: s.width, height: s.height, format, data: move out }
+}
