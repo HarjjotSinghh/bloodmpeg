@@ -1,0 +1,219 @@
+namespace opusdec
+
+/// What a frame of 10 or 20 ms of one SILK channel says.
+struct Speech {
+    /// 0 for silence, 1 for noise and 2 for voices.
+    kind: u64
+    /// The offset of the pulses is the high one.
+    high: bool
+    /// For each of the four parts, in 1/65536.
+    gains: [i64; 4]
+    /// The line spectral frequencies in 1/32768.
+    lsf: [i64; 16]
+    /// How far the first half is from the frame before to this one, in quarters.
+    blend: i64
+    /// The pitch lag of each part, in samples, and the five taps of its filter.
+    lags: [u64; 4]
+    taps: [f32; 20]
+    /// How much the filter takes from the frame before.
+    scale: f32
+    seed: u32
+    pulses: [i64; 336]
+}
+
+/// What the next frame of a channel needs to know to be read.
+struct Track {
+    gain: i64
+    voices: bool
+    lag: i64
+}
+
+/// How a frame depends on the one before it in the same packet.
+enum After { None, Frame, Gap }
+
+fn speech_new() -> Speech {
+    Speech {
+        kind: 0, high: false, gains: [0; 4], lsf: [0; 16], blend: 4, lags: [0; 4], taps: [0.0; 20], scale: 1.0
+        seed: 0, pulses: [0; 336]
+    }
+}
+
+fn track_new() -> Track { Track { gain: 10, voices: false, lag: 0 } }
+
+/// Reads a frame of `parts` times 5 ms at `rate` samples a second.
+fn Track.read(mut t: Track, mut r: Range, rate: u64, parts: u64, active: bool, after: After, mut f: Speech) {
+    let kind = if active { r.pick(TYPE_ACTIVE, 0, 8) + 2 } else { r.pick(TYPE_QUIET, 0, 8) }
+    f.kind = kind >> 1
+    f.high = kind & 1 == 1
+    let follows = if after is .Frame { true } else { false }
+    for k in 0..parts { f.gains[k] = t.read_gain(mut r, f.kind, k > 0 || follows) }
+    read_lsf(mut r, rate == 16000, parts == 4, mut f)
+    if f.kind == 2 {
+        t.read_lags(mut r, rate, parts, follows && t.voices, mut f)
+        read_taps(mut r, parts, mut f)
+        let scale: u64 = if after is .None { r.pick(ECHO_SCALE, 0, 8) } else { 0 }
+        f.scale = ECHO_SCALES[scale].to_f32() / 16384.0
+    }
+    t.voices = f.kind == 2
+    f.seed = r.pick(UNIFORM_4, 0, 8).to_u32()
+    read_pulses(mut r, rate / 200 * parts, kind, mut f.pulses)
+}
+
+fn Track.read_gain(mut t: Track, mut r: Range, kind: u64, follows: bool) -> i64 {
+    if follows {
+        let step = r.value_of(GAIN_CHANGE, 0) - 4
+        let edge = 8 + t.gain
+        t.gain += if step > edge { 2 * step - edge } else { step }
+    } else {
+        let high = r.value_of(GAIN, 8 * kind)
+        t.gain = std.num.max(high * 8 + r.value_of(UNIFORM_8, 0), t.gain - 16)
+    }
+    t.gain = std.num.min(std.num.max(t.gain, 0), 63)
+    let log = std.num.min((0x1D1C71 * t.gain >> 16) + 2090, 3967)
+    let whole = 1i64 << (log >> 7)
+    let part = log & 127
+    whole + ((-174 * part * (128 - part) >> 16) + part) * (whole >> 7)
+}
+
+/// Reads the line spectral frequencies: RFC 6716, section 4.2.7.5.
+fn read_lsf(mut r: Range, wide: bool, long: bool, mut f: Speech) {
+    let d: u64 = if wide { 16 } else { 10 }
+    let voices: u64 = if f.kind == 2 { 32 } else { 0 }
+    let first = if wide { r.pick(LSF_WIDE_FIRST, voices, 8) } else { r.pick(LSF_NARROW_FIRST, voices, 8) }
+    let index: [i64; 16] = [0; 16]
+    let pull: [i64; 16] = [0; 16]
+    for i in 0..d {
+        let pair = if wide { LSF_WIDE_PICK[first * 8 + i / 2] } else { LSF_NARROW_PICK[first * 5 + i / 2] }
+        let pick = pair.to_u64() >> (i & 1) * 4
+        let row = 9 * (pick >> 1 & 7)
+        let v = if wide { r.value_of(LSF_WIDE_SECOND, row) } else { r.value_of(LSF_NARROW_SECOND, row) }
+        if v == 0 { v = -r.value_of(LSF_MORE, 0) } else if v == 8 { v += r.value_of(LSF_MORE, 0) }
+        index[i] = v - 4
+        if i + 1 < d {
+            let at = (pick & 1) * (d - 1) + i
+            pull[i] = if wide { LSF_WIDE_PULL[at].to_i64() } else { LSF_NARROW_PULL[at].to_i64() }
+        }
+    }
+    let rest: i64 = 0
+    for i in 0..d {
+        let i = d - 1 - i
+        let v = index[i] * 1024
+        if v > 0 { v -= 102 } else if v < 0 { v += 102 }
+        rest = (rest * pull[i] >> 8) + (v * if wide { 9830 } else { 11796 } >> 16)
+        f.lsf[i] = near_book(wide, first * d, i, d, rest)
+    }
+    if wide { keep_apart(mut f.lsf, d, LSF_WIDE_GAPS) } else { keep_apart(mut f.lsf, d, LSF_NARROW_GAPS) }
+    f.blend = if long { r.value_of(LSF_BLEND, 0) } else { 4 }
+}
+
+@inline(always)
+fn book_value(wide: bool, at: u64) -> i64 { if wide { LSF_WIDE[at].to_i64() } else { LSF_NARROW[at].to_i64() } }
+
+/// Entry `i` of a row of the code book plus `rest`, which counts less where the frequencies are dense.
+fn near_book(wide: bool, row: u64, i: u64, d: u64, rest: i64) -> i64 {
+    let here = book_value(wide, row + i)
+    let low = if i > 0 { book_value(wide, row + i - 1) } else { 0 }
+    let high = if i + 1 < d { book_value(wide, row + i + 1) } else { 256 }
+    let weight = 1024 / (here - low) + 1024 / (high - here) << 16
+    let size = bit_length(weight.to_u32())
+    let part = weight >> size - 8 & 127
+    let root = (if size & 1 == 1 { 32768i64 } else { 46214 }) >> (32 - size >> 1)
+    root += 213 * part * root >> 16
+    std.num.min(std.num.max((here << 7) + (rest << 14) / root, 0), 32767)
+}
+
+/// Reads the pitch lags. `change` says that the first one may be given as a change.
+fn Track.read_lags(mut t: Track, mut r: Range, rate: u64, parts: u64, change: bool, mut f: Speech) {
+    let step = if change { r.value_of(PITCH_CHANGE, 0) } else { 0 }
+    if step > 0 { t.lag += step - 9 } else {
+        t.lag = r.value_of(PITCH, 0) * (rate / 2000).to_i64()
+        t.lag += if rate == 8000 { r.value_of(UNIFORM_4, 0) } else if rate == 12000 {
+            r.value_of(UNIFORM_6, 0)
+        } else { r.value_of(UNIFORM_8, 0) }
+    }
+    let narrow = rate == 8000
+    let long = parts == 4
+    let bend = if narrow && long { r.pick(BEND_NARROW, 0, 8) } else if narrow {
+        r.pick(BEND_NARROW_10, 0, 8)
+    } else if long { r.pick(BEND_WIDE, 0, 8) } else { r.pick(BEND_WIDE_10, 0, 8) }
+    let least = (rate / 500).to_i64()
+    let most = (rate / 1000 * 18).to_i64()
+    for k in 0..parts {
+        let more = if narrow && long { LAGS_NARROW[k * 11 + bend] } else if narrow {
+            LAGS_NARROW_10[k * 3 + bend]
+        } else if long { LAGS_WIDE[k * 34 + bend] } else { LAGS_WIDE_10[k * 12 + bend] }
+        f.lags[k] = std.num.min(std.num.max(least + t.lag + more.to_i64(), least), most).to_u64()
+    }
+}
+
+/// Reads the pitch filters.
+fn read_taps(mut r: Range, parts: u64, mut f: Speech) {
+    let book = r.pick(ECHO_BOOK, 0, 8)
+    for k in 0..parts {
+        let at = 5 * if book == 0 { r.pick(ECHO_0, 0, 8) } else if book == 1 { r.pick(ECHO_1, 0, 8) } else {
+            r.pick(ECHO_2, 0, 8)
+        }
+        for j in 0u64..5 {
+            let tap = if book == 0 { ECHO_TAPS_0[at + j] } else if book == 1 { ECHO_TAPS_1[at + j] } else {
+                ECHO_TAPS_2[at + j]
+            }
+            f.taps[k * 5 + j] = tap.to_f32() / 128.0
+        }
+    }
+}
+
+/// Reads the pulses in blocks of 16 samples: RFC 6716, section 4.2.7.8. `kind` is that of the frame, twice,
+/// plus the offset.
+fn read_pulses(mut r: Range, samples: u64, kind: u64, mut p: [i64; 336]) {
+    p = [0; 336]
+    let blocks = (samples + 15) / 16
+    let level = r.pick(PULSE_RATE, if kind >= 4 { 9 } else { 0 }, 8)
+    let sums: [u64; 20] = [0; 20]
+    let more: [u64; 20] = [0; 20]
+    for i in 0..blocks {
+        sums[i] = r.pick(PULSES, 18 * level, 8)
+        while sums[i] == 17 {
+            more[i] += 1
+            // After ten extra bits the row has no 17 any more.
+            sums[i] = r.pick(PULSES, if more[i] >= 10 { 180 - 17 } else { 180 - 18 }, 8)
+        }
+    }
+    for i in 0..blocks { if sums[i] > 0 { read_block(mut r, mut p, 16 * i, sums[i]) } }
+    for i in 0..blocks {
+        if more[i] == 0 { continue }
+        for j in 16 * i..16 * i + 16 { for k in 0..more[i] { p[j] = p[j] * 2 + r.value_of(LOW_BIT, 0) } }
+    }
+    for i in 0..blocks {
+        if sums[i] == 0 && more[i] == 0 { continue }
+        let sign: [u8; 2] = [SIGNS[kind * 7 + std.num.min(sums[i], 6)], 0]
+        for j in 16 * i..16 * i + 16 { if p[j] != 0 && r.pick(sign, 0, 8) == 0 { p[j] = -p[j] } }
+    }
+}
+
+const LOW_BIT: [u8; 2] = [120, 0]
+
+/// Splits the pulses of 16 samples into halves until each sample has its own, the first half first.
+fn read_block(mut r: Range, mut p: [i64; 336], at: u64, sum: u64) {
+    let a = r.half(SPLIT_8, sum)
+    let eight = [a, sum - a]
+    for i in 0u64..2 {
+        let b = r.half(SPLIT_4, eight[i])
+        let four = [b, eight[i] - b]
+        for j in 0u64..2 {
+            let c = r.half(SPLIT_2, four[j])
+            let two = [c, four[j] - c]
+            for k in 0u64..2 {
+                let d = r.half(SPLIT_1, two[k])
+                let to = at + 8 * i + 4 * j + 2 * k
+                p[to] = d.to_i64()
+                p[to + 1] = (two[k] - d).to_i64()
+            }
+        }
+    }
+}
+
+/// How many of `sum` pulses are in the first half.
+@inline(always)
+fn Range.half(mut r: Range, t: [u8], sum: u64) -> u64 {
+    if sum == 0 { 0 } else { r.pick(t, sum * (sum + 1) / 2 - 1, 8) }
+}
