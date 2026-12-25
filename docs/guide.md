@@ -117,10 +117,10 @@ PNG, JPEG, BMP, PPM, PGM, PAM and GIF work in both directions. TIFF and lossless
 
 ### Work with other codecs
 
-Install the optional libraries **before building**. The commands below use Homebrew on Apple silicon. On Debian, `apt install libvpx-dev libopus-dev libdav1d-dev libmp3lame-dev libmpg123-dev` covers all but AV1 encoding and HEVC encoding. VP9 and AV1 require headers at build time. Rebuild if you installed them later.
+Install the optional libraries **before building**. The commands below use Homebrew on Apple silicon. On Debian, `apt install libvpx-dev libopus-dev libmp3lame-dev libmpg123-dev` covers all but AV1 encoding and HEVC encoding. AV1 decoding needs no library. VP9 and AV1 encoding require headers at build time. Rebuild if you installed them later.
 
 ```sh
-brew install mpg123 lame opus libvpx dav1d svt-av1
+brew install mpg123 lame opus libvpx svt-av1
 make build
 bmpeg -i recording.mp3 -ac 1 -ar 16000 -af volume=0.5 speech.wav
 bmpeg -i speech.wav -c:a libopus -b:a 64k speech.opus
@@ -140,7 +140,7 @@ bmpeg -i talk.webm -vn decoded.wav
 
 - AC-3, E-AC-3, Ogg Vorbis and Apple Lossless inputs are decoded without a library, up to 256 MiB each. `-c:a alac` writes Apple Lossless to M4A. AC-3, E-AC-3 and Apple Lossless can be copied into MP4 and, except E-AC-3, into M4A. Vorbis can be converted but not copied.
 - MP3 uses mpg123 and LAME. Without `-b:a`, MP3 takes LAME's bitrate for the sample rate and channels: 128 kbit/s for stereo and 64 for mono at 44.1 and 48 kHz. Other values take the closest bitrate that MP3 has. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass`, `areverse`, `adelay`, `atrim`, `asetpts`, `aresample`, `pan`, `equalizer`, `bass`, `treble` and `silencedetect`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo, also to mix 5.1 down. The level of the mix follows FFmpeg: into AAC, and from float sound into MP3 or Opus, it is about 3 dB louder than into WAV or FLAC, and loud passages can clip.
-- VP9 uses libvpx. AV1 decoding uses dav1d. Encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
+- VP9 uses libvpx. AV1 from IVF, WebM and MKV is decoded in Blood: 4:2:0 with 8 or 10 bits, including film grain. 12-bit, monochrome, 4:2:2, 4:4:4, spatial layers and a picture size that changes are refused. 10-bit video stays 10-bit only in Y4M without filters. AV1 encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
 - WebM combines constant-rate VP9 or AV1 with one mono or stereo Opus track. Packet copy preserves the audio pre-skip and end trim. Use `-an` to drop audio when converting to video-only IVF. Laced tracks, timestamp gaps and multiple audio tracks are unsupported. For AAC in MP4 or FFV1 MKV, specify `-c:a opus` to include audio.
 - HEVC can be copied into MP4 from an MP4 or a raw stream on every platform, including Main 10. On Linux, a Blood decoder handles 4:2:0 I, P and B pictures in Main and Main 10. On macOS, HEVC Main encoding and decoding use Apple VideoToolbox. The encoder can use Apple's software fallback. Output is raw Annex B with no container timestamps. Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
 - Keep clips short when encoding HEVC, AV1 or VP9. These paths buffer up to 256 MiB of Y4M frames before encoding.
