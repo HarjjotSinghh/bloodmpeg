@@ -650,6 +650,10 @@ def graph_text():
     suite("graph_text.py")
 
 
+def sound_graphs():
+    suite("sound_graphs.py")
+
+
 def graph_sound_in():
     suite("graph_sound_in.py")
 
@@ -877,6 +881,7 @@ with tempfile.TemporaryDirectory() as tmp:
     interlace()
     graph_text()
     graph_sound_in()
+    sound_graphs()
     hevc_inter()
     hevc_main10()
     h264_streams()
