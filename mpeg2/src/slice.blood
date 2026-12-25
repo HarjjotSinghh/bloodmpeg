@@ -3,19 +3,45 @@ namespace mpeg2
 // Slices: macroblock headers, motion vectors and predictions.
 
 /// The picture that is being decoded, as every slice needs it.
+@derive(Copy)
 struct Scene {
     head: Head
     layout: Layout
     mpeg2: bool
-    intra: [i32; 64]
-    inter: [i32; 64]
+    /// The matrices in coding order, for luma and for chroma blocks.
+    intra: [[i32; 64]; 2]
+    inter: [[i32; 64]; 2]
+    /// Where each coefficient goes in a block that is held column by column.
+    place: [u64; 64]
     /// The second field of a frame, which may use the first one as a reference.
     second: bool
+}
+
+fn scene_of(h: Head, s: Sequence, layout: Layout, second: bool) -> Scene {
+    let out = Scene { head: h, layout, mpeg2: s.mpeg2, intra: s.intra, inter: s.inter, place: [0; 64], second }
+    for i in 0u64..64 {
+        let from = if h.alternate { ALTERNATE[i] } else { ZIGZAG[i] }
+        out.place[i] = (from & 7) * 8 + (from >> 3)
+        for n in 0u64..2 {
+            out.intra[n][i] = s.intra[n][from]
+            out.inter[n][i] = s.inter[n][from]
+        }
+    }
+    out
 }
 
 /// Macroblock rows of the picture: half of the frame's for a field.
 fn Scene.rows(s: Scene) -> u64 {
     if s.head.structure == WHOLE { s.layout.rows } else { s.layout.rows / 2 }
+}
+
+/// Some macroblock rows of a picture that one job decodes. For a field picture the lines are those of
+/// the field.
+struct Strip {
+    /// The number of the first row in the picture.
+    row: u64
+    layout: Layout
+    cells: Vec<u8>
 }
 
 /// A vector in half samples and the field it points into: a picture structure.
@@ -151,84 +177,92 @@ fn Walk.read_dual(mut w: Walk, d: [u8], s: Scene, t: Tables, way: u64) fails { E
     w.motion.v[at + 2] = Vector { x: dual_part(x, 1) + dx, y: dual_part(y, 1) + dy + shift, field: 3 - own }
 }
 
-/// Where a prediction goes: a picture structure, the macroblock column, and lines within it.
+/// Where a prediction goes: a structure within the strip, the macroblock column, and lines within
+/// that structure, counted in the whole picture. `first` is the line the strip begins with.
 @derive(Copy)
 struct Target {
     structure: u64
     column: u64
     line: u64
+    first: u64
     height: u64
     average: bool
 }
 
-/// Predicts one block of all three planes. `own` reads the picture itself: its first field.
-fn predict_part(mut cur: [u8], other: [u8], own: bool, g: Layout, to: Target, v: Vector) {
-    let p: [u8; 256] = [0; 256]
+/// Predicts one block of all three planes from `src`.
+@overflow(wrap)
+fn predict_part(mut p: Strip, src: [u8], g: Layout, to: Target, v: Vector) {
     for i in 0u64..3 {
-        let halve: u64 = if i == 0 { 0 } else { 1 }
+        let halve = if i == 0 { 0 } else { g.halve }
         let from = g.source(i, v.field)
-        let into = g.source(i, to.structure)
-        let k = Shape { w: 16 >> halve, h: to.height >> halve, average: to.average, down: false }
+        let into = p.layout.source(i, to.structure)
+        let k = Shape { w: if i == 0 { 16 } else { 8 }, h: to.height >> halve, average: to.average, down: false }
+        // C division, which rounds towards zero.
         let mx = if i == 0 { v.x } else { v.x / 2 }
-        let my = if i == 0 { v.y } else { v.y / 2 }
+        let my = if halve == 0 { v.y } else { v.y / 2 }
         let x = to.column * k.w
         let y = to.line >> halve
-        let sx = x.to_i64() * 2 + mx
-        let sy = y.to_i64() * 2 + my
-        if own { gather(mut p, cur, from, sx, sy, k) } else { gather(mut p, other, from, sx, sy, k) }
-        store(mut cur, into.offset + y * into.stride + x, into.stride, p, k)
+        let at = into.offset + ((to.line - to.first) >> halve) * into.stride + x
+        predict(mut p.cells, at, into.stride, src, from, x.to_i64() * 2 + mx, y.to_i64() * 2 + my, k)
     }
 }
 
-/// Predicts a macroblock in one direction from `other`.
-fn predict_way(mut cur: [u8], other: [u8], s: Scene, m: Motion, way: u64, column: u64, row: u64, average: bool) {
+/// Predicts a macroblock in one direction, `way` 0 for forward and 1 for backward. The samples come from
+/// the reference frame before or after, or from the first field of the frame in progress, `own`.
+fn predict_way(mut p: Strip, last: [u8], next: [u8], own: [u8], s: Scene, m: Motion, way: u64, column: u64, row: u64, average: bool) {
     let g = s.layout
     let at = way * 4
     let structure = s.head.structure
+    let other = if way == 0 { last } else { next }
     // The second field of a P frame finds the opposite field in its own frame.
     let own_field = if s.second && s.head.kind == FORWARD_PICTURE { 3 - structure } else { 0 }
-    let to = Target { structure, column, line: row * 16, height: 16, average }
+    let to = Target { structure: WHOLE, column, line: row * 16, first: p.row * 16, height: 16, average }
     if m.kind == SINGLE {
         let v = m.v[at]
-        predict_part(mut cur, other, v.field == own_field, g, to, v)
+        predict_part(mut p, if v.field == own_field { own } else { other }, g, to, v)
         return
     }
     if structure != WHOLE {
         if m.kind == HALVES { to.height = 8 }
-        for r in 0u64..2 {
-            let v = if m.kind == HALVES { m.v[at + r] } else { m.v[at + r * 2] }
-            if m.kind == HALVES { to.line = row * 16 + r * 8 } else { to.average = average || r == 1 }
-            predict_part(mut cur, other, v.field == own_field, g, to, v)
+        for n in 0u64..2 {
+            let v = if m.kind == HALVES { m.v[at + n] } else { m.v[at + n * 2] }
+            if m.kind == HALVES { to.line = row * 16 + n * 8 } else { to.average = average || n == 1 }
+            predict_part(mut p, if v.field == own_field { own } else { other }, g, to, v)
         }
         return
     }
     to.line = row * 8
+    to.first = p.row * 8
     to.height = 8
     let turns: u64 = if m.kind == DUAL { 2 } else { 1 }
     for turn in 0..turns {
         to.average = average || turn == 1
-        for r in 0u64..2 {
-            to.structure = r + 1
-            predict_part(mut cur, other, false, g, to, m.v[at + turn * 2 + r])
+        for n in 0u64..2 {
+            to.structure = n + 1
+            predict_part(mut p, other, g, to, m.v[at + turn * 2 + n])
         }
     }
 }
 
 /// Predicts a macroblock from one or both references.
-fn predict_macroblock(mut cur: [u8], last: [u8], next: [u8], s: Scene, m: Motion, column: u64, row: u64) {
-    if m.forward { predict_way(mut cur, last, s, m, 0, column, row, false) }
-    if m.backward { predict_way(mut cur, next, s, m, 1, column, row, m.forward) }
+fn predict_macroblock(mut p: Strip, last: [u8], next: [u8], own: [u8], s: Scene, m: Motion, column: u64, row: u64) {
+    if m.forward { predict_way(mut p, last, next, own, s, m, 0, column, row, false) }
+    if m.backward { predict_way(mut p, last, next, own, s, m, 1, column, row, m.forward) }
 }
 
 /// Position and stride of block `n` of a macroblock; `split` puts the fields of a frame's
-/// macroblock into separate luma blocks.
-@inline
-fn block_place(s: Scene, n: u64, column: u64, row: u64, split: bool) -> (u64, u64) {
-    let plane = if n < 4 { 0 } else { n - 3 }
-    let into = s.layout.source(plane, s.head.structure)
-    if n >= 4 { return (into.offset + row * 8 * into.stride + column * 8, into.stride) }
-    let start = into.offset + row * 16 * into.stride + column * 16 + (n & 1) * 8
-    if split { (start + (n >> 1) * into.stride, into.stride * 2) } else { (start + (n >> 1) * 8 * into.stride, into.stride) }
+/// macroblock into separate blocks, except for chroma with half the lines.
+@inline(always)
+@overflow(wrap)
+fn Strip.block_place(p: Strip, n: u64, column: u64, row: u64, split: bool) -> (u64, u64) {
+    let g = p.layout
+    let r = row - p.row
+    let luma = n < 4
+    let stride = if luma { g.stride } else { g.stride / 2 }
+    let start = if luma { r * 16 * stride + column * 16 + (n & 1) * 8 }
+        else { g.plane((n & 1) + 1) + r * (16 >> g.halve) * stride + column * 8 }
+    let lower = if luma { n >> 1 } else { (n >> 1) & 1 }
+    if split && (luma || g.halve == 0) { (start + lower * stride, stride * 2) } else { (start + lower * 8 * stride, stride) }
 }
 
 /// A vector of zero into the picture's own field or frame, for macroblocks without vectors.
@@ -243,7 +277,7 @@ fn Walk.stand_still(mut w: Walk, s: Scene) {
 /// Sets the prediction of skipped macroblocks: a copy in P pictures, and the last vectors again
 /// in B pictures, always as one vector for the whole macroblock.
 fn Walk.skip_motion(mut w: Walk, s: Scene) fails { Error } {
-    refuse(s.head.kind == INTRA_PICTURE, "a macroblock is skipped in an intra picture")?
+    refuse(s.head.kind == INTRA_PICTURE || s.head.kind == FLAT_PICTURE, "a macroblock is skipped in an intra picture")?
     w.reset_dc(s)
     if s.head.kind == FORWARD_PICTURE {
         w.stand_still(s)
@@ -310,12 +344,25 @@ fn Walk.read_concealment(mut w: Walk, d: [u8], s: Scene, t: Tables) fails { Erro
     w.b.skip(1)
 }
 
+/// Reads which of the blocks of an inter macroblock have coefficients: the highest of eight bits is
+/// the first block.
+fn Walk.read_pattern(mut w: Walk, d: [u8], s: Scene, t: Tables) -> u64 fails { Error } {
+    w.b.more(d)
+    let v = w.b.code(t.pattern)
+    refuse(v > 63, "a macroblock has no valid block pattern")?
+    let pattern = v << 2
+    if s.layout.halve == 0 { pattern = pattern | w.b.get(2) }
+    refuse(pattern == 0, "a macroblock has no valid block pattern")?
+    pattern
+}
+
 /// Reads and rebuilds one macroblock at (column, row).
-fn Walk.macroblock(mut w: Walk, d: [u8], mut cur: [u8], last: [u8], next: [u8], s: Scene, t: Tables, mut c: [i32], column: u64, row: u64) fails { Error } {
+fn Walk.macroblock(mut w: Walk, d: [u8], mut p: Strip, last: [u8], next: [u8], own: [u8], s: Scene, t: Tables, mut c: [i16; 64], column: u64, row: u64) fails { Error } {
     w.b.more(d)
     let kind = if s.head.kind == INTRA_PICTURE { w.b.code(t.type_i) }
         else if s.head.kind == FORWARD_PICTURE { w.b.code(t.type_p) }
-        else { w.b.code(t.type_b) }
+        else if s.head.kind == BOTH_PICTURE { w.b.code(t.type_b) }
+        else if w.b.get(1) == 1 { IS_INTRA } else { 32 }
     refuse(kind > 31, "a macroblock has no valid type")?
     let framed = s.head.structure == WHOLE
     let moving = kind & (LOOKS_AHEAD | LOOKS_BACK) != 0
@@ -325,42 +372,48 @@ fn Walk.macroblock(mut w: Walk, d: [u8], mut cur: [u8], last: [u8], next: [u8], 
     if kind & HAS_SCALE != 0 { w.q = read_scale(mut w.b, d, s.head.uneven)? }
     let intra = kind & IS_INTRA != 0
     w.after_intra = intra
-    let pattern: u64 = 63
+    let pattern: u64 = 255
     if intra {
         w.read_concealment(d, s, t)?
     } else {
         w.reset_dc(s)
         w.read_motion(d, s, t, kind, form)?
-        pattern = 0
-        if kind & HAS_PATTERN != 0 {
-            w.b.more(d)
-            pattern = w.b.code(t.pattern)
-            refuse(pattern > 63 || pattern == 0, "a macroblock has no valid block pattern")?
-        }
-        predict_macroblock(mut cur, last, next, s, w.motion, column, row)
+        pattern = if kind & HAS_PATTERN != 0 { w.read_pattern(d, s, t)? } else { 0 }
+        predict_macroblock(mut p, last, next, own, s, w.motion, column, row)
     }
-    let k = Scaling { q: w.q, mpeg2: s.mpeg2, alternate: s.head.alternate, second_table: s.head.second_table }
-    for n in 0u64..6 {
-        if pattern & (32 >> n) == 0 { continue }
-        let (at, stride) = block_place(s, n, column, row, split)
+    let k = Scaling { q: w.q, intra, mpeg2: s.mpeg2 }
+    let blocks: u64 = if s.layout.halve == 0 { 8 } else { 6 }
+    for n in 0..blocks {
+        if pattern & (128 >> n) == 0 { continue }
+        let (at, stride) = p.block_place(n, column, row, split)
+        let color: u64 = if n < 4 { 0 } else { 1 }
         if intra {
-            let part = if n < 4 { 0 } else { n - 3 }
+            let part = if n < 4 { 0 } else { (n & 1) + 1 }
             w.dc[part] += if n < 4 { read_dc(mut w.b, d, t.dc_luma)? } else { read_dc(mut w.b, d, t.dc_chroma)? }
             c[0] = narrow(w.dc[part] << (3 - s.head.precision.to_i32()))
-            if k.second_table { read_block(mut w.b, d, mut c, t.ac_two, s.intra, true, k)? }
-            else { read_block(mut w.b, d, mut c, t.ac_one, s.intra, true, k)? }
-            jpeg.simple_put(mut cur, at, stride, mut c)
+            let end = if s.head.kind == FLAT_PICTURE { 0 }
+                else if s.head.second_table { read_block(mut w.b, d, mut c, t.ac_two, s.intra[color], s.place, k)? }
+                else { read_block(mut w.b, d, mut c, t.ac_one, s.intra[color], s.place, k)? }
+            jpeg.fast_put(mut p.cells, at, stride, mut c, end)
         } else {
-            read_block(mut w.b, d, mut c, t.ac_one, s.inter, false, k)?
-            jpeg.simple_add(mut cur, at, stride, mut c)
+            let end = read_block(mut w.b, d, mut c, t.ac_one, s.inter[color], s.place, k)?
+            jpeg.fast_add(mut p.cells, at, stride, mut c, end)
         }
     }
+    if s.head.kind == FLAT_PICTURE { refuse(!w.b.flag(d), "a macroblock of a D picture has no end")? }
     refuse(w.b.overrun(), "a slice is cut short")?
 }
 
-/// Decodes the slice whose bytes after the start code are `d`. `row` is its macroblock row and
-/// `from` the number of the macroblock it has to start with. Returns the number after its last.
-fn decode_slice(d: [u8], mut cur: [u8], last: [u8], next: [u8], s: Scene, t: Tables, mut c: [i32], row: u64, from: u64) -> u64 fails { Error } {
+/// How a slice went: the macroblocks it starts and ends with, and whether it left the strip.
+@derive(Copy)
+struct Reach {
+    from: u64
+    to: u64
+    spilled: bool
+}
+
+/// Decodes the slice whose bytes after the start code are `d` into `p`. `row` is its macroblock row.
+fn decode_slice(d: [u8], mut p: Strip, last: [u8], next: [u8], own: [u8], s: Scene, t: Tables, mut c: [i16; 64], row: u64) -> Reach fails { Error } {
     let still = Vector { x: 0, y: 0, field: s.head.structure }
     let w = Walk {
         b: bits_at(0), q: 0, dc: [0; 3], past: [0; 8],
@@ -374,20 +427,23 @@ fn decode_slice(d: [u8], mut cur: [u8], last: [u8], next: [u8], s: Scene, t: Tab
     }
     let columns = s.layout.columns
     let end = columns * s.rows()
+    let limit = columns * (p.row + p.layout.rows)
     let at = row * columns + read_increment(mut w.b, d, t, s.mpeg2)? - 1
-    refuse(at != from, "slices are missing or out of order")?
+    let from = at
     loop {
         refuse(at >= end, "a slice runs past the end of the picture")?
-        w.macroblock(d, mut cur, last, next, s, t, mut c, at % columns, at / columns)?
+        if at >= limit { return Reach { from, to: at, spilled: true } }
+        w.macroblock(d, mut p, last, next, own, s, t, mut c, at % columns, at / columns)?
         at += 1
         w.b.more(d)
-        if w.b.peek(23) == 0 { return at }
+        if w.b.peek(23) == 0 { return Reach { from, to: at, spilled: false } }
         let skipped = read_increment(mut w.b, d, t, s.mpeg2)? - 1
         if skipped == 0 { continue }
         refuse(at + skipped >= end, "skipped macroblocks run past the end of the picture")?
         w.skip_motion(s)?
         for _ in 0..skipped {
-            predict_macroblock(mut cur, last, next, s, w.motion, at % columns, at / columns)
+            if at >= limit { return Reach { from, to: at, spilled: true } }
+            predict_macroblock(mut p, last, next, own, s, w.motion, at % columns, at / columns)
             at += 1
         }
     }
