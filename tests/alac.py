@@ -182,7 +182,11 @@ def encode_cases(tmp):
     # Lossless sound goes on to AAC like any other.
     bmpeg("-i", tmp / "t.m4a", "-c:a", "aac", tmp / "lossy.m4a")
     bmpeg("-i", source, "-c:a", "aac", tmp / "direct.m4a")
-    assert (tmp / "lossy.m4a").read_bytes() == (tmp / "direct.m4a").read_bytes()
+    ours, direct = packets(tmp / "lossy.m4a"), packets(tmp / "direct.m4a")
+    assert ours["packets"] == direct["packets"]
+    assert samples(tmp / "lossy.m4a", 16) == samples(tmp / "direct.m4a", 16)
+    # The title of the ALAC file goes along, as in FFmpeg.
+    assert ours["format"]["tags"]["title"] == "Tone" and "title" not in direct["format"]["tags"]
     # The pair at the sides goes to the pair at the back, the only one that ALAC has.
     data = wav(tmp / "side.wav", signal(5000, 6, 16, 3), 6, 0x60F, 48000, 16)
     bmpeg("-i", tmp / "side.wav", "-c:a", "alac", tmp / "side.m4a")
