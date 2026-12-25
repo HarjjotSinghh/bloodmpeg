@@ -2,9 +2,12 @@
 /// SimpleBlock or BlockGroup, EBML, Xiph or fixed lacing, clusters of unknown size, no Cues, and
 /// header-stripping compression. The packets stay on disk; `open_mkv` notes where each one is.
 ///
+/// A segment of unknown size is one that a recorder is still writing, or never finished. What its last
+/// element lacks is left out, down to a whole frame.
+///
 /// Refused: encryption, zlib or other compression than header stripping, a track time scale other
 /// than 1, negative timestamps, laced blocks whose frames have no known duration, more than one
-/// segment, and a segment that is cut short.
+/// segment, and a segment of known size that is cut short.
 namespace mkvread
 
 /// Frames in all tracks together.
@@ -22,6 +25,8 @@ const MAX_TIME_NS: u64 = 4611686018427387904
 const MAX_STEP_NS: u64 = 10000000000000
 /// Samples per second above which a rate counts as unknown.
 const MAX_RATE: u64 = 1000000
+/// A display size above this counts as unknown.
+const MAX_SHOWN: u64 = 0x7FFFFFFF
 const CHAPTERS: u64 = 0x1043A770
 const TAGS: u64 = 0x1254C367
 /// Bytes in a CodecPrivate or header-stripping element.
@@ -39,6 +44,10 @@ pub struct MkvFrame {
     pub key: bool
     /// Time at the end of the frame that is not to be played (DiscardPadding).
     pub discard_ns: u64
+    /// Where the payload of the frame's BlockAdditions is, such as an alpha channel or the settings of
+    /// a WebVTT cue. `more_size` is zero without one.
+    pub more_at: u64 = 0
+    pub more_size: u64 = 0
 }
 
 pub struct MkvTrack {
@@ -77,6 +86,16 @@ pub struct MkvTrack {
     /// The payload of the Projection element, which turns, flips or wraps the picture. Empty when the
     /// track has none or when it says to show the picture as it is.
     pub projection: Vec<u8> = []
+    /// The size and unit to show the picture in (DisplayWidth, DisplayHeight and DisplayUnit). Zero
+    /// when the track does not say.
+    pub shown_width: u64 = 0
+    pub shown_height: u64 = 0
+    pub shown_unit: u64 = 0
+    /// Whole elements of the video settings that a copy passes on unread: colour, interlacing, stereo
+    /// mode, alpha mode and cropping.
+    pub look: Vec<u8> = []
+    /// Whole elements about block additions: MaxBlockAdditionID and the BlockAdditionMappings.
+    pub additions: Vec<u8> = []
     /// In file order.
     pub frames: Vec<MkvFrame>
 }
@@ -90,6 +109,10 @@ pub struct Mkv {
     pub title: str
     pub chapters: Vec<MkvChapter>
     pub tags: Vec<MkvTag>
+    /// Attached fonts, covers and other files.
+    pub files: Vec<MkvFile>
+    /// Whether the file calls itself WebM, which only `open_webm` accepts.
+    pub webm: bool
     priv path: str
     /// The file as it was when it was opened.
     priv seen: std.sys.Stat
@@ -104,6 +127,9 @@ priv struct Scan {
     count: u64
     frames: u64
     extras: Extras
+    files: Vec<MkvFile>
+    /// The segment has no known size, so the file may stop anywhere.
+    open: bool
 }
 
 /// A length of time in nanoseconds that is no longer than `MAX_STEP_NS`.
@@ -228,6 +254,12 @@ priv fn read_projection(d: [u8], e: Element) -> Vec<u8> fails { Error } {
     if plain { [] } else { d[e.start..e.end].to_vec() }
 }
 
+/// Whether `MkvTrack.look` keeps the video setting `id`: FlagInterlaced, FieldOrder, StereoMode,
+/// AlphaMode, Colour and the four PixelCrop sides.
+priv fn is_look(id: u64) -> bool {
+    id == 0x9A || id == 0x9D || id == 0x53B8 || id == 0x53C0 || id == 0x55B0 || id == 0x54AA || id == 0x54BB || id == 0x54CC || id == 0x54DD
+}
+
 /// One TrackEntry.
 priv fn read_mkv_track(d: [u8], entry: Element) -> MkvTrack fails { Error } {
     let t = MkvTrack {
@@ -269,6 +301,9 @@ priv fn read_mkv_track(d: [u8], entry: Element) -> MkvTrack fails { Error } {
             t.preroll_ns = step_ns(d, e)?
         } else if e.id == 0x6D80 {
             t.strip = read_encodings(d, e)?
+        } else if e.id == 0x55EE || e.id == 0x41E4 {
+            if t.additions.len() + (e.end - e.at) > MAX_PRIVATE { fail Error { at, reason: "block addition settings are too large" } }
+            t.additions.push_bytes(d[e.at..e.end])
         } else if e.id == 0x23314F && !float_is(d, e, 1)? {
             fail Error { at, reason: "track has its own time scale" }
         } else if e.id == 0xE0 {
@@ -281,6 +316,15 @@ priv fn read_mkv_track(d: [u8], entry: Element) -> MkvTrack fails { Error } {
                     t.height = uint(d, f)?
                 } else if f.id == 0x7670 {
                     t.projection = read_projection(d, f)?
+                } else if f.id == 0x54B0 {
+                    t.shown_width = uint(d, f)?
+                } else if f.id == 0x54BA {
+                    t.shown_height = uint(d, f)?
+                } else if f.id == 0x54B2 {
+                    t.shown_unit = uint(d, f)?
+                } else if is_look(f.id) {
+                    if t.look.len() + (f.end - f.at) > MAX_PRIVATE { fail Error { at: f.at, reason: "video settings are too large" } }
+                    t.look.push_bytes(d[f.at..f.end])
                 }
                 v = f.end
             }
@@ -305,6 +349,10 @@ priv fn read_mkv_track(d: [u8], entry: Element) -> MkvTrack fails { Error } {
     if t.number == 0 { fail Error { at: entry.at, reason: "no track number" } }
     if t.rate > MAX_RATE { t.rate = 0 }
     if t.out_rate == 0 || t.out_rate > MAX_RATE { t.out_rate = t.rate }
+    if t.shown_width == 0 || t.shown_height == 0 || t.shown_width > MAX_SHOWN || t.shown_height > MAX_SHOWN {
+        t.shown_width = 0
+        t.shown_height = 0
+    }
     if t.kind == 1 && (t.width == 0 || t.height == 0 || t.width > MAX_SIDE || t.height > MAX_SIDE) {
         fail Error { at: entry.at, reason: "bad video size" }
     }
@@ -414,9 +462,10 @@ priv fn lace_sizes(d: [u8], p: u64, end: u64, mode: u64, at: u64) -> (Vec<u64>, 
 
 /// Adds the frames of a Block or SimpleBlock `e` found at `at`, of which `d` holds the first bytes.
 /// `refs` is the number of ReferenceBlocks of its group, and `simple` says that the flags give the
-/// keyframe bit instead.
+/// keyframe bit instead. `more` is the place and size of the block additions, which a laced block
+/// gives to its first frame.
 priv fn add_block(fd: std.os.Fd, at: u64, e: Element, d: Vec<u8>, base: Option<u64>, simple: bool, refs: u64,
-    duration_ns: Option<u64>, padding_ns: u64, mut s: Scan) -> ()
+    duration_ns: Option<u64>, padding_ns: u64, more: (u64, u64), mut s: Scan) -> ()
     needs { std.sys.Fs } fails { Error, std.sys.IoError }
 {
     let .Some(ticks) = base else { fail Error { at, reason: "block before cluster time" } }
@@ -466,10 +515,21 @@ priv fn add_block(fd: std.os.Fd, at: u64, e: Element, d: Vec<u8>, base: Option<u
             // FFmpeg drops the fraction of a tick from the offset of each laced frame.
             at: place, size, time_ns: time_ns + i * each / s.scale_ns * s.scale_ns, duration_ns: each, key,
             discard_ns: if i + 1 == n { padding_ns } else { 0 },
+            more_at: if i == 0 { more.0 } else { 0 }, more_size: if i == 0 { more.1 } else { 0 },
         }
         s.tracks[ti].frames.push(frame)
         place += size
     }
+}
+
+/// Whether BlockAdditions with the payload at `at` can be copied: at most 16 MiB, and made of whole
+/// elements.
+priv fn whole_additions(fd: std.os.Fd, at: u64, size: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if size == 0 || size > MAX_HEADER { return false }
+    let d = read_exact(fd, at, size)?
+    let p: u64 = 0
+    try { while p < size { p = child(d, p, size)?.end } } catch { Error { .. } => return false }
+    true
 }
 
 /// A BlockGroup found at `from`.
@@ -480,6 +540,7 @@ priv fn scan_group(fd: std.os.Fd, from: u64, group: Element, base: Option<u64>, 
     let duration: Option<u64> = .None
     let padding: u64 = 0
     let refs: u64 = 0
+    let more: (u64, u64) = (0, 0)
     let end = from + group.end
     let at = from + group.start
     while at < end {
@@ -495,6 +556,9 @@ priv fn scan_group(fd: std.os.Fd, from: u64, group: Element, base: Option<u64>, 
             duration = .Some(ticks * s.scale_ns)
         } else if e.id == 0xFB {
             refs += 1
+        } else if e.id == 0x75A1 {
+            let size = e.end - e.start
+            if whole_additions(fd, at + e.start, size)? { more = (at + e.start, size) }
         } else if e.id == 0x75A2 {
             // A signed number. Negative padding would cut the start of the packet.
             if e.end > e.start && d[e.start] >= 0x80 { fail Error { at, reason: "negative audio padding" } }
@@ -506,7 +570,28 @@ priv fn scan_group(fd: std.os.Fd, from: u64, group: Element, base: Option<u64>, 
     }
     let .Some(b) = block else { fail Error { at: from, reason: "no block in a group" } }
     let (e, d) = peek(fd, b, end)?
-    add_block(fd, b, e, d, base, false, refs, duration, padding, mut s)?
+    add_block(fd, b, e, d, base, false, refs, duration, padding, more, mut s)?
+}
+
+/// The element at `at` like `peek`, in a file that may stop anywhere when `open` is set: none when the
+/// file ends inside an element that belongs there. A cluster that is cut off has an unknown size.
+priv fn peek_tail(fd: std.os.Fd, at: u64, limit: u64, open: bool) -> Option<(Element, Vec<u8>)>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    if !open { return .Some(peek(fd, at, limit)?) }
+    let left = limit - at
+    let d = read_exact(fd, at, std.num.min(left, PEEK))?
+    let why = try { return .Some((element(d, 0, left)?, d)) } catch { e => e }
+    // An id takes up to 4 bytes and a size up to 8.
+    if left < 12 { return .None }
+    let raw = try { vint(d, 0, left)? } catch { _ => fail in_file(why, at) }
+    if raw.next > 4 { fail in_file(why, at) }
+    let size = try { vint(d, raw.next, left)? } catch { _ => fail in_file(why, at) }
+    let id: u64 = 0
+    for i in 0..raw.next { id = id * 256 + d[i].to_u64() }
+    if id == CLUSTER { return .Some((Element { id, at: 0, start: size.next, end: left, unknown: true }, d)) }
+    let known = id == 0xA3 || id == 0xA0 || id == 0xE7 || id == 0xA7 || id == 0xAB || id == VOID || id == CHAPTERS || id == TAGS || id == ATTACHMENTS || id == 0x1C53BB6B
+    if known { .None } else { fail in_file(why, at) }
 }
 
 /// A cluster that `peek` found at `from`. Returns where it ends in the file.
@@ -517,7 +602,7 @@ priv fn scan_cluster(fd: std.os.Fd, from: u64, cluster: Element, mut s: Scan) ->
     let end = from + cluster.end
     let at = from + cluster.start
     while at < end {
-        let (e, d) = peek(fd, at, end)?
+        let .Some((e, d)) = peek_tail(fd, at, end, s.open && cluster.unknown)? else { return end }
         // A cluster of unknown size ends at the next top-level element; those ids take 4 bytes.
         if cluster.unknown && e.id >= 0x10000000 { return at }
         if e.unknown { fail Error { at, reason: "unexpected unknown size" } }
@@ -531,29 +616,37 @@ priv fn scan_cluster(fd: std.os.Fd, from: u64, cluster: Element, mut s: Scan) ->
         } else if e.id == 0xA0 {
             scan_group(fd, at, e, base, mut s)?
         } else if e.id == 0xA3 {
-            add_block(fd, at, e, d, base, true, 0, .None, 0, mut s)?
+            add_block(fd, at, e, d, base, true, 0, .None, 0, (0, 0), mut s)?
         }
         at += e.end
     }
     end
 }
 
-/// Opens any Matroska file that this reader supports, without reading its packets.
+/// Opens any Matroska file that this reader supports, without reading its packets. A file that calls
+/// itself WebM is refused.
 ///
 /// A header element may take 16 MiB, there may be two million frames in all, and a packet may take
 /// 256 MiB. The file is scanned once from front to back; Cues and SeekHead are not used.
-pub fn open_mkv(path: str) -> Mkv needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+pub fn open_mkv(path: str) -> Mkv needs { std.sys.Fs } fails { Error, std.sys.IoError } { open_either(path, false)? }
+
+/// `open_mkv` for a Matroska or a WebM file.
+pub fn open_webm(path: str) -> Mkv needs { std.sys.Fs } fails { Error, std.sys.IoError } { open_either(path, true)? }
+
+priv fn open_either(path: str, webm: bool) -> Mkv needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let fd = open_file(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let seen = std.sys.Fs.stat_fd(fd)?
     if !(seen.kind is .File) { fail Error { at: 0, reason: "not a regular file" } }
     let len = seen.len
-    let s = Scan { tracks: [], scale_ns: 1000000, info: false, clusters: false, count: 0, frames: 0, extras: no_extras() }
+    let s = Scan { tracks: [], scale_ns: 1000000, info: false, clusters: false, count: 0, frames: 0, extras: no_extras(), files: [], open: false }
 
     let (head, _) = peek(fd, 0, len)?
     if head.unknown { fail Error { at: 0, reason: "unexpected unknown size" } }
     if head.id != EBML { fail Error { at: 0, reason: "not an EBML file" } }
-    check_header(read_header(fd, 0, head)?, head)?
+    let first = read_header(fd, 0, head)?
+    let is_webm = webm && says_webm(first, head)?
+    if !is_webm { check_header(first, head)? }
 
     let top = head.end
     let (segment, _) = peek(fd, top, len)?
@@ -566,10 +659,11 @@ pub fn open_mkv(path: str) -> Mkv needs { std.sys.Fs } fails { Error, std.sys.Io
     if segment.id != SEGMENT { fail Error { at: top, reason: "no segment" } }
     let end = top + segment.end
     if end != len { fail Error { at: end, reason: "data after the segment" } }
+    s.open = segment.unknown
 
     let at = top + segment.start
     while at < end {
-        let (e, _) = peek(fd, at, end)?
+        let .Some((e, _)) = peek_tail(fd, at, end, s.open)? else { break }
         if e.unknown && e.id != CLUSTER { fail Error { at, reason: "unexpected unknown size" } }
         count_element(at, mut s.count)?
         let next = at + e.end
@@ -589,13 +683,15 @@ pub fn open_mkv(path: str) -> Mkv needs { std.sys.Fs } fails { Error, std.sys.Io
         } else if (e.id == CHAPTERS || e.id == TAGS) && e.end - e.start <= MAX_EXTRA_BYTES {
             let d = read_header(fd, at, e)?
             keep_extras(d, e, mut s.extras)
+        } else if e.id == ATTACHMENTS {
+            scan_files(fd, at, e, mut s.files)?
         }
         at = next
     }
     if s.tracks.is_empty() { fail Error { at: top, reason: "no tracks" } }
-    let Scan { tracks, scale_ns, extras, .. } = move s
+    let Scan { tracks, scale_ns, extras, files, .. } = move s
     let Extras { title, chapters, tags, .. } = move extras
-    Mkv { scale_ns, tracks, title, chapters, tags, path: path.clone(), seen }
+    Mkv { scale_ns, tracks, title, chapters, tags, files, webm: is_webm, path: path.clone(), seen }
 }
 
 /// Opens the file again to read packets. Fails if it is not the file that was scanned.
@@ -628,6 +724,24 @@ priv fn packet_from(fd: std.os.Fd, t: MkvTrack, i: u64) -> Vec<u8> needs { std.s
     out.push_bytes(t.strip)
     out.push_bytes(body)
     out.into_vec()
+}
+
+/// The payload of the BlockAdditions of frame `i` of track `t`, empty when it has none.
+pub fn Mkv.more(m: Mkv, t: u64, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if t >= m.tracks.len() || i >= m.tracks[t].frames.len() { fail Error { at: 0, reason: "no such packet" } }
+    let f = m.tracks[t].frames[i]
+    if f.more_size == 0 { return [] }
+    let fd = open_checked(m)?
+    defer std.sys.Fs.close_quiet(move fd)
+    read_exact(fd, f.more_at, f.more_size)?
+}
+
+/// The bytes of attached file `i`. `MkvFile.size` says how many that are.
+pub fn Mkv.file(m: Mkv, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if i >= m.files.len() { fail Error { at: 0, reason: "no such attachment" } }
+    let fd = open_checked(m)?
+    defer std.sys.Fs.close_quiet(move fd)
+    read_exact(fd, m.files[i].at, m.files[i].size)?
 }
 
 /// Every packet of track `t` in file order. The caller keeps the total within memory.

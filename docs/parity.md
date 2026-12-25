@@ -13,9 +13,9 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Fragmented MP4 output | done | `e2e.py` streaming | |
 | Fragmented MP4 input | done | `fragmented_input.py`, `mp4_tracks.py`, `workflows.py` | Files of any size. From a URL up to 256 MiB |
 | MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |
-| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | Attachments are lost |
-| MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only |
-| MOV input and output | partial | `mov.py`, `mov_output.py`, `mp4_tracks.py`, `mjpeg.py`, `prores.py` | Files of any size, with tags, covers, chapters and rotation. H.264 or MJPEG output. The comment tag is not written |
+| MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | done | `mkv_codecs.py`, `mkv_keep.py`, `mkv_sound.py` | Attachments are kept |
+| MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only. `-ss` after an MKV input with B-frames keeps the keyframe at that very time, where FFmpeg starts with the next one (`-i f.mkv -ss 1 -c copy`: 50 pictures against 25) |
+| MOV input and output | partial | `mov.py`, `mov_output.py`, `mp4_tracks.py`, `mjpeg.py`, `prores.py` | Files of any size, with tags, covers, chapters and rotation. H.264 or MJPEG output. The comment tag is written, `mov_finish.py` |
 | MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out. 5.1 Opus files are not read |
 | MPEG-TS output | done | `e2e.py` streaming | |
 | MPEG-TS input | done | `ts_input.py`, `large_ts.py` | Files of any size and stdin. Time stamps that go back are refused |
@@ -116,13 +116,13 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 |---|---|---|---|
 | `-ss`, `-t`, `-map`, `-c copy`, `-metadata`, `-af`, `-vf` | done | `e2e.py`, `timeline.py`, `workflows.py` | |
 | `-crf`, `-preset`, `-profile:v`, `-r`, `-q:v` | partial | `h264_encode.py`, `timing_filters.py`, `images.py`, `mjpeg.py` | `-q:v` for pictures and Motion JPEG only |
-| `-frames:v`, `-shortest` | partial | `cli_options.py`, `images.py` | Copying packets: only MP4 or MOV to MP4, uncut. WebM needs `-an` |
+| `-frames:v`, `-shortest` | partial | `cli_options.py`, `images.py`, `mkv_sound.py` | Copying packets: MP4 or MOV to MP4, uncut, and into MKV, WebM and MPEG-TS |
 | `-to`, `-sseof`, `-y`, `-n`, `-s`, `-loglevel` | done | `cli_options.py` | `-s` before `-i` is refused |
 | Several outputs from one command | done | `cli_options.py` | A `-filter_complex` graph runs again for each output |
 | ffprobe style output | done | `ffprobe_output.py` | Streams, format and packets as JSON, CSV or default text. HLS input is refused |
 | SRT and WebVTT | done | `workflows.py` | |
 | Standalone ASS files | done | `ass_subtitles.py` | To and from SRT and WebVTT. SSA v4 styles are refused |
-| Embedded subtitles | partial | `mkv_subtitles.py` | Kept in MKV and extracted to SRT, WebVTT or ASS. Not in MP4, MPEG-TS or HLS |
+| Embedded subtitles | partial | `mkv_subtitles.py`, `subs_tracks.py` | Kept in MKV, MP4 and MOV, converted between them, and extracted to SRT, WebVTT or ASS. Not in MPEG-TS, HLS or fragmented MP4, and lost when the sound becomes AC-3, MP2 or Vorbis |
 
 ## Needs a person
 

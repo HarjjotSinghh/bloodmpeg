@@ -259,7 +259,7 @@ EDITED = [
 
 
 def cut_args(source, start, length, target, before=True, tags=()):
-    """The command line. The times come before -i or after it, which must give the same file."""
+    """The command line. The times come before -i or after it, which gives the same file from an MP4 source."""
     options = time_options(start, length)
     return [*options, "-i", source, "-c", "copy", *tags, target] if before else \
         ["-i", source, *options, "-c", "copy", *tags, target]
@@ -633,25 +633,30 @@ def matroska(_):
         # The frames shown from the start up to the end, with the start as time zero.
         wanted = [(t - first, h, True) for t, h, _ in whole if first <= t < last]
         assert wanted, label
-        outputs = {}
-        for name, path in inputs.items():
-            target = f"mkv-{name}-{start}-{length}.mkv"
-            accept(*cut_args(path, start, length, target, before=name != "small"))
-            assert mkv_packets(target) == wanted, (label, name, mkv_packets(target)[:3], wanted[:3])
-            wanted_pixels = b"".join(pictures[i * size:(i + 1) * size] for i, (t, _, _) in enumerate(whole) if first <= t < last)
-            assert pixels(target) == wanted_pixels, (label, name, "decodes to other pictures")
-            outputs[name] = target
         ffmpeg("-ss", start or "0", "-i", "src.mkv", *(["-t", length] if length else []), "-c", "copy", "ffmpeg.mkv")
         theirs = mkv_packets("ffmpeg.mkv")
-        if theirs != wanted:
-            note("matroska: when -ss falls between two frames FFmpeg starts at the frame before it, "
-                 "bmpeg at the first frame shown from -ss, and the times start at -ss")
-            assert start == "0.45", (label, "FFmpeg disagrees", theirs[:3], wanted[:3])
         os.remove("ffmpeg.mkv")
-    # Nothing in the range, and a file with no video frames in the range, leave nothing behind.
+        # Before the input, -ss between two frames starts at the frame before it, which gets time zero.
+        assert theirs == wanted or start == "0.45", (label, "FFmpeg disagrees", theirs[:3], wanted[:3])
+        for name, path in inputs.items():
+            target = f"mkv-{name}-{start}-{length}.mkv"
+            before = name != "small"
+            accept(*cut_args(path, start, length, target, before=before))
+            expected = theirs if before else wanted
+            assert mkv_packets(target) == expected, (label, name, mkv_packets(target)[:3], expected[:3])
+            kept = {h for _, h, _ in expected}
+            wanted_pixels = b"".join(pictures[i * size:(i + 1) * size] for i, (_, h, _) in enumerate(whole) if h in kept)
+            assert pixels(target) == wanted_pixels, (label, name, "decodes to other pictures")
+    # With -ss after the input and past the end there is nothing in the range, and nothing is left behind.
+    # Before the input, FFmpeg starts at the last frame there is.
+    ffmpeg("-ss", "5", "-i", "src.mkv", "-c", "copy", "ffmpeg.mkv")
+    theirs = mkv_packets("ffmpeg.mkv")
+    assert theirs == [(0, whole[-1][1], True)], theirs
     for name, path in inputs.items():
-        text = refusal(*cut_args(path, "5", None, f"mkv-refused-{name}.mkv", before=name != "small"))
+        text = refusal(*cut_args(path, "5", None, f"mkv-refused-{name}.mkv", before=False))
         assert "no video frames in the requested range" in text, (name, text)
+        accept(*cut_args(path, "5", None, f"mkv-last-{name}.mkv", before=True))
+        assert mkv_packets(f"mkv-last-{name}.mkv") == theirs, name
     code, text, peak = measured(*cut_args(inputs["4GiB"], "1.2", "0.4", "mkv-memory.mkv"))
     assert code == 0 and peak <= MEMORY_CEILING, (code, text, peak / MIB)
     print(f"PASS {len(MKV_CUTS)} cuts of FFV1 Matroska files over 256 MiB and over 4 GiB: same frames and times as FFmpeg's "

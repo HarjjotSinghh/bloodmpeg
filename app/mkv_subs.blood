@@ -1,11 +1,14 @@
 /// Text subtitles of a Matroska file as a file of their own: SubRip and WebVTT to `.srt` or `.vtt`,
 /// ASS and SSA to `.ass` or `.ssa`. Other codecs, and ASS to SubRip or WebVTT, are refused.
 ///
-/// The settings that a `S_TEXT/WEBVTT` block keeps in its additions are not carried.
+/// The settings and the name of a `S_TEXT/WEBVTT` cue come from the additions of its block.
 namespace app
 
 /// Text that one subtitle track may hold in all.
 const MKV_SUBS_MAX: u64 = 1 << 26
+
+/// The most bytes in the additions of one cue.
+const MKV_SUBS_MORE: u64 = 1 << 16
 
 /// Subtitle events are ordered and numbered as they show. One line of an ASS file.
 priv struct MkvEvent { order: u64, layer: str, rest: str, start: u64, end: u64 }
@@ -28,21 +31,20 @@ fn mkv_subs_file(job: CarryJob) needs { std.sys.Fs, std.sys.Stdio } fails { Prob
         let head: Vec<str> = []
         if is_vtt {
             if t.codec.starts_with("D_WEBVTT/") { for c in mut cues { mkv_subs_split(mut c) } }
-            let first = mkv_subs_text(t.private)?
-            let lines = sub_lines(first)
-            let block = sub_join(lines, 0, lines.len())
-            head.push(if block.starts_with("WEBVTT") { block } else if block.is_empty() { "WEBVTT" } else { "WEBVTT\n\n$block" })
+            head.push(mkv_subs_vtt(t.private)?)
         }
         let subs = Subtitles { vtt: is_vtt, head, cues }
         out = if o.format == "srt" { write_srt(subs) } else { write_vtt(subs) }
     }
-    if o.to_pipe() { std.sys.Stdio.write_out(out.view_of())?; return }
-    let sink = CarrySink.open(o.output, false)?
-    errdefer carry_remove(o.output)
-    defer CarrySink.close(move sink)
-    sink.push(out.view_of())?
-    sink.flush()?
-    carry_said(o)?
+    subs_put_file(o, out)?
+}
+
+/// The first lines of a WebVTT file from what the track keeps for its codec.
+priv fn mkv_subs_vtt(private: [u8]) -> str fails { Problem } {
+    let first = mkv_subs_text(private)?
+    let lines = sub_lines(first)
+    let block = sub_join(lines, 0, lines.len())
+    if block.starts_with("WEBVTT") { block } else if block.is_empty() { "WEBVTT" } else { "WEBVTT\n\n$block" }
 }
 
 priv fn mkv_subs_pick(m: mkvread.Mkv, maps: [CarryMap]) -> u64 fails { Problem } {
@@ -69,7 +71,9 @@ priv fn mkv_subs_origin(m: mkvread.Mkv) -> i64 {
             if t.kind == 17 { text = std.num.min(text, mkv_subs_at(t, k)) } else { media = std.num.min(media, mkv_subs_at(t, k)) }
         }
     }
-    if media == none || (text < media && media - text < 1000) { text } else { media }
+    // A file with nothing but text keeps its times.
+    if media == none { return 0 }
+    if text < media && media - text < 1000 { text } else { media }
 }
 
 /// The blocks inside the cut as cues, in the order in which they start.
@@ -91,7 +95,9 @@ priv fn mkv_subs_cues(m: mkvread.Mkv, i: u64, o: Options) -> Vec<Cue> needs { st
         }
         let start = (at - from).to_u64()
         let length = if t.frames[k].duration_ns != 0 { t.frames[k].duration_ns } else { t.default_ns }
-        cues.push(Cue { start, end: start + mkv_ms(length), text: mkv_subs_text(data)? })
+        let cue = Cue { start, end: start + mkv_ms(length), text: mkv_subs_text(data)? }
+        if t.codec == "S_TEXT/WEBVTT" { mkv_subs_more(m, i, k, mut cue)? }
+        cues.push(cue)
     }
     cues.sort_by({ a, b => mkv_subs_order(a.start, b.start) })
     cues
@@ -106,6 +112,58 @@ priv fn mkv_subs_text(data: [u8]) -> str fails { Problem } {
     let text = try { std.text.from_utf8_slice(data[0..end])? } catch { _ => fail Problem { message: "subtitles must be UTF-8" } }
     if text.contains("\0") { fail Problem { message: "damaged subtitle text" } }
     text.clone()
+}
+
+/// Reads the settings and the name of a WebVTT cue, which are the first two lines of the addition with
+/// number 1. The comments after them are left out.
+fn mkv_subs_more(m: mkvread.Mkv, i: u64, k: u64, mut c: Cue) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let size = m.tracks[i].frames[k].more_size
+    if size == 0 { return }
+    if size > MKV_SUBS_MORE { fail Problem { message: "settings of a subtitle exceed 64 KiB" } }
+    let more = try { m.more(i, k)? } catch {
+        mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    let lines = sub_lines(mkv_subs_text(mkv_subs_added(more))?)
+    if lines.len() > 0 { c.tail = lines[0].clone() }
+    if lines.len() > 1 { c.id = lines[1].clone() }
+}
+
+/// The data of the addition with number 1 in a `BlockAdditions` payload, or nothing. An addition
+/// without a number has that one.
+priv fn mkv_subs_added(d: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while mkv_subs_element(d, at) is .Some((id, start, end)) {
+        at = end
+        if id != 0xA6 { continue }
+        let number: u64 = 1
+        let found: Vec<u8> = []
+        let p = start
+        while mkv_subs_element(d[0..end], p) is .Some((inner, from, to)) {
+            p = to
+            if inner == 0xA5 { found = std.slice.to_vec(d[from..to]) }
+            if inner == 0xEE && to - from <= 8 {
+                number = 0
+                for b in d[from..to] { number = number << 8 | b.to_u64() }
+            }
+        }
+        if number == 1 { return found }
+    }
+    []
+}
+
+/// The number of the element at `at`, whose number has one byte, and where its data starts and ends.
+priv fn mkv_subs_element(d: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    if d.len() < 2 || at > d.len() - 2 { return .None }
+    let first = d[at + 1].to_u64()
+    let count: u64 = 1
+    while count <= 8 && first >> (8 - count) & 1 == 0 { count += 1 }
+    if count > 8 || count > d.len() - at - 1 { return .None }
+    let size = first & ((1 << (8 - count)) - 1)
+    for i in 1..count { size = size << 8 | d[at + 1 + i].to_u64() }
+    let start = at + 1 + count
+    if size > d.len() - start { return .None }
+    .Some((d[at].to_u64(), start, start + size))
 }
 
 /// Takes the name and the settings off a WebM cue: they are its first two lines.
@@ -147,7 +205,10 @@ priv fn mkv_subs_ass(head: str, cues: [Cue]) -> std.bytes.Bytes fails { Problem 
         out.push_str("[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n")
     }
     for e in events {
-        out.push_str("Dialogue: ${e.layer},${mkv_subs_clock(e.start)},${mkv_subs_clock(e.end)},${e.rest}\n")
+        // FFmpeg rounds the start and the length, not the end.
+        let start = (e.start + 5) / 10 * 10
+        let end = start + (e.end - std.num.min(e.start, e.end) + 5) / 10 * 10
+        out.push_str("Dialogue: ${e.layer},${mkv_subs_clock(start)},${mkv_subs_clock(end)},${e.rest}\n")
     }
     out
 }
