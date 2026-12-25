@@ -95,4 +95,33 @@ for path in ("ref.mp4", "out.mp4"):
     streams = json.loads(info)["streams"]
     assert len(streams) == 1 and streams[0]["tags"]["language"] == "eng"
 run("-i", "eng.mp4", "-map", "0:m:language:fra", "-c", "copy", "bad.mp4", refusal="-map")
+
+def streams_of(path):
+    return json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams",
+                                               "-of", "json", path]))["streams"]
+
+
+for opts in (["-tag:v", "avc1"], ["-video_track_timescale", "90000"],
+             ["-disposition:a:0", "0"], ["-disposition:v:0", "default"]):
+    args = ["-i", "eng.mp4", "-c", "copy", *opts]
+    ff(*args, "ref.mp4")
+    run(*args, "out.mp4")
+    for ref, out in zip(streams_of("ref.mp4"), streams_of("out.mp4"), strict=True):
+        for key in ("time_base", "codec_tag_string", "nb_frames"):
+            assert out[key] == ref[key], (opts, key, out[key], ref[key])
+        assert out["disposition"]["default"] == ref["disposition"]["default"], opts
+for opts in (["-display_rotation", "90"], ["-itsoffset", "1"]):
+    args = [*opts, "-i", "keys.mp4", "-c", "copy"]
+    ff(*args, "ref.mp4")
+    run(*args, "out.mp4")
+    assert packets("out.mp4") == packets("ref.mp4"), opts
+    if opts[0] == "-display_rotation":
+        assert streams_of("out.mp4")[0]["side_data_list"][0]["rotation"] == 90
+ff("-i", "a.y4m", "-bf", "0", "-g", "4", "plain.mp4")
+for mode in ("auto", "disabled", "make_zero", "make_non_negative", "1"):
+    args = ["-ss", "1.5", "-i", "plain.mp4", "-t", "1", "-c", "copy", "-avoid_negative_ts", mode]
+    ff(*args, "ref.mp4")
+    run(*args, "out.mp4")
+    assert packets("out.mp4") == packets("ref.mp4"), (mode, packets("out.mp4"), packets("ref.mp4"))
+run("-i", "keys.mp4", "-c", "copy", "-tag:v", "hev1", "bad.mp4", refusal="-tag:v")
 print(f"{checks} cases passed")
