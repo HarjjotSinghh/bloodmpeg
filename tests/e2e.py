@@ -657,6 +657,14 @@ def hls_fmp4():
     subprocess.run([sys.executable, suites / "hls_fmp4.py", binary], check=True)
 
 
+def dash():
+    subprocess.run([sys.executable, suites / "dash.py", binary], check=True)
+
+
+def net_streams():
+    subprocess.run([sys.executable, suites / "net_streams.py", binary], check=True)
+
+
 def mkv_subtitles():
     subprocess.run([sys.executable, suites / "mkv_subtitles.py", binary], check=True)
 
@@ -783,6 +791,8 @@ with tempfile.TemporaryDirectory() as tmp:
     mkv_codecs()
     large_ts()
     hls_fmp4()
+    dash()
+    net_streams()
     mkv_subtitles()
     audio_formats()
     he_aac()
