@@ -1,0 +1,221 @@
+/// More sources for the copy engine: any MP4, MOV or M4A file by its tables, and files that hold
+/// nothing but the frames of one sound track (ADTS AAC, MP2, MP3, AC-3 and E-AC-3).
+namespace app
+
+/// Most frames in a file of one sound track, so that small ones cannot take many times their size.
+const CARRY_FRAMES: u64 = 4000000
+
+/// Every track of an MP4 or MOV file whose codec the copy engine knows. Others are listed as tracks
+/// that cannot be copied. The packets stay in the file until they are read.
+fn carry_from_tracks(move file: mp4read.TrackFile) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let tracks: Vec<CarryTrack> = []
+    for i in 0..file.tracks.len() {
+        if file.tracks[i].spans.is_empty() { continue }
+        tracks.push(carry_file_track(file, i)?)
+    }
+    if tracks.is_empty() { fail Problem { message: "no video or audio packets in the file" } }
+    CarryInput { from: .File(move file), tracks }
+}
+
+/// Opens an MP4 file of any length.
+fn carry_open_tracks(path: str) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let file = try { mp4read.open_tracks(path)? } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+        _ => ?
+    }
+    carry_from_tracks(move file)?
+}
+
+priv fn carry_file_kind(t: mp4read.TrackInfo) -> TsIxKind {
+    let kind = std.text.from_utf8_lossy(t.kind)
+    if kind == "avc1" || kind == "avc3" { return .Avc }
+    if kind == "hvc1" || kind == "hev1" { return .Hevc }
+    if kind == ".mp3" { return .Mpeg }
+    if kind == "ac-3" { return .Ac3 }
+    if kind == "ec-3" { return .Eac3 }
+    if kind != "mp4a" { return .Private }
+    let object = t.object_type()
+    if object == 0x40 { .Aac } else if object == 0x69 || object == 0x6B { .Mpeg } else { .Private }
+}
+
+priv fn carry_file_track(file: mp4read.TrackFile, i: u64) -> CarryTrack needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = file.tracks[i]
+    let kind = carry_file_kind(t)
+    ts_in_need(t.scale > 0, "a track without a clock")?
+    // The edit list says which tick of the media shows at which time.
+    let zero = t.start.to_i64() - t.wait.to_i64()
+    let shown = t.shown()
+    let units: Vec<CarryUnit> = []
+    let now: i64 = 0
+    for k in 0..t.spans.len() {
+        let pts = carry_file_ticks(shown[k] - zero, t.scale)?
+        let dts = if t.sound { pts } else { carry_file_ticks(now - zero, t.scale)? }
+        now += t.deltas[k].to_i64()
+        let end = carry_file_ticks(now - zero, t.scale)?
+        let dur = if t.sound { std.num.max(end - pts, 0).to_u64() } else { 0 }
+        units.push(CarryUnit { pts, dts, dur, len: t.spans[k].size, key: t.sound || t.is_key(k), slot: k })
+    }
+    let out = CarryTrack { kind, sort: if t.sound { 2 } else { 1 }, codec: std.text.from_utf8_lossy(t.kind), source: i,
+        rate: t.rate, channels: t.channels, main: t.enabled, timed: true, units }
+    if t.language != 0 && t.language != 0x55C4 && t.language < 0x8000 {
+        let text = ""
+        for shift in [10u64, 5, 0] { std.text.push_char(mut text, std.text.Char(((t.language >> shift & 31) + 96).to_u32())) }
+        out.language = carry_language(text)
+    }
+    if !t.sound {
+        out.config = t.setup.clone()
+        ts_in_need(t.entry.len() >= 36, "a video track without a size")?
+        out.width = number_be(t.entry, 32, 2)
+        out.height = number_be(t.entry, 34, 2)
+        out.projection = mkv_projection(t.matrix)?
+        return out
+    }
+    out.lead = carry_file_ticks(t.start.to_i64(), t.scale)?
+    if t.length > 0 && now > (t.start + t.length).to_i64() {
+        let rest = now.to_u64() - t.start - t.length
+        ts_in_need(rest < 0x100000000 && t.scale <= 0xFFFFFFFF, "audio padding does not fit")?
+        out.padding_ns = rest * 1000000000 / t.scale
+    }
+    if kind == .Aac {
+        out.config = carry_esds_config(t.setup)
+        ts_in_need(out.config.len() >= 2, "AAC without a decoder configuration")?
+    }
+    if kind == .Mpeg {
+        let first = try { file.sample(i, 0)? } catch {
+            mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+            _ => ?
+        }
+        ts_in_need(first.len() >= TS_IX_HEADER, "an MPEG audio packet without a frame")?
+        let .Some(h) = ts_ix_frame(.Mpeg, first) else { fail Problem { message: "an MPEG audio packet without a frame" } }
+        out.layer = h.config
+    }
+    out
+}
+
+/// A time on a clock of `scale` ticks per second on the 90 kHz clock, to the nearest tick.
+priv fn carry_file_ticks(ticks: i64, scale: u64) -> i64 fails { Problem } {
+    let size = if ticks < 0 { (-ticks).to_u64() } else { ticks.to_u64() }
+    ts_in_need(scale <= 0xFFFFFFFF && size / scale < 100000000, "times that do not fit")?
+    let out = ts_in_rescale(size, scale, TS_IN_SCALE, false).to_i64()
+    if ticks < 0 { -out } else { out }
+}
+
+/// The AudioSpecificConfig in the payload of an `esds` box, or nothing.
+priv fn carry_esds_config(d: [u8]) -> Vec<u8> {
+    let at: u64 = 4
+    for kind in [3u8, 4, 5] {
+        if at >= d.len() || d[at] != kind { return [] }
+        at += 1
+        let size: u64 = 0
+        for _ in 0..4 {
+            if at >= d.len() { return [] }
+            size = size << 7 | (d[at] & 127).to_u64()
+            at += 1
+            if d[at - 1] < 128 { break }
+        }
+        if kind == 5 { return if size > 0 && size <= d.len() - at { d[at..at + size].to_vec() } else { [] } }
+        if kind == 4 { at += 13; continue }
+        if d.len() - at < 3 { return [] }
+        let flags = d[at + 2]
+        at += 3
+        if flags & 128 != 0 { at += 2 }
+        if flags & 64 != 0 {
+            if at >= d.len() { return [] }
+            at += 1 + d[at].to_u64()
+        }
+        if flags & 32 != 0 { at += 2 }
+    }
+    []
+}
+
+/// What the frames at the start of `data` are, after any ID3 tags, and where they start.
+fn carry_raw_kind(data: [u8]) -> Option<(TsIxKind, u64)> {
+    let at: u64 = 0
+    while data.len() - at >= 10 && data[at] == 'I' && data[at + 1] == 'D' && data[at + 2] == '3' {
+        let size: u64 = 0
+        for i in 6..10 { size = size << 7 | (data[at + i] & 0x7F).to_u64() }
+        size += if data[at + 5] & 0x10 != 0 { 20 } else { 10 }
+        if size > data.len() - at { return .None }
+        at += size
+    }
+    if data.len() - at < TS_IX_HEADER { return .None }
+    let d = data[at..]
+    if ts_ix_frame(.Aac, d).is_some() { return .Some((.Aac, at)) }
+    if d[0] == 0x0B && d[1] == 0x77 { return .Some((if d[5] >> 3 > 10 { .Eac3 } else { .Ac3 }, at)) }
+    if ts_ix_frame(.Mpeg, d).is_some() { return .Some((.Mpeg, at)) }
+    .None
+}
+
+/// The size of the frame at the start of `d` if it is the Xing or Info frame of an MP3 encoder, or zero.
+priv fn carry_xing_size(d: [u8]) -> u64 {
+    if d.len() < TS_IX_HEADER { return 0 }
+    let .Some(h) = ts_ix_frame(.Mpeg, d) else { return 0 }
+    if h.config != 3 { return 0 }
+    let side: u64 = if h.samples == 1152 { if h.channels == 1 { 17 } else { 32 } } else if h.channels == 1 { 9 } else { 17 }
+    let tag = 4 + side
+    if h.size > d.len() || tag + 4 > h.size { return 0 }
+    let name = d[tag..tag + 4]
+    if name == std.bytes.of_str("Xing") || name == std.bytes.of_str("Info") { h.size } else { 0 }
+}
+
+/// Takes `data` apart into sound frames and adds them to `packets` and to the units of `t`, which
+/// gets its format from the first frame. The time of the first frame is `from`, in ticks. A frame that
+/// is cut off at the end is left out, and so is a Xing frame at the start, which is no sound. A
+/// change of format is refused.
+fn carry_raw_frames(mut t: CarryTrack, mut packets: Vec<Vec<u8>>, data: [u8], from: i64) fails { Problem } {
+    let .Some((kind, start)) = carry_raw_kind(data) else { fail Problem { message: "no audio frames that can be read" } }
+    if packets.is_empty() { t.kind = kind }
+    ts_in_need(t.kind == kind, "the audio codec changes")?
+    let at = start
+    if kind == .Mpeg { at += carry_xing_size(data[at..]) }
+    let samples: u64 = 0
+    while data.len() - at >= TS_IX_HEADER {
+        let .Some(h) = ts_ix_frame(kind, data[at..]) else {
+            let rest = data[at..]
+            // Tags may follow the sound.
+            let tag = (rest[0] == 'T' && rest[1] == 'A' && rest[2] == 'G') || (rest[0] == 'I' && rest[1] == 'D' && rest[2] == '3')
+            ts_in_need(tag, "a damaged audio frame at byte $at")?
+            break
+        }
+        if h.size > data.len() - at { break }
+        if packets.is_empty() {
+            t.rate = h.rate
+            t.channels = h.channels
+            if kind == .Aac { t.config = [(h.config >> 8).to_u8(), (h.config & 255).to_u8()] }
+            if kind == .Mpeg { t.layer = h.config }
+        }
+        let same = if kind == .Aac { h.config == number_be(t.config, 0, 2) } else { kind != .Mpeg || h.config == t.layer }
+        ts_in_need(same && h.rate == t.rate && !h.dependent, "the audio format changes at byte $at")?
+        ts_in_need(packets.len() < CARRY_FRAMES, "too many audio frames")?
+        let pts = from + ts_in_rescale(samples, h.rate, TS_IN_SCALE, false).to_i64()
+        samples += h.samples
+        let end = from + ts_in_rescale(samples, h.rate, TS_IN_SCALE, false).to_i64()
+        packets.push(data[at + h.head..at + h.size].to_vec())
+        t.units.push(CarryUnit { pts, dts: pts, dur: (end - pts).to_u64(), len: h.size - h.head, key: true, slot: packets.len() - 1 })
+        at += h.size
+    }
+    ts_in_need(samples > 0, "no whole audio frame")?
+}
+
+/// A file in memory that holds the frames of one sound track.
+fn carry_from_raw(data: [u8]) -> CarryInput fails { Problem } {
+    let t = CarryTrack { kind: .Private, sort: 2, codec: "audio", source: 0, main: true }
+    let packets: Vec<Vec<u8>> = []
+    carry_raw_frames(mut t, mut packets, data, 0)?
+    CarryInput { from: .Memory([move packets]), tracks: [move t] }
+}
+
+/// Whether the name is one of a file for `carry_open_sound`.
+fn carry_is_sound(path: str) -> bool {
+    for ext in [".aac", ".mp2", ".mp3", ".ac3", ".eac3", ".m4a"] { if path.ends_with(ext) { return true } }
+    false
+}
+
+/// Opens a file of nothing but sound, up to `LIMIT` unless it is an M4A.
+fn carry_open_sound(path: str) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if path.ends_with(".m4a") { return carry_open_tracks(path)? }
+    let data = load(path)?
+    // This reader knows how many samples the encoder of an MP3 file added.
+    if path.ends_with(".mp3") { return carry_from_tracks(raw_track(path, move data)?)? }
+    carry_from_raw(data)?
+}
