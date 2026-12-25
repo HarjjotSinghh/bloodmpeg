@@ -1,0 +1,431 @@
+namespace hevcwrite
+
+// Sample adaptive offset, 7.3.8.3 and 8.7.3: its choice for every coding tree unit, its syntax and
+// the filter itself.
+
+/// The offsets of one unit. `kind` is 0 for none, 1 for bands and 2 for edges, for luma and for
+/// both chroma planes.
+@derive(Copy, Eq)
+struct Offsets {
+    kind: [u8; 2]
+    class: [u8; 2]
+    band: [u8; 3]
+    off: [[i8; 4]; 3]
+}
+
+const NO_OFFSETS: Offsets = Offsets { kind: [0, 0], class: [0, 0], band: [0, 0, 0], off: [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]] }
+
+/// Sums and counts of one plane of a unit: 4 edge classes with 5 kinds of sample each, then 32 bands.
+const SAO_PLANE: u64 = 104
+const SAO_UNIT: u64 = 312
+
+/// The two neighbours a class compares with are this far before and after a sample.
+@inline(always)
+priv fn class_step(class: u64, stride: u64) -> u64 {
+    if class == 0 { 1 } else if class == 1 { stride } else if class == 2 { stride + 1 } else { stride - 1 }
+}
+
+/// The part of a row or column of `n` samples whose neighbours are inside the picture.
+@inline(always)
+priv fn inner(at: u64, n: u64, whole: u64, needed: bool) -> (u64, u64) {
+    if !needed { return (0, n) }
+    (if at == 0 { 1 } else { 0 }, if at + n == whole { n - 1 } else { n })
+}
+
+/// The kinds of sample that get an offset, as `sort_edges` numbers them.
+const EDGE_KINDS: [i16; 4] = [0, 1, 3, 4]
+
+/// Adds up the errors `d` of the samples of each kind, and counts them. The sums of 64 samples have
+/// room in 16 bits.
+@overflow(wrap)
+priv fn add_kinds(cat: [u8], d: [i16], mut sum: [i32; 8], mut count: [i32; 8]) {
+    let n = cat.len()
+    let d = d[0..n]
+    for k in EDGE_KINDS {
+        let s: i16 = 0
+        let c: i16 = 0
+        for x in 0..n {
+            let m: i16 = if cat[x].to_i16() == k { -1 } else { 0 }
+            s += d[x] & m
+            c -= m
+        }
+        sum[k.to_u64()] += s.to_i32()
+        count[k.to_u64()] += c.to_i32()
+    }
+}
+
+/// Sorts `n` samples at `o` into 0 to 4: a valley, a lower corner, flat, an upper corner, a peak.
+@inline
+@overflow(wrap)
+priv fn sort_edges(rec: [u8], o: u64, step: u64, n: u64, mut cat: [u8; 64]) {
+    let c = rec[o..o + n]
+    let a = rec[o - step..o - step + n]
+    let b = rec[o + step..o + step + n]
+    for x in 0..n {
+        let up = (if c[x] > a[x] { 1u8 } else { 0u8 }) + (if c[x] > b[x] { 1u8 } else { 0u8 })
+        let down = (if c[x] < a[x] { 1u8 } else { 0u8 }) + (if c[x] < b[x] { 1u8 } else { 0u8 })
+        cat[x] = 2 + up - down
+    }
+}
+
+/// Measures a block of one plane against its source. `i` and `o` are the places of its first sample.
+@overflow(wrap)
+priv fn measure_offsets(src: [u8], i: u64, across: u64, rec: [u8], o: u64, stride: u64, x: u64, y: u64, n: u64, m: u64, w: u64, h: u64, mut out: Vec<i32>, at: u64) {
+    let cat = [0u8; 64]
+    let d = [0i16; 64]
+    for class in 0..4 {
+        let step = class_step(class, stride)
+        let (x0, x1) = inner(x, n, w, class != 1)
+        let (y0, y1) = inner(y, m, h, class != 0)
+        let sum = [0i32; 8]
+        let count = [0i32; 8]
+        for r in y0..y1 {
+            sort_edges(rec, o + r * stride + x0, step, x1 - x0, mut cat)
+            let a = src[i + r * across + x0..i + r * across + x1]
+            let b = rec[o + r * stride + x0..o + r * stride + x1]
+            for k in 0..x1 - x0 { d[k] = a[k].to_i16() - b[k].to_i16() }
+            add_kinds(cat[0..x1 - x0], d[0..x1 - x0], mut sum, mut count)
+        }
+        for c in 0..5 {
+            out[at + class * 10 + c] = sum[c]
+            out[at + class * 10 + 5 + c] = count[c]
+        }
+    }
+    let sum = [0i32; 32]
+    let count = [0i32; 32]
+    for r in 0..m {
+        let a = src[i + r * across..i + r * across + n]
+        let b = rec[o + r * stride..o + r * stride + n]
+        for k in 0..n {
+            let c = (b[k] >> 3).to_u64()
+            sum[c] += a[k].to_i32() - b[k].to_i32()
+            count[c] += 1
+        }
+    }
+    for c in 0..32 {
+        out[at + 40 + c] = sum[c]
+        out[at + 72 + c] = count[c]
+    }
+}
+
+/// The measures of every unit of a row.
+priv fn measure_row(plan: Plan, f: Frame, row: u64) -> Vec<i32> {
+    let columns = (plan.w + 63) / 64
+    let out: Vec<i32> = Vec.filled(columns * SAO_UNIT, 0)
+    let y = row * 64
+    let m = std.num.min(plan.h - y, 64)
+    for i in 0..columns {
+        let x = i * 64
+        let n = std.num.min(plan.w - x, 64)
+        measure_offsets(plan.y, y * plan.w + x, plan.w, f.y, f.origin() + y * f.stride + x, f.stride, x, y, n, m, plan.w, plan.h, mut out, i * SAO_UNIT)
+        let from = y / 2 * (plan.w / 2) + x / 2
+        let o = f.chroma_origin() + y / 2 * (f.stride / 2) + x / 2
+        measure_offsets(plan.cb, from, plan.w / 2, f.cb, o, f.stride / 2, x / 2, y / 2, n / 2, m / 2, plan.w / 2, plan.h / 2, mut out, i * SAO_UNIT + SAO_PLANE)
+        measure_offsets(plan.cr, from, plan.w / 2, f.cr, o, f.stride / 2, x / 2, y / 2, n / 2, m / 2, plan.w / 2, plan.h / 2, mut out, i * SAO_UNIT + 2 * SAO_PLANE)
+    }
+    out
+}
+
+/// The change of the squared error, times `weight`, when `count` samples whose errors add up to
+/// `sum` move by `d`.
+@inline(always)
+priv fn change(sum: i32, count: i32, d: i64, weight: i64) -> i64 {
+    (count.to_i64() * d * d - 2 * d * sum.to_i64()) * weight
+}
+
+/// The best offset between `low` and `high` for some samples, and its cost. `bit` is the price of
+/// one bit.
+priv fn best_offset(sum: i32, count: i32, low: i64, high: i64, weight: i64, bit: i64, signed: bool) -> (i64, i64) {
+    if count == 0 { return (0, bit) }
+    let s = sum.to_i64()
+    let n = count.to_i64()
+    let d = std.num.clamp(if s >= 0 { (s + n / 2) / n } else { -((n / 2 - s) / n) }, low, high)
+    let best: i64 = 0
+    let least = bit
+    while d != 0 {
+        let size = std.i64.abs(d)
+        let cost = change(sum, count, d, weight) + bit * (std.num.min(size + 1, 7) + (if signed { 1 } else { 0 }))
+        if cost < least {
+            least = cost
+            best = d
+        }
+        d = if d > 0 { d - 1 } else { d + 1 }
+    }
+    (best, least)
+}
+
+/// The best offsets of an edge class for the plane whose measures are at `at`.
+priv fn edge_offsets(m: Vec<i32>, at: u64, class: u64, weight: i64, bit: i64) -> ([i8; 4], i64) {
+    let out = [0i8; 4]
+    let cost: i64 = 0
+    for k in 0..4 {
+        let c: u64 = if k < 2 { k } else { k + 1 }
+        let i = at + class * 10 + c
+        let (d, price) = best_offset(m[i], m[i + 5], if k < 2 { 0 } else { -7 }, if k < 2 { 7 } else { 0 }, weight, bit, false)
+        out[k] = d.to_i8()
+        cost += price
+    }
+    (out, cost)
+}
+
+/// The best four bands of a plane.
+priv fn band_offsets(m: Vec<i32>, at: u64, weight: i64, bit: i64) -> ([i8; 4], u8, i64) {
+    let d = [0i64; 32]
+    let cost = [0i64; 32]
+    for b in 0..32 {
+        let (v, price) = best_offset(m[at + 40 + b], m[at + 72 + b], -7, 7, weight, bit, true)
+        d[b] = v
+        cost[b] = price
+    }
+    let best: u64 = 0
+    let least = NO_COST
+    for b in 0..29 {
+        let sum = cost[b] + cost[b + 1] + cost[b + 2] + cost[b + 3]
+        if sum < least {
+            least = sum
+            best = b
+        }
+    }
+    ([d[best].to_i8(), d[best + 1].to_i8(), d[best + 2].to_i8(), d[best + 3].to_i8()], best.to_u8(), least + 5 * bit)
+}
+
+/// The change of the squared error of a unit under given offsets.
+priv fn offsets_gain(m: Vec<i32>, at: u64, s: Offsets, chroma: i64) -> i64 {
+    let sum: i64 = 0
+    for c in 0..3 {
+        let g: u64 = if c == 0 { 0 } else { 1 }
+        let from = at + c * SAO_PLANE
+        let weight = if c == 0 { 256 } else { chroma }
+        if s.kind[g] == 0 { continue }
+        for k in 0..4 {
+            let d = s.off[c][k].to_i64()
+            if d == 0 { continue }
+            if s.kind[g] == 1 {
+                let b = s.band[c].to_u64() + k
+                sum += change(m[from + 40 + b], m[from + 72 + b], d, weight)
+            } else {
+                let i = from + s.class[g].to_u64() * 10 + (if k < 2 { k } else { k + 1 })
+                sum += change(m[i], m[i + 5], d, weight)
+            }
+        }
+    }
+    sum
+}
+
+/// Picks the offsets of a unit from its measures alone. Returns them with their cost.
+priv fn pick_offsets(m: Vec<i32>, at: u64, p: Price) -> (Offsets, i64) {
+    let s = NO_OFFSETS
+    let bit = p.square
+    let total: i64 = 0
+    for g in 0..2 {
+        let least = bit
+        let weight = if g == 0 { 256 } else { p.chroma }
+        let first: u64 = if g == 0 { 0 } else { 1 }
+        let end: u64 = if g == 0 { 1 } else { 3 }
+        for class in 0..4 {
+            let cost = 4 * bit
+            let off = s.off
+            for c in first..end {
+                let (d, price) = edge_offsets(m, at + c * SAO_PLANE, class, weight, bit)
+                off[c] = d
+                cost += price
+            }
+            if cost < least {
+                least = cost
+                s.kind[g] = 2
+                s.class[g] = class.to_u8()
+                s.off = off
+            }
+        }
+        let cost = 2 * bit
+        let off = s.off
+        let band = s.band
+        for c in first..end {
+            let (d, b, price) = band_offsets(m, at + c * SAO_PLANE, weight, bit)
+            off[c] = d
+            band[c] = b
+            cost += price
+        }
+        if cost < least {
+            least = cost
+            s.kind[g] = 1
+            s.off = off
+            s.band = band
+        }
+        total += least
+    }
+    (s, total)
+}
+
+/// Chooses the offsets of the whole picture. `f` is the deblocked picture.
+fn choose_offsets(plan: Plan, f: Frame) -> Vec<Offsets> needs { std.tasks.Tasks } {
+    let rows = (plan.h + 63) / 64
+    let columns = (plan.w + 63) / 64
+    let list: Vec<u64> = []
+    for i in 0..rows { list.push(i) }
+    let measures = std.tasks.par_map_dynamic(list, 1, |i| measure_row(plan, f, i))
+    let out: Vec<Offsets> = Vec.with_capacity(rows * columns)
+    for y in 0..rows {
+        for x in 0..columns {
+            let p = plan.prices[plan.qps[y * 2 * plan.across + x * 2].to_u64()]
+            let at = x * SAO_UNIT
+            let (best, least) = pick_offsets(measures[y], at, p)
+            least += p.square
+            for k in 0..2 {
+                if (k == 0 && x == 0) || (k == 1 && y == 0) { continue }
+                let s = out[if k == 0 { out.len() - 1 } else { out.len() - columns }]
+                let cost = offsets_gain(measures[y], at, s, p.chroma) + p.square
+                if cost < least {
+                    least = cost
+                    best = s
+                }
+            }
+            out.push(best)
+        }
+    }
+    out
+}
+
+/// sao_offset_abs in unary, at most 7.
+priv fn Coder.offset_size(mut c: Coder, size: u64) {
+    for i in 0..std.num.min(size + 1, 7) { c.raw(if size > i { 1 } else { 0 }, 1) }
+}
+
+/// The syntax of the unit in column `x` of row `y`. Only the planes that the slice header turns on
+/// with `has` are written.
+priv fn Coder.offsets(mut c: Coder, all: Vec<Offsets>, has: [bool; 2], columns: u64, x: u64, y: u64) {
+    let s = all[y * columns + x]
+    if x > 0 {
+        let same = s == all[y * columns + x - 1]
+        c.bin(C_SAO_MERGE, if same { 1 } else { 0 })
+        if same { return }
+    }
+    if y > 0 {
+        let same = s == all[(y - 1) * columns + x]
+        c.bin(C_SAO_MERGE, if same { 1 } else { 0 })
+        if same { return }
+    }
+    for p in 0..3 {
+        let g: u64 = if p == 0 { 0 } else { 1 }
+        if !has[g] { continue }
+        let kind = s.kind[g]
+        if p < 2 {
+            c.bin(C_SAO_TYPE, if kind != 0 { 1 } else { 0 })
+            if kind != 0 { c.raw(kind.to_u64() - 1, 1) }
+        }
+        if kind == 0 { continue }
+        for k in 0..4 { c.offset_size(std.i64.abs(s.off[p][k].to_i64()).to_u64()) }
+        if kind == 1 {
+            for k in 0..4 {
+                if s.off[p][k] != 0 { c.raw(if s.off[p][k] < 0 { 1 } else { 0 }, 1) }
+            }
+            c.raw(s.band[p].to_u64(), 5)
+        } else if p < 2 {
+            c.raw(s.class[g].to_u64(), 2)
+        }
+    }
+}
+
+/// The tokens of the offset syntax of a row, where each unit's end, and the contexts the row
+/// starts with.
+struct SaoRow {
+    tokens: Vec<u16>
+    ends: Vec<u64>
+    ctx: [u8; 156]
+}
+
+/// The offset syntax and the contexts at the start of every row. `has` tells whether the picture has
+/// offsets for luma and for chroma.
+fn offset_rows(plan: Plan, rows: Vec<RowOut>, all: Vec<Offsets>, has: [bool; 2]) -> Vec<SaoRow> {
+    let out: Vec<SaoRow> = Vec.with_capacity(rows.len())
+    let first = first_contexts(plan.rules.kind, plan.slice_qp)
+    let ctx = first
+    for i in 0..rows.len() {
+        let c = Coder.with(ctx, true)
+        let columns = rows[i].ends.len()
+        let ends: Vec<u64> = []
+        let next = first
+        for x in 0..columns {
+            if has[0] || has[1] { c.offsets(all, has, columns, x, i) }
+            ends.push(c.tokens.len())
+            if x == 1 {
+                next = rows[i].second
+                for k in 0..C_SPLIT_CU { next[k] = c.ctx[k] }
+            }
+        }
+        out.push(SaoRow { tokens: c.tokens, ends, ctx })
+        ctx = next
+    }
+    out
+}
+
+/// Adds the offsets of one plane of a unit. `v` holds the row's own lines, `rec` the whole plane.
+@overflow(wrap)
+priv fn apply_offsets(mut v: [u8], to: u64, rec: [u8], o: u64, stride: u64, kind: u8, class: u64, band: u64, off: [i8; 4], x: u64, y: u64, n: u64, m: u64, w: u64, h: u64) {
+    if kind == 1 {
+        let add = [0i16; 256]
+        for i in 0..32 { add[band * 8 + i] = off[i / 8].to_i16() }
+        for r in 0..m {
+            for k in 0..n {
+                let c = rec[o + r * stride + k]
+                v[to + r * stride + k] = std.num.clamp(c.to_i16() + add[c.to_u64()], 0, 255).to_u8()
+            }
+        }
+        return
+    }
+    let add = [off[0].to_i16(), off[1].to_i16(), 0, off[2].to_i16(), off[3].to_i16(), 0, 0, 0]
+    let step = class_step(class, stride)
+    let (x0, x1) = inner(x, n, w, class != 1)
+    let (y0, y1) = inner(y, m, h, class != 0)
+    let cat = [0u8; 64]
+    for r in y0..y1 {
+        let from = o + r * stride + x0
+        sort_edges(rec, from, step, x1 - x0, mut cat)
+        for k in 0..x1 - x0 {
+            v[to + r * stride + x0 + k] = std.num.clamp(rec[from + k].to_i16() + add[(cat[k] & 7).to_u64()], 0, 255).to_u8()
+        }
+    }
+}
+
+/// Filters one plane of `f` into `out`, whose border is not touched.
+priv fn offset_plane(plan: Plan, f: Vec<u8>, mut out: Vec<u8>, all: Vec<Offsets>, plane: u64, stride: u64) needs { std.tasks.Tasks } {
+    let s: u64 = if plane == 0 { 0 } else { 1 }
+    let unit = 64u64 >> s
+    let w = plan.w >> s
+    let h = plan.h >> s
+    let edge = BORDER >> s
+    let first = edge * stride
+    let columns = (plan.w + 63) / 64
+    std.tasks.par_for_chunks_mut(mut out[first..first + h * stride], unit * stride, |i, mut part| {
+        let y = i * unit
+        let from = first + y * stride
+        let size = part.len()
+        let _ = std.slice.copy_bytes(mut part, f[from..from + size])
+        for k in 0..columns {
+            let u = all[i * columns + k]
+            if u.kind[s] == 0 { continue }
+            let x = k * unit
+            apply_offsets(mut part, edge + x, f, from + edge + x, stride, u.kind[s], u.class[s].to_u64(), u.band[plane].to_u64(), u.off[plane], x, y, std.num.min(unit, w - x), std.num.min(unit, h - y), w, h)
+        }
+    })
+}
+
+/// The picture `f` with its offsets added.
+fn Frame.offset(f: Frame, plan: Plan, all: Vec<Offsets>) -> Frame needs { std.tasks.Tasks } {
+    let out = Frame.make(f.w, f.h)
+    offset_plane(plan, f.y, mut out.y, all, 0, f.stride)
+    offset_plane(plan, f.cb, mut out.cb, all, 1, f.stride / 2)
+    offset_plane(plan, f.cr, mut out.cr, all, 2, f.stride / 2)
+    out
+}
+
+/// Whether any unit has offsets for luma, and for chroma.
+fn has_offsets(all: Vec<Offsets>) -> [bool; 2] {
+    let out = [false, false]
+    for s in all {
+        for g in 0..2 {
+            if s.kind[g] != 0 { out[g] = true }
+        }
+    }
+    out
+}
