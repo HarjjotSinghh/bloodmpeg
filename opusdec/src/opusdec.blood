@@ -1,0 +1,345 @@
+/// Decodes Opus: RFC 6716 with the changes of RFC 8251, and the channel mappings of RFC 7845. The sound is
+/// the same as FFmpeg's to within a unit of 16 bits, except where FFmpeg does not follow the RFC. Lost packets
+/// are not made up for.
+namespace opusdec
+
+/// Why a packet was refused.
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// The samples of one channel that a stream can hold: a packet of 120 ms and what was left of the last one.
+const ROOM: u64 = 6400
+/// 120 ms, the longest that one packet can last.
+const MOST_SAMPLES: u64 = 5760
+/// The most bytes of a frame.
+const MOST_BYTES: u64 = 1275
+/// The value of `Layout.map` for a channel without sound.
+pub const NO_CHANNEL: u8 = 255
+
+/// What the head of a file says about the streams in its packets.
+@derive(Copy)
+pub struct Layout {
+    /// 1 to 8.
+    pub channels: u64
+    /// The streams in each packet. The first `coupled` of them have two channels.
+    pub streams: u64
+    pub coupled: u64
+    /// Where the sound of each channel comes from: the channels of the streams, one after the other.
+    pub map: [u8; 8]
+    /// How much louder to make the sound, in 1/256 dB.
+    pub gain: i32
+}
+
+/// The layout of a file with one or two channels in one stream.
+pub fn layout_plain(channels: u64, gain: i32) -> Layout {
+    Layout { channels, streams: 1, coupled: channels - 1, map: [0, 1, 0, 0, 0, 0, 0, 0], gain }
+}
+
+@derive(Copy, Eq)
+enum Mode { None, Silk, Hybrid, Celt }
+
+/// What the first byte of a packet says about its frames: RFC 6716, section 3.1.
+@derive(Copy)
+struct Kind {
+    mode: Mode
+    /// The samples of a frame.
+    samples: u64
+    channels: u64
+    /// The rate of the SILK layer.
+    rate: u64
+    /// The CELT bands end before this one.
+    end: u64
+}
+
+/// One stream with its one or two channels.
+struct Stream {
+    channels: u64
+    celt: Celt
+    silk: Silk
+    up: Up
+    mode: Mode
+    /// The last frame ended with a frame of the CELT layer that starts the next one.
+    led_over: bool
+    /// The samples from `base` on that nobody has taken yet, the second channel `ROOM` behind the first.
+    sound: Vec<f32>
+    base: u64
+    /// Where the next frame starts.
+    at: u64
+    /// Room for the CELT layer and for the frame that leads over to another mode.
+    work: Vec<f32>
+    lead: Vec<f32>
+    /// The state of the range decoder behind the last frame, which encoders can tell too.
+    range: u32
+}
+
+pub struct Decoder { layout: Layout, streams: Vec<Stream>, gain: f32 }
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+fn stream_new(channels: u64) -> Stream {
+    Stream {
+        channels, celt: celt_new(), silk: silk_new(), up: up_new(), mode: .None, led_over: false
+        sound: Vec.filled<f32>(2 * ROOM, 0.0), base: 0, at: 0
+        work: Vec.filled<f32>(1920, 0.0), lead: Vec.filled<f32>(1920, 0.0), range: 0
+    }
+}
+
+/// Makes a decoder for the packets of one file.
+pub fn decoder_new(layout: Layout) -> Decoder fails { Error } {
+    refuse(layout.channels == 0 || layout.channels > 8, "Opus with ${layout.channels} channels is not supported")?
+    refuse(layout.streams == 0 || layout.streams > 8 || layout.coupled > layout.streams, "invalid Opus streams")?
+    for i in 0..layout.channels {
+        let from = layout.map[i]
+        refuse(from != NO_CHANNEL && from.to_u64() >= layout.streams + layout.coupled, "invalid Opus channel mapping")?
+    }
+    let streams: Vec<Stream> = []
+    for i in 0..layout.streams { streams.push(stream_new(if i < layout.coupled { 2 } else { 1 })) }
+    let gain = std.f64.pow(10.0, layout.gain.to_f64() / 5120.0).to_f32()
+    Decoder { layout, streams: move streams, gain }
+}
+
+fn read_kind(first: u8) -> Kind {
+    let config = first.to_u64() >> 3
+    let channels: u64 = if first & 4 != 0 { 2 } else { 1 }
+    if config < 12 {
+        let rate: u64 = [8000u64, 12000, 16000][config / 4]
+        Kind {
+            mode: .Silk, samples: [480u64, 960, 1920, 2880][config % 4], channels, rate
+            end: if config < 4 { 13 } else { 17 }
+        }
+    } else if config < 16 {
+        let end: u64 = if config < 14 { 19 } else { 21 }
+        Kind { mode: .Hybrid, samples: 480 << (config & 1), channels, rate: 16000, end }
+    } else {
+        let end = [13u64, 17, 19, 21][(config - 16) / 4]
+        Kind { mode: .Celt, samples: 120 << (config & 3), channels, rate: 0, end }
+    }
+}
+
+/// Where the frames of a packet are.
+struct Frames { count: u64, sizes: [u64; 48], at: u64, end: u64 }
+
+fn read_length(p: [u8], mut at: u64) -> u64 fails { Error } {
+    refuse(at >= p.len(), "truncated Opus packet")?
+    let size = p[at].to_u64()
+    at += 1
+    if size < 252 { return size }
+    refuse(at >= p.len(), "truncated Opus packet")?
+    at += 1
+    size + 4 * p[at - 1].to_u64()
+}
+
+/// Finds the frames of the packet at the start of `p`: RFC 6716, section 3.2. Only the `last` packet of
+/// several streams goes to the end of `p`. The others say how long they are, as in appendix B.
+fn read_frames(p: [u8], last: bool) -> Frames fails { Error } {
+    refuse(p.is_empty(), "empty Opus packet")?
+    let f = Frames { count: 1, sizes: [0; 48], at: 1, end: p.len() }
+    let code = p[0] & 3
+    let padding: u64 = 0
+    let equal = code < 2
+    if code == 1 || code == 2 { f.count = 2 }
+    if code == 3 {
+        refuse(p.len() < 2, "truncated Opus packet")?
+        f.count = (p[1] & 63).to_u64()
+        refuse(f.count == 0 || f.count > 48, "invalid Opus packet length")?
+        f.at = 2
+        if p[1] & 64 != 0 {
+            let more = true
+            while more {
+                refuse(f.at >= p.len(), "truncated Opus packet")?
+                more = p[f.at] == 255
+                padding += if more { 254 } else { p[f.at].to_u64() }
+                f.at += 1
+            }
+        }
+        equal = p[1] & 128 == 0
+    }
+    refuse(f.count * read_kind(p[0]).samples > MOST_SAMPLES, "invalid Opus packet length")?
+    let known: u64 = 0
+    if !equal {
+        for i in 0..f.count - 1 {
+            f.sizes[i] = read_length(p, mut f.at)?
+            known += f.sizes[i]
+        }
+    }
+    let size: u64 = 0
+    if last {
+        refuse(f.at + padding + known > p.len(), "truncated Opus packet")?
+        size = p.len() - f.at - padding - known
+        if equal {
+            refuse(size % f.count != 0, "invalid Opus packet length")?
+            size = size / f.count
+        }
+    } else { size = read_length(p, mut f.at)? }
+    f.sizes[f.count - 1] = size
+    if equal { for i in 0..f.count { f.sizes[i] = size } }
+    let end = f.at + padding
+    for i in 0..f.count {
+        refuse(f.sizes[i] > MOST_BYTES, "invalid Opus frame length")?
+        end += f.sizes[i]
+    }
+    refuse(end > p.len(), "truncated Opus packet")?
+    f.end = end
+    f
+}
+
+/// Decodes one packet and appends the samples that are finished to `out`, as 16-bit PCM with all channels in
+/// turn. At 8 kHz the last samples need the next packet, or `Decoder.finish`.
+pub fn Decoder.packet(mut d: Decoder, p: [u8], mut out: Vec<u8>) fails { Error } {
+    let from: u64 = 0
+    let samples: u64 = 0
+    for i in 0..d.streams.len() {
+        let rest = p[from..]
+        let frames = read_frames(rest, i + 1 == d.streams.len())?
+        let kind = read_kind(rest[0])
+        refuse(i > 0 && samples != frames.count * kind.samples, "the Opus streams of a packet differ in length")?
+        samples = frames.count * kind.samples
+        let at = frames.at
+        for j in 0..frames.count {
+            d.streams[i].frame(rest[at..at + frames.sizes[j]], kind)?
+            at += frames.sizes[j]
+        }
+        from += frames.end
+    }
+    d.give(mut out)
+}
+
+/// Appends the samples that waited for another packet.
+pub fn Decoder.finish(mut d: Decoder, mut out: Vec<u8>) {
+    for i in 0..d.streams.len() { d.streams[i].close() }
+    d.give(mut out)
+}
+
+/// How many samples are finished and not taken yet.
+fn Stream.ready(s: Stream) -> u64 {
+    (if s.up.rate == 0 { s.at } else { std.num.min(s.at, s.up.start + s.up.done) }) - s.base
+}
+
+/// Hands over what all streams have finished.
+fn Decoder.give(mut d: Decoder, mut out: Vec<u8>) {
+    let count = ROOM
+    for i in 0..d.streams.len() { count = std.num.min(count, d.streams[i].ready()) }
+    let channels = d.layout.channels
+    let at = out.len()
+    out.resize_u8(at + count * channels * 2, 0)
+    for k in 0..channels {
+        if d.layout.map[k] == NO_CHANNEL { continue }
+        let from = d.layout.map[k].to_u64()
+        let coupled = d.layout.coupled
+        let stream = if from < 2 * coupled { from / 2 } else { from - coupled }
+        let second = if from < 2 * coupled { from % 2 } else { 0 }
+        write_channel(d.streams[stream].sound, second * ROOM, count, d.gain, mut out, at + 2 * k, 2 * channels)
+    }
+    for i in 0..d.streams.len() { d.streams[i].drop_front(count) }
+}
+
+/// Writes `count` samples as 16-bit values, `step` bytes apart: rounded to the next one, or to the even one
+/// in the middle.
+fn write_channel(x: [f32], from: u64, count: u64, gain: f32, mut out: [u8], at: u64, step: u64) {
+    let by = gain * 32768.0
+    for i in 0..count {
+        let v = std.f32.round_ties_even(std.f32.clamp(x[from + i] * by, -32768.0, 32767.0))
+        std.bytes.store_u16_le_slice(mut out, at + i * step, v.to_i16().to_u16())
+    }
+}
+
+/// Forgets the first `count` samples.
+fn Stream.drop_front(mut s: Stream, count: u64) {
+    let rest = s.at - s.base - count
+    for k in 0u64..2 {
+        std.slice.copy_within<f32>(mut s.sound, k * ROOM, k * ROOM + count, rest)
+        std.slice.fill(mut s.sound.slice_mut(k * ROOM + rest, k * ROOM + rest + count), 0.0)
+    }
+    s.base += count
+}
+
+/// Makes all of what the SILK layer has said so far.
+fn Stream.close(mut s: Stream) {
+    s.up.run(s.at, true, s.channels, mut s.sound, s.base)
+    s.up.rate = 0
+}
+
+/// Decodes one frame.
+fn Stream.frame(mut s: Stream, d: [u8], kind: Kind) fails { Error } {
+    let r = range_new(d)
+    let size = d.len()
+    let leads = false
+    let first = false
+    if kind.mode == .Celt { s.close() } else {
+        s.speech(mut r, kind)
+        // A frame may bring another one, only for a change of the mode: section 4.5.1.
+        let bits = size.to_i64() * 8
+        leads = if kind.mode == .Silk { r.used() + 17 <= bits } else { r.used() + 37 <= bits && r.bit(12) }
+        if leads {
+            first = r.bit(1)
+            // FFmpeg counts the bit before too where it matters by a byte, and gets noise then.
+            let front = ((r.used() + 7) >> 3).to_u64()
+            let less = if kind.mode == .Hybrid { r.even(256).to_u64() + 2 } else { size - std.num.min(front, size) }
+            refuse(less > size || (size - less).to_i64() * 8 < r.used() - 1, "invalid Opus frame")?
+            size -= less
+            r.size = size
+        }
+        s.up.run(s.at + kind.samples, false, s.channels, mut s.sound, s.base)
+    }
+    s.range = 0
+    if leads && first { s.lead_frame(d[size..], kind) }
+    if kind.mode != .Silk {
+        let starts =
+            if kind.mode == .Celt { s.mode != .Celt && !s.led_over } else { s.mode != .Hybrid || (leads && first) }
+        if starts { s.celt.reset() }
+        let log: u64 = (kind.samples / 120).trailing_zeros()
+        s.celt.frame(
+            mut r, size, kind.channels, s.channels, log, if kind.mode == .Celt { 0 } else { 17 }, kind.end, mut s.work
+        )
+        let at = s.at - s.base
+        for k in 0..s.channels {
+            for i in 0..kind.samples { s.sound[k * ROOM + at + i] = s.sound[k * ROOM + at + i] + s.work[k * 960 + i] }
+        }
+    }
+    if leads && !first {
+        if kind.mode == .Silk { s.up.run(s.at + kind.samples, true, s.channels, mut s.sound, s.base) }
+        s.celt.reset()
+        s.lead_frame(d[size..], kind)
+    }
+    if leads { s.lead_over(first, kind.samples) }
+    s.range = s.range ^ r.range
+    s.led_over = leads && !first
+    s.mode = kind.mode
+    s.at += kind.samples
+}
+
+/// Decodes the SILK part of a frame.
+fn Stream.speech(mut s: Stream, mut r: Range, kind: Kind) {
+    if s.mode == .Celt { s.silk.reset() }
+    if s.up.rate != kind.rate {
+        s.close()
+        s.up.open(kind.rate, s.at)
+    }
+    s.silk.frame(mut r, kind.rate, kind.samples / 48, kind.channels, s.channels)
+    s.up.add(s.silk.sound, kind.samples * kind.rate / 48000, s.channels)
+}
+
+/// Decodes the CELT frame of 5 ms that leads over to or from another mode.
+fn Stream.lead_frame(mut s: Stream, d: [u8], kind: Kind) {
+    let r = range_new(d)
+    s.celt.frame(mut r, d.len(), kind.channels, s.channels, 1, 0, kind.end, mut s.lead)
+    s.range = r.range
+}
+
+/// Goes from the leading frame to the sound of a frame at its start, or the other way round at its end.
+fn Stream.lead_over(mut s: Stream, first: bool, samples: u64) {
+    let from = s.at - s.base + if first { 0 } else { samples - 120 }
+    for k in 0..s.channels {
+        let at = k * ROOM + from
+        for i in 0u64..120 {
+            let w = s.celt.wave.window[i] * s.celt.wave.window[i]
+            let v = s.lead[k * 960 + 120 + i]
+            if first {
+                s.sound[at + i] = s.lead[k * 960 + i]
+                s.sound[at + 120 + i] = v * (1.0 - w) + s.sound[at + 120 + i] * w
+            } else { s.sound[at + i] = s.sound[at + i] * (1.0 - w) + v * w }
+        }
+    }
+}

@@ -1,21 +1,16 @@
-/// MP3 (MPEG Layer III) to and from 16-bit PCM WAV, through mpg123 and LAME when they are installed.
-/// The libraries are opened when first used, so neither building nor other formats need them.
+/// MP3 (MPEG Layer III) to and from 16-bit PCM WAV. The mp3dec package decodes. LAME encodes when it
+/// is installed: it is opened when first used, so neither building nor decoding needs it.
 ///
-/// Blood parses the files. It gives mpg123 only checked frames, and cuts off the silence that the
-/// info frame says the encoder added, so that a file keeps its length.
+/// This package finds and checks the frames, and cuts off the silence that the info frame says the
+/// encoder added, so that a file keeps its length.
 namespace mp3
 
 @derive(Show, Eq)
 pub struct Error { pub reason: str }
 
 /// The C side, c/mp3.c. List it in `needs`, up to `main` or a test that provides it. Go through
-/// `decode` and `encode`: the operations here trust their handle.
+/// `encode`: the operations here trust their handle.
 pub extern service Native {
-    fn decoder_open(rate: u32, channels: u32, mut handle: u64) -> i32 = "bmpeg_mp3_decoder_open"
-    fn decoder_feed(handle: u64, data: [u8]) -> i32 = "bmpeg_mp3_decoder_feed"
-    fn decoder_read(handle: u64, mut out: [u8], mut done: u64) -> i32 = "bmpeg_mp3_decoder_read"
-    fn decoder_format(handle: u64, mut rate: u32, mut channels: u32) -> i32 = "bmpeg_mp3_decoder_format"
-    fn decoder_close(handle: u64) = "bmpeg_mp3_decoder_close"
     fn encoder_open(rate: u32, channels: u32, kbps: u32, mut handle: u64) -> i32 = "bmpeg_mp3_encoder_open"
     fn encoder_write(handle: u64, pcm: [u8], channels: u32, mut out: [u8]) -> i32 = "bmpeg_mp3_encoder_write"
     fn encoder_flush(handle: u64, mut out: [u8]) -> i32 = "bmpeg_mp3_encoder_flush"
@@ -27,31 +22,14 @@ pub extern service Native {
 const MAX_PCM: u64 = 256 * 1024 * 1024 - 44
 /// Samples by which every Layer III decoder runs late.
 const DECODER_DELAY: u64 = 529
-/// Bytes given to mpg123 at a time, and read back at a time.
-const CHUNK: u64 = 65536
 /// Samples per channel given to LAME at a time. The C side takes no more than this.
 const BLOCK: u64 = 1152
 /// More than LAME can write for one block, or when it is flushed.
 const PACKET: u64 = 16384
 
-// mpg123's messages.
-const NEED_MORE: i32 = -10
-const NEW_FORMAT: i32 = -11
-
 // kbit/s by bitrate index. MPEG-1 has its own, MPEG-2 and 2.5 share the other.
 const KBPS_1: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
 const KBPS_2: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
-
-@derive(Copy)
-struct Header {
-    /// The whole frame in bytes.
-    size: u64
-    /// Samples per channel.
-    samples: u64
-    rate: u64
-    channels: u64
-    kbps: u64
-}
 
 /// Where the audio is in a file.
 struct Layout {
@@ -59,7 +37,9 @@ struct Layout {
     start: u64
     end: u64
     frames: u64
-    first: Header
+    first: mp3dec.Head
+    /// The size of the free-format frames without their padding byte, or 0 in other files.
+    free: u64
     /// The info frame's offset, if there is one.
     info: Option<u64>
     /// Samples per channel to drop from the decoded sound.
@@ -79,31 +59,17 @@ fn has(d: [u8], at: u64, tag: str) -> bool {
     d.len() - at >= tag.len() && std.bytes.eq(d[at..at + tag.len()], tag)
 }
 
-/// Reads the four header bytes at `at`, which must be inside the file.
-fn header(d: [u8], at: u64) -> Header fails { Error } {
-    let version = d[at + 1] >> 3 & 3
-    let index = (d[at + 2] >> 4).to_u64()
-    let rate = (d[at + 2] >> 2 & 3).to_u64()
-    refuse(d[at] != 0xFF || d[at + 1] & 0xE0 != 0xE0 || version == 1, "no MP3 frame at byte $at")?
-    let layer = d[at + 1] >> 1 & 3
-    refuse(layer == 2 || layer == 3, "MPEG Layer I and II audio is not supported")?
-    refuse(layer != 1 || index == 15 || rate == 3, "no MP3 frame at byte $at")?
-    refuse(index == 0, "free-format MP3 is not supported")?
-    let hz = [44100u64, 48000, 32000][rate] / (if version == 3 { 1 } else if version == 2 { 2 } else { 4 })
-    let kbps = if version == 3 { KBPS_1[index] } else { KBPS_2[index] }
-    let samples: u64 = if version == 3 { 1152 } else { 576 }
-    Header {
-        size: samples / 8 * kbps * 1000 / hz + (d[at + 2] >> 1 & 1).to_u64(),
-        samples,
-        rate: hz,
-        channels: if d[at + 3] >> 6 == 3 { 1 } else { 2 },
-        kbps,
+/// Reads the four header bytes at `at`, which must be inside the file. `free` is the size of
+/// free-format frames, which do not say it.
+fn header(d: [u8], at: u64, free: u64) -> mp3dec.Head fails { Error } {
+    let .Some(h) = mp3dec.read_head(d, at) else {
+        let layer = d[at + 1] >> 1 & 3
+        let sync = d[at] == 0xFF && d[at + 1] & 0xE0 == 0xE0 && d[at + 1] >> 3 & 3 != 1
+        refuse(sync && layer >= 2, "MPEG Layer I and II audio is not supported")?
+        fail Error { reason: "no MP3 frame at byte $at" }
     }
-}
-
-/// The length of the side information after the header.
-fn side_size(h: Header) -> u64 {
-    if h.samples == 1152 { if h.channels == 2 { 32 } else { 17 } } else if h.channels == 2 { 17 } else { 9 }
+    if h.size == 0 && free != 0 { h.size = free + (if h.padded { 1 } else { 0 }) }
+    h
 }
 
 /// Skips ID3v2 tags and zeros in front of the first frame.
@@ -137,12 +103,21 @@ fn is_tail(d: [u8], at: u64) -> bool {
 fn scan(d: [u8]) -> Layout fails { Error } {
     let at = skip_tags(d)?
     refuse(d.len() - at < 4, "no MP3 frames")?
-    let first = header(d, at)?
+    let first = header(d, at, 0)?
+    let free: u64 = 0
+    if first.size == 0 {
+        // The distance to the next frame gives the size.
+        let .Some(size) = mp3dec.free_size(d, at) else {
+            fail Error { reason: "cannot find the end of the free-format MP3 frame at byte $at" }
+        }
+        free = size
+        first = header(d, at, free)?
+    }
     refuse(first.size > d.len() - at, "truncated MP3 frame at byte $at")?
 
     // A Xing or Info tag follows the side information. VBRI is always at 36.
     let frame = d[at..at + first.size]
-    let tag = 4 + side_size(first)
+    let tag = 4 + mp3dec.side_size(first)
     let info: Option<u64> = .None
     let promised: Option<u64> = .None
     let (delay, padding) = (0u64, 0u64)
@@ -172,8 +147,8 @@ fn scan(d: [u8]) -> Layout fails { Error } {
     while at < d.len() {
         if is_tail(d, at) { break }
         refuse(d.len() - at < 4, "truncated MP3 frame at byte $at")?
-        let h = header(d, at)?
-        refuse(h.rate != first.rate || h.channels != first.channels, "the MP3 format changes at byte $at")?
+        let h = header(d, at, free)?
+        refuse(h.rate != first.rate || h.channels != first.channels || h.size == 0, "the MP3 format changes at byte $at")?
         refuse(h.size > d.len() - at, "truncated MP3 frame at byte $at")?
         at += h.size
         frames += 1
@@ -187,7 +162,7 @@ fn scan(d: [u8]) -> Layout fails { Error } {
     let skip = if tagged { delay + DECODER_DELAY } else { 0 }
     let trim = if tagged && count >= frames && padding > DECODER_DELAY { padding - DECODER_DELAY } else { 0 }
     refuse(skip + trim >= frames * first.samples, "the MP3 has no sound left after trimming")?
-    Layout { start, end: at, frames, first, info, skip, trim }
+    Layout { start, end: at, frames, first, free, info, skip, trim }
 }
 
 fn sound_reason(e: sound.Error) -> str {
@@ -202,45 +177,23 @@ fn sound_reason(e: sound.Error) -> str {
 }
 
 /// Decodes an MP3 file to a 16-bit PCM WAV at its own sample rate, mono or stereo.
-pub fn decode(data: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+pub fn decode(data: [u8]) -> Vec<u8> fails { Error } {
     let layout = scan(data)?
     let h = layout.first
     let align = h.channels * 2
     let total = layout.frames * h.samples * align
     refuse(total > MAX_PCM, "decoded PCM exceeds 256 MiB")?
 
-    let handle: u64 = 0
-    let code = Native.decoder_open(h.rate.to_u32(), h.channels.to_u32(), mut handle)
-    refuse(code == 1, "MP3 decoding needs mpg123 (macOS: brew install mpg123, Debian: apt install libmpg123-0)")?
-    refuse(code != 0, "mpg123 could not start")?
-    defer Native.decoder_close(handle)
-
-    let pcm = std.bytes.Bytes.with_capacity(total)
-    let part = Vec.zeroed_u8(CHUNK)
+    let pcm = Vec.with_capacity<u8>(total)
+    let decoder = mp3dec.decoder_new()
     let at = layout.start
-    while at < layout.end {
-        let next = std.num.min(at + CHUNK, layout.end)
-        refuse(Native.decoder_feed(handle, data[at..next]) != 0, "mpg123 refused the MP3 data")?
-        at = next
-        loop {
-            let done: u64 = 0
-            let status = Native.decoder_read(handle, mut part, mut done)
-            refuse(done > CHUNK || done > total - pcm.len(), "mpg123 returned too much sound")?
-            pcm.push_bytes(part[0..done])
-            if status == NEED_MORE { break }
-            if status == NEW_FORMAT {
-                let (rate, channels) = (0u32, 0u32)
-                let bad = Native.decoder_format(handle, mut rate, mut channels) != 0
-                refuse(bad || rate.to_u64() != h.rate || channels.to_u64() != h.channels,
-                    "mpg123 returned an unexpected format")?
-                continue
-            }
-            refuse(status != 0, "mpg123 could not decode the MP3 (code $status)")?
-            refuse(done == 0, "mpg123 stopped early")?
-        }
+    for _ in 0..layout.frames {
+        let size = header(data, at, layout.free)?.size
+        decoder.frame(data[at..at + size], mut pcm)
+        at += size
     }
-    refuse(pcm.len() != total, "damaged MP3: mpg123 returned ${pcm.len()} of $total bytes")?
-    let kept = pcm.view_of()[layout.skip * align..total - layout.trim * align]
+    refuse(pcm.len() != total, "damaged MP3: ${pcm.len()} of $total bytes of sound")?
+    let kept = pcm[layout.skip * align..total - layout.trim * align]
     try { sound.pcm_to_wav(kept, h.rate.to_u32(), h.channels.to_u8())? }
         catch { e => fail Error { reason: sound_reason(e) } }
 }
@@ -338,8 +291,8 @@ fn put(mut d: Vec<u8>, at: u64, value: u64, bytes: u64) {
 
 /// A silent frame with an Info tag and LAME's extension: the frame count, a table for seeking, and
 /// the delay and padding. It has the lowest bitrate from the sound's own upwards that has the room.
-fn info_frame(data: [u8], h: Header, frames: u64, delay: u64, padding: u64) -> Vec<u8> {
-    let tag = 4 + side_size(h)
+fn info_frame(data: [u8], h: mp3dec.Head, frames: u64, delay: u64, padding: u64) -> Vec<u8> {
+    let tag = 4 + mp3dec.side_size(h)
     let lame = tag + 8 + 4 + 4 + 100
     let index = (data[2] >> 4).to_u64()
     let size: u64 = 0

@@ -43,10 +43,12 @@ mkdir -p "$w/webm/src" "$w/opus" "$w/convert" "$w/avconvert"
 cp "$here/package.blood" "$w/webm/"
 for s in webm rate ivf codec demux mux opustrack avmux; do cp "$here/src/$s.blood" "$w/webm/src/"; done
 cp "$here/tests/convert.blood" "$w/convert/"
-# The webm package reads Ogg with the opus package, which needs sound and the locked packages.
+# The webm package reads Ogg with the opus package, which needs opusdec, sound and the locked packages.
 cp -R "$root/opus/package.blood" "$root/opus/src" "$root/opus/c" "$w/opus/"
 mkdir -p "$w/sound"
 cp -R "$root/sound/package.blood" "$root/sound/src" "$w/sound/"
+mkdir -p "$w/opusdec"
+cp -R "$root/opusdec/package.blood" "$root/opusdec/src" "$w/opusdec/"
 cp "$root/package.lock" "$w/"
 cat > "$w/avconvert/avconvert.blood" <<'EOF'
 // Joins two files: avconvert IVF OGG OUTPUT
@@ -65,7 +67,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 }
 EOF
-echo 'Workspace { toolchain: "0.0.21", members: ["webm", "opus", "sound", "convert", "avconvert"] }' > "$w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.21", members: ["webm", "opus", "opusdec", "sound", "convert", "avconvert"] }' > "$w/workspace.blood"
 for p in convert avconvert; do
     echo "Package { name: \"$p\", entry: \"$p.main\", deps: [Dep { name: \"webm\", allow_ffi: true }] }" > "$w/$p/package.blood"
 done

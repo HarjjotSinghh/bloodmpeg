@@ -842,6 +842,14 @@ def null_output():
     suite("null_output.py")
 
 
+def mp3_decode():
+    suite("mp3_decode.py")
+
+
+def opus_decode():
+    suite("opus_decode.py")
+
+
 def ffprobe_output():
     suite("ffprobe_output.py")
 
@@ -930,6 +938,8 @@ with tempfile.TemporaryDirectory() as tmp:
     ass_subtitles()
     cli_options()
     null_output()
+    mp3_decode()
+    opus_decode()
     ffprobe_output()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()

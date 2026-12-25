@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks the package against FFmpeg in both directions, in a private directory. FFmpeg is used here
-# only, never by the package. Needs libopus, an FFmpeg built with it, and Python.
+# only, never by the package. Encoding needs libopus, and the test an FFmpeg built with it, and Python.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$here/.." && pwd)
@@ -10,7 +10,7 @@ trap 'rm -rf "$f"' EXIT
 
 mkdir -p "$f/w/opus" "$f/w/opusconvert" "$f/w/.blood"
 cp -R "$here/package.blood" "$here/src" "$here/c" "$f/w/opus/"
-cp -R "$root/sound" "$root/package.lock" "$f/w/"
+cp -R "$root/sound" "$root/opusdec" "$root/package.lock" "$f/w/"
 # Only a program's root can provide the C side, so this cannot be a file of the package.
 cat > "$f/w/opusconvert/convert.blood" <<'EOF'
 // Converts one file: decode|encode BITRATE INPUT OUTPUT
@@ -32,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 }
 EOF
 if [ -d "$root/.blood/pkgs" ]; then cp -R "$root/.blood/pkgs" "$f/w/.blood/"; fi
-echo 'Workspace { toolchain: "0.0.21", members: ["opus", "sound", "opusconvert"] }' > "$f/w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.21", members: ["opus", "opusdec", "sound", "opusconvert"] }' > "$f/w/workspace.blood"
 echo 'Package { name: "opusconvert", entry: "opusconvert.main", deps: [Dep { name: "opus", allow_ffi: true }] }' \
     > "$f/w/opusconvert/package.blood"
 (cd "$f/w" && "$blood" pkg fetch && "$blood" build opusconvert.main --release -o "$f/convert")

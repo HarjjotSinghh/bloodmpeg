@@ -1,0 +1,277 @@
+namespace opusdec
+
+const PI: f64 = 3.14159265358979323846
+/// How far a block reaches into the next one, in samples.
+const LAP: u64 = 120
+/// The factors of the transforms of 60, 120, 240 and 480 points.
+const FACTORS: [u64; 20] = [4, 3, 5, 0, 0, 4, 2, 3, 5, 0, 4, 4, 3, 5, 0, 4, 4, 2, 3, 5]
+
+/// Four complex values.
+struct Four {
+    re: simd<f32, 4>
+    im: simd<f32, 4>
+}
+
+/// The inverse transform of CELT from 120, 240, 480 or 960 frequency lines to as many samples. It is a DCT
+/// of type IV, made from a complex Fourier transform of half the size.
+struct Wave {
+    /// By size: the turns before and after the Fourier transform, cosines and then sines, 480 of each.
+    before: Vec<f32>
+    after: Vec<f32>
+    /// The turns inside the Fourier transform, by size and stage, and where each stage begins.
+    turns: Vec<f32>
+    starts: [u64; 20]
+    /// Half of a window, as long as the lap.
+    window: [f32; 120]
+    /// Work space: real parts, then imaginary parts from 480 on.
+    a: Vec<f32>
+    b: Vec<f32>
+    /// The result of the last transform.
+    sound: Vec<f32>
+}
+
+fn wave_new() -> Wave {
+    let w = Wave {
+        before: Vec.filled<f32>(4 * 960, 0.0), after: Vec.filled<f32>(4 * 960, 0.0), turns: Vec.with_capacity<f32>(8192)
+        starts: [0; 20], window: [0.0; 120], a: Vec.filled<f32>(960, 0.0), b: Vec.filled<f32>(960, 0.0)
+        sound: Vec.filled<f32>(960, 0.0)
+    }
+    for i in 0u64..LAP {
+        let s = std.f64.sin(PI / 2.0 * (i.to_f64() + 0.5) / 120.0)
+        w.window[i] = std.f64.sin(PI / 2.0 * s * s).to_f32()
+    }
+    for size in 0u64..4 {
+        let half = 60u64 << size
+        for m in 0..half {
+            let first = PI * (4 * m + 1).to_f64() / (8 * half).to_f64()
+            let last = PI * m.to_f64() / (2 * half).to_f64()
+            w.before[size * 960 + m] = std.f64.cos(first).to_f32()
+            w.before[size * 960 + 480 + m] = std.f64.sin(first).to_f32()
+            w.after[size * 960 + m] = std.f64.cos(last).to_f32()
+            w.after[size * 960 + 480 + m] = std.f64.sin(last).to_f32()
+        }
+        let rest = half
+        for stage in 0u64..5 {
+            let factor = FACTORS[size * 5 + stage]
+            w.starts[size * 5 + stage] = w.turns.len()
+            if factor == 0 { continue }
+            for p in 0..rest / factor {
+                for k in 1..factor {
+                    let angle = 2.0 * PI * (p * k).to_f64() / rest.to_f64()
+                    w.turns.push(std.f64.cos(angle).to_f32())
+                    w.turns.push(-std.f64.sin(angle).to_f32())
+                }
+            }
+            rest = rest / factor
+        }
+    }
+    move w
+}
+
+@inline(always)
+fn four(v: [f32], at: u64) -> Four {
+    Four { re: std.simd.f32x4.load_slice(v, at), im: std.simd.f32x4.load_slice(v, at + 480) }
+}
+
+@inline(always)
+fn plus(a: Four, b: Four) -> Four { Four { re: std.simd.f32x4.add(a.re, b.re), im: std.simd.f32x4.add(a.im, b.im) } }
+
+@inline(always)
+fn minus(a: Four, b: Four) -> Four { Four { re: std.simd.f32x4.sub(a.re, b.re), im: std.simd.f32x4.sub(a.im, b.im) } }
+
+/// a + b * by
+@inline(always)
+fn plus_part(a: Four, b: Four, by: f32) -> Four {
+    let by = std.simd.f32x4.splat(by)
+    Four { re: std.simd.f32x4.fma(b.re, by, a.re), im: std.simd.f32x4.fma(b.im, by, a.im) }
+}
+
+/// a * by, turned a quarter back: times -i.
+@inline(always)
+fn quarter(a: Four, by: f32) -> Four {
+    let by = std.simd.f32x4.splat(by)
+    Four { re: std.simd.f32x4.mul(a.im, by), im: std.simd.f32x4.neg(std.simd.f32x4.mul(a.re, by)) }
+}
+
+@inline(always)
+fn turned(a: Four, re: simd<f32, 4>, im: simd<f32, 4>) -> Four {
+    Four {
+        re: std.simd.f32x4.sub(std.simd.f32x4.mul(a.re, re), std.simd.f32x4.mul(a.im, im))
+        im: std.simd.f32x4.fma(a.re, im, std.simd.f32x4.mul(a.im, re))
+    }
+}
+
+/// Stores `a`, turned by entry `k` - 1 of the turns from `at` on.
+@inline(always)
+fn put(a: Four, turns: [f32], at: u64, k: u64, mut out: [f32], to: u64) {
+    let i = at + 2 * (k - 1)
+    let v = turned(a, std.simd.f32x4.splat(turns[i]), std.simd.f32x4.splat(turns[i + 1]))
+    std.simd.f32x4.store_slice(v.re, mut out, to)
+    std.simd.f32x4.store_slice(v.im, mut out, to + 480)
+}
+
+/// The first stage, always of factor 4. Its results are not side by side.
+fn first_stage(x: [f32], mut y: [f32], half: u64, turns: [f32]) {
+    let m = half / 4
+    let p: u64 = 0
+    while p < m {
+        // 60 points have 15 groups: the last four go over one group again.
+        let from = std.num.min(p, m - 4)
+        let a = four(x, from)
+        let b = four(x, from + m)
+        let c = four(x, from + 2 * m)
+        let d = four(x, from + 3 * m)
+        let s0 = plus(a, c)
+        let s1 = minus(a, c)
+        let s2 = plus(b, d)
+        let s3 = quarter(minus(b, d), 1.0)
+        spread_out(plus(s0, s2), turns, from, 0, mut y)
+        spread_out(plus(s1, s3), turns, from, 1, mut y)
+        spread_out(minus(s0, s2), turns, from, 2, mut y)
+        spread_out(minus(s1, s3), turns, from, 3, mut y)
+        p += 4
+    }
+}
+
+@inline(always)
+fn spread_out(a: Four, turns: [f32], from: u64, k: u64, mut y: [f32]) {
+    let re = std.simd.f32x4.to_array(a.re)
+    let im = std.simd.f32x4.to_array(a.im)
+    for i in 0u64..4 {
+        let to = 4 * (from + i) + k
+        if k == 0 {
+            y[to] = re[i]
+            y[to + 480] = im[i]
+        } else {
+            let at = 6 * (from + i) + 2 * (k - 1)
+            y[to] = re[i] * turns[at] - im[i] * turns[at + 1]
+            y[to + 480] = re[i] * turns[at + 1] + im[i] * turns[at]
+        }
+    }
+}
+
+/// One later stage: `groups` groups of `factor` points, for `side` transforms side by side, a multiple of 4.
+fn stage(x: [f32], mut y: [f32], factor: u64, groups: u64, side: u64, turns: [f32]) {
+    for p in 0..groups {
+        let at = p * (factor - 1) * 2
+        let q: u64 = 0
+        while q < side {
+            let from = q + side * p
+            let to = q + side * factor * p
+            let step = side * groups
+            let a = four(x, from)
+            let b = four(x, from + step)
+            if factor == 2 {
+                store(plus(a, b), mut y, to)
+                put(minus(a, b), turns, at, 1, mut y, to + side)
+            } else if factor == 3 {
+                three(a, b, four(x, from + 2 * step), turns, at, mut y, to, side)
+            } else if factor == 4 {
+                let c = four(x, from + 2 * step)
+                let d = four(x, from + 3 * step)
+                let s0 = plus(a, c)
+                let s1 = minus(a, c)
+                let s2 = plus(b, d)
+                let s3 = quarter(minus(b, d), 1.0)
+                store(plus(s0, s2), mut y, to)
+                put(plus(s1, s3), turns, at, 1, mut y, to + side)
+                put(minus(s0, s2), turns, at, 2, mut y, to + 2 * side)
+                put(minus(s1, s3), turns, at, 3, mut y, to + 3 * side)
+            } else {
+                let rest = [from + 2 * step, from + 3 * step, from + 4 * step]
+                five(a, b, four(x, rest[0]), four(x, rest[1]), four(x, rest[2]), turns, at, mut y, to, side)
+            }
+            q += 4
+        }
+    }
+}
+
+@inline(always)
+fn store(a: Four, mut y: [f32], to: u64) {
+    std.simd.f32x4.store_slice(a.re, mut y, to)
+    std.simd.f32x4.store_slice(a.im, mut y, to + 480)
+}
+
+@inline(always)
+fn three(a: Four, b: Four, c: Four, turns: [f32], at: u64, mut y: [f32], to: u64, side: u64) {
+    let sum = plus(b, c)
+    let less = quarter(minus(b, c), 0.8660254)
+    let mid = plus_part(a, sum, -0.5)
+    store(plus(a, sum), mut y, to)
+    put(plus(mid, less), turns, at, 1, mut y, to + side)
+    put(minus(mid, less), turns, at, 2, mut y, to + 2 * side)
+}
+
+@inline(always)
+fn five(
+    a: Four, b: Four, c: Four, d: Four, e: Four, turns: [f32], at: u64, mut y: [f32], to: u64, side: u64
+) {
+    let s1 = plus(b, e)
+    let s2 = plus(c, d)
+    let d1 = minus(b, e)
+    let d2 = minus(c, d)
+    let m1 = plus_part(plus_part(a, s1, 0.309017), s2, -0.809017)
+    let m2 = plus_part(plus_part(a, s1, -0.809017), s2, 0.309017)
+    let t1 = plus(quarter(d1, 0.95105652), quarter(d2, 0.58778525))
+    let t2 = minus(quarter(d1, 0.58778525), quarter(d2, 0.95105652))
+    store(plus(a, plus(s1, s2)), mut y, to)
+    put(plus(m1, t1), turns, at, 1, mut y, to + side)
+    put(plus(m2, t2), turns, at, 2, mut y, to + 2 * side)
+    put(minus(m2, t2), turns, at, 3, mut y, to + 3 * side)
+    put(minus(m1, t1), turns, at, 4, mut y, to + 4 * side)
+}
+
+/// Transforms 120 << `size` lines, `step` apart from `from` on, into `sound`.
+fn Wave.transform(mut w: Wave, lines: [f32], from: u64, step: u64, size: u64) {
+    let half = 60u64 << size
+    let turn = size * 960
+    for m in 0..half {
+        let re = lines[from + 2 * m * step]
+        let im = lines[from + (2 * half - 1 - 2 * m) * step]
+        let c = w.before[turn + m]
+        let s = w.before[turn + 480 + m]
+        w.a[m] = re * c + im * s
+        w.a[m + 480] = im * c - re * s
+    }
+    first_stage(w.a, mut w.b, half, w.turns.view_of()[w.starts[size * 5]..])
+    let side: u64 = 4
+    let groups = half / 4
+    let in_b = true
+    for i in 1u64..5 {
+        let factor = FACTORS[size * 5 + i]
+        if factor == 0 { break }
+        groups = groups / factor
+        let turns = w.turns.view_of()[w.starts[size * 5 + i]..]
+        if in_b { stage(w.b, mut w.a, factor, groups, side, turns) } else {
+            stage(w.a, mut w.b, factor, groups, side, turns)
+        }
+        in_b = !in_b
+        side = side * factor
+    }
+    if !in_b { std.mem.swap(mut w.a, mut w.b) }
+    for k in 0..half {
+        let c = w.after[turn + k]
+        let s = w.after[turn + 480 + k]
+        let re = w.b[k]
+        let im = w.b[k + 480]
+        w.sound[2 * k] = re * c + im * s
+        w.sound[2 * half - 1 - 2 * k] = re * s - im * c
+    }
+}
+
+/// Transforms a block and joins it to the one before, of which `over` holds the end from `kept` on.
+fn Wave.block(
+    mut w: Wave, lines: [f32], from: u64, step: u64, size: u64, mut out: [f32], to: u64, mut over: [f32], kept: u64
+) {
+    w.transform(lines, from, step, size)
+    let n = 120u64 << size
+    for i in 0u64..60 {
+        out[to + i] = w.sound[n - 60 + i] * w.window[i] + over[kept + i]
+        out[to + 60 + i] = over[kept + 60 + i] - w.sound[n - 1 - i] * w.window[60 + i]
+    }
+    for i in 120..n { out[to + i] = -w.sound[n + 59 - i] }
+    for i in 0u64..60 {
+        over[kept + i] = -w.sound[59 - i] * w.window[119 - i]
+        over[kept + 60 + i] = -w.sound[i] * w.window[59 - i]
+    }
+}
