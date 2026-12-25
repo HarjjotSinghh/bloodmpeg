@@ -202,7 +202,7 @@ def test_refused(tmp):
     for ext in ("wav", "m4a", "mp3", "flac", "aac"):
         bmpeg("-i", d / f"s.{ext}", "-c", "copy", d / "no.webm", reject="WebM holds only")
     bmpeg("-i", d / "f.mp4", "-map", "0:a:3", "-vn", "-c", "copy", d / "no.mka", reject="-map")
-    bmpeg("-i", d / "f.mkv", "-ss", "20", "-c", "copy", d / "no.mkv", reject="no video keyframe")
+    bmpeg("-i", d / "f.mkv", "-ss", "20", "-c", "copy", d / "no.mkv", reject="no video frames")
 
 
 def test_damaged(tmp):
