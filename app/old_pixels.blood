@@ -1,0 +1,174 @@
+namespace app
+
+// Sample conversions for the older video formats. The inner functions work on pieces of a fixed
+// length, which lets the compiler use vector instructions.
+
+/// The ordered dither that FFmpeg's scaler adds when it brings samples to 8 bits, in 128ths of a
+/// step. It keeps smooth ramps free of bands. The rows are twice as long as the pattern.
+const OLD_DITHER: [[u32; 16]; 8] = [
+    [36, 68, 60, 92, 34, 66, 58, 90, 36, 68, 60, 92, 34, 66, 58, 90],
+    [100, 4, 124, 28, 98, 2, 122, 26, 100, 4, 124, 28, 98, 2, 122, 26],
+    [52, 84, 44, 76, 50, 82, 42, 74, 52, 84, 44, 76, 50, 82, 42, 74],
+    [116, 20, 108, 12, 114, 18, 106, 10, 116, 20, 108, 12, 114, 18, 106, 10],
+    [32, 64, 56, 88, 38, 70, 62, 94, 32, 64, 56, 88, 38, 70, 62, 94],
+    [96, 0, 120, 24, 102, 6, 126, 30, 96, 0, 120, 24, 102, 6, 126, 30],
+    [48, 80, 40, 72, 54, 86, 46, 78, 48, 80, 40, 72, 54, 86, 46, 78],
+    [112, 16, 104, 8, 118, 22, 110, 14, 112, 16, 104, 8, 118, 22, 110, 14]
+]
+
+/// Brings `v`, a sample of `depth` bits, to 8 bits.
+@inline(always)
+fn old_dithered(v: u32, add: u32, depth: u32) -> u8 {
+    std.num.min((((v << ((15 - depth) & 7)) + add) >> 7), 255).to_u8()
+}
+
+@inline(always)
+fn old_dither16(mut to: [u8], from: [u16], add: [u32; 16], depth: u32) {
+    if to.len() != 16 || from.len() != 16 { return }
+    for x in 0u64..16 { to[x] = old_dithered(from[x].to_u32(), add[x], depth) }
+}
+
+/// Brings line `y` of a plane from `depth` bits, 8 to 15, to 8 bits.
+fn old_dither(mut to: [u8], from: [u16], y: u64, depth: u32) {
+    let n = std.num.min(to.len(), from.len())
+    let add = OLD_DITHER[y & 7]
+    let x: u64 = 0
+    while x + 16 <= n {
+        old_dither16(mut to[x..x + 16], from[x..x + 16], add, depth)
+        x += 16
+    }
+    while x < n {
+        to[x] = old_dithered(from[x].to_u32(), add[x & 7], depth)
+        x += 1
+    }
+}
+
+/// Brings line `y` of a full range plane, such as alpha, from 12 to 8 bits. The largest value stays
+/// the largest.
+@overflow(wrap)
+fn old_dither_full(mut to: [u8], from: [u16], y: u64) {
+    let n = std.num.min(to.len(), from.len())
+    let add = OLD_DITHER[y & 7]
+    for x in 0..n {
+        let v = from[x].to_u32()
+        to[x] = (((v - (v >> 8) + (add[x & 7] >> 3)) >> 4) & 255).to_u8()
+    }
+}
+
+/// Sums of each sample with the one below it.
+fn old_sum_two(mut to: [u16], above: [u16], below: [u16]) {
+    let n = to.len()
+    if above.len() != n || below.len() != n { return }
+    for x in 0u64..n { to[x] = above[x].wrapping_add(below[x]) }
+}
+
+/// Sums of each pair of samples with the pair below it.
+fn old_sum_four(mut to: [u16], above: [u16], below: [u16]) {
+    let n = above.len()
+    if below.len() != n || to.len() != (n + 1) / 2 { return }
+    for x in 0u64..n / 2 {
+        to[x] = above[x * 2].wrapping_add(above[x * 2 + 1]).wrapping_add(below[x * 2]).wrapping_add(below[x * 2 + 1])
+    }
+    if n % 2 == 1 { to[n / 2] = above[n - 1].wrapping_add(below[n - 1]).wrapping_mul(2) }
+}
+
+/// Averages of each sample with the one below it.
+fn old_mean_rows(mut to: [u8], above: [u8], below: [u8]) {
+    let n = to.len()
+    if above.len() != n || below.len() != n { return }
+    for x in 0u64..n { to[x] = ((above[x].to_u32() + below[x].to_u32() + 1) >> 1).to_u8() }
+}
+
+/// Averages of each pair of samples of a line.
+fn old_mean_pairs(mut to: [u8], from: [u8]) {
+    let n = from.len()
+    if to.len() != (n + 1) / 2 { return }
+    for x in 0u64..n / 2 { to[x] = ((from[x * 2].to_u32() + from[x * 2 + 1].to_u32() + 1) >> 1).to_u8() }
+    if n % 2 == 1 { to[n / 2] = from[n - 1] }
+}
+
+/// Turns planar 4:2:2 samples into 4:2:0 with the mean of every two chroma lines.
+fn old_halve_lines(pixels: [u8], width: u64, height: u64) -> Vec<u8> {
+    let cw = (width + 1) / 2
+    let ch = (height + 1) / 2
+    let out = std.slice.to_vec(pixels[0..width * height])
+    let row: Vec<u8> = Vec.filled<u8>(cw, 0)
+    for plane in 0u64..2 {
+        let start = width * height + plane * cw * height
+        for y in 0..ch {
+            let above = start + y * 2 * cw
+            let below = if y * 2 + 1 < height { above + cw } else { above }
+            old_mean_rows(mut row, pixels[above..above + cw], pixels[below..below + cw])
+            out.push_bytes(row)
+        }
+    }
+    out
+}
+
+/// Factor and offset that bring full range samples to `span` steps above 16, as in FFmpeg's scaler.
+fn old_range(span: i32) -> (i32, i32) {
+    let factor = ((span << 21) / 255 + 127) >> 7
+    (factor, ((span + 16) << 21) - (255 << 7) * factor + (1 << 13))
+}
+
+@inline(always)
+@overflow(wrap)
+fn old_ranged(v: u8, factor: i32, offset: i32) -> u8 {
+    std.num.clamp(((((v.to_i32() << 7) * factor + offset) >> 14) + 64) >> 7, 0, 255).to_u8()
+}
+
+/// Brings full range samples to limited range: `span` is 219 for luma and 224 for chroma.
+fn old_limit(mut d: [u8], span: i32) {
+    let (factor, offset) = old_range(span)
+    for x in 0u64..d.len() { d[x] = old_ranged(d[x], factor, offset) }
+}
+
+fn old_jpeg_picture(d: [u8], lines: u64) -> jpeg.Planar fails { Problem } {
+    let p = try { jpeg.decode_planar(d, lines, 4096 * 4096)? }
+        catch { jpeg.Error { reason } => fail Problem { message: "Motion JPEG: $reason" } }
+    old_refuse(p.hsub > 2 || p.vsub > 2, "Motion JPEG with this chroma layout is not supported")?
+    p
+}
+
+/// Adds a chroma plane of `p` to `out` at half the size of the picture in both directions.
+fn old_jpeg_chroma(plane: [u8], p: jpeg.Planar, mut out: Vec<u8>) {
+    let stride = (p.width + p.hsub - 1) / p.hsub
+    let lines = (p.height + p.vsub - 1) / p.vsub
+    let half = (p.width + 1) / 2
+    if p.hsub == 2 && p.vsub == 2 {
+        out.push_bytes(plane)
+        return
+    }
+    let upper: Vec<u8> = Vec.zeroed_u8(half)
+    let lower: Vec<u8> = Vec.zeroed_u8(half)
+    let row: Vec<u8> = Vec.zeroed_u8(half)
+    for y in 0u64..(p.height + 1) / 2 {
+        let one = if p.vsub == 1 { y * 2 } else { y }
+        let two = if p.vsub == 1 { std.num.min(y * 2 + 1, lines - 1) } else { y }
+        let above = plane[one * stride..(one + 1) * stride]
+        let below = plane[two * stride..(two + 1) * stride]
+        if p.hsub == 1 {
+            old_mean_pairs(mut upper, above)
+            old_mean_pairs(mut lower, below)
+            old_mean_rows(mut row, upper, lower)
+        } else { old_mean_rows(mut row, above, below) }
+        out.push_bytes(row)
+    }
+}
+
+/// A JPEG picture as limited range 4:2:0.
+fn old_jpeg_small(move p: jpeg.Planar) -> Vec<u8> {
+    let luma = p.width * p.height
+    let size = luma + (p.width + 1) / 2 * ((p.height + 1) / 2) * 2
+    let out = std.mem.take(mut p.y)
+    out.reserve(size - luma)
+    if p.cb.is_empty() {
+        out.append_move(Vec.filled<u8>(size - luma, 128))
+    } else {
+        old_jpeg_chroma(p.cb, p, mut out)
+        old_jpeg_chroma(p.cr, p, mut out)
+    }
+    old_limit(mut out[0..luma], 219)
+    old_limit(mut out[luma..], 224)
+    out
+}

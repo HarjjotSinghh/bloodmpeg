@@ -3,8 +3,8 @@ filters of bmpeg with FFmpeg.
 
 Usage: python3 tests/xfade.py /absolute/path/to/bmpeg
 Both programs write FFV1 in MKV. Packet times must be equal to the millisecond, and pixels equal
-unless a case states the smallest accepted PSNR. FFmpeg crossfades in 4:4:4, so chroma is resampled
-twice there: the luma of a crossfade must be equal, and its chroma may be CHROMA levels away.
+unless a case states the smallest accepted PSNR. The chroma of a crossfade may be CHROMA levels away.
+Processors other than x86 round blends in another way: see `near_chroma` in graphs.py.
 """
 import sys
 from pathlib import Path
@@ -13,14 +13,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import graphs
 from graphs import base, i, table
 
-CHROMA = 2
-KINDS = ["fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright", "slideup",
-         "slidedown", "dissolve", "fadeblack", "fadewhite"]
+CHROMA = 0
+KINDS = """fade wipeleft wiperight wipeup wipedown slideleft slideright slideup slidedown circlecrop rectcrop distance
+fadeblack fadewhite radial smoothleft smoothright smoothup smoothdown circleopen circleclose vertopen vertclose horzopen
+horzclose dissolve pixelize diagtl diagtr diagbl diagbr hlslice hrslice vuslice vdslice hblur fadegrays wipetl wipetr
+wipebl wipebr squeezeh squeezev zoomin fadefast fadeslow hlwind hrwind vuwind vdwind coverleft coverright coverup
+coverdown revealleft revealright revealup revealdown""".split()
+# Expressions of `custom`: a wipe, a fade, pictures read at other places, and results out of range.
+# None uses `st`: FFmpeg's threads share its registers, so the pixels change from run to run.
+CUSTOM = {
+    "wipe": "if(gt(X,W*P),B,A)",
+    "fade": "A*P+B*(1-P)",
+    "moved": "a0(X,H-Y)*P+b1(Y,X)*(1-P)+PLANE*300",
+    "kept": "X/W*a2(X+0.7,Y)+(1-X/W)*b0(-1,Y)-40",
+}
 
 
 def crossings():
     ab = i("a.mp4", "b.mp4")
     rows = [(f"x_{kind}", ab, f"[0:v][1:v]xfade=transition={kind}:duration=0.5:offset=0.8") for kind in KINDS]
+    rows += [(f"x_custom_{name}", ab, f"[0:v][1:v]xfade=transition=custom:duration=0.5:offset=0.8:expr='{expr}'")
+             for name, expr in CUSTOM.items()]
     rows += [
         ("x_default", i("a.mp4", "b.mp4"), "[0:v][1:v]xfade=duration=0.4"),
         ("x_late", ab, "[0:v][1:v]xfade=wipeleft:0.6:1.3"),
@@ -31,7 +44,7 @@ def crossings():
         ("x_fps", i("a.mp4", "c10.mp4"), "[0:v]fps=20[x];[1:v]fps=20[y];[x][y]xfade=duration=0.5:offset=0.6"),
         ("x_scaled", i("a.mp4", "small.mp4"), "[1:v]pad=160:96:48:24[y];[0:v][y]xfade=duration=0.4:offset=1"),
     ]
-    table("xfade", [(*row, {"chroma": CHROMA}) for row in rows])
+    table("xfade", [(*row, {"chroma": CHROMA, "noise": row[0] == "x_dissolve"}) for row in rows])
 
 
 def sound_crossings():
@@ -82,7 +95,8 @@ def refusals():
     ab = i("a.mp4", "b.mp4")
     pair = [(i("a.mp4", "small.mp4"), "[0:v][1:v]xfade=duration=0.5:offset=0.5"),
             (i("a.mp4", "c10.mp4"), "[0:v][1:v]xfade=duration=0.5:offset=0.5")]
-    pair += [(ab, f"[0:v][1:v]xfade={spec}") for spec in ["nosuch:0.5:0.5", "bogus=1", "duration=-1", "offset=abc"]]
+    pair += [(ab, f"[0:v][1:v]xfade={spec}") for spec in ["nosuch:0.5:0.5", "bogus=1", "duration=-1", "offset=abc", "custom:0.5:0.5",
+        "custom:0.5:0.5:expr=nosuch(X)", "custom:0.5:0.5:expr='A+'", "custom:0.5:0.5:expr=a9(X)", "expr='((((':transition=custom"]]
     pair += [(i("small.mp4"), f"[0:v]{spec}[v]") for spec in [
         "loop=-1:10", "loop=99999999:10", "tpad=stop=-1", "tpad=start=99999999", "tpad=bogus=1",
         "tpad=start_mode=nope", "tile=0x1", "tile=200x200", "tile=2x2:nb_frames=9", "tile=axb", "select=nosuch(n)", "select=0",

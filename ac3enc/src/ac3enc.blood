@@ -1,0 +1,196 @@
+namespace ac3enc
+
+// AC-3 encoding, from ATSC A/52.
+//
+// A frame holds six blocks of 256 samples for each channel. Every block becomes 256 spectral
+// lines, or two times 128 where a sudden sound would otherwise be heard too early. The exponents
+// of the lines are shared between blocks and neighbours as far as that saves bits, and decide by
+// the model of hearing in package ac3 where the noise may go. One number for the whole frame, the
+// noise offset, is then set as high as the size of the frame allows.
+//
+// Sound comes out 256 samples late, because the first block reaches back before the sound. Like
+// FFmpeg the encoder makes no frame for the 256 samples that the last block lacks.
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Samples per channel in a frame, and how late a decoder gives them back.
+pub const FRAME: u64 = 1536
+pub const DELAY: u64 = 256
+
+const BLOCKS: u64 = 6
+
+/// What to encode. `mask` has the speakers as in a WAV file, or 0 for the usual ones.
+@derive(Copy)
+pub struct Settings {
+    pub rate: u64
+    pub channels: u64
+    pub mask: u64
+    /// Bits per second; the nearest bitrate that AC-3 has is used. 0 is for the usual one.
+    pub bitrate: u64
+    /// How far speech is below full scale, from 1 to 31 dB.
+    pub dialnorm: u64
+}
+
+/// The bitrates that FFmpeg uses when none is asked for, by the number of full channels.
+const USUAL: [u64; 6] = [0, 96, 192, 320, 384, 448]
+
+/// Makes the frames of one stream in order.
+pub struct Encoder {
+    /// Bits per second of the stream.
+    pub bitrate: u64
+    pub channels: u64
+    priv rate: u64
+    priv rate_code: u64
+    priv size_code: u64
+    priv dialnorm: u64
+    priv mode: u64
+    priv full: u64
+    priv low: bool
+    /// The place of each channel of the stream among the samples of a moment.
+    priv places: Vec<u64>
+    priv transform: Transform
+    priv hunters: Vec<Hunter>
+    /// The 256 samples of each channel before the frame.
+    priv tails: Vec<Vec<f64>>
+    priv plan: Plan
+    /// The noise offset of the last frame, a guess for the next one.
+    priv level: u64
+    /// Bits and samples so far, which decide where a 44.1 kHz frame is a word longer.
+    priv sent: u64
+    priv taken: u64
+    priv checks: Vec<u64>
+}
+
+/// Checks the settings and starts a stream.
+pub fn Encoder.new(settings: Settings) -> Encoder fails { Error } {
+    let rate_code: u64 = 0
+    while rate_code < 3 && ac3.RATES[rate_code] != settings.rate { rate_code += 1 }
+    if rate_code == 3 { fail Error { reason: "AC-3 needs 48000, 44100 or 32000 Hz, not ${settings.rate}" } }
+    if settings.dialnorm == 0 || settings.dialnorm > 31 { fail Error { reason: "the AC-3 dialogue level must be from 1 to 31" } }
+    let seats = find_seats(settings.channels, settings.mask)?
+    let size_code = nearest_rate(if settings.bitrate == 0 { USUAL[seats.full] * 1000 } else { settings.bitrate })
+    let kilobits = ac3.BIT_RATES[size_code]
+    // Even the coarsest exponents of all channels have to fit.
+    if kilobits < 16 * seats.full { fail Error { reason: "${kilobits} kb/s is too little for ${settings.channels} channels of AC-3" } }
+    Encoder {
+        bitrate: kilobits * 1000, channels: settings.channels, rate: settings.rate, rate_code, size_code
+        dialnorm: settings.dialnorm, mode: seats.mode, full: seats.full, low: seats.low, places: seats.places
+        transform: Transform.new(), hunters: [Hunter.new(settings.rate) for _ in 0..settings.channels]
+        tails: [Vec.filled(256u64, 0f64) for _ in 0..settings.channels]
+        plan: Plan.new(kilobits, seats.full, settings.rate), level: 240, sent: 0, taken: 0, checks: ac3.check_table()
+    }
+}
+
+/// How the channels of the sound go into a stream.
+struct Seats { mode: u64, full: u64, low: bool, places: Vec<u64> }
+
+/// The speakers of a channel count when the sound does not say: as FFmpeg has them.
+const SPEAKERS: [u64; 7] = [0, 0x4, 0x3, 0xB, 0x107, 0x37, 0x3F]
+
+priv fn find_seats(channels: u64, mask: u64) -> Seats fails { Error } {
+    if channels == 0 || channels > 6 { fail Error { reason: "AC-3 holds 1 to 6 channels, not $channels" } }
+    let speakers = if channels == 1 { 0x4 } else if mask == 0 { SPEAKERS[channels] } else { mask }
+    let count: u64 = 0
+    for i in 0..32u64 { count += speakers >> i & 1 }
+    if count != channels { fail Error { reason: "the channel mask $mask does not fit $channels channels" } }
+    // Speakers behind the listener count as the ones beside.
+    let around = if speakers & 0x30 == 0x30 && speakers & 0x600 == 0 { speakers - 0x30 + 0x600 } else { speakers }
+    let low = around & 0x8 != 0
+    for mode in 1u64..8 {
+        let wanted: u64 = 0
+        for s in ac3.MODES[mode] { wanted |= s }
+        if wanted != around & 0xFFFFFFF7 { continue }
+        let order = ac3.MODES[mode][..ac3.FULL[mode]].to_vec()
+        if low { order.push(0x8) }
+        let places: Vec<u64> = []
+        for s in order {
+            let below: u64 = 0
+            for other in order { if other < s { below += 1 } }
+            places.push(below)
+        }
+        return Seats { mode, full: ac3.FULL[mode], low, places }
+    }
+    fail Error { reason: "AC-3 has no channel layout for the mask $mask" }
+}
+
+/// The index of the bitrate next to `bitrate`; of two as near, the lower one.
+priv fn nearest_rate(bitrate: u64) -> u64 {
+    let best: u64 = 0
+    let least = (1u64 << 63) - 1
+    for i in 0..ac3.BIT_RATES.len() {
+        let have = ac3.BIT_RATES[i] * 1000
+        let miss = if have > bitrate { have - bitrate } else { bitrate - have }
+        if miss < least {
+            least = miss
+            best = i
+        }
+    }
+    best
+}
+
+/// Encodes the next 1536 samples of every channel, which `samples` holds in turn as in a WAV file
+/// with 1 as full scale. A shorter piece, for the end of the sound, goes on with silence.
+pub fn Encoder.frame(mut e: Encoder, samples: [f32]) -> Vec<u8> fails { Error } {
+    if samples.len() % e.channels != 0 || samples.len() > FRAME * e.channels {
+        fail Error { reason: "an AC-3 frame takes up to 1536 whole samples" }
+    }
+    let size = e.next_size()
+    let voices: Vec<Voice> = [Voice.new()]
+    for c in 0..e.channels {
+        let voice = Voice.new()
+        e.listen(c, samples, mut voice)
+        voices.push(move voice)
+    }
+    let frame = Frame {
+        mode: e.mode, full: e.full, low: e.low, rate_code: e.rate_code, size, voices
+        sums: [false; 4], coupling: false, first_band: 0, last_band: 0, joins: [], sizes: [], turns: []
+        leaks: [0, 0], level: e.level
+    }
+    if frame.mode == 2 { pair_splits(mut frame) }
+    for c in 1..=e.channels { e.transform.analyse(mut frame.voices[c]) }
+    settle(mut frame, e.plan)?
+    e.level = frame.level
+    let long: u64 = if size > e.least_size() { 1 } else { 0 }
+    write_frame(frame, e.size_code * 2 + long, e.dialnorm, e.checks)
+}
+
+/// The bytes of a frame of this bitrate, rounded down to a word.
+priv fn Encoder.least_size(e: Encoder) -> u64 { ac3.BIT_RATES[e.size_code] * 96000 / e.rate * 2 }
+
+/// The bytes of the next frame. At 44.1 kHz some frames are a word longer than others.
+priv fn Encoder.next_size(mut e: Encoder) -> u64 {
+    let size = e.least_size()
+    while e.sent >= e.bitrate && e.taken >= e.rate {
+        e.sent -= e.bitrate
+        e.taken -= e.rate
+    }
+    if e.sent * e.rate < e.taken * e.bitrate { size += 2 }
+    e.sent += size * 8
+    e.taken += FRAME
+    size
+}
+
+/// Takes the samples of channel `c`, finds sudden sounds and keeps what the next frame needs.
+priv fn Encoder.listen(mut e: Encoder, c: u64, samples: [f32], mut voice: Voice) {
+    let place = e.places[c]
+    let count = samples.len() / e.channels
+    voice.sound = Vec.filled(256 + FRAME, 0f64)
+    for i in 0..256u64 { voice.sound[i] = e.tails[c][i] }
+    for i in 0..count { voice.sound[256 + i] = samples[i * e.channels + place].to_f64() }
+    for i in 0..256u64 { e.tails[c][i] = voice.sound[FRAME + i] }
+    let deep = e.low && c == e.full
+    for b in 0..BLOCKS {
+        let sudden = e.hunters[c].sudden(voice.sound[256 + b * 256..512 + b * 256])
+        voice.splits[b] = sudden && !deep
+    }
+}
+
+/// Splits the blocks of both channels of a pair together, so that sums of them make sense.
+priv fn pair_splits(mut f: Frame) {
+    for b in 0..BLOCKS {
+        let any = f.voices[1].splits[b] || f.voices[2].splits[b]
+        f.voices[1].splits[b] = any
+        f.voices[2].splits[b] = any
+    }
+}

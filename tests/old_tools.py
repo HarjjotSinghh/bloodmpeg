@@ -57,11 +57,12 @@ def survives(path, out, *options):
     return result.returncode
 
 
-def frames(path, *flags, video="null"):
+def frames(path, *flags, video="null", exact=False):
     """[(milliseconds, md5)] of the decoded pictures in 4:2:0, in display order. Flags go to the decoder,
-    `video` is a filter."""
-    text = ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-vf", video, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p",
-                  "-f", "framemd5", "-").decode()
+    `video` is a filter. FFmpeg rounds the times to whole frame periods unless they are to be `exact`."""
+    clock = ["-enc_time_base", "1/90000"] if exact else []
+    text = ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-vf", video, "-fps_mode", "passthrough", *clock,
+                  "-pix_fmt", "yuv420p", "-f", "framemd5", "-").decode()
     base, rows = Fraction(1), []
     for line in text.splitlines():
         if line.startswith("#tb 0:"):
@@ -90,6 +91,17 @@ def same_frames(got, want, name, times=True):
         assert a[1] == b[1], (name, "picture", i, "differs")
         double = i == len(want) - 1 and b[0] == want[i - 1][0] and a[0] > b[0]
         assert not times or abs(a[0] - b[0]) <= 1.01 or i == 0 == a[0] or double, (name, "time of picture", i, a[0], b[0])
+
+
+def planes(path, pixels, *flags):
+    """All decoded samples in the layout `pixels`, with every coded picture once."""
+    return ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", pixels, "-f", "rawvideo", "-")
+
+
+def header(path):
+    """The words of the first line of a Y4M file."""
+    with open(path, "rb") as f:
+        return f.readline().decode().split()
 
 
 def difference(a, b):

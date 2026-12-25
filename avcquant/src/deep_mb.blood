@@ -107,17 +107,24 @@ priv fn DeepTask.fetch(t: DeepTask, dpb: [DeepFrame], mx: u64, my: u64, m: DeepM
         deep_fetch_chroma(dpb[slot].cb, dpb[slot].chroma_stride, mut other, tint, w / 2, h / 2, x, y)
         deep_fetch_chroma(dpb[slot].cr, dpb[slot].chroma_stride, mut other, tint + 8, w / 2, h / 2, x, y)
         deep_mix(other, mut pred, at, w, h)
+        if w == 16 { deep_mix(other, mut pred, tint, 16, h / 2); continue }
         deep_mix(other, mut pred, tint, w / 2, h / 2)
         deep_mix(other, mut pred, tint + 8, w / 2, h / 2)
     }
 }
 
-/// Averages a block of `other` into `pred`.
+/// Averages a block of `other` into `pred`. The block lies within a row of 16 samples.
 @overflow(wrap)
 fn deep_mix(other: [u8; 384], mut pred: [u8; 384], at: u64, w: u64, h: u64) {
+    let left = at % 16
+    let lanes: [bool; 16] = [false; 16]
+    for i in left..std.num.min(left + w, 16) { lanes[i] = true }
+    let block = std.simd.boolx16.from_array(lanes)
     for y in 0..h {
-        let i = at + y * 16
-        for x in i..i + w { pred[x] = ((pred[x].to_u32() + other[x].to_u32() + 1) >> 1).to_u8() }
+        let i = at - left + y * 16
+        let v = std.simd.u8x16.load_slice(pred, i)
+        let mean = deep_mean_lanes(v, std.simd.u8x16.load_slice(other, i))
+        std.simd.u8x16.store_slice(std.simd.u8x16.select(block, mean, v), mut pred, i)
     }
 }
 
@@ -144,8 +151,9 @@ fn DeepSpec.tallest(s: DeepSpec) -> i64 {
     if area <= 99 { 255 } else if area <= 396 { 511 } else if area <= 1620 { 1023 } else { 2047 }
 }
 
-/// A search for block `b` of `w` by `h` samples around the predicted vector.
-priv fn DeepSpec.hunt(s: DeepSpec, p: DeepSpot, k: DeepTools, b: u64, w: u64, h: u64, guess: (i32, i32)) -> DeepHunt {
+/// A search for block `b` of `w` by `h` samples around the predicted vector, in a reference of which
+/// `ready` rows are there.
+priv fn DeepSpec.hunt(s: DeepSpec, p: DeepSpot, k: DeepTools, b: u64, w: u64, h: u64, guess: (i32, i32), ready: i64) -> DeepHunt {
     let (px, py) = guess
     let x = ((p.mx * 16 + b % 2 * 8) * 4).to_i64()
     let y = ((p.my * 16 + b / 2 * 8) * 4).to_i64()
@@ -154,18 +162,19 @@ priv fn DeepSpec.hunt(s: DeepSpec, p: DeepSpot, k: DeepTools, b: u64, w: u64, h:
     DeepHunt {
         x, y, at: b / 2 * 128 + b % 2 * 8, w, h, px: px.to_i64(), py: py.to_i64(), lambda: k.lambda
         left: std.num.max(0 - x - r, -8000), right: std.num.min((4 * (s.w - w)).to_i64() + r - x, 8000)
-        top: std.num.max(0 - y - r, 0 - tall), bottom: std.num.min((4 * (s.h - h)).to_i64() + r - y, tall)
+        top: std.num.max(0 - y - r, 0 - tall), bottom: std.num.min(std.num.min((4 * (s.h - h)).to_i64() + r, 4 * (ready - 1 - h.to_i64())) - y, tall)
         reach: if s.depth > 1 { 16 } else { 8 }, rounds: if s.depth > 1 { 2 } else { 1 }
     }
 }
 
 /// Whether all blocks of a derived motion can be fetched.
-priv fn DeepSpec.reaches(s: DeepSpec, mx: u64, my: u64, m: DeepMove) -> bool {
+priv fn DeepSpec.reaches(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], mx: u64, my: u64, m: DeepMove) -> bool {
     for i in 0..8 {
         if m.refs[i] < 0 { continue }
         let x = ((mx * 16 + i % 2 * 8) * 4).to_i64() + m.x[i].to_i64()
         let y = ((my * 16 + i % 4 / 2 * 8) * 4).to_i64() + m.y[i].to_i64()
         if !deep_inside(x, y, 8, s.w.to_i64(), s.h.to_i64()) { return false }
+        if y + 36 > 4 * dpb[t.lists[i / 4][m.refs[i].to_u64()]].ready { return false }
     }
     true
 }
@@ -183,7 +192,8 @@ fn DeepSpec.find(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, k: Dee
         if !refs[r] { continue }
         let ref = r.to_i32()
         let guess = cache.guess(list, ref, DEEP_CELL[block], wide, first)
-        let hunt = s.hunt(p, k, block, w, h, guess)
+        let slot = t.lists[list][r]
+        let hunt = s.hunt(p, k, block, w, h, guess, dpb[slot].ready)
         let starts: [(i64, i64); 6] = [(0, 0); 6]
         starts[0] = (guess.0.to_i64(), guess.1.to_i64())
         let n: u64 = 1
@@ -201,7 +211,6 @@ fn DeepSpec.find(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, k: Dee
             starts[n] = from
             n += 1
         }
-        let slot = t.lists[list][r]
         let found = hunt.run(p.src, dpb[slot].luma, starts[0..n])
         if t.counts[list] > 1 { found.cost += k.bits(if r == 0 { 1 } else { r.to_i64() * 2 }) }
         found.ref = ref
@@ -237,8 +246,9 @@ struct DeepPlan {
 }
 
 /// Searches vectors for all partitions of a shape. `known` has a result for each block and list.
+/// Gives up once the cost is above `most`, and says so with a cost that is no use.
 @overflow(wrap)
-fn DeepSpec.plan(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, k: DeepTools, shape: u64, direct: Option<DeepMove>, mut known: [DeepFind; 8]) -> DeepPlan {
+fn DeepSpec.plan(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, k: DeepTools, shape: u64, direct: Option<DeepMove>, most: i64, mut known: [DeepFind; 8]) -> DeepPlan {
     let between = t.slice == BETWEEN
     let out = DeepPlan { shape, dirs: [1; 4], motion: DEEP_STILL, cost: 0 }
     let cache = p.near.cache
@@ -268,17 +278,12 @@ fn DeepSpec.plan(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, k: Dee
             let m = DEEP_STILL
             m.put(shape, part, 0, found[0])
             m.put(shape, part, 1, found[1])
-            let pred: [u8; 384] = [0; 384]
-            t.luma(dpb, p.mx, p.my, m, block, w, h, mut pred)
-            let at = block / 2 * 128 + block % 2 * 8
-            let a = s.hunt(p, k, block, w, h, cache.guess(0, found[0].ref, DEEP_CELL[block], wide, first))
-            let b = s.hunt(p, k, block, w, h, cache.guess(1, found[1].ref, DEEP_CELL[block], wide, first))
-            let both = deep_likeness(p.src, pred, at, w, h) + a.price(found[0].x, found[0].y) + b.price(found[1].x, found[1].y) + k.bits(5)
+            let a = s.hunt(p, k, block, w, h, cache.guess(0, found[0].ref, DEEP_CELL[block], wide, first), DEEP_ALL)
+            let b = s.hunt(p, k, block, w, h, cache.guess(1, found[1].ref, DEEP_CELL[block], wide, first), DEEP_ALL)
+            let both = t.gap(dpb, p, m, block, w, h) + a.price(found[0].x, found[0].y) + b.price(found[1].x, found[1].y) + k.bits(5)
             if both < best { best = both; dir = 3 }
             if shape == DEEP_QUARTERS && direct is .Some(d) {
-                let still: [u8; 384] = [0; 384]
-                t.luma(dpb, p.mx, p.my, d, block, 8, 8, mut still)
-                let cost = deep_likeness(p.src, still, at, 8, 8) + k.bits(1)
+                let cost = t.gap(dpb, p, d, block, 8, 8) + k.bits(1)
                 if cost <= best {
                     best = cost
                     dir = DEEP_DIRECT
@@ -296,32 +301,47 @@ fn DeepSpec.plan(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, k: Dee
         for i in 0..4 { if deep_covers(shape, part, i) { out.dirs[i] = dir } }
         cache.take(out.motion, shape, part)
         out.cost += best
+        if out.cost > most { out.cost = 1 << 40; return out }
     }
     out
 }
 
-/// Luma of one block of a prediction from one or two references.
+/// How unlike the source luma of one block is to its prediction from one or two references.
 @overflow(wrap)
-priv fn DeepTask.luma(t: DeepTask, dpb: [DeepFrame], mx: u64, my: u64, m: DeepMove, b: u64, w: u64, h: u64, mut pred: [u8; 384]) {
+priv fn DeepTask.gap(t: DeepTask, dpb: [DeepFrame], p: DeepSpot, m: DeepMove, b: u64, w: u64, h: u64) -> i64 {
     let at = b / 2 * 128 + b % 2 * 8
-    let done = false
-    for l in 0..2 {
-        let i = l * 4 + b
-        if m.refs[i] < 0 { continue }
-        let f = m.refs[i].to_u64()
-        let slot = t.lists[l][f]
-        let x = ((mx * 16 + b % 2 * 8) * 4).to_i64() + m.x[i].to_i64()
-        let y = ((my * 16 + b / 2 * 8) * 4).to_i64() + m.y[i].to_i64()
-        if !done { deep_fetch(dpb[slot].luma, mut pred, at, w, h, x, y); done = true; continue }
-        let other: [u8; 384] = [0; 384]
-        deep_fetch(dpb[slot].luma, mut other, at, w, h, x, y)
-        deep_mix(other, mut pred, at, w, h)
+    let x = ((p.mx * 16 + b % 2 * 8) * 4).to_i64()
+    let y = ((p.my * 16 + b / 2 * 8) * 4).to_i64()
+    let i = if m.refs[b] < 0 { b + 4 } else { b }
+    if m.refs[i] < 0 { return 1 << 40 }
+    let one = t.lists[i / 4][m.refs[i].to_u64()]
+    let (a, c, s) = dpb[one].luma.pair(x + m.x[i].to_i64(), y + m.y[i].to_i64())
+    if i > b || m.refs[b + 4] < 0 {
+        return deep_likeness_at(p.src, at, w, h, dpb[one].luma.numbered(a), dpb[one].luma.numbered(c), s)
     }
+    let two = t.lists[1][m.refs[b + 4].to_u64()]
+    let (d, e, r) = dpb[two].luma.pair(x + m.x[b + 4].to_i64(), y + m.y[b + 4].to_i64())
+    deep_likeness_both(p.src, at, w, h, dpb[one].luma.numbered(a), dpb[one].luma.numbered(c), s, dpb[two].luma.numbered(d), dpb[two].luma.numbered(e), r)
 }
 
-/// Codes a plan with one size of transform and weighs it.
-priv fn DeepTools.settle(k: DeepTools, p: DeepSpot, pred: [u8; 384], kind: u8, m: DeepPlan, t8: bool) -> DeepCand {
-    let c = DeepCand.new(kind, k.qp)
+/// Codes what `settle` made again with 4x4 transforms. Chroma stays as it is.
+priv fn DeepTools.resettle(k: DeepTools, p: DeepSpot, pred: [u8; 384], mut c: DeepCand) {
+    c.t8 = false
+    k.code_luma(p.near, p.src, pred, mut c)
+    k.weigh(p.near, p.src, mut c)
+}
+
+/// Codes a plan with one size of transform and weighs it. `c` may hold any other candidate, whose
+/// levels and samples are all written over.
+priv fn DeepTools.settle(k: DeepTools, p: DeepSpot, pred: [u8; 384], kind: u8, m: DeepPlan, t8: bool, mut c: DeepCand) {
+    c.kind = kind
+    c.qp = k.qp
+    c.cbp = 0
+    c.dcs = 0
+    c.large = 0
+    c.cmode = 0
+    c.modes = [2; 16]
+    c.nz = [0; 24]
     c.shape = m.shape
     c.dirs = m.dirs
     c.motion = m.motion
@@ -330,11 +350,11 @@ priv fn DeepTools.settle(k: DeepTools, p: DeepSpot, pred: [u8; 384], kind: u8, m
     k.code_chroma(p.near, p.src, pred, mut c)
     if c.cbp & 15 == 0 { c.t8 = false }
     k.weigh(p.near, p.src, mut c)
-    c
 }
 
-/// The best way to code an intra macroblock. `limit` bounds the estimates of small blocks.
-fn DeepSpec.intra(s: DeepSpec, p: DeepSpot, k: DeepTools, limit: i64) -> Option<DeepCand> {
+/// The best way to code an intra macroblock. `limit` bounds the estimates of small blocks. `small`
+/// tells whether small blocks are tried with 8x8 and with 4x4 transforms.
+fn DeepSpec.intra(s: DeepSpec, p: DeepSpot, k: DeepTools, limit: i64, small: [bool; 2] = [true; 2]) -> Option<DeepCand> {
     let c = DeepCand.new(CK_I16, k.qp)
     let rough = k.try_whole(p.near, p.edges, p.src, limit, mut c)
     if rough > limit { return .None }
@@ -342,7 +362,7 @@ fn DeepSpec.intra(s: DeepSpec, p: DeepSpot, k: DeepTools, limit: i64) -> Option<
     k.weigh(p.near, p.src, mut c)
     let best = c
     for t8 in [true, false] {
-        if t8 && !s.high { continue }
+        if (t8 && !s.high) || !small[if t8 { 0u64 } else { 1 }] { continue }
         let d = DeepCand.new(CK_NXN, k.qp)
         d.t8 = t8
         if !k.try_small(p.near, p.edges, p.src, rough + k.bits(if t8 { 8 } else { 24 }), mut d) { continue }
@@ -376,7 +396,7 @@ fn DeepSpec.inter(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, mut k
     }
     let best = DeepCand.new(CK_SKIP, k.qp)
     best.cost = 1 << 60
-    let usable = s.reaches(p.mx, p.my, still.motion)
+    let usable = s.reaches(t, dpb, p.mx, p.my, still.motion)
     let floor: i64 = 1 << 40
     if usable {
         let pred = t.predict(dpb, p.mx, p.my, still.motion)
@@ -386,54 +406,73 @@ fn DeepSpec.inter(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, mut k
         floor = deep_likeness(p.src, pred, 0, 16, 16)
         if k.empty(p.near, p.src, pred, s.high) { return best }
     }
-    let skip = best
+    // The best candidate so far is `ways[top]`. The others are room for the next ones: a candidate is
+    // large, so none is copied without need.
+    let ways: [DeepCand; 3] = [best; 3]
+    let top: u64 = 0
+    let next: u64 = 1
+    let last: u64 = 2
     // Rounding ranks the ways to code well enough. The winner is coded again with more care.
     k.trellis = s.depth > DEEP_CAREFUL
     let won = best.rec
     let plan = still
     if between && usable {
-        for t8 in [true, false] {
-            if t8 && !s.high { continue }
-            let c = k.settle(p, won, CK_DIRECT, still, t8)
-            if c.cost < best.cost { best = c }
-        }
+        k.settle(p, won, CK_DIRECT, still, s.high, mut ways[next])
+        if ways[next].cost < ways[top].cost { std.mem.swap(mut top, mut next) }
     }
     let known: [DeepFind; 8] = [DEEP_LOST; 8]
     let plans: [DeepPlan; 4] = [still; 4]
-    plans[0] = s.plan(t, dpb, p, k, DEEP_WHOLE, .None, mut known)
+    plans[0] = s.plan(t, dpb, p, k, DEEP_WHOLE, .None, 1 << 40, mut known)
     let direct: Option<DeepMove> = if between && usable { .Some(still.motion) } else { .None }
     let eights = known
-    plans[3] = s.plan(t, dpb, p, k, DEEP_QUARTERS, direct, mut eights)
-    let count: u64 = 2
-    plans[1] = plans[3]
-    if plans[3].cost < plans[0].cost + plans[0].cost / 8 {
+    let low = plans[0].cost
+    let count: u64 = 1
+    // Where the derived motion is as good as a vector for the whole macroblock, parts gain little.
+    if !between || floor + floor / 4 > low {
+        // Plans that cost too much are not coded below, so there is no need to finish them.
+        plans[1] = s.plan(t, dpb, p, k, DEEP_QUARTERS, direct, low + low / 16, mut eights)
+        count = 2
+    }
+    // Quarters that come close still show that halves may win.
+    if count == 2 && plans[1].cost < low + low / 16 {
+        plans[3] = plans[1]
+        low = std.num.min(low, plans[3].cost)
         let rows = eights
-        plans[1] = s.plan(t, dpb, p, k, DEEP_ROWS, .None, mut rows)
+        plans[1] = s.plan(t, dpb, p, k, DEEP_ROWS, .None, low + low / 10, mut rows)
+        low = std.num.min(low, plans[1].cost)
         let columns = eights
-        plans[2] = s.plan(t, dpb, p, k, DEEP_COLUMNS, .None, mut columns)
+        plans[2] = s.plan(t, dpb, p, k, DEEP_COLUMNS, .None, low + low / 10, mut columns)
         count = 4
     }
-    let low = plans[0].cost
+    low = plans[0].cost
     let first: u64 = 0
     for i in 1..count { if plans[i].cost < low { low = plans[i].cost; first = i } }
-    let bar = low + low / 10
+    let bar = low + low / 20
     let eight = s.high
     for turn in 0..count {
         let i = if turn == 0 { first } else if turn == first { 0 } else { turn }
         if plans[i].cost > bar { continue }
         let pred = t.predict(dpb, p.mx, p.my, plans[i].motion)
-        let c = k.settle(p, pred, CK_INTER, plans[i], eight)
-        if turn == 0 && s.high {
-            let d = k.settle(p, pred, CK_INTER, plans[i], false)
-            if d.cost < c.cost { c = d; eight = false }
+        k.settle(p, pred, CK_INTER, plans[i], eight, mut ways[next])
+        // Without luma levels there is nothing to transform in another way.
+        if turn == 0 && s.high && ways[next].cbp & 15 != 0 {
+            ways[last] = ways[next]
+            k.resettle(p, pred, mut ways[last])
+            if ways[last].cost < ways[next].cost { std.mem.swap(mut next, mut last); eight = false }
         }
-        if c.cost < best.cost { best = c; won = pred; plan = plans[i] }
+        if ways[next].cost < ways[top].cost { std.mem.swap(mut top, mut next); won = pred; plan = plans[i] }
     }
     let least = std.num.min(low, floor)
-    if s.intra(p, k, least + least / 2) is .Some(c) { if c.cost < best.cost { best = c } }
-    if k.trellis || best.kind == CK_SKIP { return best }
+    if s.intra(p, k, least + least / 2) is .Some(c) { if c.cost < ways[top].cost { ways[top] = c } }
+    if k.trellis || ways[top].kind == CK_SKIP { return ways[top] }
     k.trellis = true
-    if best.kind < CK_NXN { best = k.settle(p, won, best.kind, plan, best.t8) }
-    else if s.intra(p, k, 1 << 40) is .Some(c) { best = c }
-    if skip.cost <= best.cost { skip } else { best }
+    if ways[top].kind < CK_NXN {
+        let (kind, t8) = (ways[top].kind, ways[top].t8)
+        k.settle(p, won, kind, plan, t8, mut ways[top])
+    } else {
+        let small = ways[top].kind == CK_NXN
+        let t8 = ways[top].t8
+        if s.intra(p, k, 1 << 40, [small && t8, small && !t8]) is .Some(c) { ways[top] = c }
+    }
+    if best.cost <= ways[top].cost { best } else { ways[top] }
 }

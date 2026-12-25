@@ -1,0 +1,134 @@
+namespace mpeg2enc
+
+// The code words of a macroblock, and what they cost.
+
+/// Codes by run * 64 + level, as code * 256 + length without the sign, or 0 where there is none.
+struct Words {
+    of: Vec<u32>
+    costs: Costs
+    end: (u64, u64)
+}
+
+/// Everything that depends on the standard alone.
+struct Tables {
+    inter: Words
+    intra: Words
+    /// The other table for intra blocks of MPEG-2, for pictures with many levels.
+    dense: Words
+    /// Steps by quantizer code. The first entry stands in for code 1.
+    inter_steps: Vec<Steps>
+    intra_steps: Vec<Steps>
+}
+
+fn words(entries: [(u64, u64, u64)], escape: f32, intra: bool) -> Words {
+    let out = Words { of: Vec.filled<u32>(4096, 0), costs: Costs { more: Vec.filled<f32>(4096, escape), last: [], first: 1.0, empty: 0.0 }, end: (0, 0) }
+    for (code, length, value) in entries {
+        if value == 4095 { out.end = (code, length) }
+        if value >= 4094 { continue }
+        out.of[value] = (code * 256 + length).to_u32()
+        out.costs.more[value] = (length + 1).to_f32()
+    }
+    let end = out.end.1.to_f32()
+    out.costs.last = [c + end for c in out.costs.more]
+    if intra { out.costs.empty = end }
+    out
+}
+
+fn tables(one: bool) -> Tables {
+    let escape: f32 = if one { 20.0 } else { 24.0 }
+    let most: i32 = if one { 255 } else { 2047 }
+    let matrix = [0.0f32; 64]
+    for k in 0u64..64 { matrix[k] = INTRA_MATRIX[mpeg2.ZIGZAG[k]].to_f32() }
+    let t = Tables { inter: words(AC_ONE, escape, false), intra: words(AC_ONE, escape, true), dense: words(AC_TWO, escape, true),
+        inter_steps: [], intra_steps: [] }
+    for code in 0u64..32 {
+        let q = (std.num.max(code, 1) * 2).to_f32()
+        t.inter_steps.push(steps([16.0; 64], q, false, most))
+        t.intra_steps.push(steps(matrix, q, true, most))
+    }
+    t
+}
+
+/// Writes the levels of a block and the end of block code.
+fn Writer.levels(mut w: Writer, t: Words, levels: [i32; 64], first: u64, count: u64, one: bool) {
+    let run: u64 = 0
+    for k in first..count {
+        let l = levels[k]
+        if l == 0 { run += 1; continue }
+        let size = l.abs().to_u64()
+        let sign: u64 = if l < 0 { 1 } else { 0 }
+        let word = if size < 64 { t.of[run * 64 + size].to_u64() } else { 0 }
+        if k == 0 && size == 1 {
+            w.put(2 | sign, 2)
+        } else if word != 0 {
+            w.put((word >> 8) << 1 | sign, (word & 255) + 1)
+        } else {
+            w.put(1 << 6 | run, 12)
+            if !one {
+                w.put((l & 0xFFF).to_u64(), 12)
+            } else if size < 128 {
+                w.put((l & 255).to_u64(), 8)
+            } else {
+                // Large levels take a second byte.
+                w.put((l & 255).to_u64() | sign << 15, 16)
+            }
+        }
+        run = 0
+    }
+    w.put(t.end.0, t.end.1)
+}
+
+/// Bits of the size of a DC difference.
+fn magnitude(d: i32) -> u64 { 64 - d.abs().to_u64().leading_zeros() }
+
+fn Writer.dc(mut w: Writer, d: i32, luma: bool) {
+    let size = magnitude(d)
+    let (code, length, _) = if luma { DC_LUMA[size] } else { DC_CHROMA[size] }
+    w.put(code, length)
+    if size > 0 { w.put((if d < 0 { d + (1i32 << size.to_i32()) - 1 } else { d }).to_u64(), size) }
+}
+
+fn dc_price(d: i32, luma: bool) -> u64 {
+    let size = magnitude(d)
+    let (_, length, _) = if luma { DC_LUMA[size] } else { DC_CHROMA[size] }
+    length + size
+}
+
+/// Brings a difference of vectors into the range that the code `f` covers.
+@inline
+fn wrapped(d: i64, f: u64) -> i64 {
+    let half = 16i64 << (f - 1).to_i64()
+    if d < -half { d + half * 2 } else if d >= half { d - half * 2 } else { d }
+}
+
+fn Writer.motion(mut w: Writer, d: i64, f: u64) {
+    let v = wrapped(d, f)
+    if v == 0 { w.put(1, 1); return }
+    let rest = v.abs().to_u64() - 1
+    let (code, length, _) = MOTION[(rest >> (f - 1)) + 1]
+    w.put(code << 1 | (if v < 0 { 1 } else { 0 }), length + 1)
+    w.put(rest & ((1u64 << (f - 1)) - 1), f - 1)
+}
+
+fn motion_price(d: i64, f: u64) -> u64 {
+    let v = wrapped(d, f)
+    if v == 0 { return 1 }
+    let (_, length, _) = MOTION[((v.abs().to_u64() - 1) >> (f - 1)) + 1]
+    length + f
+}
+
+/// The code of a macroblock type and its length.
+fn type_code(kind: Kind, flags: u64) -> (u64, u64) {
+    if kind == .I { return if flags == 1 { (1, 1) } else { (1, 2) } }
+    let table: [(u64, u64, u64)] = if kind == .P { TYPE_P } else { TYPE_B }
+    for (code, length, value) in table { if value == flags { return (code, length) } }
+    (0, 0)
+}
+
+/// Writes how many macroblocks after the last one the next one is, 1 or more.
+fn Writer.increment(mut w: Writer, step: u64) {
+    let left = step
+    while left > 33 { w.put(8, 11); left -= 33 }
+    let (code, length, _) = INCREMENT[left - 1]
+    w.put(code, length)
+}

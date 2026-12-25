@@ -227,6 +227,117 @@ def webm(tmp):
     return 2
 
 
+def chains(tmp):
+    """Streams one after the other sound like the files joined, each cut by its own positions."""
+    names = []
+    for i, frames in enumerate((40000, 1000, 30011)):
+        names.append(encode(tmp, f"chain{i}.ogg", 2, 44100, frames / 44100 + 1e-7, 100 + i, "-serial_offset", str(i + 1)))
+    whole, joined = tmp / "chain.ogg", b""
+    whole.write_bytes(b"".join(n.read_bytes() for n in names))
+    for name in names:
+        bmpeg("-i", name, tmp / "link.wav")
+        joined += wav_parts(tmp / "link.wav")[1]
+    bmpeg("-i", whole, tmp / "chain.wav")
+    assert wav_parts(tmp / "chain.wav")[1] == joined and len(joined) == 71011 * 4, len(joined)
+    ffmpeg("-i", whole, tmp / "theirs.wav")
+    theirs = len(wav_parts(tmp / "theirs.wav")[1]) // 4
+    assert abs(theirs - 71011) <= 3 * BLOCK, theirs
+    other = encode(tmp, "other.ogg", 1, 44100, 0.2, 104)
+    whole.write_bytes(names[0].read_bytes() + other.read_bytes())
+    bmpeg("-i", whole, tmp / "chain.wav", reject="chained")
+    whole.write_bytes(names[0].read_bytes() + names[1].read_bytes()[:3000])
+    bmpeg("-i", whole, tmp / "chain.wav", reject="Ogg")
+    return 4
+
+
+# ---- A floor of kind 0, which no encoder of today writes
+
+def packed(fields, head=b""):
+    """The fields, pairs of a value and its bits, with the lowest bit first."""
+    value = used = 0
+    for number, bits in fields:
+        value |= (number & (1 << bits) - 1) << used
+        used += bits
+    return head + value.to_bytes((used + 7) // 8, "little")
+
+
+def ogg(packets, frames):
+    """One packet on each page. `frames` holds the position of each."""
+    out = b""
+    for i, (packet, position) in enumerate(zip(packets, frames)):
+        laces = bytes([255] * (len(packet) // 255) + [len(packet) % 255])
+        flags = 2 * (i == 0) + 4 * (i == len(packets) - 1)
+        out += sealed(bytearray(b"OggS\0" + bytes([flags]) + struct.pack("<qII", position, 77, i) + bytes(4)
+                                + bytes([len(laces)]) + laces + packet))
+    return out
+
+
+def poles(tmp):
+    """Random curves and lines in two coupled channels, in short and long blocks."""
+    def book(dims, bits, values):
+        plain = [(0x564342, 24), (dims, 16), (1 << bits, 24), (0, 1), (0, 1)] + [(bits - 1, 5)] * (1 << bits)
+        return plain + values
+
+    def real(value):
+        return round(value * (1 << 20)) | 768 << 21, 32
+
+    count = 0
+    for order, steps, top in ((8, 256, 40), (7, 64, 25), (16, 100, 30), (1, 300, 12)):
+        rng = random.Random(order)
+        setup = [(2, 8)] + book(1, 1, [(0, 4)])
+        # The numbers -1.5, -0.5, 0.5 and 1.5 for the lines, then pairs. Those lie nearly evenly on the half
+        # circle, because the curve has no limit where they meet: 0.9 or 1.1 parts after the last one, where the
+        # second of a pair counts from the first in some streams and from the pair before in the others.
+        chained = order % 2
+        setup += book(1, 2, [(1, 4), (3 | 787 << 21 | 1 << 31, 32), real(1), (1, 4), (0, 1), (0, 2), (1, 2), (2, 2), (3, 2)])
+        apart = math.pi / (order + 1)
+        setup += book(2, 4, [(1, 4), real(0.9 * apart), real(0.2 * apart), (3, 4), (chained, 1), (0, 4), (1, 4), (5, 4), (6, 4)])
+        setup += [(0, 6), (0, 16)]
+        setup += [(0, 6), (0, 16), (order, 8), (44100, 16), (steps, 16), (6, 6), (top, 8), (0, 4), (2, 8)]
+        # FFmpeg refuses a residue that is longer than the block, so each size of block has its own.
+        setup += [(1, 6)]
+        for end in (128, 512):
+            setup += [(1, 16), (0, 24), (end, 24), (7, 24), (0, 6), (0, 8), (1, 3), (0, 1), (1, 8)]
+        setup += [(1, 6)]
+        for residue in (0, 1):
+            setup += [(0, 16), (0, 1), (1, 1), (0, 8), (0, 1), (1, 1), (0, 2), (0, 8), (0, 8), (residue, 8)]
+        setup += [(1, 6), (0, 1), (0, 32), (0, 8), (1, 1), (0, 32), (1, 8), (1, 1)]
+        first = [(0, 32), (2, 8), (44100, 32), (0, 32), (0, 32), (0, 32), (8, 4), (10, 4), (1, 1)]
+        notes = [(0, 32), (0, 32), (1, 1)]
+        packets = [packed(first, b"\x01vorbis"), packed(notes, b"\x03vorbis"), packed(setup, b"\x05vorbis")]
+        frames, sizes = [0, 0, 0], [rng.random() < 0.6 for _ in range(60)]
+        for i, long in enumerate(sizes):
+            fields = [(0, 1), (long, 1)]
+            if long:
+                fields += [(sizes[i - 1] if i else 1, 1), (sizes[i + 1] if i + 1 < len(sizes) else 1, 1)]
+            for _ in range(2):
+                loud = rng.choice((0, 20, 30, 40))
+                fields += [(loud, 6)]
+                if loud:
+                    fields += [(0, 1)] + [(rng.choice((0, 8, 2, 10) if chained else (1, 3, 9, 11)), 4) for _ in range((order + 1) // 2)]
+            for _ in range(64 if long else 16):
+                for _ in range(2):
+                    fields += [(0, 1)]
+                fields += [(rng.randrange(4), 2) for _ in range(16)]
+            packets.append(packed(fields))
+            before = sizes[i - 1] if i else long
+            frames.append(frames[-1] + ((1024 if before else 256) + (1024 if long else 256)) // 4 * (i > 0))
+        made = tmp / "poles.ogg"
+        made.write_bytes(ogg(packets, frames))
+        ffmpeg("-c:a", "vorbis", "-i", made, "-c:a", "pcm_f32le", tmp / "theirs.wav")
+        bmpeg("-i", made, "-c:a", "pcm_f32le", tmp / "ours.wav")
+        x, y = (array.array("f", wav_parts(tmp / n)[1]) for n in ("ours.wav", "theirs.wav"))
+        assert len(x) == frames[-1] * 2 and abs(len(x) - len(y)) <= BLOCK * 2, (len(x), len(y), frames[-1])
+        power = sum(b * b for b in y)
+        wrong = sum((a - b) ** 2 for a, b in zip(x, y))
+        if MEASURE:
+            print(order, steps, len(x), len(y), max(map(abs, x)), max(map(abs, y)), sum(v != v for v in x), sum(v != v for v in y), (wrong / power) ** 0.5)
+            continue
+        assert power > 0 and (wrong / power) ** 0.5 < 1e-3, (order, (wrong / power) ** 0.5)
+        count += 1
+    return count
+
+
 def refusals(tmp):
     made = encode(tmp, "r.ogg", 2, 44100, 1.2, 80, "-page_duration", "200000")
     good = made.read_bytes()
@@ -235,7 +346,7 @@ def refusals(tmp):
     hurt = bytearray(good)
     hurt[len(good) // 2] ^= 1
     cases = [(bytes(hurt), "damaged Ogg page"), (good[:-9], "truncated"), (good[:60], "Vorbis"),
-             (good + good, "chained"), (b"".join(parts[:3] + parts[4:]), "missing Ogg page"),
+             (parts[0] + good, "multiplexed"), (b"".join(parts[:3] + parts[4:]), "missing Ogg page"),
              (b"".join(parts[:1]), "before its sound"), (good + b"tail", "Ogg")]
     for data, reason in cases:
         bad.write_bytes(data)
@@ -264,7 +375,7 @@ def refusals(tmp):
 binary = os.path.abspath(sys.argv[1])
 with tempfile.TemporaryDirectory() as directory:
     total = 0
-    for part in (decoding, edits, webm, refusals):
+    for part in (decoding, edits, chains, poles, webm, refusals):
         count = part(Path(directory))
         print(f"{part.__name__}: {count}")
         total += count

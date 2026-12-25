@@ -8,7 +8,11 @@ const MAX_PIXELS: u64 = 67108864
 
 /// AC coefficients round down more than half way, as FFmpeg's quantizer does (3/8 instead of 1/2).
 /// That costs a little quality and saves about a tenth of the bytes.
-const AC_ROUNDING: f64 = 0.375
+const AC_ROUNDING: f32 = 0.375
+
+/// Marks the tokens of the AC tables, and those of the chroma tables.
+const TOKEN_AC: u64 = 256
+const TOKEN_CHROMA: u64 = 512
 
 /// Writes bits from the highest down, with the 0xFF byte stuffing JPEG needs.
 struct BitOut {
@@ -17,153 +21,184 @@ struct BitOut {
     count: u64 = 0
 }
 
+/// Adds the low `size` bits of `code`, at most 32.
+@inline(always)
 fn BitOut.put(mut b: BitOut, code: u64, size: u64) {
-    b.hold = (b.hold << size) | code
+    b.hold = (b.hold << (size & 63)) | code
     b.count += size
-    while b.count >= 8 {
-        let byte = ((b.hold >> (b.count - 8)) & 255).to_u8()
-        b.bytes.push(byte)
-        if byte == 255 { b.bytes.push(0) }
-        b.count -= 8
-    }
-    b.hold = b.hold & ((1u64 << b.count) - 1)
+    if b.count >= 32 { b.spill() }
 }
 
-/// Pads the last byte with ones.
+/// Moves the oldest 32 bits to the bytes. A word without a byte of 0xFF goes out in one step.
+fn BitOut.spill(mut b: BitOut) {
+    let rest = (b.count - 32) & 31
+    let word = (b.hold >> rest) & 0xFFFFFFFF
+    let plain = (word & 0x80808080 & ((word & 0x7F7F7F7F) + 0x01010101)) == 0
+    if plain {
+        b.bytes.push_u32_be(word.to_u32())
+    } else {
+        for k in 0u64..4 { b.byte((word >> (24 - 8 * k)) & 255) }
+    }
+    b.count = rest
+    b.hold = b.hold & ((1u64 << rest) - 1)
+}
+
+fn BitOut.byte(mut b: BitOut, v: u64) {
+    b.bytes.push((v & 255).to_u8())
+    if (v & 255) == 255 { b.bytes.push(0) }
+}
+
+/// Writes what is left and pads the last byte with ones.
 fn BitOut.flush(mut b: BitOut) {
-    if b.count > 0 { b.put((1u64 << (8 - b.count)) - 1, 8 - b.count) }
-}
-
-fn bit_length(v: u64) -> u64 {
-    let n: u64 = 0
-    let x = v
-    while x != 0 {
-        n += 1
-        x = x >> 1
+    let pad = (8 - b.count % 8) % 8
+    b.put((1u64 << pad) - 1, pad)
+    while b.count >= 8 {
+        b.count -= 8
+        b.byte(b.hold >> b.count)
     }
-    n
 }
 
-/// Symbol counts of one kind of block, for building its tables.
-struct Stats {
-    dc: Vec<u64>
-    ac: Vec<u64>
+/// The constants of the transform: row `x` of `turn` holds the weights of sample `x` in the eight
+/// frequencies, row `v` of `wave` those of frequency `v` in the eight samples. `scale` is one over
+/// the quantization step, and `round` what is added before the level is cut to a whole number.
+struct Press {
+    turn: [f32; 64] = [0.0; 64]
+    wave: [f32; 64] = [0.0; 64]
+    scale: [f32; 64] = [0.0; 64]
+    round: [f32; 64] = [AC_ROUNDING; 64]
 }
 
-fn stats_new() -> Stats {
-    let dc: Vec<u64> = []
-    let ac: Vec<u64> = []
-    for _ in 0u64..256 {
-        dc.push(0)
-        ac.push(0)
+fn press_new(quant: [u64]) -> Press {
+    let p = Press {}
+    let matrix = dct_matrix()
+    for i in 0u64..64 {
+        p.wave[i] = matrix[i].to_f32()
+        p.turn[i] = matrix[(i % 8) * 8 + i / 8].to_f32()
+        p.scale[i] = (1.0 / quant[i].to_f64()).to_f32()
     }
-    Stats { dc, ac }
+    p.round[0] = 0.5
+    p
 }
 
-/// Counts the symbols of the block at `base` in `coefs` (zigzag order) and returns its DC value.
-fn Stats.count(mut s: Stats, coefs: [i16], base: u64, pred: i64) -> i64 {
-    let dc = coefs[base].to_i64()
-    let diff = dc - pred
-    s.dc[bit_length(std.num.max(diff, -diff).to_u64())] += 1
-    let run: u64 = 0
-    for k in 1u64..64 {
-        let v = coefs[base + k].to_i64()
-        if v == 0 {
-            run += 1
-        } else {
-            while run > 15 {
-                s.ac[240] += 1
-                run -= 16
-            }
-            s.ac[run * 16 + bit_length(std.num.max(v, -v).to_u64())] += 1
-            run = 0
+/// Eight rows of `weights` (row by row) added up, row `k` times `by[k]`.
+@inline(always)
+fn press_mix(weights: [f32; 64], by: [f32; 64], row: u64) -> simd<f32, 8> {
+    let sum = std.simd.f32x8.splat(0.0)
+    for k in 0u64..8 {
+        let times = std.simd.f32x8.splat(by[(row * 8 + k) & 63])
+        sum = std.simd.f32x8.fma(times, std.simd.f32x8.load_slice(weights, k * 8), sum)
+    }
+    sum
+}
+
+/// The quantized transform of 64 samples, both row by row. The steps are at least 1 and samples
+/// have 8 bits, so a level fits in 12 bits.
+fn Press.levels(p: Press, samples: [f32; 64]) -> [i32; 64] {
+    let across: [f32; 64] = [0.0; 64]
+    for y in 0u64..8 { std.simd.f32x8.store_slice(press_mix(p.turn, samples, y), mut across, y * 8) }
+    let levels: [i32; 64] = [0; 64]
+    let zero = std.simd.f32x8.splat(0.0)
+    for v in 0u64..8 {
+        let scaled = std.simd.f32x8.mul(press_mix(across, p.wave, v), std.simd.f32x8.load_slice(p.scale, v * 8))
+        let round = std.simd.f32x8.load_slice(p.round, v * 8)
+        let above = std.simd.f32x8.to_i32(std.simd.f32x8.max(std.simd.f32x8.add(scaled, round), zero))
+        let below = std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.sub(scaled, round), zero))
+        std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(above, below), mut levels, v * 8)
+    }
+    levels
+}
+
+/// Reads eight samples as numbers around zero.
+@inline(always)
+fn press_row(row: [u8], mut to: [f32]) {
+    if row.len() != 8 || to.len() != 8 { return }
+    for x in 0u64..8 { to[x] = (row[x].to_i32() - 128).to_f32() }
+}
+
+/// The 8x8 samples of `plane` from (x0, y0). Samples past the edge repeat the last row or column.
+fn press_samples(plane: [u8], pw: u64, ph: u64, x0: u64, y0: u64) -> [f32; 64] {
+    let s: [f32; 64] = [0.0; 64]
+    if x0 + 8 <= pw && y0 + 8 <= ph {
+        for y in 0u64..8 {
+            let at = (y0 + y) * pw + x0
+            press_row(plane[at..at + 8], mut s[y * 8..y * 8 + 8])
         }
+        return s
     }
-    if run > 0 { s.ac[0] += 1 }
-    dc
-}
-
-/// The code and size tables of one kind of block.
-struct Codes {
-    dc_code: Vec<u32>
-    dc_size: Vec<u8>
-    ac_code: Vec<u32>
-    ac_size: Vec<u8>
-}
-
-fn codes_of(dc: Table, ac: Table) -> Codes {
-    let d = table_codes(dc)
-    let a = table_codes(ac)
-    Codes { dc_code: d.0, dc_size: d.1, ac_code: a.0, ac_size: a.1 }
-}
-
-/// The extra bits that follow a size: the value itself, or for a negative one its low bits less 1.
-fn value_bits(v: i64, size: u64) -> u64 {
-    if v >= 0 { v.to_u64() } else { (v + (1i64 << size.to_i64()) - 1).to_u64() }
-}
-
-/// Writes the block at `base` in `coefs` and returns its DC value.
-fn BitOut.block(mut b: BitOut, c: Codes, coefs: [i16], base: u64, pred: i64) -> i64 {
-    let dc = coefs[base].to_i64()
-    let diff = dc - pred
-    let size = bit_length(std.num.max(diff, -diff).to_u64())
-    b.put(c.dc_code[size].to_u64(), c.dc_size[size].to_u64())
-    if size > 0 { b.put(value_bits(diff, size), size) }
-    let run: u64 = 0
-    for k in 1u64..64 {
-        let v = coefs[base + k].to_i64()
-        if v == 0 {
-            run += 1
-        } else {
-            while run > 15 {
-                b.put(c.ac_code[240].to_u64(), c.ac_size[240].to_u64())
-                run -= 16
-            }
-            let n = bit_length(std.num.max(v, -v).to_u64())
-            let symbol = run * 16 + n
-            b.put(c.ac_code[symbol].to_u64(), c.ac_size[symbol].to_u64())
-            b.put(value_bits(v, n), n)
-            run = 0
-        }
-    }
-    if run > 0 { b.put(c.ac_code[0].to_u64(), c.ac_size[0].to_u64()) }
-    dc
-}
-
-/// Appends the quantized, zigzag-ordered DCT of the 8x8 block of `plane` whose top left corner is
-/// (x0, y0). Samples past the edge repeat the last row or column.
-fn push_block(mut out: Vec<i16>, plane: [u8], pw: u64, ph: u64, x0: u64, y0: u64, matrix: [f64], quant: [u64]) {
-    let tmp: Vec<f64> = Vec.with_capacity(64)
     for y in 0u64..8 {
         let row = std.num.min(y0 + y, ph - 1) * pw
-        for u in 0u64..8 {
-            let sum: f64 = 0.0
-            for x in 0u64..8 {
-                let sample = plane[row + std.num.min(x0 + x, pw - 1)].to_f64() - 128.0
-                sum += matrix[u * 8 + x] * sample
-            }
-            tmp.push(sum)
-        }
+        for x in 0u64..8 { s[y * 8 + x] = (plane[row + std.num.min(x0 + x, pw - 1)].to_i32() - 128).to_f32() }
     }
-    let freq: Vec<f64> = Vec.with_capacity(64)
-    for v in 0u64..8 {
-        for u in 0u64..8 {
-            let sum: f64 = 0.0
-            for y in 0u64..8 { sum += matrix[v * 8 + y] * tmp[y * 8 + u] }
-            freq.push(sum)
+    s
+}
+
+/// The Huffman symbols of a picture in coding order, and how often each occurs. A token has the
+/// extra bits in its low 16 bits, then the symbol, then the table (`TOKEN_AC`, `TOKEN_CHROMA`).
+/// The low 4 bits of a symbol say how many extra bits follow it.
+struct Tokens {
+    list: Vec<u32>
+    counts: [u64; 1024] = [0; 1024]
+}
+
+/// Adds the symbol for `v` after `run` zeros. A negative value is stored as its low bits less 1.
+@inline(always)
+fn Tokens.value(mut t: Tokens, table: u64, run: u64, v: i32) {
+    let size = 32 - std.u32.leading_zeros((if v < 0 { -v } else { v }).to_u32()).to_u64()
+    let bits = (if v < 0 { v - 1 } else { v }) & ((1i32 << (size & 15).to_i32()) - 1)
+    t.add(table + (run & 15) * 16 + (size & 15), bits.to_u32())
+}
+
+@inline(always)
+fn Tokens.add(mut t: Tokens, key: u64, bits: u32) {
+    t.counts[key & 1023] += 1
+    t.list.push(((key & 1023) << 16).to_u32() | (bits & 0xFFFF))
+}
+
+/// Adds one block of levels (row by row) and returns its DC level.
+fn Tokens.block(mut t: Tokens, levels: [i32; 64], table: u64, pred: i32) -> i32 {
+    let line: [i32; 64] = [0; 64]
+    for k in 0u64..64 { line[k] = levels[ZIGZAG[k] & 63] }
+    let mask = press_mask(line) & ~1u64
+    t.value(table, 0, line[0] - pred)
+    let done: u64 = 0
+    while mask != 0 {
+        let k = std.u64.trailing_zeros(mask) & 63
+        let run = k - done - 1
+        while run > 15 {
+            t.add(table + TOKEN_AC + 240, 0)
+            run -= 16
         }
+        t.value(table + TOKEN_AC, run, line[k])
+        done = k
+        mask = mask & (mask - 1)
     }
-    for k in 0u64..64 {
-        let at = ZIGZAG[k]
-        let scaled = freq[at] / quant[at].to_f64()
-        let level = if k == 0 {
-            std.f64.round(scaled)
-        } else if scaled < 0.0 {
-            -std.f64.floor(-scaled + AC_ROUNDING)
-        } else {
-            std.f64.floor(scaled + AC_ROUNDING)
-        }
-        out.push(level.to_i64().to_i16())
+    if done < 63 { t.add(table + TOKEN_AC, 0) }
+    line[0]
+}
+
+/// One bit for each value that is not zero, the first value in the lowest bit.
+@inline(always)
+@overflow(wrap)
+fn press_mask(line: [i32; 64]) -> u64 {
+    let set: [u8; 64] = [0; 64]
+    for k in 0u64..64 { set[k] = if line[k] != 0 { 1 } else { 0 } }
+    let mask: u64 = 0
+    for k in 0u64..8 { mask = mask | (((std.bytes.load_u64_le(set, k * 8) * 0x0102040810204080) >> 56) << (k * 8)) }
+    mask
+}
+
+/// Writes every token with its code from `tables`.
+fn BitOut.tokens(mut b: BitOut, t: Tokens, tables: [Table; 4]) {
+    let codes: [u32; 1024] = [0; 1024]
+    for n in 0u64..4 {
+        let (code, size) = table_codes(tables[n])
+        for i in 0u64..256 { codes[n * 256 + i] = (code[i] << 8) | size[i].to_u32() }
+    }
+    for token in t.list {
+        let key = (token >> 16).to_u64() & 1023
+        let extra = key & 15
+        let code = codes[key].to_u64()
+        b.put(((code >> 8) << extra) | (token & 0xFFFF).to_u64(), (code & 31) + extra)
     }
 }
 
@@ -207,48 +242,30 @@ pub fn encode(width: u64, height: u64, planes: [u8], quality: u64) -> Vec<u8> fa
     let ch = (height + 1) / 2
     refuse(planes.len() != width * height + 2 * cw * ch, "planes do not match the picture size")?
     let quant = quant_table(quality)?
-    let matrix = dct_matrix()
-    let mcux = (width + 15) / 16
-    let mcuy = (height + 15) / 16
-    let coefs: Vec<i16> = Vec.with_capacity(mcux * mcuy * 6 * 64)
-    let cb = width * height
-    let cr = cb + cw * ch
-    for my in 0..mcuy {
-        for mx in 0..mcux {
+    let press = press_new(quant)
+    let y = planes[0..width * height]
+    let cb = planes[y.len()..y.len() + cw * ch]
+    let cr = planes[y.len() + cw * ch..planes.len()]
+    let tokens = Tokens { list: Vec.with_capacity(width * height / 4 + 64) }
+    let pred: [i32; 3] = [0; 3]
+    for my in 0..(height + 15) / 16 {
+        for mx in 0..(width + 15) / 16 {
             for k in 0u64..4 {
-                push_block(mut coefs, planes[0..cb], width, height, mx * 16 + (k % 2) * 8, my * 16 + (k / 2) * 8, matrix, quant)
+                let samples = press_samples(y, width, height, mx * 16 + (k % 2) * 8, my * 16 + (k / 2) * 8)
+                pred[0] = tokens.block(press.levels(samples), 0, pred[0])
             }
-            push_block(mut coefs, planes[cb..cr], cw, ch, mx * 8, my * 8, matrix, quant)
-            push_block(mut coefs, planes[cr..planes.len()], cw, ch, mx * 8, my * 8, matrix, quant)
+            pred[1] = tokens.block(press.levels(press_samples(cb, cw, ch, mx * 8, my * 8)), TOKEN_CHROMA, pred[1])
+            pred[2] = tokens.block(press.levels(press_samples(cr, cw, ch, mx * 8, my * 8)), TOKEN_CHROMA, pred[2])
         }
     }
-    let luma = stats_new()
-    let chroma = stats_new()
-    let pred_y: i64 = 0
-    let pred_b: i64 = 0
-    let pred_r: i64 = 0
-    for mcu in 0..mcux * mcuy {
-        let base = mcu * 6 * 64
-        for k in 0u64..4 { pred_y = luma.count(coefs, base + k * 64, pred_y) }
-        pred_b = chroma.count(coefs, base + 4 * 64, pred_b)
-        pred_r = chroma.count(coefs, base + 5 * 64, pred_r)
-    }
-    let tables = [optimal_table(luma.dc), optimal_table(luma.ac), optimal_table(chroma.dc), optimal_table(chroma.ac)]
-    let out: Vec<u8> = Vec.with_capacity(width * height / 4 + 1024)
+    let counts = tokens.counts
+    let tables = [optimal_table(counts[0..256]), optimal_table(counts[256..512]), optimal_table(counts[512..768]), optimal_table(counts[768..1024])]
+    let out: Vec<u8> = Vec.with_capacity(tokens.list.len() + 1024)
     headers(mut out, width, height, quant, tables)
-    let lc = codes_of(tables[0], tables[1])
-    let cc = codes_of(tables[2], tables[3])
-    let bits = BitOut { bytes: out }
-    pred_y = 0
-    pred_b = 0
-    pred_r = 0
-    for mcu in 0..mcux * mcuy {
-        let base = mcu * 6 * 64
-        for k in 0u64..4 { pred_y = bits.block(lc, coefs, base + k * 64, pred_y) }
-        pred_b = bits.block(cc, coefs, base + 4 * 64, pred_b)
-        pred_r = bits.block(cc, coefs, base + 5 * 64, pred_r)
-    }
+    let bits = BitOut { bytes: move out }
+    bits.tokens(tokens, tables)
     bits.flush()
-    bits.bytes.push_bytes([255, 0xD9])
-    bits.bytes
+    let BitOut { bytes, .. } = move bits
+    bytes.push_bytes([255, 0xD9])
+    bytes
 }
