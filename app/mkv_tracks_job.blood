@@ -1,0 +1,697 @@
+/// Copies any choice of tracks from MP4, MOV, Matroska and plain sound files into MKV, MKA and WebM, and
+/// parts of films into transport streams, with the cuts of `-ss`, `-t`, `-to`, `-frames:v` and `-shortest` as FFmpeg makes them. The tables of the
+/// packets are held in memory and the packets are read one at a time, but plain sound files, of at most
+/// 256 MiB, are held whole. Sound that is to be encoded is first made as a file of its own.
+namespace app
+
+/// An open input. One of the two lists has one entry.
+struct MkaSource {
+    mkv: Vec<mkvread.Mkv> = []
+    film: Vec<mp4read.TrackFile> = []
+    /// Whether it is a plain sound file.
+    raw: bool = false
+}
+
+/// A track that was chosen.
+@derive(Copy)
+struct MkaPick { input: u64, place: u64, sort: u64 }
+
+/// `-metadata:s:a:0` and `-metadata:s:v` with their values.
+struct MkaTag { sort: u64, number: Option<u64>, key: str, value: str }
+
+/// What the options after the inputs ask of a copy.
+struct MkaWish {
+    frames: u64 = 0
+    shortest: bool = false
+    /// `-metadata` as KEY=VALUE.
+    user: Vec<str> = []
+    tags: Vec<MkaTag> = []
+    /// The options for making sound.
+    encode: Vec<str> = []
+    /// Whether all options are ones that a copy knows.
+    plain: bool = true
+}
+
+const MKA_FOREVER: i64 = 0x7FFFFFFFFFFFFFFF
+
+/// "mkv", "mka", "webm" or "ts", or empty for any other output.
+priv fn mka_format(job: SubsJob) -> str {
+    for i in 0..job.rest.len() {
+        if job.rest[i] == "-f" && i + 1 < job.rest.len() {
+            let name = job.rest[i + 1]
+            return if name == "matroska" { "mkv" } else if name == "webm" { "webm" } else if name == "mpegts" { "ts" } else { "" }
+        }
+    }
+    for ext in ["mkv", "mka", "webm", "ts"] { if job.output.ends_with(".$ext") { return ext.clone() } }
+    ""
+}
+
+/// Reads `-metadata:s:a:0` and the like. None for a form that is not known.
+priv fn mka_tag(key: str, value: str) -> Option<MkaTag> {
+    let rest = key["-metadata:s:".len()..key.len()].clone()
+    let sort: u64 = if rest.starts_with("v") { 1 } else if rest.starts_with("a") { 2 } else { return .None }
+    let .Some(number) = subs_track(rest[1..rest.len()]) else { return .None }
+    let at = value.find("=") ?? return .None
+    .Some(MkaTag { sort, number, key: sub_lower(value[0..at]), value: value[at + 1..value.len()].clone() })
+}
+
+priv fn mka_wish(job: SubsJob) -> MkaWish {
+    let w = MkaWish {}
+    let i: u64 = 0
+    while i < job.rest.len() {
+        let key = job.rest[i].clone()
+        i += 1
+        if subs_alone(key) {
+            if key == "-shortest" { w.shortest = true }
+            continue
+        }
+        if i >= job.rest.len() { w.plain = false; break }
+        let value = job.rest[i].clone()
+        i += 1
+        if key == "-frames:v" || key == "-vframes" {
+            w.frames = std.num.parse_u64(value) ?? 0
+            if w.frames == 0 { w.plain = false }
+        } else if key == "-metadata" { w.user.push(value) }
+        else if key.starts_with("-metadata:s:") {
+            if mka_tag(key, value) is .Some(tag) { w.tags.push(tag) } else { w.plain = false }
+        }
+        else if key == "-f" || key == "-c:v" || key == "-vcodec" || key == "-codec:v" { continue }
+        else {
+            if key != "-ss" && key != "-t" && key != "-to" && key != "-c" && key != "-codec" && key != "-c:a" && key != "-acodec" && key != "-codec:a" { w.plain = false }
+            w.encode.push(key)
+            w.encode.push(value)
+        }
+    }
+    w
+}
+
+/// The kind of an input: "mp4", "mkv", "raw" for plain sound, or empty.
+priv fn mka_sniff(path: str) -> str needs { std.sys.Fs } {
+    if (raw_kind(path) || path.ends_with(".aac")) && carry_exists(path) { return "raw" }
+    subs_sniff(path)
+}
+
+/// The length of the packets of a WAV file, as FFmpeg reads them: a tenth of a second, rounded down to a
+/// power of two.
+priv fn mka_wav_piece(rate: u64) -> u64 {
+    let piece: u64 = 1
+    while piece * 2 <= rate / 10 { piece *= 2 }
+    piece
+}
+
+/// Cuts the samples of a WAV file into the packets that FFmpeg reads, from the time `from_ns` on.
+priv fn mka_wav(mut t: mp4read.TrackInfo, from_ns: u64) fails { Problem } {
+    let .Some(p) = t.pcm else { return }
+    let unit = p.bytes * t.channels
+    let count: u64 = 0
+    for d in t.deltas { count += d }
+    if from_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
+    let at = std.num.min(count, from_ns / 1000000000 * t.rate + from_ns % 1000000000 * t.rate / 1000000000)
+    let base = if t.spans.is_empty() { 0 } else { t.spans[0].at }
+    let piece = mka_wav_piece(t.rate)
+    t.wait = at
+    t.spans = []
+    t.deltas = []
+    while at < count {
+        let size = std.num.min(piece, count - at)
+        t.spans.push(mp4read.Span { at: base + at * unit, size: size * unit })
+        t.deltas.push(size)
+        at += size
+    }
+}
+
+fn mka_open(input: SubsInput) -> MkaSource needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = input.path
+    let kind = mka_sniff(path)
+    if kind == "mkv" {
+        let m = try { mkvread.open_webm(path)? } catch {
+            mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
+            std.sys.IoError { path: file, kind: why } => fail std.sys.IoError { path: file, kind: why }
+        }
+        return MkaSource { mkv: [move m] }
+    }
+    if kind == "raw" {
+        let film = if path.ends_with(".aac") {
+            let data = load(path)?
+            try { mp4write.copy_held(mp4read.read_adts(data)?)? } catch {
+                mp4write.Error { reason } => fail Problem { message: "AAC: $reason" },
+                mp4read.Error { at, reason } => fail Problem { message: "AAC byte $at: $reason" }
+            }
+        } else { raw_track(path, load(path)?)? }
+        if path.ends_with(".wav") { mka_wav(mut film.tracks[0], input.start_ns)? }
+        return MkaSource { film: [move film], raw: true }
+    }
+    let film = try { mp4read.open_tracks(path)? } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+        std.sys.IoError { path: file, kind: why } => fail std.sys.IoError { path: file, kind: why }
+    }
+    MkaSource { film: [move film] }
+}
+
+/// The kinds of the tracks in their order: 1 pictures, 2 sound, 17 subtitles.
+priv fn MkaSource.sorts(s: MkaSource) -> Vec<u64> {
+    if s.film.is_empty() { return [t.kind for t in s.mkv[0].tracks] }
+    [if t.sound { 2u64 } else { 1 } for t in s.film[0].tracks]
+}
+
+/// How much FFmpeg would like to have a track when nobody chooses: the default ones first, then the
+/// largest picture and the most channels.
+priv fn MkaSource.score(s: MkaSource, place: u64) -> u64 {
+    if s.film.is_empty() {
+        let t = s.mkv[0].tracks[place]
+        let size = if t.kind == 1 { t.width * t.height } else { t.channels }
+        return 1 + size + (if t.main { 100000000 } else { 0 }) + (if t.frames.is_empty() { 0 } else { 5000000 })
+    }
+    let t = s.film[0].tracks[place]
+    let size = if t.sound { t.channels } else { mka_entry(t.entry, 32) * mka_entry(t.entry, 34) }
+    1 + size + (if t.enabled && !s.raw { 100000000 } else { 0 }) + (if t.spans.is_empty() { 0 } else { 5000000 })
+}
+
+/// The tracks that the command line asks for, in the order of the output.
+priv fn mka_choose(job: SubsJob, sources: [MkaSource], format: str) -> Vec<MkaPick> fails { Problem } {
+    let out: Vec<MkaPick> = []
+    if job.maps.is_empty() {
+        for sort in [1u64, 2, 17] {
+            if (sort == 1 && (job.no_video || format == "mka")) || (sort == 2 && job.no_audio) { continue }
+            let best: u64 = 0
+            let found = MkaPick { input: 0, place: 0, sort }
+            for input in 0..sources.len() {
+                let sorts = sources[input].sorts()
+                for place in 0..sorts.len() {
+                    if sorts[place] != sort || sources[input].score(place) <= best { continue }
+                    best = sources[input].score(place)
+                    found = MkaPick { input, place, sort }
+                }
+            }
+            if best != 0 { out.push(found) }
+        }
+        return out
+    }
+    for m in job.maps {
+        if m.input >= sources.len() { fail Problem { message: "-map ${m.said} names an input that does not exist" } }
+        let sorts = sources[m.input].sorts()
+        let n: u64 = 0
+        let any = false
+        for place in 0..sorts.len() {
+            if m.sort != 0 && sorts[place] != m.sort { continue }
+            n += 1
+            if m.number is .Some(k) { if k + 1 != n { continue } }
+            any = true
+            if (sorts[place] == 1 && job.no_video) || (sorts[place] == 2 && job.no_audio) { continue }
+            out.push(MkaPick { input: m.input, place, sort: sorts[place] })
+        }
+        if !any && !m.optional { fail Problem { message: "-map ${m.said} matches no stream" } }
+    }
+    out
+}
+
+/// When the first track of an input starts, in nanoseconds: FFmpeg counts all times from there.
+fn MkaSource.zero(s: MkaSource) -> i64 {
+    if s.raw { return 0 }
+    let zero = MKA_FOREVER
+    if s.film.is_empty() {
+        for t in s.mkv[0].tracks {
+            if t.kind == 17 { continue }
+            for f in t.frames { zero = std.num.min(zero, f.time_ns.to_i64()) }
+        }
+    } else {
+        for t in s.film[0].tracks { if !t.spans.is_empty() { zero = std.num.min(zero, mka_ns(t.wait.to_i64(), t.scale)) } }
+    }
+    if zero == MKA_FOREVER { 0 } else { zero }
+}
+
+/// Leaves the units before `first` and from `end` on out.
+priv fn mka_keep(mut t: MkaTrack, first: u64, end: u64) {
+    let units: Vec<MkaUnit> = []
+    for i in first..std.num.max(first, end) { units.push(t.units[i]) }
+    t.units = units
+}
+
+/// Moves all times of a track back.
+priv fn mka_back(mut t: MkaTrack, by: i64) { for u in mut t.units { u.pts -= by; u.dts -= by } }
+
+/// The last unit that may start a seek to `target`: a keyframe that is shown by then. The first unit if
+/// there is none.
+priv fn mka_seek_key(units: [MkaUnit], target: i64) -> u64 {
+    let out: u64 = 0
+    for i in 0..units.len() { if units[i].key && units[i].pts <= target { out = i } }
+    out
+}
+
+/// `-ss` before an input: its tracks start at the last keyframe before the time, and the others where the
+/// file is read on from there. `mine` are the tracks of the input. In Matroska that is what follows the
+/// keyframe in the file. In MP4 it is the packet that is due when the keyframe is decoded.
+priv fn mka_seek(mut tracks: Vec<MkaTrack>, mine: [u64], start: i64, mkv: bool) {
+    let lead: Option<u64> = .None
+    for i in mine { if lead.is_none() && tracks[i].info.kind == 1 && !tracks[i].units.is_empty() { lead = .Some(i) } }
+    for i in mine { if lead.is_none() && tracks[i].info.kind == 2 && !tracks[i].units.is_empty() { lead = .Some(i) } }
+    let .Some(first) = lead else { return }
+    let target = start
+    // FFmpeg looks for an earlier time where pictures are held back and the file knows no decoding times.
+    if mkv && tracks[first].info.kind == 1 && tracks[first].depth > 0 { target -= 130434783 }
+    let k = mka_seek_key(tracks[first].units, target)
+    let key = tracks[first].units[k]
+    for i in mine {
+        let units = tracks[i].units.clone()
+        let from: u64 = 0
+        if i == first { from = k }
+        else if mkv { while from < units.len() && units[from].at < key.at { from += 1 } }
+        else { for n in 0..units.len() { if units[n].key && units[n].pts <= key.dts { from = n } } }
+        mka_keep(mut tracks[i], from, units.len())
+    }
+}
+
+/// Stops a track at the first packet that is due at `length` or later.
+priv fn mka_stop(mut t: MkaTrack, length: u64) {
+    if length == 0 { return }
+    let end: u64 = 0
+    while end < t.units.len() && t.units[end].dts < length.to_i64() { end += 1 }
+    mka_keep(mut t, 0, end)
+}
+
+/// `-ss` after the inputs: pictures start at the first keyframe that is both decoded and shown at the time
+/// or later. With pictures that are shown out of order the keyframe at the very time is decoded before it. `rough` is
+/// for Matroska, which has no decode times, so that only the time on the screen counts.
+priv fn mka_start(mut t: MkaTrack, start: i64, rough: bool) {
+    let from: u64 = 0
+    while from < t.units.len() && !(t.units[from].key && t.units[from].pts >= start && (rough || t.units[from].dts >= start)) { from += 1 }
+    mka_keep(mut t, from, t.units.len())
+}
+
+/// When a packet has been played, in nanoseconds.
+priv fn mka_end(u: MkaUnit) -> i64 { u.pts + u.length.to_i64() - u.discard.to_i64() }
+
+priv fn mka_last(t: MkaTrack) -> i64 {
+    let out: i64 = 0
+    for u in t.units { out = std.num.max(out, mka_end(u)) }
+    out
+}
+
+/// `-frames:v` and `-shortest`: as many pictures as are asked for or as the shortest sound has time for,
+/// and then the sound and the subtitles that have ended by the end of the pictures. `rough` says which
+/// tracks come from Matroska, where FFmpeg counts the length of a packet in whole milliseconds.
+priv fn mka_ends(mut tracks: Vec<MkaTrack>, frames: u64, shortest: bool, rough: [bool]) {
+    if frames == 0 && !shortest { return }
+    let limit = MKA_FOREVER
+    let pictures = false
+    for t in tracks {
+        if t.info.kind == 1 { pictures = true }
+        if shortest && t.info.kind == 2 { limit = std.num.min(limit, mka_last(t)) }
+    }
+    let until: i64 = if pictures { 0 } else { limit }
+    for t in mut tracks {
+        if t.info.kind != 1 || t.units.is_empty() { continue }
+        let count = t.units.len()
+        if frames != 0 { count = std.num.min(count, frames) }
+        if limit != MKA_FOREVER {
+            let low = MKA_FOREVER
+            for u in t.units { low = std.num.min(low, u.pts) }
+            let times: Vec<u64> = [(u.pts - low).to_u64() for u in t.units]
+            if limit > low { count = std.num.min(count, cli_whole_run(times, (limit - low).to_u64())) }
+        }
+        mka_keep(mut t, 0, count)
+        until = std.num.max(until, mka_last(t))
+    }
+    if until == MKA_FOREVER { return }
+    for i in 0..tracks.len() {
+        if tracks[i].info.kind == 1 { continue }
+        // A microsecond is lost at most when times are rounded.
+        let spare: i64 = if rough[i] { 500000 } else { 1000 }
+        let end: u64 = 0
+        while end < tracks[i].units.len() && mka_end(tracks[i].units[end]) <= until + spare { end += 1 }
+        mka_keep(mut tracks[i], 0, end)
+    }
+}
+
+/// The time of a packet in the file, which counts the delay of the codec.
+priv fn mka_block(t: MkaTrack, u: MkaUnit) -> i64 { mka_ms(u.pts) + mka_ms(t.info.delay_ns.to_i64()) }
+
+/// Makes all cuts and moves the times so that none is negative. `sought` names the inputs that start where
+/// `-ss` led already.
+fn mka_cut(job: SubsJob, wish: MkaWish, zeros: [i64], mkv: [bool], sought: [bool], picks: [MkaPick], mut tracks: Vec<MkaTrack>) fails { Problem } {
+    if job.start_ns > LONGEST_NS || job.length_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
+    for input in 0..zeros.len() {
+        let mine = [i for i in 0..picks.len() if picks[i].input == input]
+        let from = job.inputs[input].start_ns
+        if from > LONGEST_NS || job.inputs[input].length_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
+        for i in mine { mka_back(mut tracks[i], zeros[input]) }
+        if from != 0 && !sought[input] { mka_seek(mut tracks, mine, from.to_i64(), mkv[input]) }
+        for i in mine {
+            mka_back(mut tracks[i], from.to_i64())
+            mka_stop(mut tracks[i], job.inputs[input].length_ns)
+        }
+    }
+    let rough: Vec<bool> = [mkv[p.input] for p in picks]
+    for i in 0..tracks.len() {
+        let had = !tracks[i].units.is_empty()
+        if job.start_ns != 0 {
+            mka_start(mut tracks[i], job.start_ns.to_i64(), rough[i])
+            mka_back(mut tracks[i], job.start_ns.to_i64())
+        }
+        mka_stop(mut tracks[i], job.length_ns)
+        if had && tracks[i].units.is_empty() && tracks[i].info.kind != 17 { fail Problem { message: "no ${if tracks[i].info.kind == 1 { "video keyframe" } else { "audio packets" }} in the requested range" } }
+    }
+    mka_ends(mut tracks, wish.frames, wish.shortest, rough)
+    let low: i64 = 0
+    for t in tracks { for u in t.units { low = std.num.min(low, mka_block(t, u)) } }
+    if low < 0 { for t in mut tracks { mka_back(mut t, low * 1000000) } }
+}
+
+/// The name of a tag in Matroska for a key of FFmpeg.
+fn mka_tag_name(key: str) -> str {
+    if key == "track" { return "PART_NUMBER" }
+    if key == "performer" { return "LEAD_PERFORMER" }
+    subs_upper(key)
+}
+
+/// Sets a tag of the whole file, or takes it away with an empty value.
+priv fn mka_set_tag(mut extras: mkvwrite.Extras, key: str, value: str) {
+    let name = mka_tag_name(key)
+    if name == "TITLE" { extras.title = value.clone(); return }
+    extras.tags = [t.clone() for t in extras.tags if t.track.is_some() || t.chapter_uid != 0 || t.name != name]
+    if !value.is_empty() { extras.tags.push(mkvwrite.Tag { name, value: value.clone() }) }
+}
+
+/// The part of an input that the output shows, in nanoseconds from the start of the input.
+priv fn mka_part(job: SubsJob, input: u64) -> (u64, u64) {
+    let from = job.inputs[input].start_ns + job.start_ns
+    let length = if job.inputs[input].length_ns == 0 { job.length_ns }
+        else if job.length_ns == 0 { job.inputs[input].length_ns - std.num.min(job.inputs[input].length_ns, job.start_ns) }
+        else { std.num.min(job.inputs[input].length_ns, job.length_ns) }
+    (from, if length == 0 { 0xFFFFFFFFFFFFFFFF } else { from + length })
+}
+
+/// The tags and the chapters of an MP4 or MOV file.
+priv fn mka_film_extras(film: mp4read.TrackFile, from: u64, until: u64) -> mkvwrite.Extras {
+    let extras = mkvwrite.Extras.none()
+    for t in film.tags {
+        if t.text {
+            let key = carry_key(t.kind, film.quicktime)
+            let value = std.text.from_utf8(t.value) ?? ""
+            if !key.is_empty() && !value.is_empty() { mka_set_tag(mut extras, key, value) }
+        } else if carry_number(t.kind, t.value) is .Some((key, value)) { mka_set_tag(mut extras, key, value) }
+    }
+    let end: u64 = 0
+    for t in film.tracks {
+        let total: u64 = 0
+        for d in t.deltas { total += d }
+        if t.length != 0 { total = t.length }
+        end = std.num.max(end, mka_ns((t.wait + total).to_i64(), t.scale).to_u64())
+    }
+    for i in 0..film.chapters.len() {
+        let start = film.chapters[i].at * 100
+        let stop = if i + 1 < film.chapters.len() { film.chapters[i + 1].at * 100 } else { std.num.max(start, end) }
+        if start >= until || (stop <= from && from != 0) { continue }
+        extras.chapters.push(mkvwrite.Chapter {
+            uid: i + 1, start_ns: std.num.max(start, from) - from, end_ns: std.num.max(start, std.num.min(stop, until)) - from,
+            title: std.text.from_utf8(film.chapters[i].title) ?? ""
+        })
+    }
+    extras
+}
+
+/// The pictures in the tags of an MP4 file as attachments.
+priv fn mka_covers(film: mp4read.TrackFile) -> Vec<mkvwrite.Attachment> {
+    let out: Vec<mkvwrite.Attachment> = []
+    for t in film.tags {
+        if !std.bytes.eq(t.kind, b"covr") || (t.form != 13 && t.form != 14) { continue }
+        let (name, mime) = if t.form == 13 { ("cover.jpg", "image/jpeg") } else { ("cover.png", "image/png") }
+        out.push(mkvwrite.Attachment { name, mime, uid: out.len() + 1, data: t.value.clone() })
+    }
+    out
+}
+
+/// The tags, chapters and attachments of the output. The first input gives them, and the command line
+/// changes them.
+fn mka_extras(job: SubsJob, wish: MkaWish, source: MkaSource, picks: [MkaPick], format: str) -> mkvwrite.Extras needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let (from, until) = mka_part(job, 0)
+    let extras = mkvwrite.Extras.none()
+    let all = false
+    let covers = false
+    for m in job.maps {
+        if m.input == 0 && m.sort == 0 { all = true }
+        if m.input == 0 && m.sort == 1 && m.number.is_none() { covers = true }
+    }
+    if !source.mkv.is_empty() {
+        let m = source.mkv[0]
+        let slots = [i for i in 0..picks.len() if picks[i].input == 0]
+        let places: Vec<u64> = [picks[i].place for i in slots]
+        let cut = from != 0 || until != 0xFFFFFFFFFFFFFFFF || wish.frames != 0 || wish.shortest
+        extras = mkv_extras(m, places, mkv_origin(m), cut_ms(from), if until == 0xFFFFFFFFFFFFFFFF { until } else { cut_ms(until) }, cut)
+        for t in mut extras.tags { if t.track is .Some(n) { t.track = .Some(slots[n]) } }
+        if all && format != "webm" { extras.files = mkv_files(m)? }
+    } else if !source.film.is_empty() {
+        extras = mka_film_extras(source.film[0], from, until)
+        if (all || covers) && format != "webm" { extras.files = mka_covers(source.film[0]) }
+    }
+    for one in wish.user {
+        let at = one.find("=") ?? fail Problem { message: "-metadata needs KEY=VALUE" }
+        let value = one[at + 1..one.len()].clone()
+        mka_set_tag(mut extras, sub_lower(one[0..at]), value)
+    }
+    extras.webm = format == "webm"
+    extras
+}
+
+/// The maker in the sample description of a MOV track, as FFmpeg writes it: `[0]` stands for a zero byte.
+priv fn mka_maker(entry: [u8]) -> str {
+    // After the size, the name, 8 bytes of every description, and two version numbers.
+    if entry.len() < 24 { return "" }
+    let out = ""
+    for b in entry[20..24] {
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 32 || b == 45 || b == 46 || b == 95
+        let one: Vec<u8> = [b]
+        out.push(if plain { std.text.from_utf8_slice(one) ?? "" } else { "[$b]" })
+    }
+    out
+}
+
+/// The names of the handlers of MP4 and MOV tracks, which FFmpeg keeps as tags, and the makers of MOV
+/// tracks. Pictures without a maker have no such tag.
+priv fn mka_handlers(sources: [MkaSource], picks: [MkaPick], mut extras: mkvwrite.Extras) {
+    for slot in 0..picks.len() {
+        let s = sources[picks[slot].input]
+        if s.film.is_empty() || s.raw { continue }
+        let name = std.text.from_utf8(s.film[0].tracks[picks[slot].place].name) ?? ""
+        if !name.is_empty() { extras.tags.push(mkvwrite.Tag { track: .Some(slot), name: "HANDLER_NAME", value: name.clone() }) }
+        if !s.film[0].quicktime { continue }
+        let maker = mka_maker(s.film[0].tracks[picks[slot].place].entry)
+        if maker.is_empty() || (picks[slot].sort == 1 && maker == "[0][0][0][0]") { continue }
+        extras.tags.push(mkvwrite.Tag { track: .Some(slot), name: "VENDOR_ID", value: maker })
+    }
+}
+
+/// Puts `-metadata:s:a:0` and the like on the tracks.
+priv fn mka_name(wish: MkaWish, mut tracks: Vec<MkaTrack>, mut extras: mkvwrite.Extras) fails { Problem } {
+    for sort in [1u64, 2] {
+        let n: u64 = 0
+        for slot in 0..tracks.len() {
+            if tracks[slot].info.kind != sort { continue }
+            for one in wish.tags {
+                if one.sort != sort || (one.number ?? n) != n { continue }
+                if one.key == "language" { tracks[slot].info.language = carry_language(one.value) }
+                else if one.key == "title" { tracks[slot].info.name = one.value.clone() }
+                else { extras.tags.push(mkvwrite.Tag { track: .Some(slot), name: mka_tag_name(one.key), value: one.value.clone() }) }
+            }
+            n += 1
+        }
+    }
+}
+
+/// One packet of the output: which input, track and packet it comes from.
+@derive(Copy)
+struct MkaFrom { input: u64, place: u64, index: u64 }
+
+priv fn mka_read(sources: [MkaSource], f: MkaFrom) -> Result<Vec<u8>, mkvwrite.ReadFailure> needs { std.sys.Fs } {
+    if sources[f.input].film.is_empty() { return mkv_read(sources[f.input].mkv[0], MkvSource { track: f.place, frame: f.index }) }
+    try { .Ok(sources[f.input].film[0].sample(f.place, f.index)?) }
+    catch {
+        mp4read.Error { at, reason } => .Err(.Input(mkvwrite.InputError { reason: "MP4 byte $at: $reason" })),
+        std.sys.IoError { path, kind } => .Err(.Disk(std.sys.IoError { path, kind }))
+    }
+}
+
+priv fn mka_write(path: str, sources: [MkaSource], picks: [MkaPick], tracks: [MkaTrack], extras: mkvwrite.Extras) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let infos: Vec<mkvwrite.TrackInfo> = [t.info.clone() for t in tracks]
+    let kinds: Vec<u64> = [t.info.kind for t in tracks]
+    let flags: Vec<bool> = [t.info.main for t in tracks]
+    let main = carry_main(kinds, flags)
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    let from: Vec<MkaFrom> = []
+    let end_ms: i64 = 0
+    for slot in 0..tracks.len() {
+        infos[slot].main = main[slot]
+        let p = picks[slot]
+        for u in tracks[slot].units {
+            let time = mka_block(tracks[slot], u)
+            let told = mka_told(tracks[slot].info.codec, u)
+            end_ms = std.num.max(end_ms, mka_ms(u.pts + told.to_i64()))
+            from.push(MkaFrom { input: p.input, place: p.place, index: u.index })
+            if !sources[p.input].mkv.is_empty() {
+                frames.push(mkv_frame(sources[p.input].mkv[0], p.place, u.index, slot, time.to_u64())?)
+                continue
+            }
+            frames.push(mkvwrite.FrameInfo {
+                track: slot, time_ms: time.to_u64(), len: sources[p.input].film[0].tracks[p.place].spans[u.index].size, key: u.key,
+                discard_ns: u.discard, duration_ms: if u.discard != 0 || (infos[slot].kind == 2 && mka_differs(infos[slot].default_ns, told)) { std.num.max(1, mka_ms(told.to_i64()).to_u64()) } else { 0 }
+            })
+        }
+    }
+    try {
+        mkvwrite.stream_tracks_with(path, infos, frames, end_ms.to_f64(), extras, { i => mka_read(sources, from[i]) })?
+    } catch {
+        mkvwrite.TrackError { reason } => fail Problem { message: "Matroska muxer: $reason" },
+        mkvwrite.InputError { reason } => fail Problem { message: reason },
+        std.sys.IoError { path: file, kind } => fail std.sys.IoError { path: file, kind },
+        e => fail Problem { message: "Matroska muxer: $e" }
+    }
+}
+
+/// The file that holds sound of a codec on its own, and the option for the codec when nobody chose one.
+/// Empty for a codec that has no such file here.
+priv fn mka_sound_file(codec: str, format: str) -> str {
+    if codec.is_empty() { return if format == "webm" { "opus" } else { "m4a" } }
+    if codec == "aac" { return "m4a" }
+    if codec == "libopus" || codec == "opus" { return "opus" }
+    if codec == "flac" { return "flac" }
+    if codec == "libmp3lame" || codec == "mp3" { return "mp3" }
+    if codec == "pcm_s16le" || codec == "pcm_s24le" || codec == "pcm_f32le" { return "wav" }
+    ""
+}
+
+/// The command line that makes the sound of one pick alone.
+priv fn mka_sound_args(job: SubsJob, wish: MkaWish, sources: [MkaSource], pick: MkaPick, output: str) -> Vec<str> {
+    let input = job.inputs[pick.input]
+    let out: Vec<str> = []
+    for word in input.before { out.push(word.clone()) }
+    out.push("-i")
+    out.push(input.path.clone())
+    let sorts = sources[pick.input].sorts()
+    let n: u64 = 0
+    for i in 0..pick.place { if sorts[i] == 2 { n += 1 } }
+    if [s for s in sorts if s == 2].len() > 1 { out.push("-map"); out.push("0:a:$n") }
+    if sorts.contains(1) { out.push("-vn") }
+    for word in wish.encode { out.push(word.clone()) }
+    out.push(output.clone())
+    out
+}
+
+/// Removes the files that are there.
+priv fn mka_drop(files: [str]) needs { std.sys.Fs } { for f in files { carry_remove(f) } }
+
+/// Encodes the sound of every pick into a file of its own and puts these files together.
+priv fn mka_encode(job: SubsJob, wish: MkaWish, sources: [MkaSource], picks: [MkaPick], format: str) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let o = Options { input: job.inputs[0].path.clone(), output: job.output.clone() }
+    let ext = mka_sound_file(job.audio, format)
+    let made: Vec<MkaSource> = []
+    let files: Vec<str> = []
+    for i in 0..picks.len() { files.push(carry_temp(o, "$i.$ext")?) }
+    defer mka_drop(files)
+    let tracks: Vec<MkaTrack> = []
+    let picked: Vec<MkaPick> = []
+    for i in 0..picks.len() {
+        let words = mka_sound_args(job, wish, sources, picks[i], files[i])
+        provide { std.sys.Stdio.CliQuiet } { cli_convert(words)? }
+        let one = mka_open(SubsInput { path: files[i].clone() })?
+        let t = mka_film_track(one.film[0], 0, false)?
+        let old = if sources[picks[i].input].film.is_empty() { mkv_track_info(sources[picks[i].input].mkv[0].tracks[picks[i].place], sources[picks[i].input].mkv[0].tracks[picks[i].place].main) }
+            else { mka_film_track(sources[picks[i].input].film[0], picks[i].place, sources[picks[i].input].raw)?.info }
+        t.info.language = old.language
+        t.info.name = old.name
+        t.info.main = old.main
+        tracks.push(move t)
+        made.push(move one)
+        picked.push(MkaPick { input: i, place: 0, sort: 2 })
+    }
+    let extras = mka_extras(job, wish, sources[0], picks, format)?
+    mka_handlers(sources, picks, mut extras)
+    mka_name(wish, mut tracks, mut extras)?
+    let low: i64 = 0
+    for t in tracks { for u in t.units { low = std.num.min(low, mka_block(t, u)) } }
+    if low < 0 { for t in mut tracks { mka_back(mut t, low * 1000000) } }
+    mka_write(job.output, made, picked, tracks, extras)?
+}
+
+/// Copies the picks. False when a transport stream cannot hold them here.
+priv fn mka_copy(job: SubsJob, wish: MkaWish, sources: [MkaSource], picks: [MkaPick], format: str, late: [Option<i64>]) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let tracks: Vec<MkaTrack> = []
+    for p in picks {
+        let s = sources[p.input]
+        let t = if s.film.is_empty() { mka_mkv_track(s.mkv[0], p.place) } else { mka_film_track(s.film[0], p.place, s.raw)? }
+        if format == "webm" && !mka_in_webm(t.info.codec) { fail Problem { message: "WebM holds only VP8, VP9 and AV1 video, Vorbis and Opus audio and WebVTT subtitles, not ${t.info.codec}" } }
+        if format == "webm" && p.sort == 1 && !t.info.projection.is_empty() { fail Problem { message: "WebM cannot hold rotated or transformed video" } }
+        tracks.push(move t)
+    }
+    let zeros: Vec<i64> = [s.zero() for s in sources]
+    let sought: Vec<bool> = [l.is_some() for l in late]
+    for i in 0..late.len() { if late[i] is .Some(by) { zeros[i] -= by } }
+    let films: Vec<bool> = [!s.mkv.is_empty() for s in sources]
+    mka_cut(job, wish, zeros, films, sought, picks, mut tracks)?
+    if format == "ts" {
+        let rough: Vec<bool> = [films[p.input] for p in picks]
+        let .Some(plan) = mka_ts_plan(tracks, rough)? else { return false }
+        carry_free(Options { output: job.output.clone() })?
+        mka_to_ts(plan, sources, picks, job.output)?
+        return true
+    }
+    let extras = mka_extras(job, wish, sources[0], picks, format)?
+    mka_handlers(sources, picks, mut extras)
+    mka_name(wish, mut tracks, mut extras)?
+    mka_write(job.output, sources, picks, tracks, extras)?
+    true
+}
+
+/// Whether plain copies of Matroska files are left to the copy that keeps everything in them.
+priv fn mka_whole(job: SubsJob, wish: MkaWish, kinds: [str], format: str) -> bool {
+    if job.inputs.len() != 1 || kinds[0] != "mkv" || !wish.tags.is_empty() || !wish.user.is_empty() { return false }
+    let cut = job.start_ns != 0 || job.length_ns != 0 || job.inputs[0].start_ns != 0 || job.inputs[0].length_ns != 0
+    if cut || wish.frames != 0 || wish.shortest { return false }
+    format == "mkv" || (format == "webm" && job.maps.is_empty() && !job.no_video && !job.no_audio)
+}
+
+/// Runs a command line that copies tracks into Matroska or WebM, or that puts nothing but sound there.
+/// False when it is about something else. `late` says of an input that was cut to start at its `-ss` how much
+/// later that is than its first start.
+fn mka_call(args: Vec<str>, late: [Option<i64>]) -> bool needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let .Some(job) = subs_job(args)? else { return false }
+    let format = mka_format(job)
+    let o = Options { input: job.inputs[0].path.clone(), output: job.output.clone() }
+    if format.is_empty() || o.to_pipe() || netinput.is_url(job.output) || !job.codecs.is_empty() || !job.tags.is_empty() || !job.flags.is_empty() { return false }
+    let kinds: Vec<str> = []
+    for input in job.inputs {
+        let i: u64 = 0
+        while i < input.before.len() {
+            if input.before[i] != "-ss" && input.before[i] != "-t" && input.before[i] != "-to" { return false }
+            i += 2
+        }
+        if netinput.is_url(input.path) || input.path.starts_with("pipe:") || input.text { return false }
+        let kind = mka_sniff(input.path)
+        if kind.is_empty() { return false }
+        kinds.push(kind)
+    }
+    let wish = mka_wish(job)
+    // Whole films go into transport streams elsewhere, with their languages.
+    if format == "ts" && (!job.copy_all || !mka_is_cut(job, wish)) { return false }
+    let sound_copy = job.audio == "copy" || job.no_audio
+    let video_copy = job.video == "copy" || job.no_video || format == "mka"
+    // Pictures to encode are for others, and only a look at the inputs tells whether there are any.
+    if sound_copy && (!wish.plain || mka_whole(job, wish, kinds, format)) { return false }
+    let sources: Vec<MkaSource> = []
+    for input in job.inputs { sources.push(mka_open(input)?) }
+    let picks = mka_choose(job, sources, format)?
+    let films = false
+    for p in picks { if p.sort != 2 { films = true } }
+    if (films && (!sound_copy || !video_copy)) || (!sound_copy && mka_sound_file(job.audio, format).is_empty()) { return false }
+    if picks.is_empty() { fail Problem { message: "no video or audio track" } }
+    if format != "ts" { carry_free(o)? }
+    if sound_copy { if !mka_copy(job, wish, sources, picks, format, late)? { return false } } else { mka_encode(job, wish, sources, picks, format)? }
+    carry_said(o)?
+    true
+}
+
+/// Runs a command line whose subtitles have been seen to.
+fn mka_convert(args: Vec<str>) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let late: Vec<Option<i64>> = [.None for _ in args]
+    if mka_far_call(args)? || mka_call(args, late)? { return }
+    cli_convert(args)?
+}

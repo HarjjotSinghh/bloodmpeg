@@ -1,0 +1,177 @@
+/// Transport streams at both ends of the copies in `mkv_tracks_job.blood`, and inputs with a URL.
+///
+/// A transport stream that is to be cut is first copied into an MP4 file next to the output, so its size
+/// has no limit in memory, but it is on the disk twice for a while. A URL is fetched into such a file and
+/// may hold as much as `netinput` allows. Cuts written to a transport stream need H.264 or HEVC pictures;
+/// their sound may be AAC, MPEG audio, AC-3 or E-AC-3.
+namespace app
+
+/// Whether an input is a film that is fetched before it is copied.
+priv fn mka_is_far(path: str) -> bool {
+    if !netinput.is_url(path) { return false }
+    let name = sub_lower(path)
+    for ext in [".mp4", ".m4v", ".mov", ".m4a"] { if name.ends_with(ext) { return true } }
+    false
+}
+
+/// Whether a job leaves something of its inputs out.
+priv fn mka_is_cut(job: SubsJob, wish: MkaWish) -> bool {
+    for input in job.inputs { if input.start_ns != 0 || input.length_ns != 0 { return true } }
+    job.start_ns != 0 || job.length_ns != 0 || wish.frames != 0 || wish.shortest
+}
+
+/// Copies the tracks of a transport stream into an MP4 file, from where FFmpeg reads on after a jump to
+/// `start_ns`. Returns how much later that is than the start of the stream, in nanoseconds.
+priv fn mka_middle(path: str, start_ns: u64, output: str) -> i64 needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let input = carry_from_ts(path)?
+    let late: i64 = 0
+    if start_ns != 0 {
+        let places: Vec<Vec<u64>> = match input.from {
+            .Ts(x) => [[u.at for u in x.tracks[t.source].units] for t in input.tracks],
+            _ => []
+        }
+        late = mka_jump(mut input.tracks, places, start_ns)
+    }
+    let p = carry_plan(mut input, [CarryMap { sort: 0, number: .None, optional: false }], true, Options {})?
+    carry_to_mp4(p, input.from, output, false)?
+    late
+}
+
+/// The earliest time that a packet is shown, on the 90 kHz clock.
+priv fn mka_first(tracks: [CarryTrack]) -> i64 {
+    let out = MKA_FOREVER
+    for t in tracks { for u in t.units { out = std.num.min(out, u.pts) } }
+    out
+}
+
+/// Leaves out what FFmpeg does not read after a jump in a transport stream. It goes to the place of the
+/// last picture that is decoded by the time, 130 ms earlier where pictures are held back, and reads on
+/// from there. The pictures then start with the next keyframe. `places` says where in the file each
+/// packet begins. Returns how much later the tracks start, in nanoseconds.
+fn mka_jump(mut tracks: Vec<CarryTrack>, places: [Vec<u64>], start_ns: u64) -> i64 {
+    let zero = mka_first(tracks)
+    let from: u64 = 0
+    for k in 0..tracks.len() {
+        if tracks[k].sort != 1 { continue }
+        let held = false
+        for u in tracks[k].units { if u.pts != u.dts { held = true } }
+        let target = zero + mka_ticks(start_ns.to_i64() - if held { 130434783 } else { 0 })
+        for i in 0..tracks[k].units.len() {
+            if tracks[k].units[i].dts <= target { from = places[k][i] }
+        }
+        break
+    }
+    for k in 0..tracks.len() {
+        let units: Vec<CarryUnit> = []
+        for i in 0..tracks[k].units.len() {
+            let u = tracks[k].units[i]
+            if places[k][i] < from || (tracks[k].sort == 1 && units.is_empty() && !u.key) { continue }
+            units.push(u)
+        }
+        tracks[k].units = units
+    }
+    let first = mka_first(tracks)
+    if first == MKA_FOREVER { 0 } else { (first - zero) * 100000 / 9 }
+}
+
+/// Runs a copy whose inputs have to become files first: films with a URL, and transport streams that are
+/// cut. False when there are none, or when the job is about something else.
+fn mka_far_call(args: Vec<str>) -> bool needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let .Some(job) = subs_job(args)? else { return false }
+    let wish = mka_wish(job)
+    let o = Options { input: job.inputs[0].path.clone(), output: job.output.clone() }
+    if mka_format(job).is_empty() || o.to_pipe() || netinput.is_url(job.output) || !wish.plain || !job.copy_all { return false }
+    let cut = mka_is_cut(job, wish)
+    let files: Vec<str> = []
+    let any = false
+    for i in 0..job.inputs.len() {
+        let path = job.inputs[i].path
+        let made = mka_is_far(path) || (cut && carry_is_ts(path) && carry_exists(path))
+        if made { any = true }
+        files.push(if made { carry_temp(o, "$i.mp4")? } else { "" })
+    }
+    if !any { return false }
+    carry_free(o)?
+    defer mka_drop(files)
+    let late: Vec<Option<i64>> = [.None for _ in files]
+    for i in 0..files.len() {
+        let path = job.inputs[i].path
+        if files[i].is_empty() { continue }
+        if mka_is_far(path) { cli_write_file(files[i], input_data(path)?)?; continue }
+        // A stream that does not fit into MP4 is left to the job that reads it as it is.
+        late[i] = try { .Some(mka_middle(path, job.inputs[i].start_ns, files[i])?) } catch { Problem { .. } => { return false }, _ => ? }
+    }
+    let words: Vec<str> = []
+    let input: u64 = 0
+    for i in 0..args.len() {
+        let named = i > 0 && args[i - 1] == "-i"
+        words.push(if named && !files[input].is_empty() { files[input].clone() } else { args[i].clone() })
+        if named { input += 1 }
+    }
+    mka_call(words, late)?
+}
+
+/// The tracks of a copy as a plan for a transport stream, pictures first. The place of a track among the
+/// picks is its source, and `rough` says of each whether its times were rounded to milliseconds, as in
+/// Matroska. None when a codec has no place in such a file here.
+fn mka_ts_plan(tracks: [MkaTrack], rough: [bool]) -> Option<CarryPlan> fails { Problem } {
+    let out: Vec<CarryTrack> = []
+    for sort in [1u64, 2, 17] {
+        for k in 0..tracks.len() {
+            let t = tracks[k]
+            if t.info.kind != sort { continue }
+            let (kind, layer) = carry_mkv_kind(t.info.codec)
+            if kind == .Private || t.units.is_empty() || (out.is_empty() && sort != 1) || (!out.is_empty() && sort == 1) { return .None }
+            let units: Vec<CarryUnit> = [CarryUnit {
+                pts: mka_ticks(u.pts), dts: mka_ticks(if sort == 1 { u.dts } else { u.pts }), dur: carry_ticks(u.length), len: 0, key: u.key, slot: u.index
+            } for u in t.units]
+            if sort == 2 && rough[k] {
+                let samples = mka_samples(kind, t.units[0].length, t.info.rate)
+                if samples > 0 { carry_smooth(mut units, samples, t.info.rate) }
+            }
+            out.push(CarryTrack {
+                kind, sort, codec: t.info.codec.clone(), source: k, config: t.info.private.clone(), width: t.info.width, height: t.info.height,
+                rate: t.info.rate, channels: t.info.channels, layer, language: carry_language(t.info.language), timed: true,
+                projection: t.info.projection.clone(), units
+            })
+        }
+    }
+    if out.is_empty() { return .None }
+    carry_decode(mut out[0])?
+    let early: i64 = 0
+    for t in out { for u in t.units { early = std.num.min(early, u.dts) } }
+    .Some(CarryPlan { tracks: out, early: (-early).to_u64() })
+}
+
+/// How many samples a packet of sound holds, from its length where the codec has more than one answer.
+/// Zero when the length is not one of these.
+priv fn mka_samples(kind: TsIxKind, length: u64, rate: u64) -> u64 {
+    if rate == 0 || rate > 1000000 || length > 1000000000 { return 0 }
+    if kind == .Aac { return 1024 }
+    let near = (length * rate + 500000000) / 1000000000
+    for count in [384u64, 576, 1152, 256, 512, 768, 1536] { if near == count { return count } }
+    0
+}
+
+/// Nanoseconds on the 90 kHz clock.
+priv fn mka_ticks(ns: i64) -> i64 { if ns < 0 { -carry_ticks((-ns).to_u64()).to_i64() } else { carry_ticks(ns.to_u64()).to_i64() } }
+
+/// Writes a plan of `mka_ts_plan`, one packet at a time.
+fn mka_to_ts(p: CarryPlan, sources: [MkaSource], picks: [MkaPick], path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let m = carry_muxer(p)?
+    let s = CarrySink.open(path, false)?
+    errdefer carry_remove(path)
+    defer CarrySink.close(move s)
+    let next = [0u64 for _ in p.tracks]
+    while carry_next(p, next) is .Some(i) {
+        let u = p.tracks[i].units[next[i]]
+        next[i] += 1
+        let pick = picks[p.tracks[i].source]
+        match mka_read(sources, MkaFrom { input: pick.input, place: pick.place, index: u.slot }) {
+            .Ok(data) => s.push(carry_ts_packets(mut m, p, i, u, data)?)?,
+            .Err(.Input(mkvwrite.InputError { reason })) => fail Problem { message: reason },
+            .Err(.Disk(std.sys.IoError { path: file, kind })) => fail std.sys.IoError { path: file, kind }
+        }
+    }
+    s.flush()?
+}
