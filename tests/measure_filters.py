@@ -192,6 +192,44 @@ def cycles():
     print(f"PASS {len(cases)} films with decimate", flush=True)
 
 
+def waves():
+    """Sound drawn as a moving wave, alone and over a video. The input is free of loss, so both draw the same samples."""
+    tone = "aevalsrc='0.7*sin(2*PI*220*t)*sin(3*t)|0.9*sin(2*PI*90*t)*cos(2*t)'"
+    base.ffmpeg("-f", "lavfi", "-i", tone + ":s=44100:d=2", "tone.wav")
+    base.ffmpeg("-i", "tone.wav", "tone.flac")
+    base.ffmpeg("-f", "lavfi", "-i", "aevalsrc='0.8*sin(2*PI*50*t)*sin(5*t)':s=8000:d=1.3", "mono.wav")
+    cases = [("plain", "tone.wav", "showwaves"), ("flac", "tone.flac", "showwaves=s=320x120:mode=line"), ("joined", "tone.wav", "showwaves=s=320x120:mode=p2p"),
+             ("centred", "tone.wav", "showwaves=s=320x120:mode=cline:rate=30"), ("number", "tone.wav", "showwaves=s=320x120:mode=3:r=30000/1001"),
+             ("log", "tone.wav", "showwaves=s=320x120:mode=line:scale=log"), ("sqrt", "tone.wav", "showwaves=s=320x120:mode=p2p:scale=sqrt"),
+             ("cbrt", "tone.wav", "showwaves=s=320x120:mode=cline:scale=cbrt"), ("logs", "tone.wav", "showwaves=s=320x120:scale=log"),
+             ("split", "tone.wav", "showwaves=s=320x120:mode=line:split_channels=1"), ("halves", "tone.wav", "showwaves=s=320x122:mode=cline:split_channels=1:colors=white|0x3366ff"),
+             ("colors", "tone.wav", "showwaves=s=320x120:mode=cline:colors=orange@0.5|cyan"), ("full", "tone.wav", "showwaves=s=320x120:mode=p2p:draw=full"),
+             ("mono", "mono.wav", "showwaves=s=200x100:mode=line"), ("samples", "tone.wav", "showwaves=s=320x120:n=5:mode=line"),
+             ("share", "mono.wav", "showwaves=s=200x100:n=3/2:mode=cline"), ("slow", "mono.wav", "showwaves=s=64x64:r=10:mode=p2p")]
+    for name, path, spec in cases:
+        sifted(f"wave_{name}", i(path), "-filter_complex", f"[0:a]{spec}")
+    sifted("wave_over", [*i("a.mp4"), *i("tone.wav")], "-filter_complex",
+           "[1:a]showwaves=s=176x60:mode=line:colors=white[w];[0:v][w]overlay=0:main_h-overlay_h:shortest=1")
+    sifted("wave_chain", i("tone.wav"), "-filter_complex", "[0:a]showwaves=s=320x120:mode=cline:rate=25,format=yuv420p,hflip")
+    print(f"PASS {len(cases) + 2} films with showwaves", flush=True)
+
+
+def whole_waves():
+    """The whole sound in one PNG file with a transparent ground."""
+    cases = [("plain", "tone.wav", ""), ("split", "tone.wav", "=split_channels=1:s=640x320"), ("colors", "tone.wav", "=colors=white|red@0.4:s=300x100"),
+             ("peak", "tone.wav", "=filter=peak:draw=full:s=300x100"), ("log", "mono.wav", "=scale=log:s=300x100"), ("sqrt", "mono.wav", "=scale=sqrt:s=300x100"),
+             ("cbrt", "tone.wav", "=scale=cbrt:s=302x102"), ("mono", "mono.wav", "=s=300x100")]
+    for name, path, spec in cases:
+        shape = []
+        for file, run in ((f"ref_{name}.png", base.ffmpeg), (f"out_{name}.png", base.bmpeg)):
+            done = run(*i(path), "-filter_complex", f"[0:a]showwavespic{spec}", "-frames:v", "1", file)
+            assert run is base.ffmpeg or done.returncode == 0, (name, done.stderr[-600:])
+            shape.append(subprocess.run(["ffmpeg", "-v", "error", "-i", file, "-f", "rawvideo", "-pix_fmt", "rgba", "-"], check=True, capture_output=True).stdout)
+        assert len(shape[0]) == len(shape[1]) and any(shape[0]), (name, len(shape[0]), len(shape[1]))
+        assert shape[0] == shape[1], (name, sum(a != b for a, b in zip(*shape)), "bytes differ")
+    print(f"PASS {len(cases)} pictures with showwavespic", flush=True)
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
              "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
@@ -200,8 +238,12 @@ def refusals():
              "decimate=blockx=12", "decimate=ppsrc=1", "decimate=dupthresh=x"]
     for spec in wrong:
         base.refuse(*i("a.mp4"), "-vf", spec, "bad.mkv", output="bad.mkv")
-    print(f"PASS {len(wrong)} wrong options are refused", flush=True)
+    sound = ["[0:a]showwaves=mode=x", "[0:a]showwaves=s=0x10", "[0:a]showwaves=n=0/0", "[0:a]showwaves=rate=0", "[0:a]showwaves=filter=peak",
+             "[0:v]showwaves", "[0:a]showwavespic=mode=line", "[0:a]showwavespic=scale=no", "[0:a]showwavespic=colors=nocolor", "[0:v]showwavespic"]
+    for graph in sound:
+        base.refuse(*i("a.mp4"), "-filter_complex", graph, "bad.mkv", output="bad.mkv")
+    print(f"PASS {len(wrong) + len(sound)} wrong options are refused", flush=True)
 
 
 if __name__ == "__main__":
-    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, equal_share, alikes, cycles, refusals))
+    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, equal_share, alikes, cycles, waves, whole_waves, refusals))
