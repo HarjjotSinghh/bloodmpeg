@@ -545,8 +545,12 @@ def cuts():
             inside_packets(ref, out, "a:0", f"cut {window} to {extension} audio")
             shown = len(packets(out, "v:0"))
             assert pixels(out) == pixels(ref, frames=shown), (window, extension)
-    # A cut that does not start at a keyframe is refused, as it is for MP4.
-    convert("-i", "cut.mkv", "-ss", "0.5", "-t", "1", "-c", "copy", "cut-bad.mkv", reject=True)
+    # A cut between keyframes starts at the next one, as it does in FFmpeg. MP4 output refuses it.
+    ffmpeg("-i", "cut.mkv", "-ss", "0.5", "-t", "1", "-c", "copy", "cut-between-ref.mkv")
+    convert("-i", "cut.mkv", "-ss", "0.5", "-t", "1", "-c", "copy", "cut-between.mkv")
+    for kind in ("v:0", "a:0"):
+        assert packets("cut-between.mkv", kind) == packets("cut-between-ref.mkv", kind), kind
+    convert("-i", "cut.mkv", "-ss", "0.5", "-t", "1", "-c", "copy", "cut-bad.mp4", reject=True)
     print("PASS copy cuts of H.264 Matroska")
 
 
