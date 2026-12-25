@@ -169,10 +169,11 @@ def ranges():
     for name, spec in cases:
         for full in ([], ["-color_range", "pc"]):
             args = ["-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", "-c:v", "ffv1", *full]
-            base.ffmpeg(*args, f"ff_{name}.mkv")
-            base.convert(*args, f"out_{name}.mkv")
-            base.differ_times(name, base.times(f"out_{name}.mkv"), base.times("a.mp4"))
-            got, want = base.pixels(f"out_{name}.mkv"), base.pixels(f"ff_{name}.mkv")
+            tail = f"{name}{'_full' if full else ''}.mkv"
+            base.ffmpeg(*args, f"ff_{tail}")
+            base.convert(*args, f"out_{tail}")
+            base.differ_times(name, base.times(f"out_{tail}"), base.times("a.mp4"))
+            got, want = base.pixels(f"out_{tail}"), base.pixels(f"ff_{tail}")
             most = 0 if graphs.SAME_ROUNDING or name == "wide_same" else 1
             if len(got) != len(want) or any(abs(x - y) > most for x, y in zip(got, want)):
                 bad.append(name + "".join(full))
