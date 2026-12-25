@@ -5,7 +5,8 @@
 /// hearing, so the bitrate varies with the sound. With a bitrate as the goal the encoder first looks for
 /// the noise level that fits the passages and then corrects it slowly.
 ///
-/// Limits: 1 to 8 channels, two sizes of blocks, no lossy coupling of channels.
+/// Limits: 1 to 8 channels, two sizes of blocks, no lossy coupling of channels. With more than two channels
+/// the pairs may be coupled once more, with each other and with the centre, in all blocks or in none.
 namespace vorbisenc
 
 @derive(Show, Eq)
@@ -40,6 +41,8 @@ pub struct Encoder {
     order: Vec<u64>
     /// Channels that share a vector: coupled pairs and single ones.
     groups: Vec<Vec<u64>>
+    /// Channels that are coupled after the pairs. Learning drops them where that saves nothing.
+    joins: Vec<Vec<u64>>
     shapes: Vec<Shape>
     gains: Vec<f64>
     books: Books
@@ -82,7 +85,7 @@ pub fn Encoder.new(set: Settings) -> Encoder fails { Error } {
     let low = place.to_u64()
     let offset = OFFSETS[low] + (OFFSETS[low + 1] - OFFSETS[low]) * (place - low.to_f64())
     Encoder {
-        order: vorbis.channel_order(set.channels), groups: channel_groups(set.channels)
+        order: vorbis.channel_order(set.channels), groups: channel_groups(set.channels), joins: channel_joins(set.channels)
         shapes: [Shape.new(short, set.rate, 12), Shape.new(long, set.rate, 28)], gains: vorbis.floor_gains(), books
         splitter: Splitter.new(short, long, set.rate, set.channels), learned: [], offset, middle: offset, debt: 0.0, fed: 0, done: 0, set
     }
@@ -99,6 +102,17 @@ priv fn channel_groups(channels: u64) -> Vec<Vec<u64>> {
         6 => [[0, 2], [3, 4], [1], [5]],
         7 => [[0, 2], [3, 4], [1], [5], [6]],
         _ => [[0, 2], [3, 4], [5, 6], [1], [7]],
+    }
+}
+
+/// The louder ones of the pairs behind and the centre are coupled with the louder one in front.
+priv fn channel_joins(channels: u64) -> Vec<Vec<u64>> {
+    match channels {
+        1 | 2 => [],
+        3 => [[0, 1]],
+        4 => [[0, 2]],
+        5 | 6 | 7 => [[0, 3], [0, 1]],
+        _ => [[0, 3], [0, 5], [0, 1]],
     }
 }
 
@@ -159,20 +173,33 @@ priv fn Encoder.fit(e: Encoder, b: Block, offset: f64) -> Coded {
         floors.push(if silent { [] } else { codes })
         whole.push(values)
     }
-    let vectors: Vec<Vec<i64>> = Vec.with_capacity(e.groups.len())
-    for g in e.groups { vectors.push(if g.len() == 2 { coupled(whole[g[0]], whole[g[1]]) } else { whole[g[0]].clone() }) }
+    for g in e.groups { if g.len() == 2 { couple_lines(mut whole, g[0], g[1]) } }
+    for j in e.joins { couple_lines(mut whole, j[0], j[1]) }
+    let vectors = [if g.len() == 2 { in_turns(whole[g[0]], whole[g[1]]) } else { whole[g[0]].clone() } for g in e.groups]
     Coded { long: b.long, before: b.before, after: b.after, floors, vectors }
 }
 
-/// Two channels as magnitudes and angles that take turns.
-priv fn coupled(left: [i64], right: [i64]) -> Vec<i64> {
-    let out: Vec<i64> = Vec.with_capacity(2 * left.len())
-    for k in 0..left.len() {
-        let (size, angle) = couple(left[k], right[k])
-        out.push(std.num.clamp(size, -GREATEST, GREATEST))
-        out.push(std.num.clamp(angle, -GREATEST, GREATEST))
-    }
+/// Two channels as lines that take turns.
+priv fn in_turns(first: [i64], second: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(2 * first.len())
+    for k in 0..first.len() { out.push(first[k]); out.push(second[k]) }
     out
+}
+
+/// Turns two channels into magnitudes in place of `first` and angles in place of `second`.
+priv fn couple_lines(mut whole: Vec<Vec<i64>>, first: u64, second: u64) {
+    for k in 0..whole[first].len() {
+        let (size, angle) = couple(whole[first][k], whole[second][k])
+        whole[first][k] = std.num.clamp(size, -GREATEST, GREATEST)
+        whole[second][k] = std.num.clamp(angle, -GREATEST, GREATEST)
+    }
+}
+
+/// About how many bits the lines take.
+priv fn weight(lines: [i64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in lines { if v != 0 { sum += 1.0 + std.f64.log2(std.f64.abs(v.to_f64())) } }
+    sum
 }
 
 /// The inverse of `vorbis.uncouple`: the louder one, and how far the other one is from it.
@@ -201,7 +228,7 @@ priv fn Encoder.train(mut e: Encoder, offset: f64, step: u64) -> u64 fails { Err
     for _ in 0..2 {
         bits = 0
         for c in 0..CLASSES { e.books.picked[c] = 0 }
-        for c in all { bits += e.books.count(c, e.groups) }
+        for c in all { bits += e.books.count(c, e.groups, e.joins) }
         e.books.settle(20.0)?
     }
     bits
@@ -224,9 +251,31 @@ priv fn Encoder.aim(mut e: Encoder) fails { Error } {
     e.middle = high
 }
 
+/// About how many bits the lines of some of the learned blocks take.
+priv fn Encoder.sum(e: Encoder) -> f64 {
+    let sum = 0.0
+    let i: u64 = 0
+    while i < e.learned.len() {
+        for lines in e.fit(e.learned[i], e.offset).vectors { sum += weight(lines) }
+        i += 4
+    }
+    sum
+}
+
+/// Couples the pairs with each other only if that saves bits. This holds for the whole stream, because
+/// FFmpeg's parser knows no file with more than two modes.
+priv fn Encoder.judge(mut e: Encoder) {
+    if e.joins.is_empty() { return }
+    let with = e.sum()
+    let joins = e.joins.clone()
+    e.joins = []
+    if with < e.sum() { e.joins = joins }
+}
+
 /// Makes the codebooks. Without passages they are for any sound.
 pub fn Encoder.settle(mut e: Encoder) fails { Error } {
     if e.learned.is_empty() { return }
+    e.judge()
     if e.set.bitrate != 0 { e.aim()? }
     let _ = e.train(e.offset, 1)?
     // A book whose class is rare costs more in the header than it saves. The first has 6561 entries.
@@ -265,7 +314,7 @@ priv fn Encoder.drain(mut e: Encoder, over: bool) -> Vec<Packet> {
         let .Some(cut) = e.splitter.next() else { break }
         let block = look(mut e.shapes, e.groups, e.splitter, cut)
         let coded = e.fit(block, e.offset)
-        let data = e.books.packet(coded, e.groups)
+        let data = e.books.packet(coded, e.groups, e.joins)
         // The first block is only one half of what its samples need.
         let first = cut.from + e.splitter.base + e.splitter.short / 2 == start && !cut.long
         let samples = if first { e.splitter.short / 2 } else { e.dur(cut.long, cut.before) }
@@ -351,10 +400,10 @@ priv fn Encoder.setup_header(e: Encoder) -> Vec<u8> {
     p.put(1, 6)
     for n in 0u64..2 { e.write_mapping(mut p, n, kinds.len()) }
     p.put(1, 6)
-    for n in 0u64..2 {
-        p.put(n, 1)
+    for i in 0u64..2 {
+        p.put(i, 1)
         p.put(0, 32)
-        p.put(n, 8)
+        p.put(i, 8)
     }
     p.put(1, 1)
     p.done()
@@ -366,13 +415,13 @@ priv fn Encoder.write_mapping(e: Encoder, mut p: Pack, n: u64, kinds: u64) {
     p.put(0, 16)
     p.put(if count > 1 { 1 } else { 0 }, 1)
     if count > 1 { p.put(count - 1, 4) }
-    let pairs: u64 = 0
-    for g in e.groups { if g.len() == 2 { pairs += 1 } }
-    p.put(if pairs > 0 { 1 } else { 0 }, 1)
-    if pairs > 0 {
+    let couples = [g.clone() for g in e.groups if g.len() == 2]
+    for j in e.joins { couples.push(j.clone()) }
+    p.put(if couples.is_empty() { 0 } else { 1 }, 1)
+    if !couples.is_empty() {
         let bits = vorbis.width(e.set.channels - 1)
-        p.put(pairs - 1, 8)
-        for g in e.groups[..pairs] { p.put(g[0], bits); p.put(g[1], bits) }
+        p.put(couples.len() - 1, 8)
+        for g in couples { p.put(g[0], bits); p.put(g[1], bits) }
     }
     p.put(0, 2)
     if count > 1 {
