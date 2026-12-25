@@ -21,8 +21,9 @@ priv fn mka_is_cut(job: SubsJob, wish: MkaWish) -> bool {
 }
 
 /// Copies the tracks of a transport stream into an MP4 file, from where FFmpeg reads on after a jump to
-/// `start_ns`. Returns how much later that is than the start of the stream, in nanoseconds.
-priv fn mka_middle(path: str, start_ns: u64, output: str) -> i64 needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+/// `start_ns`. Returns how much later that is than the start of the stream, in nanoseconds. With `aac` it
+/// fails for any other sound.
+priv fn mka_middle(path: str, start_ns: u64, aac: bool, output: str) -> i64 needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let input = carry_from_ts(path)?
     let late: i64 = 0
     if start_ns != 0 {
@@ -33,8 +34,51 @@ priv fn mka_middle(path: str, start_ns: u64, output: str) -> i64 needs { std.sys
         late = mka_jump(mut input.tracks, places, start_ns)
     }
     let p = carry_plan(mut input, [CarryMap { sort: 0, number: .None, optional: false }], true, Options {})?
-    carry_to_mp4(p, input.from, output, false)?
+    let sounds: Vec<TsInTrack> = []
+    for i in 1..p.tracks.len() {
+        if aac && p.tracks[i].kind != .Aac { fail Problem { message: "codec ${p.tracks[i].codec} cannot be cut here" } }
+        sounds.push(mka_middle_sound(i + 1, p.tracks[i])?)
+    }
+    carry_put_mp4(p, input.from, output, false, move sounds)?
     late
+}
+
+/// The tables of a sound track in the file of `mka_middle`. Only `mka_codec` reads that file, so MPEG audio
+/// has the names that QuickTime gives it, which tell its layers apart.
+fn mka_middle_sound(id: u64, t: CarryTrack) -> TsInTrack fails { Problem } {
+    let out = ts_in_audio_track(id, t.units, t.config, t.rate, t.channels)?
+    let kind = match t.kind {
+        .Aac => return out,
+        .Mpeg => if t.layer == 1 { ".mp1" } else if t.layer == 2 { ".mp2" } else { ".mp3" },
+        .Ac3 => "ac-3",
+        .Eac3 => "ec-3",
+        _ => fail Problem { message: "codec ${t.codec} cannot be cut" }
+    }
+    // The table counts 1024 samples for the last packet, as AAC has.
+    let samples = (carry_sound_ns(t) * t.rate + 500000000) / 1000000000
+    let last = out.deltas.len() - 1
+    out.deltas[last] = samples
+    let total: u64 = 0
+    for d in out.deltas { total += d }
+    ts_in_need(total > out.from, "audio ends before the file starts")?
+    out.length = ts_in_rescale(total - out.from, t.rate, TS_IN_SCALE, true)
+    out.entry = mka_middle_entry(kind, t.rate, t.channels)
+    out
+}
+
+/// A sample entry for sound that needs no configuration.
+priv fn mka_middle_entry(kind: str, rate: u64, channels: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let entry = ts_in_begin(mut o, kind)
+    ts_in_num(mut o, 0, 6)
+    ts_in_num(mut o, 1, 2)
+    ts_in_num(mut o, 0, 8)
+    ts_in_num(mut o, channels, 2)
+    ts_in_num(mut o, 16, 2)
+    ts_in_num(mut o, 0, 4)
+    ts_in_num(mut o, if rate < 65536 { rate << 16 } else { 0 }, 4)
+    ts_in_end(mut o, entry)
+    o
 }
 
 /// The earliest time that a packet is shown, on the 90 kHz clock.
@@ -98,8 +142,9 @@ fn mka_far_call(args: Vec<str>) -> bool needs { av1enc.Native, hevcenc.Native, s
         let path = job.inputs[i].path
         if files[i].is_empty() { continue }
         if mka_is_far(path) { cli_write_file(files[i], input_data(path)?)?; continue }
-        // A stream that does not fit into MP4 is left to the job that reads it as it is.
-        late[i] = try { .Some(mka_middle(path, job.inputs[i].start_ns, files[i])?) } catch { Problem { .. } => { return false }, _ => ? }
+        // A stream that does not fit into MP4 is left to the job that reads it as it is. So is other sound than
+        // AAC with `-ss` after the input, where that job keeps a keyframe at the very time.
+        late[i] = try { .Some(mka_middle(path, job.inputs[i].start_ns, job.start_ns != 0, files[i])?) } catch { Problem { .. } => { return false }, _ => ? }
     }
     let words: Vec<str> = []
     let input: u64 = 0
@@ -127,7 +172,7 @@ fn mka_ts_plan(tracks: [MkaTrack], rough: [bool]) -> Option<CarryPlan> fails { P
             } for u in t.units]
             if sort == 2 && rough[k] {
                 let samples = mka_samples(kind, t.units[0].length, t.info.rate)
-                if samples > 0 { carry_smooth(mut units, samples, t.info.rate) }
+                if samples > 0 { mka_smooth(mut units, t.units, samples, t.info.rate) }
             }
             out.push(CarryTrack {
                 kind, sort, codec: t.info.codec.clone(), source: k, config: t.info.private.clone(), width: t.info.width, height: t.info.height,
@@ -142,6 +187,36 @@ fn mka_ts_plan(tracks: [MkaTrack], rough: [bool]) -> Option<CarryPlan> fails { P
     for t in out { for u in t.units { early = std.num.min(early, u.dts) } }
     .Some(CarryPlan { tracks: out, early: (-early).to_u64() })
 }
+
+/// Puts sound whose times were rounded to milliseconds back on its sample clock, as FFmpeg does in a copy.
+/// `from` has the rounded times. A packet starts where the one before it ends, held within the
+/// millisecond that its time stands for. When the two are too far apart a new count starts.
+priv fn mka_smooth(mut units: Vec<CarryUnit>, from: [MkaUnit], samples: u64, rate: u64) {
+    let hz = rate.to_i64()
+    let next: Option<i64> = .None
+    for i in 0..units.len() {
+        let ms = mka_near(from[i].pts, 1000000)
+        // Times of thirty years do not fit the products below.
+        if ms > 1000000000000 || ms < -1000000000000 { return }
+        let low = mka_floor((2 * ms - 1) * hz, 2000)
+        let high = -mka_floor(-(2 * ms + 1) * hz, 2000)
+        let place = mka_near(ms * hz, 1000)
+        if next is .Some(n) {
+            if n >= 2 * low - high && n <= 2 * high - low {
+                place = std.num.max(low, std.num.min(n, high))
+                let at = mka_near(place * 90000, hz)
+                units[i] = CarryUnit { pts: at, dts: at, ..units[i] }
+            }
+        }
+        next = .Some(place + samples.to_i64())
+    }
+}
+
+/// The quotient rounded down. `by` is positive.
+priv fn mka_floor(value: i64, by: i64) -> i64 { if value >= 0 { value / by } else { -((by - 1 - value) / by) } }
+
+/// The quotient rounded to the nearest whole number, and halves away from zero. `by` is positive.
+priv fn mka_near(value: i64, by: i64) -> i64 { if value >= 0 { (value + by / 2) / by } else { -((by / 2 - value) / by) } }
 
 /// How many samples a packet of sound holds, from its length where the codec has more than one answer.
 /// Zero when the length is not one of these.
