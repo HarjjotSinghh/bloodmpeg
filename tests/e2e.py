@@ -662,6 +662,10 @@ def h264_streams():
     suite("h264_streams.py")
 
 
+def h264_interlaced():
+    suite("h264_interlaced.py")
+
+
 def mov():
     suite("mov.py")
 
@@ -866,6 +870,7 @@ with tempfile.TemporaryDirectory() as tmp:
     hevc_inter()
     hevc_main10()
     h264_streams()
+    h264_interlaced()
     mov()
     mov_output()
     fragmented_input()
