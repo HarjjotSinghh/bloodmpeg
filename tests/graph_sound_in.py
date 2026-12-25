@@ -37,8 +37,9 @@ def fixtures():
     for name, options in {"x.flac": (), "x24.flac": ("-sample_fmt", "s32"), "x24.wav": ("-c:a", "pcm_s24le"), "x.ac3": (),
                           "x.eac3": (), "x.m4a": ("-c:a", "alac"), "x.ogg": ("-c:a", "libvorbis"), "x.opus": ()}.items():
         base.ffmpeg("-f", "lavfi", "-i", sweep, *options, name)
-    # Starts in the middle of a group of pictures, so an edit list hides the first ones.
-    base.ffmpeg("-ss", "0.6", "-i", "alac.mp4", "-c", "copy", "cut.mp4")
+    # Starts in the middle of a group of pictures, so an edit list hides the first ones. The ALAC cut
+    # is where a packet starts, because FFmpeg does not cut inside the packets of that codec.
+    base.ffmpeg("-ss", "1.28", "-i", "alac.mp4", "-c", "copy", "cut.mp4")
     base.ffmpeg("-ss", "0.6", "-i", "t.mp4", "-c", "copy", "cutaac.mp4")
     base.ffmpeg("-i", "t.mp4", "-itsoffset", "0.3", "-i", "s16.mov", "-map", "0:v", "-map", "1:a", "-c", "copy", "late.mov")
     base.ffmpeg("-display_rotation", "90", "-i", "s16.mov", "-c", "copy", "turned.mov")
