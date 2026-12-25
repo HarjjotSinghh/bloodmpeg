@@ -635,6 +635,7 @@ def more_filters():
     suite("pixel_filters.py")
     suite("show_info.py")
     suite("sources.py")
+    suite("sound_sources.py")
 
 
 def rate_filters():
