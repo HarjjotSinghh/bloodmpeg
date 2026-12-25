@@ -196,6 +196,37 @@ def picture_hashes(path):
 assert len(picture_hashes("av.mp4")) == 75
 assert picture_hashes("mixed.mp4") == picture_hashes("av.mp4")
 
+# Options that ask for what bmpeg does anyway change nothing in the file.
+for i, options in enumerate([["-strict", "experimental"], ["-max_interleave_delta", "0"], ["-avoid_negative_ts", "auto"], ["-sc_threshold", "0"],
+                             ["-map_metadata", "0", "-map_chapters", "0"], ["-tag:v", "avc1", "-level", "4.1"], ["-refs", "4"],
+                             ["-flags", "+global_header"], ["-tune", "film"], ["-stats_period", "2"], ["-vsync", "auto"]]):
+    ok("-probesize", "50M", "-analyzeduration", "50M", "-fflags", "+genpts", "-i", "av.mp4", "-t", "0.4", "-c:a", "aac", *options, f"idle{i}.mp4")
+    assert Path(f"idle{i}.mp4").read_bytes() == want, options
+for options, value in [("-strict", "loose"), ("-level", "9"), ("-refs", "17"), ("-tune", "loud"), ("-fps_mode", "often"),
+                       ("-x264-params", "nal-hrd=cbr")]:
+    refuse("-i", "av.mp4", options, value, "x.mp4", output="x.mp4")
+# Settings for x264 are the same as the options they stand for.
+ok("-i", "av.mp4", "-t", "1", "-an", "-crf", "30", "-x264-params", "keyint=10:bframes=0:no-cabac", "params.mp4")
+ok("-i", "av.mp4", "-t", "1", "-an", "-crf", "30", "-g", "10", "-bf", "0", "-coder", "0", "options.mp4")
+assert Path("params.mp4").read_bytes() == Path("options.mp4").read_bytes()
+same("cfr", ["-i", "av.mp4", "-r", "30", "-fps_mode", "cfr"])
+ok("-i", "av.mp4", "-t", "1", "-an", "-r", "30", "-vsync", "cfr", "vsync.mp4")
+ok("-i", "av.mp4", "-t", "1", "-an", "-r", "30", "-fps_mode", "cfr", "mode.mp4")
+assert Path("vsync.mp4").read_bytes() == Path("mode.mp4").read_bytes()
+same("copyts", ["-copyts", "-i", "av.mp4"])
+# Bitstream filters that a container needs are applied without being asked for.
+ok("-i", "av.mp4", "-c", "copy", "-bsf:v", "h264_mp4toannexb", "annexb.ts")
+assert picture_hashes("annexb.ts") == picture_hashes("av.mp4")
+ok("-i", "annexb.ts", "-c", "copy", "-bsf:a", "aac_adtstoasc", "asc.mp4")
+assert picture_hashes("asc.mp4") == picture_hashes("av.mp4")
+# One command, two files.
+ok("-i", "av.mp4", "-c", "copy", "-f", "tee", "[f=mpegts]tee.ts|tee.mp4")
+assert picture_hashes("tee.ts") == picture_hashes("tee.mp4") == picture_hashes("av.mp4")
+# One picture needs no `-frames:v 1`.
+ok("-i", "av.mp4", "-frames:v", "1", "-update", "1", "one.png")
+ok("-i", "one.png", "one.jpg")
+assert size("one.jpg") == "160,96"
+
 # Overwriting.
 keep = Path("keep.mp4")
 keep.write_bytes(b"keep me" * 1000000)
