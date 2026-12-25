@@ -135,9 +135,9 @@ def check_copy(work, source, label, flags=("-c", "copy"), audio=True):
     bmpeg("-i", str(source), *flags, str(out))
     ffmpeg("-i", str(source), *flags, "-f", "mp4", str(ref))
     same_video(out, ref)
-    # FFmpeg also copies a timecode track as a data stream. bmpeg skips it.
+    # A timecode track is a data stream.
     kinds = stream_kinds(out)
-    assert kinds == [k for k in stream_kinds(ref) if k != "data"], (kinds, stream_kinds(ref))
+    assert kinds == stream_kinds(ref), (kinds, stream_kinds(ref))
     assert ("audio" in kinds) == audio, kinds
     if audio:
         assert payloads(out, "0:a:0") == payloads(ref, "0:a:0") == payloads(source, "0:a:0"), "audio differs"
