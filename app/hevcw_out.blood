@@ -1,0 +1,236 @@
+namespace app
+
+// Output of the HEVC encoder in `hevcwrite`: takes the filtered pictures, keeps the packets, and
+// writes them with the sound into a bare stream, MP4, Matroska or MPEG-TS. MOV is made from the
+// MP4 file afterwards, as for H.264.
+//
+// Limits: packets and sound together stay within 256 MiB, and the file is written at the end.
+
+/// Bytes in front of each NAL unit in the packets from `hevc.describe`.
+const HEVCW_PREFIX: u64 = 4
+/// How far a time may be from a whole number of frames and still count as one, in nanoseconds.
+/// Times that went through a file that counts milliseconds are off by up to one.
+const HEVCW_NEAR: u64 = 1500000
+
+/// The encoder and what it has made so far. Nothing happens unless `on` is set.
+struct HevcwOut {
+    on: bool = false
+    encoder: Option<hevcwrite.Encoder> = .None
+    file: str = ""
+    tag: str = ""
+    packets: Vec<hevcwrite.Packet> = []
+    used: u64 = 0
+    /// What a second pass has to know, once the encoder has ended.
+    log: str = ""
+}
+
+/// The times of a video on a clock of `scale` ticks per second, in display order.
+struct HevcwClock {
+    scale: u64
+    /// Ticks from one picture to the next at the nominal rate.
+    step: u64
+    shown: Vec<u64>
+}
+
+/// Decode times beside the display times of packets in decode order.
+struct HevcwTimes {
+    decoded: Vec<i64>
+    shown: Vec<i64>
+}
+
+/// Starts the encoder for pictures of the size `g`, when the options ask for it. `limits` holds the
+/// buffer of the decoder and the log of a first pass.
+fn hevcw_open(o: HevcwOpts, limits: RateOpts, g: Geometry, frame_ns: u64) -> HevcwOut fails { Problem } {
+    if !o.on { return HevcwOut {} }
+    let rate = probe_rate(frame_ns)
+    let settings = hevcwrite.Settings {
+        width: g.w, height: g.h, rate_num: rate.num, rate_den: rate.den, quality: o.quality,
+        preset: o.preset.clone(), gop: o.gop, bframes: o.bframes,
+        peak: limits.most, buffer: limits.buffer, level: o.level, tune: o.tune.clone(), plan: limits.log.clone(),
+    }
+    let encoder = try { hevcwrite.Encoder.new(move settings)? }
+        catch { hevcwrite.Error { reason } => fail Problem { message: "HEVC encoder: $reason" } }
+    HevcwOut { on: true, encoder: .Some(move encoder), file: o.file.clone(), tag: o.tag.clone() }
+}
+
+/// Keeps finished packets.
+priv fn HevcwOut.keep(mut h: HevcwOut, move made: Vec<hevcwrite.Packet>) fails { Problem } {
+    for p in move made {
+        h.used += p.data.len()
+        h.packets.push(move p)
+    }
+    hevcw_refuse(h.used > LIMIT, "encoded packets exceed 256 MiB")?
+}
+
+/// Encodes the picture that shows `stamp` nanoseconds into the output.
+fn HevcwOut.push(mut h: HevcwOut, frame: [u8], stamp: u64) needs { std.tasks.Tasks } fails { Problem } {
+    let .Some(e) = h.encoder.take() else { fail Problem { message: "HEVC encoder is closed" } }
+    let made = try { e.push(frame, stamp.to_i64())? }
+        catch { hevcwrite.Error { reason } => fail Problem { message: "HEVC encoder: $reason" } }
+    h.encoder = .Some(move e)
+    h.keep(move made)?
+}
+
+/// Puts increasing times in nanoseconds on a clock. When all of them are close to whole frames at
+/// the rate of `frame_ns`, they become exactly that, on the clock that FFmpeg picks for the rate.
+/// Otherwise they are counted in 1/90000 second.
+priv fn hevcw_clock(stamps: [u64], frame_ns: u64) -> HevcwClock fails { Problem } {
+    let rate = probe_rate(frame_ns)
+    let c = HevcwClock { scale: rate.num, step: rate.den, shown: [] }
+    while c.scale < 10000 { c.scale *= 2; c.step *= 2 }
+    let per_ns = rate.num.to_f64() / (rate.den.to_f64() * 1000000000.0)
+    let last: Option<u64> = .None
+    let whole = true
+    for t in stamps {
+        let n = std.f64.floor(t.to_f64() * per_ns + 0.5)
+        let off = std.f64.abs(n / per_ns - t.to_f64())
+        let at = n.to_u64()
+        if off > HEVCW_NEAR.to_f64() || (last is .Some(l) && at <= l) { whole = false; break }
+        last = .Some(at)
+        c.shown.push(at * c.step)
+    }
+    if whole { return c }
+    let fine = HevcwClock { scale: 90000, step: std.num.max(ticks90(frame_ns), 1), shown: [ticks90(t) for t in stamps] }
+    for i in 1..fine.shown.len() {
+        hevcw_refuse(fine.shown[i] <= fine.shown[i - 1], "two pictures at the same time")?
+    }
+    fine
+}
+
+/// Decode times for packets whose places in display order are `places`. The n-th packet is decoded
+/// when the picture shows that is `lag` places before the n-th, where `lag` is just enough for every
+/// packet to be decoded before it shows. The first `lag` times go back from the start by as much as
+/// the pictures there are apart, so they may be negative.
+priv fn hevcw_times(shown: [u64], places: [u64]) -> HevcwTimes {
+    let lag: u64 = 0
+    for i in 0..places.len() { if i > places[i] { lag = std.num.max(lag, i - places[i]) } }
+    let out = HevcwTimes { decoded: [], shown: [] }
+    for i in 0..places.len() {
+        let at = if i >= lag { shown[i - lag].to_i64() }
+            else { shown[0].to_i64() + shown[i].to_i64() - shown[lag].to_i64() }
+        out.decoded.push(at)
+        out.shown.push(shown[places[i]].to_i64())
+    }
+    out
+}
+
+/// A packet without its parameter sets.
+priv fn hevcw_bare(packet: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(packet.len())
+    let at: u64 = 0
+    while at + HEVCW_PREFIX < packet.len() {
+        let size: u64 = 0
+        for i in 0..HEVCW_PREFIX { size = (size << 8) | packet[at + i].to_u64() }
+        let end = std.num.min(at + HEVCW_PREFIX + size, packet.len())
+        let kind = (packet[at + HEVCW_PREFIX] >> 1) & 63
+        if kind < 32 || kind > 34 { out.push_bytes(packet[at..end]) }
+        at = end
+    }
+    out
+}
+
+/// Marks the arrays of parameter sets in a configuration record as complete, which `hvc1` promises.
+priv fn hevcw_complete(mut config: Vec<u8>) {
+    if config.len() < 23 { return }
+    let at: u64 = 23
+    for _ in 0..config[22] {
+        if at + 3 > config.len() { return }
+        config[at] = config[at] | 0x80
+        let count = config[at + 1].to_u64() * 256 + config[at + 2].to_u64()
+        at += 3
+        for _ in 0..count {
+            if at + 2 > config.len() { return }
+            at += 2 + config[at].to_u64() * 256 + config[at + 1].to_u64()
+        }
+    }
+}
+
+/// The transport stream of the packets and the sound, in the order of their decode times.
+priv fn hevcw_transport(d: hevc.Description, times: HevcwTimes, clock: HevcwClock, audio: Option<mp4read.Audio>) -> Vec<u8>
+    fails { Problem } {
+    try {
+        let sounds: Vec<tswrite.Sound> = []
+        let count: u64 = 0
+        let delay: u64 = 0
+        if audio is .Some(a) {
+            sounds.push(tswrite.Sound { codec: .Aac, config: a.config.clone(), rate: a.rate, channels: a.channels })
+            count = a.packets.len()
+            delay = ticks90(a.delay_ns)
+        }
+        let m = tswrite.Muxer.with(d.config, true, sounds)?
+        let first = std.num.min(times.decoded[0], 0)
+        let back = ((-first).to_u64() * 90000 + clock.scale - 1) / clock.scale
+        let out: Vec<u8> = []
+        let next: u64 = 0
+        for i in 0..d.packets.len() {
+            let decoded = ((times.decoded[i] - first).to_u64() * 90000 + clock.scale / 2) / clock.scale
+            let shown = ((times.shown[i] - first).to_u64() * 90000 + clock.scale / 2) / clock.scale
+            let end = decoded + clock.step * 90000 / clock.scale
+            out.push_bytes(m.video(d.packets[i], shown + delay, decoded + delay)?)
+            if audio is .Some(a) {
+                while next < count {
+                    let time = hevcw_sound_time(a, next) + back
+                    if i + 1 < d.packets.len() && time >= end + delay { break }
+                    out.push_bytes(m.sound(0, a.packets[next], time)?)
+                    next += 1
+                }
+            }
+        }
+        out
+    } catch { tswrite.Error { reason } => fail Problem { message: "MPEG-TS muxer: $reason" } }
+}
+
+/// When the sound packet `i` starts, in 1/90000 second: a whole number of frames when the times in
+/// milliseconds agree with that.
+priv fn hevcw_sound_time(a: mp4read.Audio, i: u64) -> u64 {
+    let exact = (i * 1024 * 90000 + a.rate / 2) / a.rate
+    let near = (exact + 45) / 90
+    let ms = a.times_ms[i]
+    if ms <= near + 1 && near <= ms + 1 { exact } else { ms * 90 }
+}
+
+/// The video for `mp4write.mux_hevc` and `mkv_from_hevc`.
+priv fn hevcw_video(move d: hevc.Description, times: HevcwTimes, clock: HevcwClock, tag: str) -> mp4write.HevcVideo {
+    let n = d.packets.len()
+    let deltas: Vec<u64> = []
+    let offsets: Vec<i64> = []
+    for i in 0..n {
+        deltas.push(if i + 1 < n { (times.decoded[i + 1] - times.decoded[i]).to_u64() } else { clock.step })
+        offsets.push(times.shown[i] - times.decoded[i])
+    }
+    let config = d.config.clone()
+    if tag == "hvc1" { hevcw_complete(mut config) }
+    let first = clock.shown[0]
+    mp4write.HevcVideo {
+        width: d.width, height: d.height, tag: tag.clone(), config, extra: hmux_look(d.config), scale: clock.scale,
+        packets: [hevcw_bare(p) for p in d.packets], deltas, offsets, keys: d.keys.clone(), wait: first,
+        from: (first.to_i64() - times.decoded[0]).to_u64(), length: clock.shown[n - 1] + clock.step - first, matrix: [],
+    }
+}
+
+/// Ends the encoder and returns the finished file.
+fn hevcw_finish(mut h: HevcwOut, frame_ns: u64, move audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Problem } {
+    let .Some(e) = h.encoder.take() else { fail Problem { message: "HEVC encoder is closed" } }
+    h.keep(e.finish())?
+    h.log = e.pass_log()
+    hevcw_refuse(h.packets.is_empty(), "no video frames")?
+    packet_budget(h.used, audio)?
+    let data: Vec<u8> = Vec.with_capacity<u8>(h.used)
+    let stamps: Vec<u64> = []
+    for p in h.packets {
+        data.push_bytes(p.data)
+        stamps.push(p.time.to_u64())
+    }
+    h.packets = []
+    if h.file == "hevc" { return data }
+    stamps.sort_u64()
+    let clock = hevcw_clock(stamps, frame_ns)?
+    let d = try { hevc.describe(data)? } catch { hevc.Error { reason } => fail Problem { message: "HEVC stream: $reason" } }
+    hevcw_refuse(d.packets.len() != stamps.len(), "a packet for each picture is needed")?
+    let times = hevcw_times(clock.shown, d.places)
+    if h.file == "mpegts" { return hevcw_transport(d, times, clock, audio)? }
+    let video = hevcw_video(move d, times, clock, h.tag)
+    if h.file == "mkv" { return mkv_from_hevc(move video, move audio)? }
+    try { mp4write.mux_hevc(video, audio)? } catch { mp4write.Error { reason } => fail Problem { message: "MP4 muxer: $reason" } }
+}

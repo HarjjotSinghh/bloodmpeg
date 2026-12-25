@@ -217,10 +217,234 @@ def refusals(tmp):
     return len(cases) + 41
 
 
+class Frame:
+    """Writes E-AC-3 frames by hand, because FFmpeg's encoder never uses the spectral extension. No line gets
+    any bits, so the decoder fills all of them with its noise, as loud as the random exponents say."""
+
+    def __init__(self, rng, mode, low, blocks):
+        self.rng, self.mode, self.low, self.blocks = rng, mode, low, blocks
+        self.full = (2, 1, 2, 3, 3, 4, 4, 5)[mode]
+        self.bits = []
+
+    def put(self, value, count):
+        self.bits += [value >> i & 1 for i in reversed(range(count))]
+        return value
+
+    def flag(self, chance=0.5):
+        return self.put(int(self.rng.random() < chance), 1)
+
+    def pick(self, count):
+        return self.put(self.rng.randrange(1 << count), count)
+
+    def joins(self, first, last, kept):
+        """New bands or the last ones, and the number of bands. FFmpeg does not go back to the usual bands when
+        the first block did not need any, so bands that were not named since then (None) are always sent."""
+        if self.flag(1 if None in kept[first + 1:last] else 0.5):
+            for i in range(first + 1, last):
+                kept[i] = self.flag()
+        return 1 + sum(not kept[i] for i in range(first + 1, last))
+
+    def exponents(self, start, end, strategy, coupling):
+        level = self.put(self.rng.randint(2, 3), 4) * 2 if coupling else self.put(self.rng.randint(3, 7), 4)
+        at = start if coupling else 1
+        while at < end:
+            group = 0
+            for _ in range(3):
+                step = self.rng.choice([s for s in range(-2, 3) if 3 <= level + s <= 8])
+                level += step
+                group = group * 5 + step + 2
+            self.put(group, 7)
+            at += 3 << strategy - 1
+        if not coupling:
+            self.pick(2)
+
+    def write(self, empty=False, enhanced=False, first=False):
+        """The `first` frame starts with a block that only one channel splits. When FFmpeg meets the first such
+        block later, it moves the overlap of the centre to the right and forgets the others for that block."""
+        rng, full, blocks = self.rng, self.full, self.blocks
+        size = 4096
+        self.put(0x0B77, 16)
+        self.put(0, 5)
+        self.put(size // 2 - 1, 11)
+        self.put(0, 2)
+        self.put({1: 0, 2: 1, 3: 2, 6: 3}[blocks], 2)
+        self.put(self.mode, 3)
+        self.put(self.low, 1)
+        self.put(16, 5)
+        self.put(31, 5)
+        self.put(0, 3)  # no range control, mix levels or facts about the stream
+        if blocks != 6:
+            self.put(0, 1)
+        self.put(0, 1)
+        if blocks == 6:
+            self.put(0b10, 2)
+        self.put(0, 3)
+        splits, noises = self.flag(1 if first else 0.5), self.flag()
+        self.put(0, 4)
+        notches = self.flag(0.7)
+        coupling, renewed = [], []
+        for i in range(blocks):
+            renewed.append(self.mode > 1 and (i == 0 or self.flag(0.3)))
+            coupling.append((self.put(1, 1) if enhanced else self.flag()) if renewed[i] else coupling[-1] if coupling else 0)
+        # What each block does with the extension: 0 keeps it, 1 stops it, 2 sets it anew.
+        plans = [2 if empty else rng.choice([1, 2, 2, 2])] + [rng.choice([0, 0, 1, 2]) for _ in range(blocks - 1)]
+        strategies = []
+        for i in range(blocks):
+            fresh = i == 0 or plans[i] or renewed[i]
+            row = [rng.randint(1, 3) if fresh else rng.randint(0, 3) for _ in range(full + 1)]
+            for c in range(0 if coupling[i] else 1, full + 1):
+                self.put(row[c], 2)
+            strategies.append(row)
+        lows = [int(i == 0 or rng.random() < 0.5) for i in range(blocks)]
+        if self.low:
+            for low in lows:
+                self.put(low, 1)
+        if blocks == 6 or self.put(1, 1):
+            self.put(0, 5 * full)
+        self.put(0, 10)
+        if notches:
+            for _ in range(full):
+                if self.flag(0.7):
+                    self.pick(5)
+        if blocks > 1:
+            self.put(0, 1)
+        state = {"high": 0, "extended": [0] * full, "bare": [1] * full, "coupled": [0] * full, "unset": [1] * full,
+                 "leaks": 1, "joins": [None] * 17, "coupling joins": [None] * 18}
+        for i in range(blocks):
+            for c in range(full * splits):
+                self.flag(0.2 if i or not first else c == 0)
+            for _ in range(full * noises):
+                self.flag(0.8)
+            self.put(0, 1)
+            if i:
+                self.put(int(plans[i] > 0), 1)
+            if plans[i]:
+                self.extension(i, plans[i] == 2, state, empty)
+            self.shares(state)
+            if renewed[i]:
+                self.couple(i, coupling[i], state, enhanced)
+            if coupling[i]:
+                self.factors(state)
+            if self.mode == 2 and (i == 0 or self.flag()):
+                start = state["coupling"][0] if coupling[i] else 999
+                bands = 4 - (1 + (start == 37) if start <= 61 else int(state["high"] and state["high"] <= 61))
+                self.pick(bands)
+            ends = []
+            for c in range(full):
+                if coupling[i] and state["coupled"][c]:
+                    ends.append(state["coupling"][0])
+                elif state["extended"][c]:
+                    ends.append(state["high"])
+                else:
+                    ends.append(73 + 3 * self.put(rng.randint(0, 60), 6) if strategies[i][c + 1] else 0)
+            if coupling[i] and strategies[i][0]:
+                self.exponents(*state["coupling"], strategies[i][0], True)
+            for c in range(full):
+                if strategies[i][c + 1]:
+                    self.exponents(0, ends[c], strategies[i][c + 1], False)
+            if self.low and lows[i]:
+                self.exponents(0, 7, 1, False)
+                del self.bits[-2:]
+            self.put(0, 1)
+            if coupling[i] and (state["leaks"] or self.flag()):
+                self.pick(6)
+                state["leaks"] = 0
+        assert len(self.bits) <= 8 * size - 18, len(self.bits)
+        self.bits += [0] * (8 * size - 16 - len(self.bits))
+        data = bytes(int("".join(map(str, self.bits[i:i + 8])), 2) for i in range(0, len(self.bits), 8))
+        return data + struct.pack(">H", frame_check(data[2:]))
+
+    def extension(self, index, on, state, empty):
+        if not self.put(int(on), 1):
+            state["high"], state["extended"] = 0, [0] * self.full
+            return
+        state["extended"] = [1] if self.mode == 1 else [self.flag(0.8) for _ in range(self.full)]
+        while True:
+            source, first, last = self.rng.randrange(4), self.rng.randrange(8), self.rng.randrange(8)
+            begin, end = (s if s <= 7 else 2 * s - 7 for s in (first + 2, last + 5))
+            if source < begin and (begin < end) != empty:
+                break
+        self.put(source, 2)
+        self.put(first, 3)
+        self.put(last, 3)
+        state["high"] = 25 + 12 * begin
+        if index == 0:
+            state["joins"] = [0] * 8 + [1, 0] * 4 + [1]
+        state["bands"] = self.joins(begin, end, state["joins"])
+
+    def shares(self, state):
+        for c in range(self.full):
+            if not state["extended"][c]:
+                state["bare"][c] = 1
+            elif state["bare"][c] or self.flag(0.4):
+                state["bare"][c] = 0
+                self.pick(5)
+                self.put(self.rng.randrange(2), 2)
+                for _ in range(state["bands"]):
+                    self.put(self.rng.randrange(1, 6), 4)
+                    self.pick(2)
+
+    def couple(self, index, on, state, enhanced):
+        if not on:
+            state["coupled"], state["unset"], state["leaks"] = [0] * self.full, [1] * self.full, 1
+            return
+        self.put(int(enhanced), 1)
+        state["coupled"] = [1, 1] if self.mode == 2 else [self.flag(0.8) for _ in range(self.full)]
+        state["turning"] = self.flag() if self.mode == 2 else 0
+        last = (state["high"] - 37) // 12 if state["high"] else self.rng.randint(3, 17)
+        first = self.put(self.rng.randrange(min(last, 16)), 4)
+        if not state["high"]:
+            self.put(last - 3, 4)
+        state["coupling"] = 37 + 12 * first, 37 + 12 * last
+        if index == 0:
+            state["coupling joins"] = [0] * 8 + [1, 0, 1, 1, 0, 1, 1, 1, 1, 1]
+        state["coupling bands"] = self.joins(first, last, state["coupling joins"])
+
+    def factors(self, state):
+        fresh = False
+        for c in range(self.full):
+            if not state["coupled"][c]:
+                state["unset"][c] = 1
+            elif state["unset"][c] or self.flag(0.5):
+                state["unset"][c], fresh = 0, True
+                self.put(0, 2)
+                for _ in range(state["coupling bands"]):
+                    self.put(self.rng.randrange(4), 4)
+                    self.pick(4)
+        if self.mode == 2 and fresh and state["turning"]:
+            self.pick(state["coupling bands"])
+
+
+def frame_check(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x8005 if crc & 0x8000 else 0)) & 0xFFFF
+    return crc
+
+
+def extension(tmp):
+    """The spectral extension of E-AC-3, with and without coupling, sums and notches."""
+    count = 0
+    for seed, (mode, low, blocks) in enumerate([(1, 0, 6), (2, 0, 6), (7, 1, 6), (1, 0, 1), (2, 0, 2), (3, 0, 3),
+                                                (2, 0, 6), (7, 0, 6), (2, 1, 6), (6, 1, 6)]):
+        rng = random.Random(500 + seed)
+        made = tmp / f"x{seed}.eac3"
+        made.write_bytes(b"".join(Frame(rng, mode, low, blocks).write(first=i == 0) for i in range(8)))
+        count += compare(f"extension {seed}", made, tmp)
+    for args, reason in ({"empty": True}, "extension is empty"), ({"enhanced": True}, "enhanced coupling"):
+        bad = tmp / "bad.eac3"
+        bad.write_bytes(Frame(random.Random(1), 2, 0, 6).write(**args))
+        bmpeg("-i", bad, tmp / "bad.wav", reject=reason)
+        count += 1
+    return count
+
+
 binary = os.path.abspath(sys.argv[1])
 with tempfile.TemporaryDirectory() as directory:
     total = 0
-    for part in (decoding, levels, containers, refusals):
+    for part in (decoding, levels, containers, extension, refusals):
         count = part(Path(directory))
         print(f"{part.__name__}: {count}")
         total += count

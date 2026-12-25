@@ -9,7 +9,12 @@ pub enum Kind {
     /// HEVC as length-prefixed access units. `config` is an HEVCDecoderConfigurationRecord.
     Hevc,
     /// Raw AAC packets. `config` is an AudioSpecificConfig.
-    Aac
+    Aac,
+    /// MPEG audio layer II or III. `config` is empty.
+    Mpeg,
+    /// AC-3 and E-AC-3 frames. `config` is the content of the dac3 or dec3 box.
+    Ac3,
+    Eac3
 }
 
 pub struct Track {
@@ -74,7 +79,7 @@ struct Fragments {
     bytes: u64
 }
 
-priv fn is_video(t: Track) -> bool { match t.kind { .Aac => false, _ => true } }
+priv fn is_video(t: Track) -> bool { match t.kind { .Avc => true, .Hevc => true, _ => false } }
 priv fn track_clock(t: Track) -> u64 { if is_video(t) { CLOCK } else { t.rate } }
 
 pub fn Fragments.new(tracks: [Track], lead: u64) -> Fragments fails { Error } {
@@ -83,8 +88,9 @@ pub fn Fragments.new(tracks: [Track], lead: u64) -> Fragments fails { Error } {
     let parts: Vec<Part> = []
     for i in 0..tracks.len() {
         let t = tracks[i]
-        check(is_video(t) == (i == 0), "HLS segments hold one video track, which comes first")?
-        check(t.config.len() > 0 && t.config.len() <= MAX_CONFIG, "bad decoder configuration")?
+        check(!is_video(t) || i == 0, "HLS segments hold one video track, which comes first")?
+        let bare = match t.kind { .Mpeg => true, _ => false }
+        check((t.config.len() > 0 || bare) && t.config.len() <= MAX_CONFIG, "bad decoder configuration")?
         if is_video(t) {
             check(t.width > 0 && t.width <= 65535 && t.height > 0 && t.height <= 65535, "bad video size")?
         } else {
@@ -99,7 +105,7 @@ pub fn Fragments.new(tracks: [Track], lead: u64) -> Fragments fails { Error } {
 
 priv fn track_copy(t: Track) -> Track {
     Track {
-        kind: match t.kind { .Avc => .Avc, .Hevc => .Hevc, .Aac => .Aac }, config: t.config.clone(),
+        kind: match t.kind { .Avc => .Avc, .Hevc => .Hevc, .Aac => .Aac, .Mpeg => .Mpeg, .Ac3 => .Ac3, .Eac3 => .Eac3 }, config: t.config.clone(),
         width: t.width, height: t.height, rate: t.rate, channels: t.channels, language: t.language.clone()
     }
 }
@@ -272,7 +278,10 @@ priv fn write_track(mut o: Vec<u8>, t: Track, id: u64) {
     match t.kind {
         .Avc => video_entry(mut o, t, "avc1", "avcC"),
         .Hevc => video_entry(mut o, t, "hev1", "hvcC"),
-        .Aac => audio_entry(mut o, t)
+        .Aac => audio_entry(mut o, t, "mp4a"),
+        .Mpeg => audio_entry(mut o, t, "mp4a"),
+        .Ac3 => audio_entry(mut o, t, "ac-3"),
+        .Eac3 => audio_entry(mut o, t, "ec-3")
     }
     end(mut o, stsd)
     for kind in ["stts", "stsc", "stsz", "stco"] {
@@ -313,8 +322,8 @@ priv fn descriptor(mut o: Vec<u8>, kind: u64, size: u64) {
     num(mut o, size & 127, 1)
 }
 
-priv fn audio_entry(mut o: Vec<u8>, t: Track) {
-    let entry = begin(mut o, "mp4a")
+priv fn audio_entry(mut o: Vec<u8>, t: Track, kind: str) {
+    let entry = begin(mut o, kind)
     zeros(mut o, 6)
     num(mut o, 1, 2)
     zeros(mut o, 8)
@@ -322,21 +331,31 @@ priv fn audio_entry(mut o: Vec<u8>, t: Track) {
     num(mut o, 16, 2)
     num(mut o, 0, 4)
     num(mut o, if t.rate < 65536 { t.rate << 16 } else { 0 }, 4)
+    if kind == "mp4a" { stream_descriptor(mut o, t) } else {
+        let config = begin(mut o, if kind == "ac-3" { "dac3" } else { "dec3" })
+        o.push_bytes(t.config)
+        end(mut o, config)
+    }
+    end(mut o, entry)
+}
+
+/// The esds box of AAC and MPEG audio.
+priv fn stream_descriptor(mut o: Vec<u8>, t: Track) {
     let esds = begin_full(mut o, "esds", 0)
     let size = t.config.len()
-    descriptor(mut o, 3, 3 + 5 + 13 + 5 + size + 5 + 1)
+    let special = if size > 0 { 5 + size } else { 0 }
+    descriptor(mut o, 3, 3 + 5 + 13 + special + 5 + 1)
     zeros(mut o, 3) // ES_ID and flags
-    descriptor(mut o, 4, 13 + 5 + size)
-    // MPEG-4 audio, an audio stream. The buffer size and the bit rates are not known.
-    num(mut o, 0x40, 1)
+    descriptor(mut o, 4, 13 + special)
+    // MPEG-4, MPEG-1 or MPEG-2 audio, an audio stream. The buffer size and the bit rates are not known.
+    num(mut o, if size > 0 { 0x40 } else if t.rate > 24000 { 0x6B } else { 0x69 }, 1)
     num(mut o, 0x15, 1)
     zeros(mut o, 11)
-    descriptor(mut o, 5, size)
+    if size > 0 { descriptor(mut o, 5, size) }
     o.push_bytes(t.config)
     descriptor(mut o, 6, 1)
     num(mut o, 2, 1)
     end(mut o, esds)
-    end(mut o, entry)
 }
 
 /// The bytes that the open segment needs for its boxes, at most.
@@ -363,23 +382,35 @@ pub fn Fragments.take(mut f: Fragments) -> Vec<u8> {
     for i in 0..f.parts.len() {
         if f.parts[i].held.is_empty() { offsets.push(0); continue }
         let traf = begin(mut o, "traf")
+        // What all samples share is said once, which keeps sound small.
+        let lead = f.parts[i].held[0]
+        let steady = true
+        let alike = true
+        let shifted = false
+        for h in f.parts[i].held {
+            if h.duration != lead.duration { steady = false }
+            if h.key != lead.key { alike = false }
+            if h.shift != 0 { shifted = true }
+        }
         // Offsets count from the start of the moof box.
-        let tfhd = begin_full(mut o, "tfhd", 0x20000)
+        let tfhd = begin_full(mut o, "tfhd", 0x20000 | (if steady { 8 } else { 0 }) | (if alike { 0x20 } else { 0 }))
         num(mut o, i + 1, 4)
+        if steady { num(mut o, lead.duration, 4) }
+        if alike { num(mut o, if lead.key { KEY_FLAGS } else { DEPENDENT_FLAGS }, 4) }
         end(mut o, tfhd)
         let tfdt = begin_full(mut o, "tfdt", 0x1000000)
         num(mut o, f.parts[i].at, 8)
         end(mut o, tfdt)
-        // Offset, then a duration, a size, flags and a composition offset for each sample.
-        let trun = begin_full(mut o, "trun", 0xF01)
+        // Offset, then for each sample its size, and those of duration, flags and composition offset that differ.
+        let trun = begin_full(mut o, "trun", 0x201 | (if steady { 0 } else { 0x100 }) | (if alike { 0 } else { 0x400 }) | (if shifted { 0x800 } else { 0 }))
         num(mut o, f.parts[i].held.len(), 4)
         offsets.push(o.len())
         num(mut o, 0, 4)
         for h in f.parts[i].held {
-            num(mut o, h.duration, 4)
+            if !steady { num(mut o, h.duration, 4) }
             num(mut o, h.size, 4)
-            num(mut o, if h.key { KEY_FLAGS } else { DEPENDENT_FLAGS }, 4)
-            num(mut o, h.shift, 4)
+            if !alike { num(mut o, if h.key { KEY_FLAGS } else { DEPENDENT_FLAGS }, 4) }
+            if shifted { num(mut o, h.shift, 4) }
         }
         end(mut o, trun)
         end(mut o, traf)

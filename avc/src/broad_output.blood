@@ -1,0 +1,167 @@
+namespace avc
+
+// How the general decoder joins `Decoder`: what it takes over from the fast one when fields begin,
+// and the planes it gives back.
+
+/// The kind of pictures a stream holds.
+@derive(Copy, Show, Eq)
+pub struct Format {
+    /// 1 for 4:2:0, 2 for 4:2:2 and 3 for 4:4:4.
+    pub chroma: u64
+    pub depth: u64
+}
+
+pub fn Decoder.format(d: Decoder) -> Format { Format { chroma: d.config.chroma, depth: d.config.depth_luma } }
+
+/// Makes `decode` and `decode_batch` return samples as the stream has them: its own chroma format,
+/// and two bytes to a sample, the low one first, when it has more than 8 bits.
+pub fn Decoder.keep_format(mut d: Decoder) { d.native = true }
+
+/// Whether the fast decoder cannot decode `sample`.
+fn Decoder.wants_broad(d: Decoder, sample: [u8]) -> bool {
+    !d.broad.is_empty() || !d.config.plain() || !d.config.frame_only && avchead.starts_field(d.config, sample)
+}
+
+/// Decodes one sample with the general decoder, which takes over from here on.
+fn Decoder.one_broad(mut d: Decoder, sample: [u8]) -> Vec<u8> fails { Error } {
+    if d.broad.is_empty() {
+        let b = broad_start(d.config)?
+        broad_adopt(mut b, d.store, d.frames)
+        d.broad.push(move b)
+        d.frames = []
+        d.store.held.clear()
+    }
+    d.broad[0].decode(d.config, sample)?
+    let w = d.broad[0].w
+    if d.native { broad_native(w) } else { broad_common(w) }
+}
+
+/// Decodes samples one after the other.
+fn Decoder.each_broad(mut d: Decoder, samples: [Vec<u8>]) -> Batch {
+    let images: Vec<Vec<u8>> = []
+    for sample in samples {
+        try { images.push(d.decode(sample)?) } catch { Error { reason } => return Batch { images, failure: .Some(reason) } }
+    }
+    Batch { images, failure: .None }
+}
+
+/// Takes over the reference frames of the fast decoder.
+priv fn broad_adopt(mut b: Broad, store: Store, frames: [Frame]) {
+    b.store.clock = store.snapshot()
+    b.store.clock.held.clear()
+    for h in store.held {
+        let slot = broad_slot(mut b)
+        broad_widen(mut b.w.frames[slot], frames[h.slot])
+        let short: u8 = if h.long < 0 { 3 } else { 0 }
+        b.store.held.push(BroadHeld {
+            id: h.id, slot, number: h.number, pocs: [h.top, h.bottom], have: 3, short, long: 3 - short, index: h.long
+            filler: h.filler
+        })
+    }
+}
+
+priv fn broad_widen(mut out: BroadFrame, f: Frame) {
+    for i in 0..f.y.len() { out.planes[0][i] = f.y[i].to_u16() }
+    for i in 0..f.cb.len() {
+        out.planes[1][i] = f.cb[i].to_u16()
+        out.planes[2][i] = f.cr[i].to_u16()
+    }
+    for i in 0..f.cells.len() {
+        let k = i % 16
+        let cell = f.cells[i]
+        out.mv[i] = [cell.x[0], cell.y[0], cell.x[1], cell.y[1]]
+        if k % 2 == 1 || k / 4 % 2 == 1 { continue }
+        let part = i / 16 * 4 + k / 8 * 2 + k % 4 / 2
+        for list in 0..2u64 {
+            let r = cell.r[list]
+            out.refs[part][list] = if r < 0 { -1 } else { (r & 255).to_i8() }
+            out.keys[part][list] = if r < 0 { -1 } else { r / 256 * 4 + 3 }
+        }
+    }
+    for i in 0..out.fields.len() { out.fields[i] = false }
+    out.split = false
+}
+
+/// The visible part of plane `p`: its first sample, the line length, and the width and height.
+priv fn broad_window(w: BroadWork, p: u64) -> (u64, u64, u64, u64) {
+    let c = w.c
+    let sx = if p > 0 && c.chroma != 3 { 2u64 } else { 1u64 }
+    let sy = if p > 0 && c.chroma == 1 { 2u64 } else { 1u64 }
+    let stride = c.coded_w / sx
+    (c.crop_y / sy * stride + c.crop_x / sx, stride, c.width / sx, c.height / sy)
+}
+
+/// The picture with the samples of the stream.
+@overflow(wrap)
+priv fn broad_native(w: BroadWork) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let deep = w.c.depth_luma > 8
+    for p in 0..3u64 {
+        let (first, stride, width, height) = broad_window(w, p)
+        for y in 0..height {
+            let row = w.frames[w.slot].planes[p][first + y * stride..first + y * stride + width]
+            if deep {
+                for v in row {
+                    out.push(v.to_u8())
+                    out.push((v >> 8).to_u8())
+                }
+            } else {
+                for v in row { out.push(v.to_u8()) }
+            }
+        }
+    }
+    out
+}
+
+/// The picture as 8-bit 4:2:0. Deep samples get the ordered dither of FFmpeg's scaler. Chroma with
+/// more samples than that is averaged, which is not the filter that the scaler uses.
+@overflow(wrap)
+priv fn broad_common(w: BroadWork) -> Vec<u8> {
+    if w.c.chroma == 1 && w.c.depth_luma == 8 { return broad_native(w) }
+    let shift = (w.c.depth_luma - 8).to_u32()
+    let out: Vec<u8> = []
+    for p in 0..3u64 {
+        let (first, stride, width, height) = broad_window(w, p)
+        let shown = w.frames[w.slot].planes[p][first..first + (height - 1) * stride + width]
+        if p > 0 && w.c.chroma > 1 {
+            broad_average(shown, stride, width, height, if w.c.chroma == 3 { 1 } else { 0 }, shift, mut out)
+            continue
+        }
+        for y in 0..height {
+            let row = shown[y * stride..y * stride + width]
+            for x in 0..width {
+                let v = if shift == 0 { row[x] } else { (row[x] + broad_dither(x, y, shift)) >> shift.to_u16() }
+                out.push((v - (v >> 8)).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// What is added to a sample in front of the shift that drops one or two bits.
+@inline
+@overflow(wrap)
+priv fn broad_dither(x: u64, y: u64, shift: u32) -> u16 {
+    let odd = y & 1
+    if shift == 1 { ((x ^ y) & 1).to_u16() } else if x & 1 == 0 { (1 + 2 * odd).to_u16() } else { (2 - 2 * odd).to_u16() }
+}
+
+/// Averages chroma over pairs of lines, and with `across` 1 over pairs of columns too.
+@overflow(wrap)
+priv fn broad_average(plane: [u16], stride: u64, width: u64, height: u64, across: u64, shift: u32, mut out: Vec<u8>) {
+    let all = shift + 1 + across.to_u32()
+    let half = 1u32 << (all - 1)
+    for y in 0..(height + 1) / 2 {
+        let above = y * 2 * stride
+        let below = std.num.min(y * 2 + 1, height - 1) * stride
+        for x in 0..(width + across) >> across {
+            let a = x << across
+            let sum = plane[above + a].to_u32() + plane[below + a].to_u32()
+            if across == 1 {
+                let b = std.num.min(a + 1, width - 1)
+                sum += plane[above + b].to_u32() + plane[below + b].to_u32()
+            }
+            out.push(std.num.min((sum + half) >> all, 255).to_u8())
+        }
+    }
+}

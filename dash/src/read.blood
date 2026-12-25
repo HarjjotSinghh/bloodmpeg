@@ -1,0 +1,337 @@
+/// Reads a static MPEG-DASH manifest (ISO/IEC 23009-1) down to the list of files, or parts of files,
+/// that make up each representation.
+///
+/// Limits: one period, no `xlink`, no encryption, at most 100,000 segments in a representation.
+namespace dash
+
+const MAX_SEGMENTS: u64 = 100000
+const MAX_FORMS: u64 = 256
+const MAX_BASES: u64 = 4
+/// A year. No time in a manifest is later.
+const MAX_NS: u64 = 31536000000000000
+const MAX_CLOCK: u64 = 1000000000
+/// Numbers and times of segments stay below this, so that they can be added.
+const MAX_COUNT: u64 = 0xFFFFFFFFFFFFFFF
+/// Bytes into a file.
+const MAX_PLACE: u64 = 0xFFFFFFFFFFFF
+
+/// A file, or a part of one.
+pub struct Piece {
+    /// As it stands in the manifest: relative to the base of the representation, and unchecked. Empty
+    /// for the base itself.
+    pub url: str
+    pub start: u64 = 0
+    /// 0 for the whole file.
+    pub size: u64 = 0
+    /// How long it plays.
+    pub ns: u64 = 0
+}
+
+/// How a representation says where its segments are.
+pub enum Layout {
+    /// `pieces` holds them.
+    Listed,
+    /// One file, whose index is `index`, or which has to be looked through if there is none.
+    Whole
+}
+
+pub struct Source {
+    pub video: bool
+    pub id: str
+    pub codecs: str
+    pub bandwidth: u64
+    pub width: u64
+    pub height: u64
+    pub language: str
+    /// The `main` role, or the first set of its sort if none has it.
+    pub main: bool
+    /// Bases from the manifest inwards, each relative to the one before it.
+    pub bases: Vec<str>
+    pub layout: Layout
+    pub header: Option<Piece>
+    pub index: Option<Piece>
+    pub pieces: Vec<Piece>
+}
+
+pub struct Manifest {
+    pub sources: Vec<Source>
+    /// 0 when it is not known.
+    pub length_ns: u64
+}
+
+/// What a set gives to its representations unless they say it themselves.
+priv struct Outer {
+    set: u64
+    period: u64
+    bases: Vec<str>
+    length_ns: u64
+}
+
+pub fn parse(data: [u8]) -> Manifest fails { Error } {
+    let x = Xml.parse(data)?
+    check(x.nodes[0].name == "MPD", "not a DASH manifest")?
+    check((x.get(0, "type") ?? "static") == "static", "a manifest that is still growing is not read")?
+    let periods = x.all(0, "Period")
+    check(periods.len() == 1, "a manifest with ${periods.len()} periods is not read")?
+    let period = periods[0]
+    check(x.get(period, "href").is_none(), "a period in another file is not read")?
+    let given = x.get(period, "duration") ?? (x.get(0, "mediaPresentationDuration") ?? "PT0S")
+    let length_ns = duration_ns(given)?
+    let top = read_base(x, 0, [])?
+    let inner = read_base(x, period, top)?
+    let sources: Vec<Source> = []
+    for set in x.all(period, "AdaptationSet") {
+        check(x.get(set, "href").is_none(), "an adaptation set in another file is not read")?
+        let bases = read_base(x, set, inner)?
+        for form in x.all(set, "Representation") {
+            check(sources.len() < MAX_FORMS, "manifest has more than $MAX_FORMS representations")?
+            if read_source(x, form, Outer { set, period, bases: bases.clone(), length_ns })? is .Some(s) { sources.push(s) }
+        }
+    }
+    check(!sources.is_empty(), "manifest has no video or audio")?
+    read_main(mut sources)
+    Manifest { sources, length_ns }
+}
+
+/// If no representation of a sort has the main role, those of the first language have it.
+priv fn read_main(mut sources: Vec<Source>) {
+    for sort in [true, false] {
+        let some = false
+        let language: Option<str> = .None
+        for s in sources {
+            if s.video != sort { continue }
+            some = some || s.main
+            if language.is_none() { language = .Some(s.language.clone()) }
+        }
+        if some { continue }
+        for s in mut sources { if s.video == sort && s.language == (language ?? "") { s.main = true } }
+    }
+}
+
+/// The bases with that of `node` added. Several of one element are copies, of which the first is used.
+priv fn read_base(x: Xml, node: u64, before: [str]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = [b.clone() for b in before]
+    let .Some(base) = x.first(node, "BaseURL") else { return out }
+    check(out.len() < MAX_BASES, "manifest has too many bases")?
+    if !x.nodes[base].text.is_empty() { out.push(x.nodes[base].text.clone()) }
+    out
+}
+
+/// An attribute of the representation, or else of its set.
+priv fn read_near(x: Xml, form: u64, o: Outer, name: str) -> str {
+    x.get(form, name) ?? (x.get(o.set, name) ?? "")
+}
+
+/// `.None` for text and pictures, which are not played.
+priv fn read_source(x: Xml, form: u64, o: Outer) -> Option<Source> fails { Error } {
+    let mime = read_near(x, form, o, "mimeType")
+    let sort = x.get(o.set, "contentType") ?? ""
+    let video = mime.starts_with("video/") || (mime.is_empty() && sort == "video")
+    if !video && !mime.starts_with("audio/") && !(mime.is_empty() && sort == "audio") { return .None }
+    check(mime.is_empty() || mime.ends_with("/mp4"), "manifest has segments of the kind $mime, which are not read")?
+    check(x.first(form, "ContentProtection").is_none() && x.first(o.set, "ContentProtection").is_none(), "manifest is encrypted")?
+    let main = false
+    for role in x.all(o.set, "Role") { main = main || (x.get(role, "value") ?? "") == "main" }
+    let s = Source {
+        video, id: x.get(form, "id") ?? "", codecs: read_near(x, form, o, "codecs"),
+        bandwidth: read_number(x.get(form, "bandwidth"), 0, MAX_COUNT)?,
+        width: read_number(.Some(read_near(x, form, o, "width")), 0, 65536)?,
+        height: read_number(.Some(read_near(x, form, o, "height")), 0, 65536)?,
+        language: x.get(o.set, "lang") ?? "", main, bases: read_base(x, form, o.bases)?,
+        layout: .Listed, header: .None, index: .None, pieces: []
+    }
+    for name in ["SegmentTemplate", "SegmentList", "SegmentBase"] {
+        let nodes: Vec<u64> = []
+        for node in [form, o.set, o.period] { if x.first(node, name) is .Some(n) { nodes.push(n) } }
+        if nodes.is_empty() { continue }
+        if name == "SegmentTemplate" { read_template(x, nodes, o, mut s)? }
+        else if name == "SegmentList" { read_list(x, nodes, o, mut s)? }
+        else { read_whole(x, nodes, mut s)? }
+        return .Some(s)
+    }
+    check(!s.bases.is_empty(), "representation ${s.id} does not say where its segments are")?
+    s.layout = .Whole
+    .Some(s)
+}
+
+/// An attribute of the innermost element that has it.
+priv fn read_inner(x: Xml, nodes: [u64], name: str) -> Option<str> {
+    for n in nodes { if x.get(n, name) is .Some(v) { return .Some(v) } }
+    .None
+}
+
+priv fn read_inner_node(x: Xml, nodes: [u64], name: str) -> Option<u64> {
+    for n in nodes { if x.first(n, name) is .Some(v) { return .Some(v) } }
+    .None
+}
+
+priv fn read_whole(x: Xml, nodes: [u64], mut s: Source) fails { Error } {
+    s.layout = .Whole
+    if read_inner(x, nodes, "indexRange") is .Some(range) { s.index = .Some(read_range("", range)?) }
+    if read_inner_node(x, nodes, "Initialization") is .Some(n) { s.header = .Some(read_piece(x, n, "sourceURL", "range")?) }
+}
+
+/// The clock, the usual length and the first number of the segments.
+@derive(Copy)
+priv struct Pace { clock: u64, length: u64, number: u64 }
+
+priv fn read_pace(x: Xml, nodes: [u64]) -> Pace fails { Error } {
+    let clock = read_number(read_inner(x, nodes, "timescale"), 1, MAX_CLOCK)?
+    check(clock > 0, "manifest has a clock that stands still")?
+    Pace { clock, length: read_number(read_inner(x, nodes, "duration"), 0, MAX_COUNT)?,
+        number: read_number(read_inner(x, nodes, "startNumber"), 1, MAX_COUNT)? }
+}
+
+/// Ticks as nanoseconds, at most a year.
+priv fn read_ns(ticks: u64, clock: u64) -> u64 fails { Error } {
+    check(ticks / clock <= MAX_NS / NS, "manifest has a time that is too late")?
+    ticks / clock * NS + ticks % clock * NS / clock
+}
+
+/// A segment on the timeline.
+@derive(Copy)
+priv struct Step { time: u64, length: u64 }
+
+priv fn read_timeline(x: Xml, node: u64, p: Pace, length_ns: u64) -> Vec<Step> fails { Error } {
+    let rows = x.all(node, "S")
+    let out: Vec<Step> = []
+    let time: u64 = 0
+    for i in 0..rows.len() {
+        time = read_number(x.get(rows[i], "t"), time, MAX_COUNT)?
+        let length = read_number(x.get(rows[i], "d"), 0, MAX_COUNT)?
+        check(length > 0, "manifest has a segment without a length")?
+        let more = x.get(rows[i], "r") ?? "0"
+        let count: u64 = 0
+        if more.starts_with("-") {
+            // Up to the next line, or to the end of the period.
+            let end = if i + 1 < rows.len() { read_number(x.get(rows[i + 1], "t"), 0, MAX_COUNT)? }
+                else { out_ticks(length_ns, p.clock) + (if out.is_empty() { time } else { out[0].time }) }
+            check(end > time, "manifest repeats a segment without an end")?
+            count = (end - time + length - 1) / length
+        } else { count = read_number(.Some(more), 0, MAX_COUNT)? + 1 }
+        check(count <= MAX_SEGMENTS - out.len(), "more than $MAX_SEGMENTS segments in a representation")?
+        for _ in 0..count {
+            out.push(Step { time, length })
+            time += length
+            check(time <= MAX_COUNT, "manifest has a time that is too late")?
+        }
+    }
+    out
+}
+
+priv fn out_ticks(ns: u64, clock: u64) -> u64 { ns / NS * clock + ns % NS * clock / NS }
+
+/// The segments of a template without a timeline: as many as the period holds.
+priv fn read_even(p: Pace, length_ns: u64) -> Vec<Step> fails { Error } {
+    check(p.length > 0, "manifest does not say how long its segments are")?
+    check(length_ns > 0, "manifest does not say how long it is")?
+    let ticks = out_ticks(length_ns, p.clock)
+    let count = ticks / p.length + if ticks % p.length > 0 { 1u64 } else { 0u64 }
+    check(count > 0 && count <= MAX_SEGMENTS, "more than $MAX_SEGMENTS segments in a representation")?
+    [Step { time: i * p.length, length: p.length } for i in 0..count]
+}
+
+priv fn read_template(x: Xml, nodes: [u64], o: Outer, mut s: Source) fails { Error } {
+    let p = read_pace(x, nodes)?
+    let values = Fill { id: s.id.clone(), bandwidth: s.bandwidth }
+    if read_inner(x, nodes, "initialization") is .Some(name) { s.header = .Some(Piece { url: fill(name, values)? }) }
+    let .Some(media) = read_inner(x, nodes, "media") else { fail Error { reason: "manifest has a segment template without names" } }
+    let line = read_inner_node(x, nodes, "SegmentTimeline")
+    let steps = if line is .Some(n) { read_timeline(x, n, p, o.length_ns)? } else { read_even(p, o.length_ns)? }
+    check(varies(media) || steps.len() == 1, "a segment template gives every segment the same name")?
+    for i in 0..steps.len() {
+        let name = fill(media, Fill { id: s.id.clone(), bandwidth: s.bandwidth, number: p.number + i, time: steps[i].time })?
+        s.pieces.push(Piece { url: name, ns: read_ns(steps[i].length, p.clock)? })
+    }
+}
+
+priv fn read_list(x: Xml, nodes: [u64], o: Outer, mut s: Source) fails { Error } {
+    let p = read_pace(x, nodes)?
+    if read_inner_node(x, nodes, "Initialization") is .Some(n) { s.header = .Some(read_piece(x, n, "sourceURL", "range")?) }
+    let steps: Vec<Step> = if read_inner_node(x, nodes, "SegmentTimeline") is .Some(n) { read_timeline(x, n, p, o.length_ns)? } else { [] }
+    for n in nodes {
+        let rows = x.all(n, "SegmentURL")
+        if rows.is_empty() { continue }
+        check(rows.len() <= MAX_SEGMENTS, "more than $MAX_SEGMENTS segments in a representation")?
+        for i in 0..rows.len() {
+            let one = read_piece(x, rows[i], "media", "mediaRange")?
+            one.ns = read_ns(if i < steps.len() { steps[i].length } else { p.length }, p.clock)?
+            s.pieces.push(one)
+        }
+        break
+    }
+    check(!s.pieces.is_empty(), "manifest has an empty segment list")?
+}
+
+/// A file named by an element, with its range.
+priv fn read_piece(x: Xml, node: u64, name: str, range: str) -> Piece fails { Error } {
+    let url = x.get(node, name) ?? ""
+    if x.get(node, range) is .Some(r) { return read_range(url, r)? }
+    Piece { url }
+}
+
+/// A range as `first-last`, both included.
+priv fn read_range(url: str, text: str) -> Piece fails { Error } {
+    let at = text.find("-") ?? text.len()
+    check(at < text.len(), "manifest has a bad range")?
+    let first = read_number(.Some(text[0..at].clone()), MAX_COUNT, MAX_PLACE)?
+    let last = read_number(.Some(text[at + 1..text.len()].clone()), MAX_COUNT, MAX_PLACE)?
+    check(last >= first && last <= MAX_PLACE, "manifest has a bad range")?
+    Piece { url: url.clone(), start: first, size: last - first + 1 }
+}
+
+/// A whole number of at most `most`, or `other` when there is none.
+priv fn read_number(text: Option<str>, other: u64, most: u64) -> u64 fails { Error } {
+    let t = text ?? ""
+    if t.is_empty() { return other }
+    check(t.len() <= 19, "manifest has a number that is too large")?
+    let out: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        check(c >= '0' && c <= '9', "manifest has a bad number")?
+        out = out * 10 + (c - '0').to_u64()
+    }
+    check(out <= most, "manifest has a number that is too large")?
+    out
+}
+
+/// A length of time such as `PT1H2M3.5S` or `P1DT2H`. Years and months have no fixed length.
+pub fn duration_ns(text: str) -> u64 fails { Error } {
+    let bad = "manifest has a bad duration"
+    check(text.len() >= 2 && text.len() <= 64 && text.byte(0) == 'P', bad)?
+    let out: u64 = 0
+    let whole: u64 = 0
+    let part: u64 = 0
+    // What the next digit behind the point is worth.
+    let place: u64 = NS
+    let fraction = false
+    let digits: u64 = 0
+    let clock = false
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' {
+            digits += 1
+            if fraction {
+                place = place / 10
+                part += (c - '0').to_u64() * place
+            } else { whole = whole * 10 + (c - '0').to_u64() }
+            check(digits <= 24 && whole <= MAX_NS / NS, bad)?
+            continue
+        }
+        if c == '.' && !fraction && digits > 0 { fraction = true; continue }
+        if c == 'T' && !clock && digits == 0 { clock = true; continue }
+        let seconds: u64 = if c == 'D' && !clock { 86400 } else if c == 'H' && clock { 3600 } else if c == 'M' && clock { 60 }
+            else if c == 'S' && clock { 1 } else { 0 }
+        check(seconds > 0 && digits > 0 && (!fraction || seconds == 1), bad)?
+        check(whole <= MAX_NS / NS / seconds, bad)?
+        out += whole * seconds * NS + part
+        check(out <= MAX_NS, bad)?
+        whole = 0
+        part = 0
+        place = NS
+        fraction = false
+        digits = 0
+    }
+    check(digits == 0, bad)?
+    out
+}

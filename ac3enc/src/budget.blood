@@ -1,0 +1,173 @@
+namespace ac3enc
+
+/// A frame in the making.
+struct Frame {
+    /// The channel layout of the standard, its full channels and whether there is an LFE one.
+    mode: u64
+    full: u64
+    low: bool
+    rate_code: u64
+    /// Bytes.
+    size: u64
+    /// The coupling channel, the full ones and the LFE one.
+    voices: Vec<Voice>
+    /// Bands with sum and difference instead of left and right.
+    sums: [bool; 4]
+    coupling: bool
+    /// The range of the coupling, in steps of 12 lines; which steps after the first join the band
+    /// below; the lines of each band, and where the right channel is turned around.
+    first_band: u64
+    last_band: u64
+    joins: Vec<bool>
+    sizes: Vec<u64>
+    turns: Vec<bool>
+    /// Codes of the leaks into the coupling channel.
+    leaks: [u64; 2]
+    /// How far below the mask the noise goes: 0 has no mantissas at all, 1023 is the most.
+    level: u64
+}
+
+/// Decides everything about a frame whose lines are known. Fails when not even the exponents fit.
+fn settle(mut f: Frame, p: Plan) fails { Error } {
+    plan_ranges(mut f, p)
+    if f.coupling { couple(mut f) }
+    if f.mode == 2 { pair_up(mut f) }
+    let guess = f.level
+    choose_all(mut f, guess)
+    let sides = side_bits(f)
+    if !fits(f, sides, 0) {
+        coarsest(mut f)
+        sides = side_bits(f)
+        if !fits(f, sides, 0) { fail Error { reason: "the AC-3 bitrate is too low for this sound" } }
+    }
+    f.level = highest_level(f, sides)
+    let miss = if f.level > guess { f.level - guess } else { guess - f.level }
+    if miss > 24 {
+        // The exponents were chosen for other noise: once more.
+        let kept = f.level
+        let leaks = f.leaks
+        let best = f.voices.clone()
+        choose_all(mut f, kept)
+        sides = side_bits(f)
+        f.level = if fits(f, sides, 0) { highest_level(f, sides) } else { 0 }
+        if f.level < kept {
+            f.level = kept
+            f.leaks = leaks
+            f.voices = move best
+        }
+    }
+}
+
+priv fn choose_all(mut f: Frame, level: u64) {
+    for c in 1..=f.full { choose_exponents(mut f, c, level) }
+    if f.low { choose_exponents(mut f, f.full + 1, level) }
+    if f.coupling {
+        find_leaks(mut f)
+        choose_exponents(mut f, 0, level)
+    }
+}
+
+/// Sends the exponents once, as coarsely as possible.
+priv fn coarsest(mut f: Frame) {
+    for c in (if f.coupling { 0u64 } else { 1 })..=f.full {
+        f.voices[c].sends = [3, 0, 0, 0, 0, 0]
+        send_exponents(mut f, c)
+    }
+    if f.low {
+        f.voices[f.full + 1].sends = [1, 0, 0, 0, 0, 0]
+        send_exponents(mut f, f.full + 1)
+    }
+}
+
+/// Sets what the lines below hide in the coupling channel, by the channel that hides least.
+priv fn find_leaks(mut f: Frame) {
+    let fast: i64 = 4000
+    let slow: i64 = 4000
+    for c in 1..=f.full {
+        if !f.voices[c].coupled { continue }
+        for mask in f.voices[c].masks {
+            fast = std.num.min(fast, mask.fast)
+            slow = std.num.min(slow, mask.slow)
+        }
+    }
+    f.leaks = [std.num.clamp((fast - 768) >> 8, 0, 7).to_u64(), std.num.clamp((slow - 768) >> 8, 0, 7).to_u64()]
+}
+
+/// Bits at the end of a frame: no auxiliary data, a spare one and the checksum.
+const TAIL_BITS: u64 = 18
+
+/// Whether the frame has room for all mantissas with the noise at `level`.
+priv fn fits(f: Frame, sides: [u64; 6], level: u64) -> bool {
+    let sum: u64 = 0
+    for b in 0..BLOCKS {
+        sum += sides[b] + mantissa_bits(f, b, level)
+        // A decoder may start once it has five eighths, which must hold the first two blocks.
+        if b == 1 && sum > first_part(f.size) * 8 { return false }
+    }
+    sum + TAIL_BITS <= f.size * 8
+}
+
+/// The bytes that the first checksum covers: about five eighths of the frame.
+fn first_part(size: u64) -> u64 { ((size >> 2) + (size >> 4)) << 1 }
+
+/// The highest level that fits, given that 0 does.
+priv fn highest_level(f: Frame, sides: [u64; 6]) -> u64 {
+    let low: u64 = 0
+    let high: u64 = 1024
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if fits(f, sides, middle) { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// Sets the kinds of the mantissas of a voice in a block.
+fn find_kinds(f: Frame, c: u64, b: u64, level: u64, mut kinds: [u8; 256]) {
+    let start = f.voices[c].start
+    let end = f.voices[c].end
+    if level == 0 {
+        for k in start..end { kinds[k] = 0 }
+        return
+    }
+    let floor = ac3.FLOOR[7]
+    let offset = level_offset(level)
+    let k = start
+    let band = ac3.band_of(start)
+    while k < end {
+        let noise = ac3.noise_level(f.voices[c].masks[b].bands[band], offset, floor)
+        for i in k..std.num.min(ac3.BAND_START[band + 1], end) {
+            kinds[i] = ac3.kind_at(f.voices[c].exponents[b * 256 + i], noise)
+        }
+        band += 1
+        k = ac3.BAND_START[band]
+    }
+}
+
+/// Bits of all mantissas of a block.
+priv fn mantissa_bits(f: Frame, b: u64, level: u64) -> u64 {
+    if level == 0 { return 0 }
+    let counts = [0u64; 16]
+    let kinds = [0u8; 256]
+    let first: u64 = if f.coupling { 0 } else { 1 }
+    for c in first..f.voices.len() {
+        find_kinds(f, c, b, level, mut kinds)
+        for k in f.voices[c].start..f.voices[c].end { counts[kinds[k].to_u64()] += 1 }
+    }
+    let bits = (counts[1] + 2) / 3 * 5 + (counts[2] + 2) / 3 * 7 + counts[3] * 3 + (counts[4] + 1) / 2 * 7 + counts[5] * 4
+    for kind in 6..16u64 { bits += counts[kind] * ac3.KIND_BITS[kind] }
+    bits
+}
+
+/// Bits of each block without its mantissas; the first has the header too.
+priv fn side_bits(f: Frame) -> [u64; 6] {
+    let b = Bits.new()
+    write_head(mut b, f, 0, 31)
+    let out = [0u64; 6]
+    let before: u64 = 0
+    for i in 0..BLOCKS {
+        write_side(mut b, f, i)
+        out[i] = b.count() - before
+        before = b.count()
+    }
+    out
+}

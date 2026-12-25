@@ -1,0 +1,270 @@
+namespace av1dec
+
+// Loop restoration: a Wiener or a self-guided filter over units of up to 256x256 samples. It works on
+// stripes of 64 luma rows that lie 8 rows above the superblocks. Above and below its stripe a filter
+// sees the samples from before CDEF.
+
+/// Samples around a stripe that the filters read.
+const LR_PAD: u64 = 3
+
+/// The number of restoration units of plane `p`, across and down.
+fn unit_grid(h: Header, p: u64) -> [u64; 2] {
+    let s = if p == 0 { 0u64 } else { 1u64 }
+    let size = 1u64 << h.lr_shift[p]
+    [unit_count((h.up_w + s) >> s, size), unit_count((h.h + s) >> s, size)]
+}
+
+/// Restores the planes of `after`, which CDEF has filtered; `before` are the same planes without CDEF.
+fn restore(f: Frame, before: [Plane], after: [Plane], units: [Vec<Unit>]) -> Vec<Plane> needs { std.tasks.Tasks } {
+    let quotients: [u32; 256] = [1; 256]
+    for z in 1..255 { quotients[z] = ((z.to_u32() << 8) + z.to_u32() / 2) / (z.to_u32() + 1) }
+    quotients[255] = 256
+    let out: Vec<Plane> = []
+    for p in 0..3 {
+        let a = after[p]
+        if f.h.lr[p] == LR_NONE {
+            out.push(Plane { data: a.data.clone(), stride: a.stride, w: a.w, h: a.h })
+            continue
+        }
+        let s = if p == 0 { 0u64 } else { 1u64 }
+        let stripes: Vec<Stripe> = []
+        let y: u64 = 0
+        while y < a.h {
+            let next = (((y << s) + 8) / 64 * 64 + 56) >> s
+            stripes.push(Stripe { p, s, start: y, end: std.num.min(next, a.h), w: a.w, bits: f.s.bits })
+            y = next
+        }
+        std.tasks.par_for_chunks_mut(mut stripes, 1, |_, mut c| { c[0].run(f, before[p], a, units[p], quotients) })
+        let to = Plane { data: Vec.filled<u16>(a.w * a.h, 0), stride: a.w, w: a.w, h: a.h }
+        for one in stripes { let _ = std.slice.copy_from(mut to.data.slice_mut(one.start * a.w, one.end * a.w), one.out) }
+        out.push(to)
+    }
+    out
+}
+
+/// The rows of a plane that are restored together, by one job.
+struct Stripe {
+    p: u64
+    s: u64
+    start: u64
+    end: u64
+    w: u64
+    bits: u64
+    /// The samples of the stripe with `LR_PAD` more on every side.
+    from: Vec<u16> = []
+    stride: u64 = 0
+    out: Vec<u16> = []
+}
+
+fn Stripe.run(mut t: Stripe, f: Frame, before: Plane, after: Plane, units: [Unit], quotients: [u32; 256]) {
+    t.load(before, after)
+    let rows = t.end - t.start
+    t.out = Vec.filled<u16>(rows * t.w, 0)
+    for y in 0..rows {
+        let at = (t.start + y) * after.stride
+        let _ = std.slice.copy_from(mut t.out.slice_mut(y * t.w, (y + 1) * t.w), after.data[at..at + t.w])
+    }
+    let grid = unit_grid(f.h, t.p)
+    let size = 1u64 << f.h.lr_shift[t.p]
+    let row = std.num.min((t.start + (8 >> t.s)) / size, grid[1] - 1)
+    let work = new_restore_work()
+    for i in 0..grid[0] {
+        let u = units[row * grid[0] + i]
+        let x1 = if i + 1 == grid[0] { t.w } else { (i + 1) * size }
+        // Units reach 384 samples; both filters take them in parts of 64, which gives the same result.
+        let x = i * size
+        while x < x1 {
+            let w = std.num.min(64, x1 - x)
+            if u.kind == LR_WIENER { t.wiener(mut work, u, x, w) }
+            else if u.kind == LR_SGR { t.guided(mut work, u, x, w, quotients) }
+            x += w
+        }
+    }
+}
+
+// Collects the rows of the stripe and three more on each side.
+fn Stripe.load(mut t: Stripe, before: Plane, after: Plane) {
+    let rows = t.end - t.start
+    t.stride = t.w + 2 * LR_PAD
+    let from = Vec.with_capacity<u16>(t.stride * (rows + 2 * LR_PAD))
+    // The last stripe may end early with the picture; samples below it are then its last row.
+    let full = (((t.start << t.s) + 8) / 64 * 64 + 56) >> t.s
+    for k in 0..rows + 2 * LR_PAD {
+        let y = std.num.min((t.start + k).to_i64() - LR_PAD.to_i64(), after.h.to_i64() - 1)
+        let up = y < t.start.to_i64() && t.start > 0
+        let down = y >= full.to_i64()
+        if up { y = std.num.max(y, t.start.to_i64() - 2) }
+        else if down { y = std.num.min(y, full.to_i64() + 1) }
+        else { y = std.num.max(y, 0) }
+        let plane = if up || down { before } else { after }
+        let at = y.to_u64() * plane.stride
+        let line = plane.data[at..at + t.w]
+        for _ in 0..LR_PAD { from.push(line[0]) }
+        for v in line { from.push(v) }
+        for _ in 0..LR_PAD { from.push(line[t.w - 1]) }
+    }
+    t.from = from
+}
+
+/// Room for one part of a unit: up to 64x64 samples and a margin.
+struct RestoreWork {
+    rows: Vec<i32>
+    /// Weighted means of the self-guided filter, from one row above the part.
+    a: Vec<u32>
+    b: Vec<u32>
+    /// What both passes make of the part, one after the other.
+    smooth: Vec<i32>
+}
+
+fn new_restore_work() -> RestoreWork {
+    RestoreWork {
+        rows: Vec.filled<i32>(70 * 64, 0),
+        a: Vec.filled<u32>(66 * 66, 0),
+        b: Vec.filled<u32>(66 * 66, 0),
+        smooth: Vec.filled<i32>(2 * 64 * 64, 0),
+    }
+}
+
+fn seven_taps(t: [i32; 3]) -> [i32; 4] { [t[0], t[1], t[2], 128 - 2 * (t[0] + t[1] + t[2])] }
+
+fn Stripe.wiener(mut t: Stripe, mut k: RestoreWork, u: Unit, x: u64, w: u64) {
+    let rows = t.end - t.start
+    let across = seven_taps(u.taps[1])
+    let down = seven_taps(u.taps[0])
+    let bits = t.bits.to_i32()
+    let low = -(1i32 << (bits + 3))
+    let high = low + (1i32 << (bits + 5)) - 1
+    for y in 0..rows + 6 {
+        let at = y * t.stride + x
+        let s = t.from[at..at + w + 6]
+        let to = k.rows.slice_mut(y * 64, y * 64 + w)
+        for i in 0..w {
+            let v = across[0] * (s[i].to_i32() + s[i + 6].to_i32()) + across[1] * (s[i + 1].to_i32() + s[i + 5].to_i32())
+                + across[2] * (s[i + 2].to_i32() + s[i + 4].to_i32()) + across[3] * s[i + 3].to_i32()
+            to[i] = std.num.clamp((v + 4) >> 3, low, high)
+        }
+    }
+    let top = (1i32 << t.bits.to_i32()) - 1
+    for y in 0..rows {
+        let to = t.out.slice_mut(y * t.w + x, y * t.w + x + w)
+        let r = k.rows[y * 64..(y + 6) * 64 + w]
+        for i in 0..w {
+            let v = down[0] * (r[i] + r[i + 384]) + down[1] * (r[i + 64] + r[i + 320]) + down[2] * (r[i + 128] + r[i + 256])
+                + down[3] * r[i + 192]
+            to[i] = std.num.clamp((v + 1024) >> 11, 0, top).to_u16()
+        }
+    }
+}
+
+fn Stripe.guided(mut t: Stripe, mut k: RestoreWork, u: Unit, x: u64, w: u64, quotients: [u32; 256]) {
+    let rows = t.end - t.start
+    let set = SGR_SETS[u.set]
+    for pass in 0..2 {
+        if set[pass] == 0 { continue }
+        t.means(mut k, set[pass].to_u64(), set[pass + 2].to_u32(), x, w, quotients)
+        t.smooth(mut k, pass, x, w)
+    }
+    let w0 = if set[0] == 0 { 0 } else { u.weights[0] }
+    let w1 = if set[1] == 0 { 0 } else { 128 - u.weights[0] - u.weights[1] }
+    let kept = 128 - w0 - w1
+    let top = (1i32 << t.bits.to_i32()) - 1
+    for y in 0..rows {
+        let at = (y + LR_PAD) * t.stride + LR_PAD + x
+        let s = t.from[at..at + w]
+        let to = t.out.slice_mut(y * t.w + x, y * t.w + x + w)
+        let f0 = k.smooth[y * 64..y * 64 + w]
+        let f1 = k.smooth[(64 + y) * 64..(64 + y) * 64 + w]
+        for i in 0..w {
+            let v = kept * (s[i].to_i32() << 4) + w0 * f0[i] + w1 * f1[i]
+            to[i] = std.num.clamp((v + 1024) >> 11, 0, top).to_u16()
+        }
+    }
+}
+
+// For every sample and one more around the part: how even its neighbourhood of `2r + 1` samples each
+// way is, and the mean there. With `r` of 2 only every other row is needed.
+@overflow(wrap)
+fn Stripe.means(t: Stripe, mut k: RestoreWork, r: u64, strength: u32, x: u64, w: u64, quotients: [u32; 256]) {
+    let n = ((2 * r + 1) * (2 * r + 1)).to_u32()
+    let share = (4096 + n / 2) / n
+    let down = (t.bits - 8).to_u32()
+    let half = if down == 0 { 0u32 } else { 1u32 << (down - 1) }
+    let half_square = if down == 0 { 0u32 } else { 1u32 << (2 * down - 1) }
+    let y: u64 = 0
+    while y < t.end - t.start + 2 {
+        let squares: [u32; 72] = [0; 72]
+        let sums: [u32; 72] = [0; 72]
+        let wide = w + 2 + 2 * r
+        for j in 0..2 * r + 1 {
+            let at = (y + 2 - r + j) * t.stride + x + 2 - r
+            let s = t.from[at..at + wide]
+            for i in 0..wide {
+                let v = s[i].to_u32()
+                sums[i] += v
+                squares[i] += v * v
+            }
+        }
+        let a = k.a.slice_mut(y * 66, y * 66 + w + 2)
+        let b = k.b.slice_mut(y * 66, y * 66 + w + 2)
+        for i in 0..w + 2 {
+            let sum: u32 = 0
+            let square: u32 = 0
+            for j in 0..2 * r + 1 {
+                sum += sums[i + j]
+                square += squares[i + j]
+            }
+            let q = (square + half_square) >> (2 * down)
+            let m = (sum + half) >> down
+            let p = if q * n > m * m { q * n - m * m } else { 0 }
+            let z = std.num.min((p * strength + (1u32 << 19)) >> 20, 255)
+            let v = quotients[z]
+            a[i] = v
+            b[i] = ((256 - v) * sum * share + 2048) >> 12
+        }
+        y += r
+    }
+}
+
+@overflow(wrap)
+fn Stripe.smooth(t: Stripe, mut k: RestoreWork, pass: u64, x: u64, w: u64) {
+    for y in 0..t.end - t.start {
+        let at = (y + LR_PAD) * t.stride + LR_PAD + x
+        let s = t.from[at..at + w]
+        let row = y * 66
+        let n = w + 2
+        let a0 = k.a[row..row + n]
+        let a1 = k.a[row + 66..row + 66 + n]
+        let a2 = k.a[row + 132..row + 132 + n]
+        let b0 = k.b[row..row + n]
+        let b1 = k.b[row + 66..row + 66 + n]
+        let b2 = k.b[row + 132..row + 132 + n]
+        let to = k.smooth.slice_mut((pass * 64 + y) * 64, (pass * 64 + y) * 64 + w)
+        if pass == 1 {
+            for i in 0..w {
+                to[i] = ((cross(a0, a1, a2, i) * s[i].to_u32() + cross(b0, b1, b2, i) + 256) >> 9).to_i32()
+            }
+        } else if y & 1 == 0 {
+            for i in 0..w {
+                to[i] = ((six_five(a0, a2, i) * s[i].to_u32() + six_five(b0, b2, i) + 256) >> 9).to_i32()
+            }
+        } else {
+            for i in 0..w {
+                let va = 6 * a1[i + 1] + 5 * (a1[i] + a1[i + 2])
+                let vb = 6 * b1[i + 1] + 5 * (b1[i] + b1[i + 2])
+                to[i] = ((va * s[i].to_u32() + vb + 128) >> 8).to_i32()
+            }
+        }
+    }
+}
+
+// Nine neighbours, of which the corners weigh 3 and the others 4.
+@inline(always)
+@overflow(wrap)
+fn cross(a: [u32], b: [u32], c: [u32], i: u64) -> u32 {
+    4 * (a[i + 1] + b[i] + b[i + 1] + b[i + 2] + c[i + 1]) + 3 * (a[i] + a[i + 2] + c[i] + c[i + 2])
+}
+
+// The neighbours above and below, of which the middle ones weigh 6 and the corners 5.
+@inline(always)
+@overflow(wrap)
+fn six_five(a: [u32], c: [u32], i: u64) -> u32 { 6 * (a[i + 1] + c[i + 1]) + 5 * (a[i] + a[i + 2] + c[i] + c[i + 2]) }

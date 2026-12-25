@@ -9,6 +9,7 @@ that work in RGB or with alpha, where the pictures of the two programs may diffe
 """
 import math
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import multi_input as base
 
 ONLY = os.environ.get("BMPEG_TEST_ONLY")
+# bmpeg rounds after each step of a blend, as FFmpeg does on x86. On other processors the C compiler
+# joins a multiplication and an addition into one step, so FFmpeg itself gives other pictures there.
+SAME_ROUNDING = platform.machine() in ("x86_64", "AMD64")
 
 
 def psnr(got, want):
@@ -32,27 +36,38 @@ def psnr(got, want):
     return 10 * math.log10(255 * 255 * len(want) / total), worst
 
 
-def near_chroma(label, out, ref, most):
-    """Equal times and equal luma, with chroma that is at most `most` away."""
+def near_chroma(label, out, ref, most, noise=False):
+    """Equal times and equal luma, with chroma that is at most `most` away.
+
+    Where FFmpeg rounds blends in another way, luma may be 1 away and chroma 1 more. `noise` is for a
+    picture made of random dots: its dots are then elsewhere, so only the mean of each frame is compared.
+    """
     base.differ_times(label, base.times(out), base.times(ref))
     width, height = base.size(ref)
     a, b = base.pixels(out), base.pixels(ref)
     assert len(a) == len(b), (label, "length", len(a), len(b))
     frame, luma = width * height * 3 // 2, width * height
     for at in range(0, len(b), frame):
-        assert a[at:at + luma] == b[at:at + luma], (label, "luma differs in frame", at // frame)
-        worst = max(abs(x - y) for x, y in zip(a[at + luma:at + frame], b[at + luma:at + frame]))
-        assert worst <= most, (label, "chroma is", worst, "away in frame", at // frame)
+        for name, start, end, limit in (("luma", at, at + luma, 0), ("chroma", at + luma, at + frame, most)):
+            x, y = a[start:end], b[start:end]
+            if x == y:
+                continue
+            if noise and not SAME_ROUNDING:
+                away, limit = abs(sum(x) - sum(y)) / len(y), 2
+            else:
+                away = max(abs(i - j) for i, j in zip(x, y))
+                limit += 0 if SAME_ROUNDING else 1
+            assert away <= limit, (label, name, "is", away, "away in frame", at // frame)
 
 
-def case(label, args, graph, extra=(), floor=None, chroma=None, sound=False):
+def case(label, args, graph, extra=(), floor=None, chroma=None, sound=False, noise=False):
     """One graph through both programs. `args` are the inputs with their options."""
     ref, out = f"ref_{label}.mkv", f"out_{label}.mkv"
     base.ffmpeg(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)),
                 "-c:v", "ffv1", "-pix_fmt", "yuv420p", *(("-c:a", "aac", "-b:a", "128k") if sound else ()), ref)
     base.convert(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)), out)
     if chroma is not None:
-        near_chroma(label, out, ref, chroma)
+        near_chroma(label, out, ref, chroma, noise)
     elif floor is None:
         base.same_video(label, out, ref)
     else:

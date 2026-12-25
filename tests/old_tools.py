@@ -5,9 +5,11 @@ call FFmpeg or any other program.
 """
 import json
 import os
+import resource
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 import wave
 from fractions import Fraction
@@ -45,6 +47,27 @@ def bmpeg(*args, reject=None):
     return text
 
 
+def small_memory(limit, *args):
+    """Run the tool and fail when it needs more than `limit` bytes of memory.
+
+    Linux enforces the limit. macOS refuses to set one, so there the peak is measured.
+    """
+    mac = sys.platform == "darwin"
+    with tempfile.TemporaryFile() as errors:
+        child = subprocess.Popen([binary, *map(str, args)], env={"PATH": "/nonexistent"}, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=errors,
+                                 preexec_fn=None if mac else lambda: resource.setrlimit(resource.RLIMIT_DATA, (limit, limit)))
+        limit_time = threading.Timer(600, child.kill)
+        limit_time.start()
+        _, status, usage = os.wait4(child.pid, 0)
+        limit_time.cancel()
+        child.returncode = os.waitstatus_to_exitcode(status)
+        errors.seek(0)
+        assert child.returncode == 0, (args, child.returncode, errors.read()[-300:])
+    # macOS counts bytes.
+    assert not mac or usage.ru_maxrss < limit, (args, usage.ru_maxrss)
+
+
 def survives(path, out, *options):
     """A damaged file is converted or refused, but never crashes the program or keeps it running."""
     out.unlink(missing_ok=True)
@@ -57,11 +80,12 @@ def survives(path, out, *options):
     return result.returncode
 
 
-def frames(path, *flags, video="null"):
+def frames(path, *flags, video="null", exact=False):
     """[(milliseconds, md5)] of the decoded pictures in 4:2:0, in display order. Flags go to the decoder,
-    `video` is a filter."""
-    text = ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-vf", video, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p",
-                  "-f", "framemd5", "-").decode()
+    `video` is a filter. FFmpeg rounds the times to whole frame periods unless they are to be `exact`."""
+    clock = ["-enc_time_base", "1/90000"] if exact else []
+    text = ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-vf", video, "-fps_mode", "passthrough", *clock,
+                  "-pix_fmt", "yuv420p", "-f", "framemd5", "-").decode()
     base, rows = Fraction(1), []
     for line in text.splitlines():
         if line.startswith("#tb 0:"):
@@ -90,6 +114,17 @@ def same_frames(got, want, name, times=True):
         assert a[1] == b[1], (name, "picture", i, "differs")
         double = i == len(want) - 1 and b[0] == want[i - 1][0] and a[0] > b[0]
         assert not times or abs(a[0] - b[0]) <= 1.01 or i == 0 == a[0] or double, (name, "time of picture", i, a[0], b[0])
+
+
+def planes(path, pixels, *flags):
+    """All decoded samples in the layout `pixels`, with every coded picture once."""
+    return ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", pixels, "-f", "rawvideo", "-")
+
+
+def header(path):
+    """The words of the first line of a Y4M file."""
+    with open(path, "rb") as f:
+        return f.readline().decode().split()
 
 
 def difference(a, b):
