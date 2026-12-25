@@ -722,6 +722,18 @@ def images():
     suite("images.py")
 
 
+def flv():
+    suite("flv.py")
+
+
+def gif_input():
+    suite("gif_input.py")
+
+
+def ogv():
+    suite("ogv.py")
+
+
 def avi():
     suite("avi.py")
 
@@ -815,6 +827,9 @@ with tempfile.TemporaryDirectory() as tmp:
     timing_filters()
     h264_encode()
     images()
+    flv()
+    gif_input()
+    ogv()
     avi()
     mjpeg()
     mpeg2()
