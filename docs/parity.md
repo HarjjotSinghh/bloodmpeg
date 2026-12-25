@@ -18,6 +18,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only. `-ss` after an MKV input with B-frames keeps the keyframe at that very time, where FFmpeg starts with the next one (`-i f.mkv -ss 1 -c copy`: 50 pictures against 25) |
 | MOV input and output | partial | `mov.py`, `mov_output.py`, `mp4_tracks.py`, `mjpeg.py`, `prores.py` | Files of any size, with tags, covers, chapters and rotation. H.264 or MJPEG output. The comment tag is written, `mov_finish.py` |
 | MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out |
+| `-f segment` output | partial | `segments.py` | MP4, M4A, MKV, TS, WAV, MP3 and FLAC pieces, copied or encoded, with flat, CSV, M3U8 and ffconcat lists. No `-segment_wrap`, `-strftime` or `-segment_atclocktime`. MP3, WAV and FLAC inputs up to 256 MiB |
 | MPEG-TS output | done | `e2e.py` streaming | |
 | MPEG-TS input | done | `ts_input.py`, `large_ts.py` | Files of any size and stdin. Time stamps that go back are refused |
 | HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 also go to MP4 |
