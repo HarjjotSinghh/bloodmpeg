@@ -1,0 +1,496 @@
+namespace app
+
+// The transitions of `xfade`. FFmpeg works in 4:4:4 and in single precision and cuts the results,
+// so everything here is done the same way and gives the same bytes.
+//
+// Three groups cover most transitions. One takes every pixel whole from a place in one of the two
+// pictures, one mixes the pixels at the same place by a share that depends on the place, and the
+// rest works pixel by pixel on the values themselves.
+
+/// The transitions in the order of FFmpeg's numbers.
+const XFADE_NAMES: [str; 58] = [
+    "fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright", "slideup", "slidedown",
+    "circlecrop", "rectcrop", "distance", "fadeblack", "fadewhite", "radial", "smoothleft", "smoothright", "smoothup",
+    "smoothdown", "circleopen", "circleclose", "vertopen", "vertclose", "horzopen", "horzclose", "dissolve", "pixelize",
+    "diagtl", "diagtr", "diagbl", "diagbr", "hlslice", "hrslice", "vuslice", "vdslice", "hblur", "fadegrays", "wipetl",
+    "wipetr", "wipebl", "wipebr", "squeezeh", "squeezev", "zoomin", "fadefast", "fadeslow", "hlwind", "hrwind", "vuwind",
+    "vdwind", "coverleft", "coverright", "coverup", "coverdown", "revealleft", "revealright", "revealup", "revealdown",
+]
+
+/// The progress of a picture outside the transition.
+const XFADE_WHOLE: f64 = 2.0
+
+/// A transition by its name, with the expression of `custom`. `planes` is 4 when the first input
+/// has transparency, which then changes over like the colours.
+struct Xfade { name: str, code: Option<ExprCode>, planes: u64 }
+
+/// Reads the options `transition` and `expr`.
+fn xfade_new(name: str, expr: Option<str>, alpha: bool) -> Xfade fails { Problem } {
+    let planes: u64 = if alpha { 4 } else { 3 }
+    if name == "custom" {
+        let .Some(text) = expr else { fail Problem { message: "xfade custom needs expr" } }
+        let pixels: Vec<(str, u64)> = []
+        for k in 0u64..4 {
+            pixels.push(("a$k", std.num.min(k, planes - 1)))
+            pixels.push(("b$k", planes + std.num.min(k, planes - 1)))
+        }
+        let names = ExprNames { vars: ["X", "Y", "W", "H", "A", "B", "PLANE", "P"], pixels, sums: [] }
+        return Xfade { name: name.clone(), code: .Some(expr_code(text, move names)?), planes }
+    }
+    for known in XFADE_NAMES { if known == name { return Xfade { name: name.clone(), code: .None, planes } } }
+    fail Problem { message: "xfade transition '$name' is not supported" }
+}
+
+/// One moment of a transition: the size of the pictures and how much is left, from 1 down to 0.
+@derive(Copy)
+priv struct XfadeAt { w: u64, h: u64, p: f32 }
+
+@inline
+priv fn xf(v: u64) -> f32 { v.to_f32() }
+
+@inline
+priv fn xf_floor(v: f32) -> f32 { std.f64.floor(v.to_f64()).to_f32() }
+
+priv fn xf_ceil(v: f32) -> f32 { std.f64.ceil(v.to_f64()).to_f32() }
+
+// FFmpeg's `smoothstep`; `high` may lie below `low`.
+@inline
+priv fn xf_smooth(low: f32, high: f32, x: f32) -> f32 {
+    let t = (x - low) / (high - low)
+    let c: f32 = if t > 1.0 { 1.0 } else if t > 0.0 { t } else { 0.0 }
+    c * c * (3.0 - 2.0 * c)
+}
+
+@inline
+priv fn xf_mix(a: f32, b: f32, share: f32) -> f32 { a * share + b * (1.0 - share) }
+
+@inline
+priv fn xf_byte(v: f32) -> u8 { if v >= 255.0 { 255 } else if v > 0.0 { v.to_u8() } else { 0 } }
+
+// The distance of a pixel from the middle, which lies on a whole pixel.
+priv fn xf_middle(at: XfadeAt, x: u64, y: u64) -> f32 {
+    let dx = x.to_f64() - (at.w / 2).to_f64()
+    let dy = y.to_f64() - (at.h / 2).to_f64()
+    std.f64.sqrt(dx * dx + dy * dy).to_f32()
+}
+
+// Sine in single precision with the polynomials of glibc. A correctly rounded sine differs from it
+// in the last bit now and then, which moves pixels of `dissolve`. `x` is from 0 to 1000000.
+priv fn xf_sine(x: f64) -> f32 {
+    let n = std.f64.floor(x * 0.6366197723675814 + 0.5)
+    // Half pi in two parts, the first short enough for an exact product.
+    let r = x - n * 1.5707963267341256 - n * 0.0000000000607710050650619224932
+    let q = n.to_u64() % 4
+    let r2 = r * r
+    let v = if q % 2 == 0 {
+        r + r * r2 * (-0.1666665494370108413502152) + r * r2 * r2 * (0.0083321781461388536027535 + r2 * (-0.0001951729898138572548774))
+    } else {
+        1.0 + r2 * (-0.4999999972510822399129893) + r2 * r2 * 0.0416666233243445163769714 + r2 * r2 * r2 * ((-0.0013886763794376040959816) + r2 * 0.0000243904507035645424704)
+    }
+    (if q >= 2 { -v } else { v }).to_f32()
+}
+
+// FFmpeg's noise from 0 to 1 for a place.
+priv fn xf_noise(x: u64, y: u64) -> f32 {
+    let turn: f32 = xf(x) * 12.9898 + xf(y) * 78.233
+    let r: f32 = xf_sine(turn.to_f64()) * 43758.545
+    r - xf_floor(r)
+}
+
+// Where pixels of the transitions with whole pixels come from: a place in picture a, a place in
+// picture b with XF_OTHER added, or the background.
+priv const XF_OTHER: u32 = 2147483648
+priv const XF_BLACK: u32 = 4294967295
+
+// Position `i` moved by `z`, wrapped into 0..n, and whether it was inside before.
+priv fn xf_shift(z: i64, i: u64, n: u64) -> (u64, bool) {
+    let at = z + i.to_i64()
+    let size = n.to_i64()
+    (((at % size + size) % size).to_u64(), at >= 0 && at < size)
+}
+
+// The place for each pixel, or nothing when the transition is of another kind.
+priv fn xf_places(name: str, at: XfadeAt) -> Option<Vec<u32>> {
+    let w = at.w
+    let h = at.h
+    let p = at.p
+    let q: f32 = 1.0 - p
+    let half: f32 = (p - 0.5).abs()
+    let out: Vec<u32> = Vec.with_capacity(w * h)
+    // The picture that shows inside a shape that closes over a and opens on b.
+    let mostly: u32 = if p < 0.5 { XF_OTHER } else { 0 }
+    let across = name.ends_with("left") || name.ends_with("right")
+    let back = name.ends_with("left") || name.ends_with("up")
+    let size = if across { w } else { h }
+    let rest: f32 = if back { p } else { q }
+    let edge = (xf(size) * rest).to_u64()
+    let z = std.f64.trunc(((if back { -p } else { p }) * xf(size)).to_f64()).to_i64()
+    if name.starts_with("wipe") && (name.len() > 6 || name == "wipeup") {
+        for y in 0..h {
+            for x in 0..w {
+                let there = (if across { x } else { y }) > edge
+                out.push((y * w + x).to_u32() + (if there == back { XF_OTHER } else { 0 }))
+            }
+        }
+    } else if name.starts_with("wipe") {
+        let zw = (xf(w) * (if name.byte(5) == 108 { p } else { q })).to_u64()
+        let zh = (xf(h) * (if name.byte(4) == 116 { p } else { q })).to_u64()
+        for y in 0..h {
+            for x in 0..w {
+                let first = (y <= zh) == (name.byte(4) == 116) && (x <= zw) == (name.byte(5) == 108)
+                out.push((y * w + x).to_u32() + (if first { 0 } else { XF_OTHER }))
+            }
+        }
+    } else if name.starts_with("slide") || name.starts_with("cover") || name.starts_with("reveal") {
+        let cover = name.starts_with("cover")
+        let reveal = name.starts_with("reveal")
+        for y in 0..h {
+            for x in 0..w {
+                let (to, inside) = xf_shift(z, if across { x } else { y }, size)
+                let moved = if across { y * w + to } else { to * w + x }
+                let still = y * w + x
+                out.push(if inside { (if reveal { still } else { moved }).to_u32() + XF_OTHER } else { (if cover { still } else { moved }).to_u32() })
+            }
+        }
+    } else if name == "circlecrop" {
+        let twice: f32 = 2.0 * half
+        let middle = XfadeAt { w: at.w, h: at.h, p }
+        let reach: f32 = std.f64.pow(twice.to_f64(), 3.0).to_f32() * xf_middle(middle, 0, 0)
+        for y in 0..h {
+            for x in 0..w { out.push(if reach < xf_middle(at, x, y) { XF_BLACK } else { (y * w + x).to_u32() + mostly }) }
+        }
+    } else if name == "rectcrop" {
+        let zw = (half * xf(w)).to_u64()
+        let zh = (half * xf(h)).to_u64()
+        for y in 0..h {
+            for x in 0..w {
+                let inside = std.num.max(x, w / 2) - std.num.min(x, w / 2) < zw && std.num.max(y, h / 2) - std.num.min(y, h / 2) < zh
+                out.push(if inside { (y * w + x).to_u32() + mostly } else { XF_BLACK })
+            }
+        }
+    } else if name == "dissolve" {
+        for y in 0..h {
+            for x in 0..w {
+                let smooth: f32 = xf_noise(x, y) * 2.0 + p * 2.0 - 1.5
+                out.push((y * w + x).to_u32() + (if smooth >= 0.5 { 0 } else { XF_OTHER }))
+            }
+        }
+    } else if name == "squeezeh" || name == "squeezev" {
+        let rows = name == "squeezeh"
+        for y in 0..h {
+            for x in 0..w {
+                let n = if rows { h } else { w }
+                let to: f32 = 0.5 + (xf(if rows { y } else { x }) / xf(n) - 0.5) / p
+                if !(to >= 0.0 && to <= 1.0) { out.push((y * w + x).to_u32() + XF_OTHER); continue }
+                let near = std.f64.round_ties_even((to * (xf(n) - 1.0)).to_f64()).to_u64()
+                out.push((if rows { near * w + x } else { y * w + near }).to_u32())
+            }
+        }
+    } else {
+        return .None
+    }
+    .Some(out)
+}
+
+// The share of picture b in each pixel, or nothing when the transition is of another kind.
+// With `true` beside it the numbers are the shares of picture a.
+priv fn xf_shares(name: str, at: XfadeAt) -> Option<(Vec<f32>, bool)> {
+    let known = name.starts_with("smooth") || name.starts_with("diag") || name.starts_with("circle") || name.starts_with("vert")
+        || name.starts_with("horz") || name.ends_with("slice") || name.ends_with("wind") || name == "radial"
+    if !known { return .None }
+    let w = xf(at.w)
+    let h = xf(at.h)
+    let p = at.p
+    let out: Vec<f32> = Vec.with_capacity(at.w * at.h)
+    let middle = xf_middle(at, 0, 0)
+    let (mid_x, mid_y) = (xf(at.w / 2), xf(at.h / 2))
+    let first = name.byte(0)
+    for y in 0..at.h {
+        let down = xf(y) / h
+        let up = xf(at.h - 1 - y) / h
+        for x in 0..at.w {
+            let right = xf(x) / w
+            let left = xf(at.w - 1 - x) / w
+            let share: f32 = if name.ends_with("slice") {
+                let along: f32 = match name { "hlslice" => right, "hrslice" => left, "vuslice" => down, _ => up }
+                let ten: f32 = match name { "hlslice" => 10.0 * xf(x) / w, "vuslice" => 10.0 * xf(y) / h, _ => 10.0 * along }
+                if xf_smooth(-0.5, 0.0, along - p * 1.5) <= ten - xf_floor(ten) { 0.0 } else { 1.0 }
+            } else if name.ends_with("wind") {
+                let along: f32 = match name { "hlwind" => 1.0 - right, "hrwind" => right, "vuwind" => 1.0 - down, _ => down }
+                let r = if first == 104 { xf_noise(0, y) } else { xf_noise(x, 0) }
+                xf_smooth(0.0, -0.2, along * (1.0 - 0.2) + 0.2 * r - (1.0 - p) * (1.0 + 0.2))
+            } else if name == "radial" {
+                let turn = std.f64.atan2(x.to_f64() - (at.w / 2).to_f64(), y.to_f64() - (at.h / 2).to_f64()).to_f32()
+                xf_smooth(0.0, 1.0, (turn.to_f64() - (p - 0.5).to_f64() * (std.f64.PI * 2.5)).to_f32())
+            } else if name == "circleopen" {
+                xf_smooth(0.0, 1.0, xf_middle(at, x, y) / middle + (p - 0.5) * 3.0)
+            } else if name == "circleclose" {
+                xf_smooth(0.0, 1.0, xf_middle(at, x, y) / middle + (1.0 - p - 0.5) * 3.0)
+            } else {
+                let smooth: f32 = match name {
+                    "smoothleft" => 1.0 + right,
+                    "smoothright" => 1.0 + left,
+                    "smoothup" => 1.0 + down,
+                    "smoothdown" => 1.0 + up,
+                    "diagtl" => 1.0 + right * xf(y) / h,
+                    "diagtr" => 1.0 + left * xf(y) / h,
+                    "diagbl" => 1.0 + right * xf(at.h - 1 - y) / h,
+                    "diagbr" => 1.0 + left * xf(at.h - 1 - y) / h,
+                    "vertopen" => 2.0 - ((xf(x) - mid_x) / mid_x).abs(),
+                    "vertclose" => 1.0 + ((xf(x) - mid_x) / mid_x).abs(),
+                    "horzopen" => 2.0 - ((xf(y) - mid_y) / mid_y).abs(),
+                    _ => 1.0 + ((xf(y) - mid_y) / mid_y).abs(),
+                }
+                xf_smooth(0.0, 1.0, smooth - p * 2.0)
+            }
+            out.push(share)
+        }
+    }
+    .Some((out, name == "circleopen"))
+}
+
+/// One picture of a transition from `a` to `b`, which hold `way.planes` planes of `w` by `h` bytes
+/// one after the other. `p` runs from 1, mostly `a`, down to 0, mostly `b`.
+fn xfade_planes(way: Xfade, a: Vec<u8>, b: Vec<u8>, w: u64, h: u64, p: f64) -> Vec<u8> fails { Problem } {
+    let at = XfadeAt { w, h, p: p.to_f32() }
+    let size = w * h
+    let out: Vec<u8> = Vec.with_capacity(size * way.planes)
+    if way.code is .Some(code) {
+        xf_custom(code, a, b, at, way.planes, mut out)?
+        return move out
+    }
+    if xf_places(way.name, at) is .Some(places) {
+        for plane in 0..way.planes {
+            let black = xf_ground(plane, false).to_u8()
+            for from in places {
+                out.push(if from < XF_OTHER { a[plane * size + from.to_u64()] } else if from == XF_BLACK { black } else { b[plane * size + (from - XF_OTHER).to_u64()] })
+            }
+        }
+        return move out
+    }
+    if xf_shares(way.name, at) is .Some(shares) {
+        for plane in 0..way.planes {
+            for i in 0..size {
+                let va = a[plane * size + i].to_f32()
+                let vb = b[plane * size + i].to_f32()
+                out.push(xf_byte(if shares.1 { xf_mix(va, vb, shares.0[i]) } else { xf_mix(vb, va, shares.0[i]) }))
+            }
+        }
+        return move out
+    }
+    match way.name {
+        "distance" => xf_distance(a, b, at, way.planes, mut out),
+        "fadegrays" => xf_grays(a, b, at, way.planes, mut out),
+        "pixelize" => xf_pixelize(a, b, at, way.planes, mut out),
+        "hblur" => xf_blur(a, b, at, way.planes, mut out),
+        "zoomin" => xf_zoom(a, b, at, way.planes, mut out),
+        "fadefast" => xf_uneven(a, b, at, way.planes, true, mut out),
+        "fadeslow" => xf_uneven(a, b, at, way.planes, false, mut out),
+        _ => xf_fade(way.name, a, b, at, way.planes, mut out),
+    }
+    out
+}
+
+// The value of black or white in a plane. Transparency is full in both. FFmpeg halves 255 for the
+// chroma and drops the rest.
+priv fn xf_ground(plane: u64, white: bool) -> f32 {
+    if plane == 1 || plane == 2 { 127.0 } else if plane == 3 || white { 255.0 } else { 0.0 }
+}
+
+// `fade`, `fadeblack` and `fadewhite`: each value of a picture always adds the same.
+priv fn xf_fade(name: str, a: Vec<u8>, b: Vec<u8>, at: XfadeAt, planes: u64, mut out: Vec<u8>) {
+    let size = at.w * at.h
+    let plain = name == "fade"
+    let left = xf_smooth(0.8, 1.0, at.p)
+    let right = xf_smooth(0.2, 1.0, at.p)
+    for plane in 0..planes {
+        let ground = xf_ground(plane, name == "fadewhite")
+        let from_a: Vec<f32> = Vec.with_capacity(256)
+        let from_b: Vec<f32> = Vec.with_capacity(256)
+        for v in 0u64..256 {
+            from_a.push((if plain { xf(v) } else { xf_mix(xf(v), ground, left) }) * at.p)
+            from_b.push((if plain { xf(v) } else { xf_mix(ground, xf(v), right) }) * (1.0 - at.p))
+        }
+        for i in plane * size..(plane + 1) * size { out.push(xf_byte(from_a[a[i].to_u64()] + from_b[b[i].to_u64()])) }
+    }
+}
+
+// Both pictures pass through their own grey.
+priv fn xf_grays(a: Vec<u8>, b: Vec<u8>, at: XfadeAt, planes: u64, mut out: Vec<u8>) {
+    let size = at.w * at.h
+    let left = xf_smooth(0.8, 1.0, at.p)
+    let right = xf_smooth(0.2, 1.0, at.p)
+    for plane in 0..planes {
+        for i in 0..size {
+            let grey_a = if plane == 0 { a[i].to_f32() } else { 128.0 }
+            let grey_b = if plane == 0 { b[i].to_f32() } else { 128.0 }
+            let va = xf_mix(a[plane * size + i].to_f32(), grey_a, left)
+            let vb = xf_mix(grey_b, b[plane * size + i].to_f32(), right)
+            out.push(xf_byte(xf_mix(va, vb, at.p)))
+        }
+    }
+}
+
+// Pixels that differ least change first.
+priv fn xf_distance(a: Vec<u8>, b: Vec<u8>, at: XfadeAt, planes: u64, mut out: Vec<u8>) {
+    let size = at.w * at.h
+    let near: Vec<bool> = Vec.with_capacity(size)
+    for i in 0..size {
+        let sum: f32 = 0.0
+        for plane in 0..planes {
+            let d: f32 = a[plane * size + i].to_f32() / 255.0 - b[plane * size + i].to_f32() / 255.0
+            sum += d * d
+        }
+        near.push(std.f64.sqrt(sum.to_f64()).to_f32() <= at.p)
+    }
+    for plane in 0..planes {
+        for i in 0..size {
+            let va = a[plane * size + i].to_f32()
+            let vb = b[plane * size + i].to_f32()
+            out.push(xf_byte(xf_mix(if near[i] { va } else { vb }, vb, at.p)))
+        }
+    }
+}
+
+priv fn xf_pixelize(a: Vec<u8>, b: Vec<u8>, at: XfadeAt, planes: u64, mut out: Vec<u8>) {
+    let size = at.w * at.h
+    let d: f32 = if at.p < 1.0 - at.p { at.p } else { 1.0 - at.p }
+    let dist: f32 = xf_ceil(d * 50.0) / 50.0
+    let square: f32 = 2.0 * dist * xf(std.num.min(at.w, at.h)) / 20.0
+    for plane in 0..planes {
+        for y in 0..at.h {
+            let row = xf_square(y, square, at.h)
+            for x in 0..at.w {
+                let i = plane * size + row * at.w + xf_square(x, square, at.w)
+                out.push(xf_byte(xf_mix(a[i].to_f32(), b[i].to_f32(), at.p)))
+            }
+        }
+    }
+}
+
+// The middle of the square that `i` lies in, below `n`.
+priv fn xf_square(i: u64, square: f32, n: u64) -> u64 {
+    if !(square > 0.0) { return i }
+    let to: f32 = (xf_floor(xf(i) / square) + 0.5) * square
+    std.num.min(to.to_u64(), n - 1)
+}
+
+// A running mean along each row that gets longest half way.
+priv fn xf_blur(a: Vec<u8>, b: Vec<u8>, at: XfadeAt, planes: u64, mut out: Vec<u8>) {
+    let part: f32 = if at.p <= 0.5 { at.p * 2.0 } else { (1.0 - at.p) * 2.0 }
+    // The sum is rounded too, which can reach the next whole number.
+    let span = (1.0 + xf(at.w / 2) * part).to_u64()
+    for row in 0..planes * at.h {
+        let base = row * at.w
+        let count: f32 = xf(span)
+        let sum_a: f32 = 0.0
+        let sum_b: f32 = 0.0
+        for x in 0..span {
+            sum_a += a[base + x].to_f32()
+            sum_b += b[base + x].to_f32()
+        }
+        for x in 0..at.w {
+            out.push(xf_byte(xf_mix(sum_a / count, sum_b / count, at.p)))
+            sum_a -= a[base + x].to_f32()
+            sum_b -= b[base + x].to_f32()
+            if x + span < at.w {
+                sum_a += a[base + x + span].to_f32()
+                sum_b += b[base + x + span].to_f32()
+            } else {
+                count -= 1.0
+            }
+        }
+    }
+}
+
+priv fn xf_zoom(a: Vec<u8>, b: Vec<u8>, at: XfadeAt, planes: u64, mut out: Vec<u8>) {
+    let size = at.w * at.h
+    let zoom = xf_smooth(0.5, 1.0, at.p)
+    let share = xf_smooth(0.0, 0.5, at.p)
+    for plane in 0..planes {
+        for y in 0..at.h {
+            let v: f32 = zoom * (xf(y) / xf(at.h) - 0.5) + 0.5
+            let row = xf_ceil(v * xf(at.h - 1)).to_u64()
+            for x in 0..at.w {
+                let u: f32 = zoom * (xf(x) / xf(at.w) - 0.5) + 0.5
+                let from = a[plane * size + row * at.w + xf_ceil(u * xf(at.w - 1)).to_u64()]
+                out.push(xf_byte(xf_mix(from.to_f32(), b[plane * size + y * at.w + x].to_f32(), share)))
+            }
+        }
+    }
+}
+
+// `fadefast` and `fadeslow`: the share depends on how far the two values are apart.
+priv fn xf_uneven(a: Vec<u8>, b: Vec<u8>, at: XfadeAt, planes: u64, fast: bool, mut out: Vec<u8>) {
+    let shares: Vec<f32> = Vec.with_capacity(256)
+    for d in 0u64..256 {
+        let apart: f32 = xf(d) / 255.0
+        let more: f32 = if fast { 1.0 + apart } else { 1.0 + (1.0 - apart) }
+        let power: f32 = 1.0 + std.f64.ln(more.to_f64()).to_f32()
+        shares.push(std.f64.pow(at.p.to_f64(), power.to_f64()).to_f32())
+    }
+    for i in 0..planes * at.w * at.h {
+        let apart = std.num.max(a[i], b[i]) - std.num.min(a[i], b[i])
+        out.push(xf_byte(xf_mix(a[i].to_f32(), b[i].to_f32(), shares[apart.to_u64()])))
+    }
+}
+
+priv fn xf_custom(code: ExprCode, a: Vec<u8>, b: Vec<u8>, at: XfadeAt, planes: u64, mut out: Vec<u8>) fails { Problem } {
+    let size = at.w * at.h
+    let data = a.clone()
+    data.push_bytes(b[0..b.len()])
+    let pixels = ExprPixels { data: move data, planes: [ExprPlane { base: k * size, w: at.w, h: at.h } for k in 0..2 * planes], sums: [], smooth: false }
+    let run = ExprRun.new()
+    let vars: Vec<f64> = [0.0, 0.0, at.w.to_f64(), at.h.to_f64(), 0.0, 0.0, 0.0, at.p.to_f64()]
+    for plane in 0..planes {
+        vars[6] = plane.to_f64()
+        for y in 0..at.h {
+            vars[1] = y.to_f64()
+            for x in 0..at.w {
+                let i = plane * size + y * at.w + x
+                vars[0] = x.to_f64()
+                vars[4] = a[i].to_f64()
+                vars[5] = b[i].to_f64()
+                out.push(expr_byte(code.run(vars, pixels, mut run)?))
+            }
+        }
+    }
+}
+
+// All planes of `c` at the size of the luma.
+priv fn xfade_wide(c: Cel, planes: u64) -> Vec<u8> {
+    let size = c.w * c.h
+    let out: Vec<u8> = Vec.with_capacity(size * planes)
+    out.push_bytes(c.pix[0..size])
+    if c.wide.is_empty() {
+        for plane in 0..2 {
+            scale_sited(c.pix, size + plane * (size / 4), c.w / 2, c.h / 2, c.w, c.h, SCALE_BICUBIC, c.site, SITE_CENTRE, 2, mut out)
+        }
+    } else {
+        out.push_bytes(c.wide[0..size * 2])
+    }
+    if planes == 4 {
+        if c.alpha.is_empty() { for _ in 0..size { out.push(255) } } else { out.push_bytes(c.alpha[0..size]) }
+    }
+    out
+}
+
+/// One picture of a transition, see `xfade_planes`. `XFADE_WHOLE` gives all of `a`. The chroma is
+/// scaled up to the size of the luma and back like FFmpeg does, also where nothing is mixed.
+/// Both sides of the picture are even and at least 16.
+fn cel_xfade(way: Xfade, a: Cel, b: Cel, p: f64) -> Cel fails { Problem } {
+    let w = a.w
+    let h = a.h
+    let size = w * h
+    let from = xfade_wide(a, way.planes)
+    let mixed = if p == XFADE_WHOLE { move from } else { xfade_planes(way, from, xfade_wide(b, way.planes), w, h, p)? }
+    let pix: Vec<u8> = Vec.with_capacity(a.pix.len())
+    pix.push_bytes(mixed[0..size])
+    for plane in 0..2 {
+        scale_sited(mixed, (plane + 1) * size, w, h, w / 2, h / 2, SCALE_BICUBIC, SITE_CENTRE, a.site, 1, mut pix)
+    }
+    let out = cel_new(w, h, move pix, a.site)
+    out.wide.push_bytes(mixed[size..3 * size])
+    if way.planes == 4 { out.alpha.push_bytes(mixed[3 * size..4 * size]) }
+    out
+}
