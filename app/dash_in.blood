@@ -1,0 +1,183 @@
+/// Static MPEG-DASH manifests as input, by way of the machinery for HLS: each representation is read
+/// like a playlist of fragmented MP4 segments, and the copy engine puts them together.
+///
+/// Limits: what `dash.parse` reads, H.264 or HEVC video and the sound that MP4 input has. One
+/// representation of the pictures: the largest, or the one that `-map 0:v:N` names, counted as FFmpeg
+/// does. A representation in one file without an index is held in memory, up to 64 MiB. Several streams
+/// of sound need pictures to go with.
+namespace app
+
+const DASH_MAX_MANIFEST: u64 = 4 << 20
+const DASH_MAX_INDEX: u64 = 1 << 21
+
+/// Which representations a job reads, the pictures first, and its `-map` values for what comes of them.
+priv struct DashChoice {
+    sources: Vec<u64>
+    maps: Vec<CarryMap>
+}
+
+fn dash_carry_takes(job: CarryJob) -> bool {
+    let o = job.o
+    job.copy && o.input.ends_with(".mpd") && !netinput.is_url(o.output) && !carry_is_text(o.format) && (!o.to_pipe() || o.format == "mpegts")
+}
+
+fn dash_carry_call(job: CarryJob) needs { netinput.Native, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    carry_free(job.o)?
+    if netinput.is_url(job.o.input) { let _ = playlist_folder(job.o.input)? }
+    provide { HlsSource.Net } { dash_carry(job)? }
+}
+
+/// Reads the manifest and the representations that the job needs, and writes the output.
+fn dash_carry(job: CarryJob) needs { HlsSource, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    try { dash_carry_all(job)? } catch {
+        // Most of the work is done by the code for HLS, which says so.
+        Problem { message } => fail Problem { message: if message.starts_with("HLS ") { "DASH ${message[4..message.len()]}" } else { message } },
+        _ => ?
+    }
+}
+
+priv fn dash_carry_all(job: CarryJob) needs { HlsSource, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let limit = hls_carry_limit(job.o)?
+    let file = hls_get(job.o.input, 0, 0, DASH_MAX_MANIFEST, HLS_LIVE_MS)?
+    let m = try { dash.parse(file.data)? } catch { dash.Error { reason } => fail dash_problem(reason) }
+    let choice = dash_choose(m.sources, job)?
+    let sides: Vec<HlsSide> = []
+    for i in choice.sources {
+        sides.push(HlsSide { walk: dash_walk(file.url, m.sources[i], limit)?, join: TsJoin.new(), language: m.sources[i].language.clone() })
+    }
+    let next = job.clone()
+    next.maps = choice.maps.clone()
+    hls_carry_sides(next, move sides)?
+}
+
+/// Picks the representations. FFmpeg counts those with pictures first, and then those with sound.
+priv fn dash_choose(sources: [dash.Source], job: CarryJob) -> DashChoice fails { Problem } {
+    let videos: Vec<u64> = []
+    let sounds: Vec<u64> = []
+    for i in 0..sources.len() { if sources[i].video { videos.push(i) } else { sounds.push(i) } }
+    let video: Option<u64> = .None
+    let heard: Vec<u64> = []
+    let maps: Vec<CarryMap> = []
+    if job.maps.is_empty() {
+        if !job.no_video { video = dash_best(sources, videos) }
+        if !job.o.no_audio && dash_best(sources, sounds) is .Some(i) { heard.push(i) }
+    }
+    for m in job.maps {
+        let found = false
+        if (m.sort == 0 || m.sort == 1) && !job.no_video && !videos.is_empty() {
+            let n = m.number ?? 0
+            if m.number.is_none() && videos.len() > 1 { fail dash_problem("the manifest has ${videos.len()} representations with video, expected -map 0:v:N") }
+            if n < videos.len() {
+                if video is .Some(other) { if other != videos[n] { fail dash_problem("only one representation with video can be read") } }
+                video = .Some(videos[n])
+                maps.push(CarryMap { sort: 1, number: .Some(0), optional: m.optional })
+                found = true
+            }
+        }
+        if (m.sort == 0 || m.sort == 2) && !job.o.no_audio {
+            for k in 0..sounds.len() {
+                if m.number is .Some(n) { if n != k { continue } }
+                if !heard.contains(sounds[k]) { heard.push(sounds[k]) }
+                let at: u64 = 0
+                while heard[at] != sounds[k] { at += 1 }
+                maps.push(CarryMap { sort: 2, number: .Some(at), optional: m.optional })
+                found = true
+            }
+        }
+        if !found && !m.optional && !job.no_video && !job.o.no_audio { fail dash_problem("-map names a stream that the manifest does not have") }
+    }
+    let list: Vec<u64> = []
+    if video is .Some(i) { list.push(i) }
+    for i in heard { list.push(i) }
+    if list.is_empty() { fail dash_problem("the manifest has no stream for this output") }
+    DashChoice { sources: list, maps }
+}
+
+/// The largest pictures, or the sound with the main role, and the most bits among those.
+priv fn dash_best(sources: [dash.Source], among: [u64]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in among {
+        let .Some(b) = best else { best = .Some(i); continue }
+        let one = sources[i]
+        let other = sources[b]
+        let area = one.width * one.height
+        let least = other.width * other.height
+        if one.video && area != least { if area > least { best = .Some(i) }; continue }
+        if !one.video && one.main != other.main { if one.main { best = .Some(i) }; continue }
+        if one.bandwidth > other.bandwidth { best = .Some(i) }
+    }
+    best
+}
+
+/// Where a piece is read from: its own address, else the one of its representation.
+priv fn dash_piece_name(url: str, own: str) -> str { if url.is_empty() { own.clone() } else { url.clone() } }
+
+/// A representation as if a playlist listed its segments.
+priv fn dash_walk(manifest: str, s: dash.Source, limit: u64) -> HlsWalk needs { HlsSource } fails { Problem } {
+    let base = manifest.clone()
+    for b in s.bases { base = hls_resolve(base, b)? }
+    let own = dash_own_name(base)
+    let header: Option<dash.Piece> = s.header.clone()
+    let pieces: Vec<dash.Piece> = s.pieces.clone()
+    if s.layout is .Whole {
+        let (first, rest) = dash_whole(base, s)?
+        header = .Some(first)
+        pieces = rest
+    }
+    let .Some(h) = header else { fail dash_problem("representation ${s.id} has no initialization segment") }
+    if pieces.is_empty() { fail dash_problem("representation ${s.id} has no segments") }
+    let window = HlsWindow {
+        names: [dash_piece_name(p.url, own) for p in pieces], starts: [p.start for p in pieces], sizes: [p.size for p in pieces],
+        breaks: [false for _ in pieces], keys: [0u64 for _ in pieces], key_list: [], maps: [1u64 for _ in pieces],
+        map_list: [HlsMap { uri: dash_piece_name(h.url, own), start: h.start, size: h.size, key: 0 }], ids: [], breaks_before: 0,
+        lengths: [p.ns for p in pieces], first: 0, target: 0, vod: true, ended: true
+    }
+    HlsWalk { url: base, window, at: 0, fresh: true, seen: HlsSeen { first: 0, names: [] }, keys: Map.new<str, Vec<u8>>(), map: "", idle: 0, held: 0, limit }
+}
+
+/// The last part of a path or URL, with its query: what names the base from its own folder.
+priv fn dash_own_name(base: str) -> str {
+    let end = base.find("?") ?? base.len()
+    base[dash_folder(base[0..end])..base.len()].clone()
+}
+
+/// The header and the fragments of a representation that is one file.
+priv fn dash_whole(base: str, s: dash.Source) -> (dash.Piece, Vec<dash.Piece>) needs { HlsSource } fails { Problem } {
+    let index = s.index.clone()
+    if index is .Some(r) {
+        let data = hls_get(base, r.start, r.size, DASH_MAX_INDEX, HLS_LIVE_MS)?.data.clone()
+        let pieces = try { dash.read_index(data, r.start)? } catch { dash.Error { reason } => fail dash_problem(reason) }
+        if r.start == 0 && s.header.is_none() { fail dash_problem("representation ${s.id} has no header before its index") }
+        let header = s.header.clone() ?? dash.Piece { url: "", start: 0, size: r.start }
+        return (header, pieces)
+    }
+    let data = hls_get(base, 0, 0, HLS_MAX_SEGMENT, netinput.MAX_MS)?.data.clone()
+    try { dash.read_fragments(data)? } catch { dash.Error { reason } => fail dash_problem(reason) }
+}
+
+priv fn dash_test_source(video: bool, width: u64, bandwidth: u64, main: bool) -> dash.Source {
+    dash.Source { video, id: "x", codecs: "", bandwidth, width, height: width, language: "", main, bases: [], layout: .Listed, header: .None, index: .None, pieces: [] }
+}
+
+priv fn dash_test_choice(maps: str) -> str {
+    let sources = [dash_test_source(false, 0, 9, false), dash_test_source(true, 10, 5, true), dash_test_source(true, 20, 4, true),
+        dash_test_source(false, 0, 3, true), dash_test_source(false, 0, 4, true)]
+    let job = CarryJob { o: Options {} }
+    for m in maps.split(" ") { if carry_map(m) is .Some(one) { job.maps.push(one) } }
+    try {
+        let c = dash_choose(sources, job)?
+        let text = ""
+        for i in c.sources { text.push("$i") }
+        for m in c.maps { text.push(" ${m.sort}:${m.number ?? 9}") }
+        text
+    } catch { Problem { message } => message }
+}
+
+test "the representations that a job reads" {
+    assert dash_test_choice("") == "24" && dash_test_choice("0:v:0") == "1 1:0"
+    assert dash_test_choice("0:a:2 0:v:0 0:a:0") == "140 2:0 1:0 2:1"
+    assert dash_test_choice("0:a 0:a:1") == "034 2:0 2:1 2:2 2:1"
+    assert dash_test_choice("0").contains("0:v:N") && dash_test_choice("0:v:0 0:v:1").contains("only one")
+    assert dash_test_choice("0:v:7").contains("does not have") && dash_test_choice("0:v:7?").contains("no stream")
+    assert dash_own_name("http://h/a/b.mp4?x=/1") == "b.mp4?x=/1" && dash_own_name("b") == "b" && dash_own_name("d/") == ""
+}
