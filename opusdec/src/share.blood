@@ -1,0 +1,247 @@
+namespace opusdec
+
+/// The rows of `SHARES`.
+const QUALITIES: u64 = 11
+
+/// How the bits of a frame are shared out, in 1/8 bit where nothing else is said.
+struct Shared {
+    pulses: [i64; 21]
+    /// Whole bits for the energy of each band and channel.
+    fine: [i64; 21]
+    /// The bands that get one more bit of energy before the others.
+    first: [bool; 21]
+    /// The band behind the last one with pulses.
+    coded: u64
+    /// The band from which on both channels have the same shape.
+    joined: u64
+    /// Whether the channels are coded on their own.
+    dual: bool
+    /// What the last band did not need.
+    spare: i64
+}
+
+/// The most that each band can use.
+fn most_bits(p: Plan) -> [i64; 21] {
+    let most: [i64; 21] = [0; 21]
+    for i in 0u64..21 {
+        let per = CAPS[(2 * p.size + p.channels - 1) * 21 + i].to_u64() + 64
+        most[i] = (per * p.channels * p.width(i) >> 2).to_i64()
+    }
+    most
+}
+
+/// Reads which bands get more than their usual share, and takes it out of the 8 * bytes in `total`.
+fn read_boosts(mut r: Range, p: Plan, most: [i64; 21], mut boosts: [i64; 21], mut total: i64) {
+    let start_cost: u32 = 6
+    let used = r.used_8()
+    for i in p.start..p.end {
+        let width = (p.channels * p.width(i)).to_i64()
+        let step = std.num.min(std.num.max(width, 48), width << 3)
+        let cost = start_cost
+        while used + (cost.to_i64() << 3) < total && boosts[i] < most[i] {
+            let more = r.bit(cost)
+            used = r.used_8()
+            if !more { break }
+            boosts[i] += step
+            total -= step
+            cost = 1
+        }
+        if boosts[i] > 0 && start_cost > 2 { start_cost -= 1 }
+    }
+}
+
+/// What the shares depend on.
+struct Need {
+    least: [i64; 21]
+    tilt: [i64; 21]
+    most: [i64; 21]
+    boosts: [i64; 21]
+}
+
+/// The bits of band `i` at row `quality` of the table, with the tilt.
+@inline
+fn usual_bits(p: Plan, need: Need, quality: u64, i: u64) -> i64 {
+    if quality >= QUALITIES { return std.num.max(need.most[i] + need.tilt[i], 0) }
+    let bits = (p.channels * p.width(i) * SHARES[quality * 21 + i].to_u64() >> 2).to_i64()
+    if bits > 0 { std.num.max(bits + need.tilt[i], 0) } else { 0 }
+}
+
+/// The sum over all bands when band `i` gets `low[i]` and `part` / 64 of `more[i]`. From the top, bands
+/// below their least size get no pulses, until the first one that has enough.
+fn sum_bits(p: Plan, need: Need, low: [i64; 21], more: [i64; 21], part: i64) -> i64 {
+    let floor = p.channels.to_i64() << 3
+    let sum: i64 = 0
+    let enough = false
+    let i = p.end
+    while i > p.start {
+        i -= 1
+        let bits = low[i] + (part * more[i] >> 6)
+        if bits >= need.least[i] || enough {
+            enough = true
+            sum += std.num.min(bits, need.most[i])
+        } else if bits >= floor { sum += floor }
+    }
+    sum
+}
+
+/// Shares `total` out over the bands, with the choices that the encoder made.
+fn share_bits(mut r: Range, p: Plan, most: [i64; 21], boosts: [i64; 21], trim: i64, total: i64) -> Shared {
+    let floor = p.channels.to_i64() << 3
+    let total = std.num.max(total, 0)
+    let skip_cost: i64 = if total >= 8 { 8 } else { 0 }
+    total -= skip_cost
+    let join_cost: i64 = 0
+    let dual_cost: i64 = 0
+    if p.channels == 2 {
+        join_cost = LOG_FRACTION[p.end - p.start].to_i64()
+        if join_cost > total { join_cost = 0 } else {
+            total -= join_cost
+            if total >= 8 { dual_cost = 8 }
+            total -= dual_cost
+        }
+    }
+    let need = Need { least: [0; 21], tilt: [0; 21], most: most, boosts: boosts }
+    for j in p.start..p.end {
+        let width = p.width(j).to_i64()
+        need.least[j] = std.num.max((3 * width << 3) >> 4, floor)
+        let above = (p.end - j - 1).to_i64()
+        need.tilt[j] = p.channels.to_i64() * width * (trim - 5 - p.size.to_i64()) * above * 8 >> 6
+        if width == 1 { need.tilt[j] -= floor }
+    }
+    let low: [i64; 21] = [0; 21]
+    let more: [i64; 21] = [0; 21]
+    let kept = p.start
+    let quality = best_quality(p, need, total)
+    for j in p.start..p.end {
+        low[j] = usual_bits(p, need, quality, j)
+        let high = usual_bits(p, need, quality + 1, j) + boosts[j]
+        if quality > 0 { low[j] += boosts[j] }
+        if boosts[j] > 0 { kept = j }
+        more[j] = std.num.max(high - low[j], 0)
+    }
+    let part: i64 = 0
+    let above: i64 = 64
+    for i in 0u64..6 {
+        let middle = part + above >> 1
+        if sum_bits(p, need, low, more, middle) > total { above = middle } else { part = middle }
+    }
+    let s = Shared {
+        pulses: [0; 21], fine: [0; 21], first: [false; 21], coded: p.end, joined: 0, dual: false, spare: 0
+    }
+    let sum: i64 = 0
+    let enough = false
+    let j = p.end
+    while j > p.start {
+        j -= 1
+        let bits = low[j] + (part * more[j] >> 6)
+        if bits >= need.least[j] || enough { enough = true } else { bits = if bits >= floor { floor } else { 0 } }
+        s.pulses[j] = std.num.min(bits, most[j])
+        sum += s.pulses[j]
+    }
+    // The encoder can leave out bands at the top.
+    while true {
+        let j = s.coded - 1
+        if j <= kept {
+            total += skip_cost
+            break
+        }
+        let left = total - sum
+        let all = lines_between(p.start, s.coded)
+        let per = left / all
+        let rest = std.num.max(left - all * per - lines_between(p.start, j), 0)
+        let bits = s.pulses[j] + per * lines_between(j, s.coded) + rest
+        if bits >= std.num.max(need.least[j], floor + 8) {
+            if r.bit(1) { break }
+            sum += 8
+            bits -= 8
+        }
+        sum -= s.pulses[j] + join_cost
+        if join_cost > 0 { join_cost = LOG_FRACTION[j - p.start].to_i64() }
+        sum += join_cost
+        s.pulses[j] = if bits >= floor { floor } else { 0 }
+        sum += s.pulses[j]
+        s.coded = j
+    }
+    if join_cost > 0 { s.joined = p.start + r.even((s.coded + 1 - p.start).to_u32()).to_u64() }
+    if s.joined <= p.start {
+        total += dual_cost
+        dual_cost = 0
+    }
+    s.dual = dual_cost > 0 && r.bit(1)
+    spread_rest(p, mut s, total - sum)
+    split_fine(p, mut s, most)
+    s
+}
+
+fn lines_between(a: u64, b: u64) -> i64 { BANDS[b].to_i64() - BANDS[a].to_i64() }
+
+/// The best row of the table that does not need more than `total`.
+fn best_quality(p: Plan, need: Need, total: i64) -> u64 {
+    let low: u64 = 1
+    let high = QUALITIES - 1
+    let none: [i64; 21] = [0; 21]
+    while low <= high {
+        let middle = low + high >> 1
+        let bits: [i64; 21] = [0; 21]
+        for j in p.start..p.end { bits[j] = usual_bits(p, need, middle, j) + need.boosts[j] }
+        if sum_bits(p, need, bits, none, 0) > total { high = middle - 1 } else { low = middle + 1 }
+    }
+    low - 1
+}
+
+/// Gives the bits that are left to all bands by their width.
+fn spread_rest(p: Plan, mut s: Shared, left: i64) {
+    let all = lines_between(p.start, s.coded)
+    let per = left / all
+    let rest = left - all * per
+    for j in p.start..s.coded {
+        let width = lines_between(j, j + 1)
+        let more = std.num.min(rest, width)
+        s.pulses[j] += per * width + more
+        rest -= more
+    }
+}
+
+/// Splits the bits of each band into pulses and energy.
+fn split_fine(p: Plan, mut s: Shared, most: [i64; 21]) {
+    let channels = p.channels.to_i64()
+    let shift = channels - 1
+    for j in p.start..s.coded {
+        let n = p.width(j).to_i64()
+        let bits = s.pulses[j] + s.spare
+        let extra: i64 = 0
+        if n > 1 {
+            extra = std.num.max(bits - most[j], 0)
+            let pulses = bits - extra
+            let parts = channels * n + if channels == 2 && n > 2 && !s.dual && j < s.joined { 1 } else { 0 }
+            let logs = parts * (WIDTH_BITS[j].to_i64() + (p.size.to_i64() << 3))
+            let offset = (logs >> 1) - parts * 21
+            if n == 2 { offset += parts * 2 }
+            if pulses + offset < parts * 16 { offset += logs >> 2 } else if pulses + offset < parts * 24 {
+                offset += logs >> 3
+            }
+            let fine = std.num.max(pulses + offset + parts * 4, 0) / parts >> 3
+            if channels * fine > pulses >> 3 { fine = pulses >> shift >> 3 }
+            fine = std.num.min(fine, 8)
+            s.fine[j] = fine
+            s.first[j] = fine * parts * 8 < pulses + offset
+            s.pulses[j] = pulses - (channels * fine << 3)
+        } else {
+            extra = std.num.max(bits - (channels << 3), 0)
+            s.pulses[j] = bits - extra
+        }
+        if extra > 0 {
+            let more = std.num.min(extra >> shift + 3, 8 - s.fine[j])
+            s.fine[j] += more
+            let cost = more * channels << 3
+            s.first[j] = cost < extra - s.spare
+            extra -= cost
+        }
+        s.spare = extra
+    }
+    for j in s.coded..p.end {
+        s.fine[j] = s.pulses[j] >> shift >> 3
+        s.pulses[j] = 0
+        s.first[j] = s.fine[j] >= 1
+    }
+}
