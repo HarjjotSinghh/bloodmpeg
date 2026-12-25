@@ -142,21 +142,16 @@ for song in ("song.m4a", "song.wav"):
                 "128k", "-pix_fmt", "yuv420p", "-shortest"]
         run = bmpeg("-y", *line, "bm.mp4")
         ours = lengths("bm.mp4") if run.returncode == 0 else run.stderr
-        # FFmpeg sometimes encodes more pictures, up to 104 instead of 57: that depends on how its threads happen to
-        # run. Reading at the speed of the film (-re) keeps the picture and the sound together. The shortest of a few
-        # runs is the one that ends with the sound.
-        paced = ["-re", *line[:line.index("cover.png") + 1], "-re", *line[line.index("cover.png") + 1:]]
-        theirs = None
-        for _ in range(8):
-            ffmpeg(*paced, "ff.mp4")
-            theirs = min(theirs or lengths("ff.mp4"), lengths("ff.mp4"))
-            if theirs[0][:2] == ours[0][:2]:
-                break
-        # FFmpeg holds a slow picture for 28.5 s next to 2.31 s of AAC sound, because of how it queues packets.
-        # bmpeg ends the picture with the sound there, as FFmpeg does for the WAV file.
-        pictures = ("video", 4) if song == "song.m4a" and rate else theirs[0][:2]
+        # How many pictures FFmpeg encodes after the sound has ended depends on how its threads happen to run: 57 to
+        # 104 here on the same machine, and reading at the speed of the film (-re) does not settle it under load. An
+        # undisturbed run keeps the pictures that end before the sound does, which is what bmpeg must always do.
+        # FFmpeg never keeps fewer.
+        ffmpeg(*line, "ff.mp4")
+        theirs = lengths("ff.mp4")
+        pictures = int((2.31 if song == "song.m4a" else 1.7) * (2 if rate else 25))
         # The sound may differ by an AAC packet at its end.
-        if run.returncode == 0 and ours[0][:2] == pictures and abs(theirs[1][2] - ours[1][2]) < 0.03:
+        if (run.returncode == 0 and ours[0][:2] == ("video", pictures) and theirs[0][1] >= pictures
+                and abs(theirs[1][2] - ours[1][2]) < 0.03):
             passed += 1
             print("PASS", name)
         else:
