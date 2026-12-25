@@ -199,6 +199,13 @@ bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:dur
 bmpeg -i one.mp4 -i music.wav -filter_complex "[0:v]hflip[v];[0:a][1:a]amix=inputs=2:duration=first[a]" -map "[v]" -map "[a]" scored.mp4
 ```
 
+A graph can also make only sound, for a sound file or a film file without pictures:
+
+```sh
+bmpeg -i one.wav -i two.wav -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1[a]" -map "[a]" joined.mp3
+bmpeg -i talk.mp4 -i music.wav -filter_complex "[1:a]volume=0.2[m];[0:a][m]amix=inputs=2[a]" -map "[a]" talk.m4a
+```
+
 Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. There are no sound sources. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 ### Encode and remux
