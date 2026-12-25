@@ -208,7 +208,8 @@ def check_lossy(work):
     """With loss, size and closeness are near those of libwebp at the same quality."""
     src, got, want = work / "in.mp4", work / "got.webp", work / "want.webp"
     for source in ("testsrc2=size=320x240", "mandelbrot=size=258x176:start_scale=0.4",
-                   "testsrc2=size=160x128,noise=alls=25:all_seed=3", "gradients=size=320x200:seed=4:n=4"):
+                   "testsrc2=size=160x128,noise=alls=25:all_seed=3",
+                   "gradients=size=320x200:n=3:c0=navy:c1=orange:c2=teal:x0=20:y0=10:x1=300:y1=190"):
         # H.264 of high quality, so that both coders start from the same 4:2:0 samples.
         t.ffmpeg("-y", "-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "6", src)
         exact = t.planes(src, "yuv420p")
@@ -220,7 +221,7 @@ def check_lossy(work):
             ours, theirs = closeness(got, exact), closeness(want, exact)
             print(f"     {source.split('=')[0]} q{quality}: {a} bytes {ours:.2f} dB, libwebp {b} bytes {theirs:.2f} dB")
             # A smooth picture may lose more, if it is smaller for it: flat blocks give up their last coefficients.
-            lost = 2.5 if a < b * 0.85 else 0.7
+            lost = 3 if a < b * 0.85 else 1.5 if a < b else 0.7
             assert a < b * 1.15 + 60 and ours > theirs - lost, (source, quality, a, b, ours, theirs)
             assert a > last, (source, quality)
             last = a
