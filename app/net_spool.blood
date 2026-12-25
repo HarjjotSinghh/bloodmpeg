@@ -1,0 +1,157 @@
+/// Inputs that the encoders cannot open themselves: playlists, manifests and network streams. The copy
+/// engine or a socket brings them into a file next to the output, and the job runs with that file.
+///
+/// Limits: a network input is read to its end before the job starts: the end of a TCP connection, a
+/// pause of a UDP stream, or what `-t` asks for. An output to a network address is made in full before
+/// the first byte is sent.
+namespace app
+
+/// Whether an input is a playlist or a manifest.
+priv fn net_is_list(name: str) -> bool {
+    let end = name.find("?") ?? name.len()
+    let path = name[0..end]
+    path.ends_with(".mpd") || path.ends_with(".m3u8")
+}
+
+/// Whether every stream of the output is a copy.
+priv fn net_copies(job: [str]) -> bool {
+    let all = stream_value(job, "-c")
+    let video = stream_value(job, "-c:v")
+    let sound = stream_value(job, "-c:a")
+    if !stream_value(job, "-filter_complex").is_empty() || !stream_value(job, "-vf").is_empty() || !stream_value(job, "-af").is_empty() { return false }
+    (all == "copy" && (video.is_empty() || video == "copy") && (sound.is_empty() || sound == "copy")) || (video == "copy" && sound == "copy")
+}
+
+/// The seconds of the input that a job can need, from `-ss`, `-t` and `-to`, with a margin for frames
+/// that are stored out of order. Nothing if the job reads to the end.
+priv fn net_bound(job: [str]) -> Option<u64> fails { Problem } {
+    let sum: u64 = 0
+    let ends = false
+    let i: u64 = 0
+    while i + 1 < job.len() {
+        let key = job[i]
+        if cli_flag(key) { i += 1; continue }
+        if key == "-ss" || key == "-t" || key == "-to" {
+            sum += time_ns(job[i + 1])? / 1000000000 + 1
+            if key != "-ss" { ends = true }
+        }
+        i += 2
+    }
+    if ends && sum < 1000000 { .Some(sum + 1) } else { .None }
+}
+
+/// The `-map` values for the copy of a playlist, and the ones for the job that reads the copy, where
+/// the streams that were chosen have new numbers.
+priv struct NetMaps { fetch: Vec<str>, job: Vec<str> }
+
+priv fn net_maps(maps: [str]) -> NetMaps {
+    let fetch: Vec<str> = []
+    let job: Vec<str> = []
+    for kind in ["0:v", "0:a"] {
+        // `0:v:1` names one stream. With `0:v` all of them are there, under their own numbers.
+        for m in maps { if (m == kind || m == "$kind?") && !fetch.contains(m) { fetch.push(m.clone()) } }
+    }
+    for m in maps {
+        let kind = m[0..std.num.min(m.len(), 3)]
+        if fetch.contains(kind) || fetch.contains("$kind?") || !m.starts_with("$kind:") { job.push(m.clone()); continue }
+        if !fetch.contains(m) { fetch.push(m.clone()) }
+        let at: u64 = 0
+        for other in fetch {
+            if other == m { break }
+            if other.starts_with("$kind:") { at += 1 }
+        }
+        job.push("$kind:$at${if m.ends_with("?") { "?" } else { "" }}")
+    }
+    NetMaps { fetch, job }
+}
+
+/// Runs a job with inputs or an output that need a file in between. False if it has none.
+fn net_call(line: StreamLine) -> bool needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let job = line.job.clone()
+    let output = job[job.len() - 1].clone()
+    let sends = netio.is_url(output)
+    let copies = net_copies(job)
+    let inputs: u64 = 0
+    let wanted = false
+    for i in 0..job.len() - 1 {
+        if job[i] != "-i" { continue }
+        inputs += 1
+        if netio.is_url(job[i + 1]) || (net_is_list(job[i + 1]) && !copies) { wanted = true }
+    }
+    if !wanted && !sends { return false }
+    let place = Options { output: output.clone() }
+    let bound = net_bound(job)?
+    let temps: Vec<str> = []
+    defer pack_remove(temps)
+    for i in 0..job.len() - 1 {
+        if job[i] != "-i" { continue }
+        let name = job[i + 1].clone()
+        if netio.is_url(name) {
+            let temp = net_receive(name, place, bound)?
+            temps.push(temp.clone())
+            job[i + 1] = temp
+        } else if net_is_list(name) && !copies {
+            let temp = carry_temp(place, "mp4")?
+            temps.push(temp.clone())
+            let args = ["-loglevel", "error", "-i"].to_vec()
+            args.push(name)
+            if inputs == 1 { net_renumber(mut job, mut args) }
+            if bound is .Some(seconds) { args.push("-t"); args.push("$seconds") }
+            for item in ["-c", "copy", temp.clone()] { args.push(item.clone()) }
+            stream_run(args)?
+            job[i + 1] = temp
+        }
+    }
+    let result = output.clone()
+    if sends {
+        if inputs == 0 { return false }
+        net_check_format(output, stream_value(job, "-f"))?
+        result = carry_temp(place, "ts")?
+        temps.push(result.clone())
+        let last = job.len() - 1
+        job[last] = result.clone()
+        for k in 0..last { if job[k] == "rtp_mpegts" && job[k - 1] == "-f" { job[k] = "mpegts" } }
+    }
+    let args = line.globals.clone()
+    if line.paced && !sends { args.push("-re") }
+    for item in job { args.push(item.clone()) }
+    stream_run(args)?
+    if sends { net_send(output, result, line.paced)? }
+    true
+}
+
+/// Moves the choice of streams from the job to the copy that comes before it.
+priv fn net_renumber(mut job: Vec<str>, mut fetch: Vec<str>) {
+    let maps: Vec<str> = []
+    let places: Vec<u64> = []
+    let i: u64 = 0
+    while i + 1 < job.len() {
+        if cli_flag(job[i]) { i += 1; continue }
+        if job[i] == "-map" { maps.push(job[i + 1].clone()); places.push(i + 1) }
+        i += 2
+    }
+    let made = net_maps(maps)
+    // A label of a filter graph or `0` leaves the choice to the copy.
+    for m in maps { if !m.starts_with("0:v") && !m.starts_with("0:a") { return } }
+    for m in made.fetch { fetch.push("-map"); fetch.push(m.clone()) }
+    for k in 0..places.len() { job[places[k]] = made.job[k].clone() }
+}
+
+priv fn net_test_maps(text: str) -> str {
+    let m = net_maps(text.split(" "))
+    "${std.text.join(m.fetch, " ")} > ${std.text.join(m.job, " ")}"
+}
+
+test "streams that are chosen before a copy get new numbers" {
+    assert net_test_maps("0:v:2 0:a:1") == "0:v:2 0:a:1 > 0:v:0 0:a:0"
+    assert net_test_maps("0:a:3 0:a:1 0:a:3") == "0:a:3 0:a:1 > 0:a:0 0:a:1 0:a:0"
+    assert net_test_maps("0:v 0:a:1?") == "0:v 0:a:1? > 0:v 0:a:0?"
+    assert net_test_maps("0:a 0:a:1") == "0:a > 0:a 0:a:1"
+}
+
+test "how much of an input a job needs" {
+    assert net_bound("-i a -t 2 o".split(" "))? == .Some(4) && net_bound("-ss 3 -i a -t 1.5 o".split(" "))? == .Some(7)
+    assert net_bound("-i a -ss 2 o".split(" "))?.is_none()
+    assert net_is_list("http://h/a.mpd?x=.mp4") && net_is_list("a.m3u8") && !net_is_list("a.mp4?.mpd")
+    assert net_copies("-i a -c copy o".split(" ")) && !net_copies("-i a -c copy -c:a aac o".split(" ")) && !net_copies("-i a o".split(" "))
+}

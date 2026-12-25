@@ -1,0 +1,466 @@
+namespace av1dec
+
+// One block: what is read before its coefficients, for blocks of every kind and for intra blocks.
+
+/// Decodes the block of size `size` whose corner is at row `r` and column `c`.
+fn Tile.block(mut t: Tile, f: Frame, r: u64, c: u64, size: u64) fails { Error } {
+    let w4 = BW4[size]
+    let h4 = BH4[size]
+    let b = Block { r, c, size, w4, h4, up: r > 0, left: c > 0, few_types: f.h.reduced_tx }
+    b.chroma = (r & 1 == 1 || h4 & 1 == 0) && (c & 1 == 1 || w4 & 1 == 0)
+    b.up_uv = if h4 == 1 { r > 1 } else { b.up }
+    b.left_uv = if w4 == 1 { c > 1 } else { b.left }
+    t.b = b
+    t.a = if b.up { t.mi[(r - 1) * t.stride + c] } else { Mi {} }
+    t.l = if b.left { t.mi[r * t.stride + c - 1] } else { Mi {} }
+    if f.h.intra { t.intra_frame_modes(f)? } else { t.inter_frame_modes(f)? }
+    t.store_mi(f)
+    if t.b.pal[0] > 0 { t.color_map(0) }
+    if t.b.pal[1] > 0 { t.color_map(1) }
+    t.transform_sizes(f)
+    if t.b.skip { t.clear_coef_contexts() }
+    if t.b.inter { t.predict_inter_block(f) }
+    t.residual(f)
+}
+
+// Stores the block in every unit it covers.
+fn Tile.store_mi(mut t: Tile, f: Frame) {
+    let b = t.b
+    let m = Mi {
+        mv: b.mv, refs: [b.refs[0].to_i8(), b.refs[1].to_i8()], size: b.size.to_u8(), mode: b.mode.to_u8(),
+        uv: b.uv.to_u8(), skip: b.skip, skip_mode: b.skip_mode, inter: b.inter, seg: b.seg.to_u8(),
+        seg_pred: b.seg_pred, pal: [b.pal[0].to_u8(), b.pal[1].to_u8()],
+        filter: [b.filter[0].to_u8(), b.filter[1].to_u8()], group: b.group.to_u8(), even: b.even.to_u8(),
+        level: t.filter_levels(f),
+    }
+    for y in b.r..b.r + b.h4 {
+        let at = y * t.stride + b.c
+        std.slice.fill(mut t.mi.slice_mut(at, at + b.w4), m)
+    }
+    if b.pal[0] + b.pal[1] > 0 { t.store_palette() }
+}
+
+fn Tile.store_palette(mut t: Tile) {
+    let colors = [t.palette[0], t.palette[1]]
+    for x in t.b.c..t.b.c + t.b.w4 { t.pal_up[x] = colors }
+    for y in t.b.r..t.b.r + t.b.h4 { t.pal_left[y & 31] = colors }
+}
+
+/// The deblocking levels of the block: luma vertical, luma horizontal, Cb, Cr.
+fn Tile.filter_levels(t: Tile, f: Frame) -> [u8; 4] {
+    let out: [u8; 4] = [0; 4]
+    let b = t.b
+    for i in 0..4 {
+        let delta = if f.h.delta_lf_multi { t.delta_lf[i] } else { t.delta_lf[0] }
+        let v = std.num.clamp(f.h.lf[i] + delta, 0, 63)
+        if f.h.seg_on && f.h.seg.has[b.seg][SEG_LF + i] {
+            v = std.num.clamp(v + f.h.seg.value[b.seg][SEG_LF + i], 0, 63)
+        }
+        if f.h.lf_delta_on {
+            let ref = std.num.max(b.refs[0], 0).to_u64()
+            let scale = 1i32 << (v >> 5)
+            v += f.h.lf_deltas.refs[ref] * scale
+            if ref > 0 {
+                let moving = b.mode >= NEARESTMV && b.mode != GLOBALMV && b.mode != GLOBAL_GLOBAL
+                v += f.h.lf_deltas.modes[if moving { 1u64 } else { 0u64 }] * scale
+            }
+            v = std.num.clamp(v, 0, 63)
+        }
+        out[i] = v.to_u8()
+    }
+    out
+}
+
+fn Tile.has_feature(t: Tile, f: Frame, feature: u64) -> bool { f.h.seg_on && f.h.seg.has[t.b.seg][feature] }
+
+fn count(a: bool, b: bool) -> u64 { (if a { 1u64 } else { 0u64 }) + (if b { 1u64 } else { 0u64 }) }
+
+// ---- syntax shared by all blocks ----
+
+fn Tile.intra_frame_modes(mut t: Tile, f: Frame) fails { Error } {
+    if f.h.seg.before_skip { t.segment(f, true) }
+    t.read_skip(f)
+    if !f.h.seg.before_skip { t.segment(f, false) }
+    t.once_per_superblock(f)
+    if f.h.intrabc && t.sy.flag(CD_INTRABC) {
+        t.b.intrabc = true
+        t.b.inter = true
+        t.b.filter = [3, 3]
+        return t.copy_vector(f)?
+    }
+    let up = [0u64, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+    t.b.mode = t.sy.symbol(CD_KF_Y + (up[t.a.mode] * 5 + up[t.l.mode]) * 13, 13)
+    t.intra_modes(f)
+}
+
+fn Tile.read_skip(mut t: Tile, f: Frame) {
+    t.b.skip = if f.h.seg.before_skip && t.has_feature(f, SEG_SKIP) { true }
+        else { t.sy.flag(CD_SKIP + 2 * count(t.a.skip, t.l.skip)) }
+}
+
+/// Reads the segment of the block, before or after its skip flag.
+fn Tile.segment(mut t: Tile, f: Frame, first: bool) {
+    if f.h.seg_on {
+        if !f.h.seg_update_map { t.b.seg = t.old_segment(f) }
+        else if !first && t.b.skip { t.b.seg = t.near_segment()[0] }
+        else if f.h.seg_temporal {
+            t.b.seg_pred = t.sy.flag(CD_SEG_PRED + 2 * count(t.a.seg_pred, t.l.seg_pred))
+            t.b.seg = if t.b.seg_pred { t.old_segment(f) } else { t.read_segment(f) }
+        }
+        else { t.b.seg = t.read_segment(f) }
+    }
+    t.b.lossless = f.h.lossless[t.b.seg]
+}
+
+// The smallest segment id that the block covers in the map of the frame before.
+fn Tile.old_segment(t: Tile, f: Frame) -> u64 {
+    if f.old_segs.len() == 0 { return 0 }
+    let best: u64 = 7
+    for y in t.b.r..std.num.min(t.b.r + t.b.h4, t.rows) {
+        for x in t.b.c..std.num.min(t.b.c + t.b.w4, t.cols) {
+            best = std.num.min(best, f.old_segs[(t.r0 + y) * f.h.mi_cols + t.c0 + x].to_u64())
+        }
+    }
+    best
+}
+
+/// The segment id the neighbours suggest, and the context for reading how the block differs from it.
+fn Tile.near_segment(t: Tile) -> [u64; 2] {
+    let a = t.a.seg.to_u64()
+    let l = t.l.seg.to_u64()
+    if !t.b.up && !t.b.left { return [0, 0] }
+    if !t.b.up { return [l, 0] }
+    if !t.b.left { return [a, 0] }
+    let both = t.mi[(t.b.r - 1) * t.stride + t.b.c - 1].seg.to_u64()
+    let ctx = if a == both && l == both { 2u64 } else if a == both || l == both || a == l { 1 } else { 0 }
+    [if a == both { a } else { l }, ctx]
+}
+
+fn Tile.read_segment(mut t: Tile, f: Frame) -> u64 {
+    let near = t.near_segment()
+    let v = t.sy.symbol(CD_SEG_ID + near[1] * 8, 8).to_i32()
+    let id = segment_from(v, near[0].to_i32(), f.h.seg.last.to_i32() + 1)
+    std.num.clamp(id, 0, f.h.seg.last.to_i32()).to_u64()
+}
+
+// Undoes the folding of the difference `v` around the suggestion `near`, for `n` segments.
+fn segment_from(v: i32, near: i32, n: i32) -> i32 {
+    if near == 0 { return v }
+    if near >= n - 1 { return n - v - 1 }
+    let small = 2 * near < n
+    if v <= (if small { 2 * near } else { 2 * (n - near - 1) }) {
+        return if v & 1 == 1 { near + ((v + 1) >> 1) } else { near - (v >> 1) }
+    }
+    if small { v } else { n - v - 1 }
+}
+
+/// Reads the CDEF strength and the changes of quantizer and deblocking level, which come with the
+/// first block of a superblock that needs them.
+fn Tile.once_per_superblock(mut t: Tile, f: Frame) {
+    let b = t.b
+    if f.h.cdef_on && !b.skip {
+        let at = b.r / 16 * t.cdef_stride + b.c / 16
+        if t.cdef[at] < 0 {
+            let v = t.sy.bits(f.h.cdef_bits).to_i8()
+            for y in 0..(b.h4 + 15) / 16 { for x in 0..(b.w4 + 15) / 16 { t.cdef[at + y * t.cdef_stride + x] = v } }
+        }
+    }
+    if !t.read_deltas { return }
+    t.read_deltas = false
+    if b.skip && b.size == (if f.s.sb128 { BLOCK_128X128 } else { BLOCK_64X64 }) { return }
+    let d = t.delta(CD_DELTA_Q)
+    if d != 0 { t.q = std.num.clamp(t.q + (d << f.h.delta_q_shift.to_i32()), 1, 255) }
+    if !f.h.delta_lf { return }
+    for i in 0..(if f.h.delta_lf_multi { 4u64 } else { 1u64 }) {
+        let d = t.delta(if f.h.delta_lf_multi { CD_DELTA_LF + 4 * i } else { CD_DELTA_LF + 16 })
+        t.delta_lf[i] = std.num.clamp(t.delta_lf[i] + (d << f.h.delta_lf_shift.to_i32()), -63, 63)
+    }
+}
+
+fn Tile.delta(mut t: Tile, at: u64) -> i32 {
+    let v = t.sy.symbol(at, 4)
+    if v == 3 {
+        let n = t.sy.bits(3) + 1
+        v = t.sy.bits(n) + (1u64 << n) + 1
+    }
+    if v > 0 && t.sy.bit() == 1 { -v.to_i32() } else { v.to_i32() }
+}
+
+// ---- intra blocks ----
+
+/// Reads what follows the luma mode of an intra block.
+fn Tile.intra_modes(mut t: Tile, f: Frame) {
+    let angles = t.b.size >= BLOCK_8X8
+    let mode = t.b.mode
+    if angles && mode >= V_PRED && mode <= D67_PRED { t.b.angle[0] = t.sy.symbol(CD_ANGLE + (mode - 1) * 7, 7).to_i32() - 3 }
+    if t.b.chroma {
+        let cfl = if t.b.lossless { t.b.w4 <= 2 && t.b.h4 <= 2 } else { t.b.w4 <= 8 && t.b.h4 <= 8 }
+        let uv = if cfl { t.sy.symbol(CD_UV_CFL + mode * 14, 14) } else { t.sy.symbol(CD_UV + mode * 13, 13) }
+        t.b.uv = uv
+        if uv == CFL_PRED { t.read_cfl() }
+        if angles && uv >= V_PRED && uv <= D67_PRED { t.b.angle[1] = t.sy.symbol(CD_ANGLE + (uv - 1) * 7, 7).to_i32() - 3 }
+    }
+    if f.h.screen && angles && t.b.w4 <= 16 && t.b.h4 <= 16 { t.read_palettes(f.s.bits) }
+    if f.s.filter_intra && mode == DC_PRED && t.b.pal[0] == 0 && t.b.w4 <= 8 && t.b.h4 <= 8 {
+        if t.sy.flag(CD_FILTER_INTRA + 2 * t.b.size) { t.b.filter_intra = .Some(t.sy.symbol(CD_FILTER_MODE, 5)) }
+    }
+}
+
+fn Tile.read_cfl(mut t: Tile) {
+    let v = t.sy.symbol(CD_CFL_SIGN, 8) + 1
+    let signs = [v / 3, v % 3]
+    for i in 0..2 {
+        if signs[i] == 0 { continue }
+        let ctx = (signs[i] - 1) * 3 + signs[1 - i]
+        let a = t.sy.symbol(CD_CFL_ALPHA + ctx * 16, 16).to_i32() + 1
+        t.b.cfl[i] = if signs[i] == 1 { -a } else { a }
+    }
+}
+
+// ---- palettes ----
+
+fn Tile.read_palettes(mut t: Tile, bits: u64) {
+    let size = BW_LOG[t.b.size] + BH_LOG[t.b.size] - 2
+    if t.b.mode == DC_PRED {
+        let ctx = count(t.a.pal[0] > 0, t.l.pal[0] > 0)
+        if t.sy.flag(CD_PAL_Y + (size * 3 + ctx) * 2) {
+            t.b.pal[0] = t.sy.symbol(CD_PAL_SIZE_Y + size * 7, 7) + 2
+            t.read_colors(0, bits)
+        }
+    }
+    if t.b.chroma && t.b.uv == DC_PRED {
+        if t.sy.flag(CD_PAL_UV + 2 * count(t.b.pal[0] > 0, false)) {
+            t.b.pal[1] = t.sy.symbol(CD_PAL_SIZE_UV + size * 7, 7) + 2
+            t.read_colors(1, bits)
+            t.read_colors_v(bits)
+        }
+    }
+}
+
+/// Reads the colours of the luma or Cb palette: some from the neighbours, then the new ones.
+fn Tile.read_colors(mut t: Tile, p: u64, bits: u64) {
+    let n = t.b.pal[p]
+    let near: [u16; 16] = [0; 16]
+    let known = t.near_colors(p, mut near)
+    let c: [u16; 8] = [0; 8]
+    let got: u64 = 0
+    for i in 0..known {
+        if got >= n { break }
+        if t.sy.bit() == 1 {
+            c[got] = near[i]
+            got += 1
+        }
+    }
+    if got < n {
+        c[got] = t.sy.bits(bits).to_u16()
+        got += 1
+        let width = if got < n { bits - 3 + t.sy.bits(2) } else { 0 }
+        let top = (1u64 << bits) - 1
+        let step = 1 - p
+        while got < n {
+            let v = std.num.min(c[got - 1].to_u64() + t.sy.bits(width) + step, top)
+            c[got] = v.to_u16()
+            width = std.num.min(width, ceil_log2(top + 1 - v - step))
+            got += 1
+        }
+    }
+    // The two parts are each in order, so an insertion sort is short.
+    for i in 1..n {
+        let v = c[i]
+        let j = i
+        while j > 0 && c[j - 1] > v {
+            c[j] = c[j - 1]
+            j -= 1
+        }
+        c[j] = v
+    }
+    t.palette[p] = c
+}
+
+/// Merges the palettes above and to the left into `out` and returns how many colours that gives.
+fn Tile.near_colors(t: Tile, p: u64, mut out: [u16; 16]) -> u64 {
+    let na = if t.b.up && t.b.r & 15 != 0 { t.a.pal[p].to_u64() } else { 0 }
+    let nl = if t.b.left { t.l.pal[p].to_u64() } else { 0 }
+    let a = t.pal_up[t.b.c][p]
+    let l = t.pal_left[t.b.r & 31][p]
+    let i: u64 = 0
+    let j: u64 = 0
+    let n: u64 = 0
+    while i < na || j < nl {
+        let from_left = i >= na || (j < nl && l[j] < a[i])
+        let v = if from_left { l[j] } else { a[i] }
+        if from_left { j += 1 } else {
+            if j < nl && l[j] == v { j += 1 }
+            i += 1
+        }
+        if n == 0 || out[n - 1] != v {
+            out[n] = v
+            n += 1
+        }
+    }
+    n
+}
+
+fn Tile.read_colors_v(mut t: Tile, bits: u64) {
+    let n = t.b.pal[1]
+    if t.sy.bit() == 0 {
+        for i in 0..n { t.palette[2][i] = t.sy.bits(bits).to_u16() }
+        return
+    }
+    let width = bits - 4 + t.sy.bits(2)
+    let all = 1i32 << bits.to_i32()
+    let v = t.sy.bits(bits).to_i32()
+    t.palette[2][0] = v.to_u16()
+    for i in 1..n {
+        let d = t.sy.bits(width).to_i32()
+        if d != 0 && t.sy.bit() == 1 { d = -d }
+        v = (v + d + all) % all
+        t.palette[2][i] = v.to_u16()
+    }
+}
+
+/// Reads which colour every sample of the block has, in diagonals from the corner.
+fn Tile.color_map(mut t: Tile, p: u64) {
+    let b = t.b
+    let n = b.pal[p]
+    let w = b.w4 * 4 >> p
+    let h = b.h4 * 4 >> p
+    let seen_w = std.num.min(w, (t.cols - b.c) * 4 >> p)
+    let seen_h = std.num.min(h, (t.rows - b.r) * 4 >> p)
+    // Chroma 2 samples wide or high stands for two blocks.
+    if w < 4 {
+        w += 2
+        seen_w += 2
+    }
+    if h < 4 {
+        h += 2
+        seen_h += 2
+    }
+    let stride = 64u64 >> p
+    let base = (if p == 0 { CD_PALY2 } else { CD_PALUV2 }) + 5 * (n * (n - 1) / 2 - 1)
+    let map = if p == 0 { std.mem.take(mut t.color_y) } else { std.mem.take(mut t.color_uv) }
+    map[0] = t.sy.below(n).to_u8()
+    for i in 1..seen_h + seen_w - 1 {
+        let x = std.num.min(i, seen_w - 1)
+        let end = if i + 1 > seen_h { i + 1 - seen_h } else { 0 }
+        loop {
+            let near = color_context(map, stride, i - x, x)
+            map[(i - x) * stride + x] = near.order[t.sy.symbol(base + near.ctx * n, n)]
+            if x == end { break }
+            x -= 1
+        }
+    }
+    for y in 0..seen_h {
+        let v = map[y * stride + seen_w - 1]
+        std.slice.fill(mut map.slice_mut(y * stride + seen_w, y * stride + w), v)
+    }
+    for y in seen_h..h { for x in 0..w { map[y * stride + x] = map[(seen_h - 1) * stride + x] } }
+    if p == 0 { t.color_y = map } else { t.color_uv = map }
+}
+
+@derive(Copy)
+struct Near {
+    ctx: u64
+    order: [u8; 8]
+}
+
+// Ranks the colours by how often the samples to the left, above and between them use one.
+fn color_context(map: [u8], stride: u64, y: u64, x: u64) -> Near {
+    let score: [u8; 8] = [0; 8]
+    let order: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let at = y * stride + x
+    if x > 0 { score[map[at - 1]] += 2 }
+    if x > 0 && y > 0 { score[map[at - stride - 1]] += 1 }
+    if y > 0 { score[map[at - stride]] += 2 }
+    for i in 0..3 {
+        let best = i
+        for j in i + 1..8 { if score[j] > score[best] { best = j } }
+        let s = score[best]
+        let o = order[best]
+        while best > i {
+            score[best] = score[best - 1]
+            order[best] = order[best - 1]
+            best -= 1
+        }
+        score[i] = s
+        order[i] = o
+    }
+    let hash = score[0] + 2 * score[1] + 2 * score[2]
+    let ctx = if hash == 2 { 0u64 } else if hash == 5 { 4 } else if hash == 6 { 3 } else if hash == 7 { 2 } else { 1 }
+    Near { ctx, order }
+}
+
+// ---- transform sizes ----
+
+/// Reads the transform sizes of the luma of a block into its units.
+fn Tile.transform_sizes(mut t: Tile, f: Frame) {
+    let b = t.b
+    let largest = TX_MAX[b.size]
+    if f.h.tx_select && b.size > BLOCK_4X4 && b.inter && !b.skip && !b.lossless {
+        let w = 1u64 << (TXW[largest] - 2)
+        let h = 1u64 << (TXH[largest] - 2)
+        for y in 0..b.h4 / h { for x in 0..b.w4 / w { t.transform_split(b.r + y * h, b.c + x * w, largest, 0) } }
+        return
+    }
+    let tx = if b.lossless { TX_4X4 } else { largest }
+    if !b.lossless && f.h.tx_select && b.size > BLOCK_4X4 && (!b.skip || !b.inter) {
+        let depth = t.transform_depth(largest)
+        for _ in 0..depth { tx = TX_SPLIT[tx] }
+    }
+    t.b.tx = tx
+    t.set_tx(b.r, b.c, b.w4, b.h4, tx)
+}
+
+fn Tile.set_tx(mut t: Tile, r: u64, c: u64, w: u64, h: u64, tx: u64) {
+    let v = tx.to_u8()
+    for y in r..r + h {
+        let row = t.mi.slice_mut(y * t.stride + c, y * t.stride + c + w)
+        for i in 0..row.len() { row[i].tx = v }
+    }
+}
+
+fn Tile.transform_depth(mut t: Tile, largest: u64) -> u64 {
+    let b = t.b
+    let w = 1u64 << TXW[largest]
+    let h = 1u64 << TXH[largest]
+    let above = if !b.up { 0 } else if t.a.inter { BW4[t.a.size] * 4 } else { 1u64 << TXW[t.a.tx] }
+    let left = if !b.left { 0 } else if t.l.inter { BH4[t.l.size] * 4 } else { 1u64 << TXH[t.l.tx] }
+    let ctx = count(above >= w, left >= h)
+    let d = TX_DEPTH[b.size]
+    if d == 1 { return t.sy.symbol(CD_TX8 + ctx * 2, 2) }
+    t.sy.symbol(CD_TX + ((d - 2) * 3 + ctx) * 3, 3)
+}
+
+/// Reads whether the transform `tx` at a unit splits, up to two times.
+fn Tile.transform_split(mut t: Tile, r: u64, c: u64, tx: u64, depth: u64) {
+    if r >= t.rows || c >= t.cols { return }
+    let w = 1u64 << (TXW[tx] - 2)
+    let h = 1u64 << (TXH[tx] - 2)
+    if tx != TX_4X4 && depth < 2 && t.sy.flag(CD_TXSPLIT + 2 * t.split_context(r, c, tx)) {
+        let small = TX_SPLIT[tx]
+        let sw = 1u64 << (TXW[small] - 2)
+        let sh = 1u64 << (TXH[small] - 2)
+        for y in 0..h / sh { for x in 0..w / sw { t.transform_split(r + y * sh, c + x * sw, small, depth + 1) } }
+        return
+    }
+    t.set_tx(r, c, w, h, tx)
+    t.b.tx = tx
+}
+
+fn Tile.split_context(t: Tile, r: u64, c: u64, tx: u64) -> u64 {
+    let b = t.b
+    let above: u64 = 64
+    if r > 0 {
+        let m = t.mi[(r - 1) * t.stride + c]
+        above = if r == b.r && m.skip && m.inter { BW4[m.size] * 4 } else { 1u64 << TXW[m.tx] }
+    }
+    let left: u64 = 64
+    if c > 0 {
+        let m = t.mi[r * t.stride + c - 1]
+        left = if c == b.c && m.skip && m.inter { BH4[m.size] * 4 } else { 1u64 << TXH[m.tx] }
+    }
+    let near = count(above < 1u64 << TXW[tx], left < 1u64 << TXH[tx])
+    let most = std.num.min(std.num.max(BW_LOG[b.size], BH_LOG[b.size]), 4)
+    let up = std.num.max(TXW[tx], TXH[tx]) - 2
+    (if up != most { 3 } else { 0 }) + (4 - most) * 6 + near
+}

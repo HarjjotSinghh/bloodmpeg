@@ -1,0 +1,334 @@
+namespace proresenc
+
+// An Apple ProRes 422 encoder (SMPTE RDD 36): Proxy, LT, Standard and HQ. Every frame is on its own.
+//
+// A frame may take a fixed number of bytes, which depends on the profile and the frame size. All
+// slices get the finest quantizer with which the frame fits, and as many of them as still fit, the
+// cheapest first, get one finer than that. So the error is even over the picture.
+//
+// Limits: 4:2:2 with 10 bits, no alpha, sides up to 16384 and 4096x4352 samples.
+
+/// Why a frame could not be encoded.
+@derive(Show, Eq)
+pub struct Error {
+    pub reason: str
+}
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+/// What does not change from frame to frame.
+@derive(Copy)
+pub struct Settings {
+    /// 0 for Proxy, 1 for LT, 2 for Standard and 3 for HQ.
+    pub profile: u64
+    pub width: u64
+    pub height: u64
+    /// 0 for progressive frames, 1 when the top field comes first and 2 when the bottom field does.
+    pub fields: u64 = 0
+    /// The colour codes of H.273, of which 2 means unknown.
+    pub primaries: u8 = 2
+    pub transfer: u8 = 2
+    pub matrix: u8 = 2
+    /// Four letters that name the maker of the encoder: `bmpg`.
+    pub vendor: [u8; 4] = [98, 109, 112, 103]
+}
+
+/// A frame in 10-bit 4:2:2, row by row without padding. The chroma planes are (width + 1) / 2 wide.
+pub struct Planes {
+    pub y: Vec<u16>
+    pub cb: Vec<u16>
+    pub cr: Vec<u16>
+}
+
+pub struct Encoder {
+    set: Settings
+    /// The quantizer that the last picture needed.
+    usual: u64
+}
+
+/// Largest frame in samples, and longest side.
+const MAX_AREA: u64 = 4096 * 4352
+const MAX_SIDE: u64 = 16384
+
+/// Macroblocks across a slice.
+const SLICE: u64 = 8
+
+/// What is added to a scaled coefficient before the fraction is cut off. Less than a half makes small
+/// coefficients vanish, which saves more bytes than it costs quality.
+const ROUNDING: f32 = 0.36
+
+/// The four letters that name a profile in a QuickTime file.
+pub fn tag(profile: u64) -> str {
+    if profile == 0 { "apco" } else if profile == 1 { "apcs" } else if profile == 2 { "apcn" } else { "apch" }
+}
+
+pub fn Encoder.new(set: Settings) -> Encoder fails { Error } {
+    refuse(set.profile > 3, "unknown ProRes profile")?
+    refuse(set.fields > 2, "unknown field order")?
+    refuse(set.width == 0 || set.height == 0, "the frame is empty")?
+    refuse(set.width > MAX_SIDE || set.height > MAX_SIDE || set.width * set.height > MAX_AREA, "the frame is too large for ProRes")?
+    refuse(set.fields > 0 && set.height < 2, "one line has no fields")?
+    Encoder { set, usual: FINEST[set.profile] + 1 }
+}
+
+/// The lines of the picture that is encoded: a whole frame, or every second line of it.
+@derive(Copy)
+struct Place {
+    first: u64
+    step: u64
+    across: u64
+    down: u64
+}
+
+/// The coefficients of one plane of a slice.
+struct Part {
+    blocks: u64
+    /// The DC values, not quantized yet.
+    dc: Vec<f32>
+    /// Side by side by frequency, see `Bits.ac_values`.
+    coefs: Vec<f32>
+}
+
+/// The coefficients of a slice: luma, blue and red.
+struct Slice {
+    parts: [Part; 3]
+}
+
+/// One plane of the frame.
+@derive(Copy)
+struct Shape {
+    width: u64
+    height: u64
+    /// Blocks across a macroblock.
+    columns: u64
+}
+
+/// Reads the 8x8 samples at (x, y) of a picture. Past the edge the last row or column is repeated.
+fn gather(plane: [u16], s: Shape, p: Place, x: u64, y: u64, mut b: [f32; 64]) {
+    let lines = (s.height - p.first + p.step - 1) / p.step
+    for j in 0u64..8 {
+        let row = (p.first + std.num.min(y + j, lines - 1) * p.step) * s.width
+        if x + 8 <= s.width {
+            let line = plane[row + x..row + x + 8]
+            for i in 0u64..8 { b[j * 8 + i] = line[i].to_f32() - 512.0 }
+        } else {
+            for i in 0u64..8 { b[j * 8 + i] = plane[row + std.num.min(x + i, s.width - 1)].to_f32() - 512.0 }
+        }
+    }
+}
+
+/// Transforms the blocks of one plane of a slice of `macros` macroblocks. The blocks of a macroblock
+/// lie row by row, two rows high.
+fn part(plane: [u16], s: Shape, p: Place, mx: u64, my: u64, macros: u64, scan: [u8]) -> Part {
+    let blocks = macros * s.columns * 2
+    let wide = (blocks + 7) & ~7u64
+    let out = Part { blocks, dc: Vec.with_capacity(blocks), coefs: Vec.filled<f32>(wide * 64, 0.0) }
+    let b = [0.0f32; 64]
+    for i in 0..blocks {
+        let macro = mx + i / (s.columns * 2)
+        let inside = i % (s.columns * 2)
+        let x = (macro * s.columns + inside % s.columns) * 8
+        gather(plane, s, p, x, my * 16 + inside / s.columns * 8, mut b)
+        forward(mut b)
+        out.dc.push(b[0])
+        for k in 1u64..64 { out.coefs[k * wide + i] = b[scan[k].to_u64()] }
+    }
+    move out
+}
+
+/// The slices of one row of macroblocks.
+fn row(f: Planes, set: Settings, p: Place, my: u64) -> Vec<Slice> {
+    let scan = if set.fields == 0 { PROGRESSIVE } else { INTERLACED }
+    let luma = Shape { width: set.width, height: set.height, columns: 2 }
+    let chroma = Shape { width: (set.width + 1) / 2, height: set.height, columns: 1 }
+    let out: Vec<Slice> = []
+    let mx: u64 = 0
+    let macros = SLICE
+    while mx < p.across {
+        // What is left at the end of a row goes in ever smaller powers of two.
+        while macros > p.across - mx { macros >>= 1 }
+        out.push(Slice { parts: [
+            part(f.y, luma, p, mx, my, macros, scan),
+            part(f.cb, chroma, p, mx, my, macros, scan),
+            part(f.cr, chroma, p, mx, my, macros, scan)
+        ] })
+        mx += macros
+    }
+    out
+}
+
+/// The inverse steps of a quantizer, in the order of the bitstream.
+struct Steps {
+    luma: [f32; 64]
+    chroma: [f32; 64]
+}
+
+fn steps(set: Settings, quantizer: u64) -> Steps {
+    let scan = if set.fields == 0 { PROGRESSIVE } else { INTERLACED }
+    let scale = (if quantizer > 128 { (quantizer - 96) * 4 } else { quantizer }).to_f64()
+    let one = matrix_of(set.profile, false)
+    let two = matrix_of(set.profile, true)
+    let out = Steps { luma: [0.0f32; 64], chroma: [0.0f32; 64] }
+    for k in 0u64..64 {
+        out.luma[k] = (1.0 / (one[scan[k].to_u64()].to_f64() * scale)).to_f32()
+        out.chroma[k] = (1.0 / (two[scan[k].to_u64()].to_f64() * scale)).to_f32()
+    }
+    out
+}
+
+fn matrix_of(profile: u64, chroma: bool) -> [u8; 64] {
+    if profile == 0 { if chroma { PROXY_CHROMA } else { PROXY_LUMA } }
+    else if profile == 1 { LT_BOTH } else if profile == 2 { STANDARD_BOTH } else { HQ_BOTH }
+}
+
+/// Writes one plane of a slice.
+fn Bits.plane(mut b: Bits, p: Part, inverse: [f32; 64]) {
+    let dc = [0i32; 32]
+    for i in 0..p.blocks {
+        let v = p.dc[i] * inverse[0]
+        dc[i] = if v < 0.0 { -((0.5 - v).to_i32()) } else { (v + 0.5).to_i32() }
+    }
+    b.dc_values(dc[0..p.blocks])
+    b.ac_values(p.coefs, p.blocks, inverse, ROUNDING)
+    b.flush()
+}
+
+/// Writes a slice with its header.
+fn coded(s: Slice, t: Steps, quantizer: u64) -> Vec<u8> {
+    let b = Bits { bytes: Vec.with_capacity(2048) }
+    b.bytes.push_bytes([0x30, quantizer.to_u8(), 0, 0, 0, 0])
+    b.plane(s.parts[0], t.luma)
+    let luma = b.bytes.len() - 6
+    b.plane(s.parts[1], t.chroma)
+    let blue = b.bytes.len() - 6 - luma
+    b.plane(s.parts[2], t.chroma)
+    for (at, size) in [(2u64, luma), (4u64, blue)] {
+        b.bytes[at] = (size >> 8).to_u8()
+        b.bytes[at + 1] = (size & 255).to_u8()
+    }
+    move b.bytes
+}
+
+/// All slices of a picture with one quantizer.
+struct Attempt {
+    quantizer: u64
+    slices: Vec<Vec<u8>>
+    total: u64
+}
+
+fn attempt(rows: [Vec<Slice>], set: Settings, quantizer: u64) -> Attempt needs { std.tasks.Tasks } {
+    let t = steps(set, quantizer)
+    let order: Vec<u64> = [i for i in 0..rows.len()]
+    let made = std.tasks.par_map_dynamic(order, 1, |r| {
+        let out: Vec<Vec<u8>> = []
+        for s in rows[r] { out.push(coded(s, t, quantizer)) }
+        out
+    })
+    let out = Attempt { quantizer, slices: [], total: 0 }
+    for r in move made {
+        for s in move r {
+            out.total += s.len() + 2
+            out.slices.push(move s)
+        }
+    }
+    move out
+}
+
+/// The quantizer to try after one that made `size` bytes where `budget` fit.
+fn guess(quantizer: u64, size: u64, budget: u64) -> u64 {
+    let ratio = size.to_f64() / std.num.max(budget, 1).to_f64()
+    let next = quantizer.to_f64() * ratio * std.f64.sqrt(ratio)
+    if next > 224.0 { 224 } else { (next + 0.5).to_u64() }
+}
+
+/// Finds the finest quantizer with which the picture fits into `budget` bytes. Then the slices that
+/// grow the least take the next finer one, while there is room.
+fn fitted(rows: [Vec<Slice>], set: Settings, start: u64, budget: u64) -> Attempt needs { std.tasks.Tasks } {
+    let finest = FINEST[set.profile]
+    let fits: Option<Attempt> = .None
+    let over: Option<Attempt> = .None
+    let next = start
+    loop {
+        let a = attempt(rows, set, next)
+        let q = a.quantizer
+        let next_guess = guess(q, a.total, budget)
+        if a.total <= budget || q == COARSEST { fits = .Some(move a) } else { over = .Some(move a) }
+        let high = if fits is .Some(f) { f.quantizer } else { COARSEST + 1 }
+        let low = if over is .Some(o) { o.quantizer } else { finest - 1 }
+        if high <= low + 1 { break }
+        next = std.num.clamp(next_guess, low + 1, high - 1)
+    }
+    let .Some(best) = fits else { return Attempt { quantizer: COARSEST, slices: [], total: 0 } }
+    let .Some(finer) = over else { return move best }
+    if finer.quantizer + 1 != best.quantizer || best.total >= budget { return move best }
+    refine(mut best, move finer, budget)
+    move best
+}
+
+fn refine(mut best: Attempt, move finer: Attempt, budget: u64) {
+    // The growth, and in the low 20 bits the slice.
+    let growth: Vec<u64> = []
+    for i in 0..best.slices.len() {
+        let (now, then) = (best.slices[i].len(), finer.slices[i].len())
+        growth.push((if then > now { then - now } else { 0 }) << 20 | i)
+    }
+    growth.sort()
+    for g in growth {
+        let i = g & 0xFFFFF
+        let total = best.total - best.slices[i].len() + finer.slices[i].len()
+        if total > budget { break }
+        best.total = total
+        best.slices[i] = std.mem.take(mut finer.slices[i])
+    }
+}
+
+/// Bytes that a picture of `macros` macroblocks may take in a frame of `whole` macroblocks.
+fn allowance(profile: u64, macros: u64, whole: u64) -> u64 {
+    let column: u64 = 0
+    for limit in SIZES { if whole > limit { column += 1 } }
+    macros * BUDGETS[profile * 4 + column] / 8
+}
+
+fn Encoder.picture(mut e: Encoder, f: Planes, p: Place, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let set = e.set
+    let order: Vec<u64> = [i for i in 0..p.down]
+    let rows = std.tasks.par_map_dynamic(order, 1, |my| row(f, set, p, my))
+    let macros = p.across * p.down
+    let best = fitted(rows, set, e.usual, allowance(set.profile, macros, macros * p.step))
+    e.usual = best.quantizer
+    out.push(0x40)
+    out.push_u32_be((8 + best.total).to_u32())
+    out.push_u16_be(std.num.min(best.slices.len(), 65535).to_u16())
+    out.push(0x30)
+    for s in best.slices { out.push_u16_be(s.len().to_u16()) }
+    for s in best.slices { out.push_bytes(s) }
+}
+
+/// Encodes one frame as it is stored in a QuickTime sample.
+pub fn Encoder.encode(mut e: Encoder, f: Planes) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let set = e.set
+    let half = (set.width + 1) / 2 * set.height
+    refuse(f.y.len() != set.width * set.height || f.cb.len() != half || f.cr.len() != half, "the frame has another size")?
+    let out: Vec<u8> = []
+    out.push_u32_be(0)
+    out.push_bytes(b"icpf")
+    out.push_u16_be(148)
+    out.push_u16_be(0)
+    out.push_bytes(set.vendor)
+    out.push_u16_be(set.width.to_u16())
+    out.push_u16_be(set.height.to_u16())
+    out.push_bytes([(0x80 | (set.fields << 2)).to_u8(), 0, set.primaries, set.transfer, set.matrix, 0, 0, 3])
+    out.push_bytes(matrix_of(set.profile, false))
+    out.push_bytes(matrix_of(set.profile, true))
+    let step: u64 = if set.fields == 0 { 1 } else { 2 }
+    let across = (set.width + 15) / 16
+    let down = (set.height + 16 * step - 1) / (16 * step)
+    for field in 0..step {
+        let first = if set.fields == 2 { 1 - field } else { field }
+        e.picture(f, Place { first, step, across, down }, mut out)
+    }
+    out.put_u32_be(0, out.len().to_u32())
+    out
+}

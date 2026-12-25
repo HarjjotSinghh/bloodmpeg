@@ -8,7 +8,6 @@ AAC and AC-3 sound. AVI keeps no display times, so a file with B pictures has to
 shows it. One file is longer than 1 GiB, where AVI needs its second index.
 """
 import re
-import resource
 import subprocess
 
 import old_tools
@@ -196,11 +195,7 @@ def long_file(folder):
     ffmpeg("-stream_loop", loops, "-i", part, "-c", "copy", big)
     assert big.stat().st_size > 1 << 30, big.stat().st_size
     bmpeg("-i", part, "-c:v", "mjpeg", "-q:v", "2", "-c:a", "copy", short)
-
-    def small():
-        resource.setrlimit(resource.RLIMIT_DATA, (700 << 20, 700 << 20))
-    subprocess.run([old_tools.binary, "-i", big, "-c:v", "mjpeg", "-q:v", "2", "-c:a", "copy", out], preexec_fn=small,
-                   check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=600)
+    old_tools.small_memory(700 << 20, "-i", big, "-c:v", "mjpeg", "-q:v", "2", "-c:a", "copy", out)
     big.unlink()
     assert out.stat().st_size > 1 << 30, out.stat().st_size
     sums = [[line.split(",")[-1].strip() for line in

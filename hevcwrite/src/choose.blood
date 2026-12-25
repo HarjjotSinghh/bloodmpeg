@@ -1,0 +1,339 @@
+namespace hevcwrite
+
+// The choice of block sizes and intra modes of one coding tree unit, by rate and distortion.
+
+/// How hard the coder searches.
+@derive(Copy)
+struct Effort {
+    /// Luma modes that are coded in full for a choice, and whether chroma modes are searched.
+    modes: u64
+    chroma: bool
+    /// Whether every angular mode is measured, or some and then their neighbours.
+    all_angles: bool
+    /// Whether 8x8 blocks may have four modes, or motion from two pictures.
+    small: bool
+    /// Whether a block that its neighbours predict well is not searched any further.
+    early: bool
+    /// Whether blocks of B pictures may be predicted from their own picture where others were found.
+    inside: bool
+    /// Whether small blocks search only the pictures that suited the larger block around them.
+    trust: bool
+    /// Merged motions that are coded in full.
+    merged: u64
+    /// How far a search for motion may walk, in samples; then the points measured around each
+    /// fraction of a sample, and how often.
+    reach: u64
+    points: u64
+    turns: u64
+}
+
+/// Everything about a picture that its units share.
+struct Plan {
+    /// The source, padded to the coded size.
+    y: Vec<u8>
+    cb: Vec<u8>
+    cr: Vec<u8>
+    w: u64
+    h: u64
+    rules: Rules
+    effort: Effort
+    /// Quantizer of every 32x32 block, row by row, and of the slice.
+    qps: Vec<i8>
+    across: u64
+    slice_qp: i64
+    prices: Vec<Price>
+    poc: i64
+    /// Places of the pictures in the two lists among the kept ones, and their order counts.
+    lists: [[u8; 16]; 2]
+    pocs: [[i64; 16]; 2]
+    lists_used: u64
+    /// Whether vectors may come from picture `motion_from`, which is the first of `motion_list`.
+    temporal_on: bool
+    motion_from: u8
+    motion_list: u8
+    /// Whether no reference is shown after this picture.
+    no_later: bool
+}
+
+fn Plan.qp_at(p: Plan, x: u64, y: u64, log2: u64) -> i64 {
+    if log2 < 6 { return p.qps[(y >> 5) * p.across + (x >> 5)].to_i64() }
+    let sum: i64 = 2
+    for i in 0..4 { sum += p.qps[((y >> 5) + (i >> 1)) * p.across + (x >> 5) + (i & 1)].to_i64() }
+    sum >> 2
+}
+
+/// The three likely modes of the 4x4 block at (x, y).
+fn Work.likely(w: Work, x: u64, y: u64) -> [u64; 3] {
+    let i = (y / 4 + 1) * 17 + x / 4 + 1
+    // The row above another unit counts as DC.
+    let above: u64 = if y == 0 { 1 } else { w.modes[i - 17].to_u64() }
+    likely_modes(w.modes[i - 1].to_u64(), above)
+}
+
+/// Roughly the bits a mode takes, times 1024.
+@inline(always)
+fn mode_bits(code: u8) -> i64 { if code == 0 { 1500 } else if code < 3 { 2500 } else { 6000 } }
+
+/// The best modes for the luma square at (x, y), best first, with the plain cost of the first.
+fn Work.rank_modes(mut w: Work, t: Tables, p: Price, e: Effort, x: u64, y: u64, log2: u64, likely: [u64; 3], keep: u64) -> ([u64; 4], i64) {
+    let n = 1u64 << log2
+    let at = place(0, x, y)
+    let around = w.around(t, 0, x, y, n)
+    w.edge.read(w.rec, at, 128, n, around)
+    if n > 4 { w.edge.soften(n) }
+    let costs = [NO_COST; 35]
+    let best = [0u64; 4]
+    let found = [NO_COST; 4]
+    let list = [0u64; 40]
+    let count: u64 = 2
+    list[1] = 1
+    if e.all_angles {
+        for m in 2..35 { list[m] = m }
+        count = 35
+    } else {
+        for m in [2u64, 6, 10, 14, 18, 22, 26, 30, 34] {
+            list[count] = m
+            count += 1
+        }
+        for m in likely {
+            list[count] = m
+            count += 1
+        }
+    }
+    let step: u64 = 4
+    let i: u64 = 0
+    while true {
+        while i < count {
+            let m = list[i]
+            i += 1
+            if costs[m] != NO_COST { continue }
+            w.edge.predict(mut w.pred, at, 128, n, m, true)
+            let c = likeness(w.src, at, 128, w.pred, at, 128, n, n) * 256 + ((mode_bits(mode_code(m, likely)) * p.plain) >> 10)
+            costs[m] = c
+            let k: u64 = keep
+            while k > 0 && c < found[k - 1] {
+                if k < keep {
+                    found[k] = found[k - 1]
+                    best[k] = best[k - 1]
+                }
+                k -= 1
+            }
+            if k < keep {
+                found[k] = c
+                best[k] = m
+            }
+        }
+        step /= 2
+        if e.all_angles || step == 0 { break }
+        i = 0
+        count = 0
+        for k in 0..std.num.min(keep, 2) {
+            let m = best[k]
+            if m < 2 || found[k] == NO_COST { continue }
+            if m >= 2 + step {
+                list[count] = m - step
+                count += 1
+            }
+            if m + step <= 34 {
+                list[count] = m + step
+                count += 1
+            }
+        }
+    }
+    (best, found[0])
+}
+
+/// Predicts and codes the luma squares of `u` whose bit is set in `which`. Returns the squared error
+/// and sets their bits in `cbf`.
+priv fn Work.intra_luma(mut w: Work, t: Tables, p: Price, r: Rules, mut u: Cu, i: u64, mode: u64) -> i64 {
+    let log2 = if u.four { u.log2 - 1 } else { u.log2 }
+    let n = 1u64 << log2
+    let x = u.x + ((i & 1) << log2)
+    let y = u.y + ((i >> 1) << log2)
+    let at = place(0, x, y)
+    let around = w.around(t, 0, x, y, n)
+    w.edge.read(w.rec, at, 128, n, around)
+    if is_soft(mode, n) { w.edge.soften(n) }
+    w.edge.predict(mut w.pred, at, 128, n, mode, true)
+    let (some, error) = w.square(t, p, 0, x, y, log2, Way { intra: true, scan: scan_for(0, log2, mode), hide: r.hide })
+    let bit = 1u32 << i.to_u32()
+    u.cbf = if some { u.cbf | bit } else { u.cbf & ~bit }
+    error * 256
+}
+
+/// Codes both chroma blocks of an intra unit with its chroma mode.
+priv fn Work.intra_chroma(mut w: Work, t: Tables, p: Price, r: Rules, mut u: Cu) -> i64 {
+    let split = u.four && u.log2 > 3
+    let log2 = if split { u.log2 - 2 } else { u.log2 - 1 }
+    let n = 1u64 << log2
+    let mode = u.chroma_mode.to_u64()
+    let squares: u64 = if split { 4 } else { 1 }
+    let sum: i64 = 0
+    for c in 1..3 {
+        for i in 0..squares {
+            let x = u.x / 2 + ((i & 1) << log2)
+            let y = u.y / 2 + ((i >> 1) << log2)
+            let at = place(c, x, y)
+            let around = w.around(t, c, x, y, n)
+            w.edge.read(w.rec, at, 64, n, around)
+            w.edge.predict(mut w.pred, at, 64, n, mode, false)
+            let (some, error) = w.square(t, p, c, x, y, log2, Way { intra: true, scan: scan_for(1, log2, mode), hide: r.hide })
+            if some { u.cbf = u.cbf | 1u32 << (4 * c + i).to_u32() }
+            sum += error * p.chroma
+        }
+    }
+    sum
+}
+
+/// Picks the chroma mode of `u` by likeness.
+priv fn Work.pick_chroma(mut w: Work, t: Tables, p: Price, mut u: Cu) {
+    let n = 1u64 << (u.log2 - 1)
+    let costs = [0i64; 5]
+    let luma = u.modes[0].to_u64()
+    for c in 1..3 {
+        let at = place(c, u.x / 2, u.y / 2)
+        let around = w.around(t, c, u.x / 2, u.y / 2, n)
+        w.edge.read(w.rec, at, 64, n, around)
+        for code in 0..5 {
+            w.edge.predict(mut w.pred, at, 64, n, chroma_mode(code, luma), false)
+            costs[code] += likeness(w.src, at, 64, w.pred, at, 64, n, n) * p.chroma
+        }
+    }
+    let best: u64 = 4
+    for code in 0..4 { costs[code] += (2 * p.plain) }
+    for code in 0..4 {
+        if costs[code] < costs[best] { best = code }
+    }
+    u.chroma = best.to_u8()
+    u.chroma_mode = chroma_mode(best, luma).to_u8()
+}
+
+/// Codes the block as an intra unit and keeps it when it is the best so far. `limit` is a plain
+/// cost no mode may exceed by much.
+fn Work.try_intra(mut w: Work, t: Tables, plan: Plan, p: Price, x: u64, y: u64, log2: u64, nxn: bool, start: [u8; 156], limit: i64) {
+    let r = plan.rules
+    let e = plan.effort
+    let u = Cu.at(x, y, log2, INTRA, p.qp)
+    u.nxn = nxn
+    if nxn { u.four = true }
+    let squares: u64 = if u.four { 4 } else { 1 }
+    let (skips, _) = w.beside(x, y, 6 - log2)
+    w.restart(start)
+    let error: i64 = 0
+    if nxn {
+        for i in 0..4 {
+            let bx = x + (i & 1) * 4
+            let by = y + (i >> 1) * 4
+            let likely = w.likely(bx, by)
+            let (best, _) = w.rank_modes(t, p, e, bx, by, 2, likely, 1)
+            let m = best[0]
+            u.modes[i] = m.to_u8()
+            u.codes[i] = mode_code(m, likely)
+            w.modes[(by / 4 + 1) * 17 + bx / 4 + 1] = m.to_u8()
+            error += w.intra_luma(t, p, r, mut u, i, m)
+        }
+    } else {
+        let likely = w.likely(x, y)
+        let list: [u64; 4] = [0, 1, 0, 0]
+        let keep: u64 = 2
+        if log2 < 6 {
+            keep = e.modes
+            let (best, plain) = w.rank_modes(t, p, e, x, y, log2, likely, keep)
+            if plain > limit { return }
+            list = best
+        }
+        let least = NO_COST
+        let chosen: u64 = 0
+        let last: u64 = 99
+        for k in 0..keep + 1 {
+            // The last turn codes the winner again when another mode came after it.
+            let m = if k < keep { list[k] } else { chosen }
+            if k == keep && last == chosen { break }
+            if k < keep && keep == 1 { chosen = m }
+            w.restart(start)
+            error = 0
+            for i in 0..squares { error += w.intra_luma(t, p, r, mut u, i, m) }
+            last = m
+            if keep == 1 { break }
+            let cost = cost_of(p, error, w.coder.bits + mode_bits(mode_code(m, likely)).to_u64())
+            if k < keep && cost < least {
+                least = cost
+                chosen = m
+            }
+        }
+        u.modes = [chosen.to_u8(); 4]
+        u.codes[0] = mode_code(chosen, likely)
+    }
+    u.chroma_mode = u.modes[0]
+    if e.chroma && log2 < 6 { w.pick_chroma(t, p, mut u) }
+    error += w.intra_chroma(t, p, r, mut u)
+    w.coder.head(u, r, skips)
+    let q = QpState { guess: 0, told: true, now: 0 }
+    w.coder.tree(t, w.lev, u, r, mut q, false)
+    let cost = cost_of(p, error, w.coder.bits)
+    if cost < w.best[6 - log2].cost { w.save(t, u, cost) }
+}
+
+/// Decides the block at (x, y) and codes it on the bench. Returns its cost; the coder is left with
+/// the contexts after it.
+fn Work.decide(mut w: Work, t: Tables, plan: Plan, held: Vec<Held>, x: u64, y: u64, log2: u64) -> i64 {
+    let n = 1u64 << log2
+    let d = 6 - log2
+    if w.cx + x >= w.w || w.cy + y >= w.h { return 0 }
+    let fits = w.cx + x + n <= w.w && w.cy + y + n <= w.h
+    let start = w.coder.ctx
+    let (_, smaller) = w.beside(x, y, d)
+    let p = plan.prices[plan.qp_at(w.cx + x, w.cy + y, if fits { log2 } else { 5 }).to_u64()]
+    let whole = NO_COST
+    let first = w.units.len()
+    if fits {
+        let ctx = start
+        let flag: u64 = 0
+        if log2 > 3 {
+            w.restart(start)
+            w.coder.bin(C_SPLIT_CU + smaller, 0)
+            flag = w.coder.bits
+            ctx = w.coder.ctx
+        }
+        w.best[d].cost = NO_COST
+        w.try_units(t, plan, held, p, x, y, log2, ctx)
+        whole = w.best[d].cost + cost_of(p, 0, flag)
+        if log2 == 3 || w.is_settled(plan, w.best[d].cu) {
+            w.load(t, d)
+            w.commit(w.best[d].cu)
+            return whole
+        }
+    }
+    w.restart(start)
+    if fits { w.coder.bin(C_SPLIT_CU + smaller, 1) }
+    let sum = cost_of(p, 0, w.coder.bits)
+    let half = n / 2
+    for i in 0..4 {
+        sum += w.decide(t, plan, held, x + (i & 1) * half, y + (i >> 1) * half, log2 - 1)
+        if sum >= whole { break }
+    }
+    if sum < whole { return sum }
+    w.units.truncate(first)
+    w.load(t, d)
+    w.commit(w.best[d].cu)
+    whole
+}
+
+/// Tries every kind of unit for a block.
+priv fn Work.try_units(mut w: Work, t: Tables, plan: Plan, held: Vec<Held>, p: Price, x: u64, y: u64, log2: u64, ctx: [u8; 156]) {
+    let limit = NO_COST
+    if plan.rules.kind != 2 {
+        let plain = w.try_inter(t, plan, held, p, x, y, log2, ctx)
+        let u = w.best[6 - log2].cu
+        if plain < 0 || (w.best[6 - log2].cost != NO_COST && u.cbf == 0) { return }
+        limit = plain + plain / 4
+        if log2 == 6 || (plan.rules.kind == 0 && !plan.effort.inside && w.best[6 - log2].cost != NO_COST) { return }
+    }
+    w.try_intra(t, plan, p, x, y, log2, false, ctx, limit)
+    if log2 == 3 && plan.effort.small && w.best[3].cu.kind == INTRA { w.try_intra(t, plan, p, x, y, log2, true, ctx, NO_COST) }
+}
+
+/// Whether smaller blocks are not worth a try after `u`.
+priv fn Work.is_settled(w: Work, plan: Plan, u: Cu) -> bool {
+    u.kind == SKIP
+}

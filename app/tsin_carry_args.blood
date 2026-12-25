@@ -1,4 +1,4 @@
-/// Decides which jobs the copy engine takes: stream copy between MPEG-TS, Matroska, MP4 and HLS
+/// Decides which jobs the copy engine takes: stream copy between MPEG-TS, Matroska, MP4, HLS and DASH
 /// whenever the paths that hold a whole file in memory cannot do it, and transport streams from
 /// standard input or larger than `LIMIT` for every other job. All other command lines are left alone,
 /// so that they behave and fail as before.
@@ -9,7 +9,10 @@ struct CarryJob {
     o: Options
     maps: Vec<CarryMap> = []
     no_subs: bool = false
+    /// `-vn`: the pictures stay out.
+    no_video: bool = false
     hls: HlsOpts = HlsOpts {}
+    dash: DashOpts = DashOpts {}
     /// `-movflags +faststart`.
     fast: bool = false
     /// The input is a transport stream on standard input.
@@ -29,6 +32,7 @@ priv fn carry_format(path: str, given: str) -> str {
     let name = if given.is_empty() { path.clone() } else { ".$given" }
     if name == ".mpegts" || (given.is_empty() && name.ends_with(".ts")) { return "mpegts" }
     if name == ".hls" || (given.is_empty() && name.ends_with(".m3u8")) { return "hls" }
+    if name == ".dash" || (given.is_empty() && name.ends_with(".mpd")) { return "dash" }
     if name.ends_with(".mp4") { return "mp4" }
     if name == ".matroska" || (given.is_empty() && name.ends_with(".mkv")) { return "mkv" }
     if !given.is_empty() { return "" }
@@ -56,7 +60,9 @@ fn carry_job(args: [str]) -> Option<CarryJob> fails { Problem } {
             if seen.contains(key) && !(key == "-f" && given.is_empty()) { return .None }
             seen.push(key.clone())
         }
+        if key == "-start_number" && job.o.input.is_empty() { return .None }
         if key == "-an" { job.o.no_audio = true; continue }
+        if key == "-vn" { job.no_video = true; continue }
         if key == "-sn" { job.no_subs = true; continue }
         if i >= end { return .None }
         let value = args[i].clone()
@@ -84,16 +90,20 @@ fn carry_job(args: [str]) -> Option<CarryJob> fails { Problem } {
             if value != "+faststart" && value != "faststart" { return .None }
             job.fast = true
         }
-        else if !hls_option(mut job.hls, key, value)? { return .None }
+        else if !hls_option(mut job.hls, key, value)? && !dash_option(mut job.dash, key, value)? { return .None }
     }
     if job.o.input.is_empty() || (job.o.output.starts_with("-") && job.o.output != "-") { return .None }
     job.stdin = inner == "mpegts" && carry_is_stdin(job.o.input)
     if !inner.is_empty() && !job.stdin { return .None }
     job.o.format = carry_format(job.o.output, given)
+    if given.is_empty() && job.o.output.ends_with(".m4a") && (job.o.input.ends_with(".m3u8") || job.o.input.ends_with(".mpd")) { job.o.format = "mp4" }
     if job.o.format.is_empty() { return .None }
+    // Pictures have an option of the same name, before `-i` and after it.
+    if job.o.format != "hls" && seen.contains("-start_number") { return .None }
     if job.o.format != "hls" && (job.hls.used || job.o.segment != 0) { fail Problem { message: "the -hls options require HLS output" } }
+    if job.o.format != "dash" && job.dash.used { fail Problem { message: "the DASH options require DASH output" } }
     if job.o.segment == 0 { job.o.segment = 2 }
-    job.copy = copies.contains("-c") || (copies.contains("-c:v") && (copies.contains("-c:a") || job.o.no_audio))
+    job.copy = copies.contains("-c") || ((copies.contains("-c:v") || job.no_video) && (copies.contains("-c:a") || job.o.no_audio))
     .Some(job)
 }
 
@@ -102,13 +112,15 @@ fn carry_knows(args: [str]) -> bool fails { Problem } {
     let .Some(job) = carry_job(args)? else { return false }
     let from = job.o.input
     if carry_is_text(job.o.format) { return from.ends_with(".mkv") }
-    job.copy && (carry_is_ts(from) || from.ends_with(".mkv") || from.ends_with(".mp4"))
+    if job.copy && (from.ends_with(".mpd") || (job.o.format == "dash" && from.ends_with(".m3u8"))) { return true }
+    job.copy && (carry_is_ts(from) || from.ends_with(".mkv") || from.ends_with(".mp4") || carry_is_sound(from))
 }
 
 /// Runs the job if the copy engine is the one to do it. False leaves it to the other paths.
 fn carry_call(args: Vec<str>) -> bool needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     if carry_job(args)? is .Some(job) {
         if hls_carry_takes(job) { hls_carry_call(job)?; return true }
+        if dash_carry_takes(job) { dash_carry_call(job)?; return true }
         if netinput.is_url(job.o.input) || netinput.is_url(job.o.output) { return false }
         if job.copy && !carry_is_text(job.o.format) {
             if !job.stdin && !carry_exists(job.o.input) { return false }
@@ -171,11 +183,13 @@ priv fn carry_copy(job: CarryJob) -> bool needs { std.sys.Fs, std.sys.Stdio } fa
         return true
     }
     if carry_is_ts(o.input) {
-        if o.format == "mp4" && job.maps.is_empty() && !job.fast && std.sys.Fs.stat(o.input)?.len <= LIMIT {
-            if !o.trim() { return false }
-            // Only cuts of HEVC need the index. A stream that it refuses is left to the other path.
+        if o.format == "mp4" && job.maps.is_empty() && !job.fast && !job.no_video && std.sys.Fs.stat(o.input)?.len <= LIMIT {
+            // Only cuts of HEVC and files with sound alone need the index. A stream that it refuses is
+            // left to the other path.
+            let alone = ts_ix_sound_only(o.input)?
+            if !o.trim() && !alone { return false }
             let input = try { carry_from_ts(o.input)? } catch { Problem { .. } => { return false }, _ => ? }
-            if !carry_has_hevc(input) { return false }
+            if !alone && !carry_has_hevc(input) { return false }
             carry_free(o)?
             carry_write(job, move input)?
             return true
@@ -187,6 +201,7 @@ priv fn carry_copy(job: CarryJob) -> bool needs { std.sys.Fs, std.sys.Stdio } fa
     if o.input.ends_with(".mkv") {
         if mkv_legacy(o.input)? { return false }
         if o.format == "mkv" {
+            if job.no_video { return false }
             carry_free(o)?
             mkv_copy_tracks(o.input, job.maps, job.no_subs, o)?
             carry_said(o)?
@@ -204,8 +219,14 @@ priv fn carry_copy(job: CarryJob) -> bool needs { std.sys.Fs, std.sys.Stdio } fa
         carry_write(job, carry_from_mkv(o.input)?)?
         return true
     }
+    if carry_is_sound(o.input) && (o.format == "mpegts" || o.format == "hls" || o.format == "dash") {
+        carry_free(o)?
+        carry_write(job, carry_open_sound(o.input)?)?
+        return true
+    }
     if o.input.ends_with(".mp4") && o.format != "mp4" && carry_wants_mp4(job)? {
         carry_free(o)?
+        if o.format != "mkv" && carry_mp4_by_track(job)? { carry_write(job, carry_open_tracks(o.input)?)?; return true }
         carry_write(job, carry_from_mp4(o.input)?)?
         return true
     }
@@ -215,7 +236,7 @@ priv fn carry_copy(job: CarryJob) -> bool needs { std.sys.Fs, std.sys.Stdio } fa
 /// Whether the paths that work in memory understand the choice of streams of a Matroska job.
 priv fn carry_plain(job: CarryJob) -> bool {
     for m in job.maps { if m.sort == 0 || m.sort == 17 || m.optional { return false } }
-    !job.fast
+    !job.fast && !job.no_video
 }
 
 priv fn carry_has_hevc(input: CarryInput) -> bool {
@@ -224,25 +245,44 @@ priv fn carry_has_hevc(input: CarryInput) -> bool {
 }
 
 /// Whether an MP4 file needs this engine for output other than MP4: H.264 larger than `LIMIT` or
-/// copied whole to MPEG-TS, where the sound keeps its language, HEVC for MPEG-TS and HLS, and HLS
-/// with options that only this engine follows.
+/// copied whole to MPEG-TS, where the sound keeps its language, HEVC for MPEG-TS and HLS, DASH, and
+/// HLS with options that only this engine follows.
 priv fn carry_wants_mp4(job: CarryJob) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let o = job.o
     if std.sys.Fs.stat(o.input)?.len > LIMIT { return true }
     if o.format == "mkv" { return false }
-    if job.hls.used { return true }
+    if job.hls.used || job.no_video || o.format == "dash" { return true }
     let avc = try { mp4read.open_index(o.input)?; true } catch { mp4read.Error { .. } => false, _ => ? }
     if avc { return o.format == "mpegts" && !o.trim() && !o.to_pipe() }
     try { hmux_read(load(o.input)?)?.is_some() } catch { Problem { .. } => false, _ => ? }
 }
 
+/// Whether the tracks of an MP4 file have to be read one by one: there is not exactly one video, there
+/// are several sounds, or the video is left out.
+priv fn carry_mp4_by_track(job: CarryJob) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if job.no_video { return true }
+    let videos: u64 = 0
+    let sounds: u64 = 0
+    for t in carry_open_tracks(job.o.input)?.tracks {
+        if t.sort == 1 { videos += 1 }
+        if t.sort == 2 { sounds += 1 }
+    }
+    videos != 1 || sounds > 1
+}
+
 /// Writes what the job asks for to its output.
 fn carry_write(job: CarryJob, move input: CarryInput) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let o = job.o
+    if job.no_video {
+        let kept: Vec<CarryTrack> = []
+        for t in mut input.tracks { if t.sort != 1 { kept.push(carry_take(mut t)) } }
+        input.tracks = kept
+    }
     let p = carry_plan(mut input, job.maps, job.no_subs, o)?
     if o.format == "mpegts" { carry_to_ts(p, input.from, o.output, o.to_pipe())?; return }
     if o.format == "hls" { carry_to_hls(p, input.from, o.output, job.hls.settings(o.segment)?, job.hls.fmp4)?; return }
-    if o.format == "mkv" { carry_to_mkv(p, input.from, o.output)? }
+    if o.format == "dash" { carry_to_dash([DashPart { plan: p, from: input.from }], job)? }
+    else if o.format == "mkv" { carry_to_mkv(p, input.from, o.output)? }
     else { carry_to_mp4(p, input.from, o.output, job.fast)? }
     carry_said(o)?
 }

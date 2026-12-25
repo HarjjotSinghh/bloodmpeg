@@ -1,12 +1,12 @@
 # bloodmpeg user guide
 
-bloodmpeg reimplements FFmpeg workflows in [Blood](https://github.com/anomalyco/blood). The command is `bmpeg`. It can transcode H.264 and AAC-LC, remux compressed tracks, apply video filters and write streams to a pipe or HLS playlist.
+bloodmpeg reimplements FFmpeg workflows in [Blood](https://github.com/anomalyco/blood). The command is `bmpeg`. It converts between MP4, MOV, MKV, MPEG-TS and AVI, encodes H.264 and AAC-LC, runs audio and video filters, and writes streams to a pipe or HLS playlist.
 
 The software video codecs, AAC, AC-3, Vorbis and ALAC, container handling and streaming logic are written in Blood. Blood's packages supply FFV1 and FLAC. C adapters connect Apple VideoToolbox, optional codec libraries and libcurl. The executable runs without FFmpeg.
 
 ## Build and test
 
-Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) with a working native toolchain. Tested on macOS arm64 with Xcode Command Line Tools. Make uses the local compiler if present, otherwise it looks for `blood` on PATH. Make runs `blood pkg fetch` before checking the code. The first build needs network access to download the two packages pinned in the workspace lockfile.
+Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) with a working native toolchain. Tested on macOS arm64 with Xcode Command Line Tools, and on x86-64 Debian sid with the packages in [the CI workflow](../.github/workflows/ci.yml). Make uses the local compiler if present, otherwise it looks for `blood` on PATH. Make runs `blood pkg fetch` before checking the code. The first build needs network access to download the two packages pinned in the workspace lockfile.
 
 ```sh
 make build
@@ -89,7 +89,27 @@ bmpeg -i clip.mp4 -c:v mjpeg -q:v 3 edit.mov
 bmpeg -i clip.mp4 -c:a mp3 clip.avi
 ```
 
-`bmpeg` reads Motion JPEG, MPEG-1, MPEG-2, MPEG-4 Part 2 (Xvid and DivX) and ProRes 422, up to 256 MiB per file. It always encodes them again; `-c:v copy` is refused. AVI output holds H.264 or Motion JPEG at a constant frame rate without B-frames, and PCM or MP3 sound. Pixels are treated as square. `-pix_fmt yuv422p10le` writes the 10-bit samples of a ProRes file to Y4M.
+`bmpeg` reads Motion JPEG, MPEG-1, MPEG-2, MPEG-4 Part 2 (Xvid and DivX), ProRes 422 and ProRes 4444 from AVI, MOV, MP4, MKV and MPEG files. It always encodes them again; `-c:v copy` is refused. AVI output holds H.264 or Motion JPEG, with PCM, MP3, AC-3 or AAC sound. H.264 in AVI is limited to 256 MiB. Pixels are treated as square. `-pix_fmt yuv422p10le` writes the 10-bit samples of a ProRes file to Y4M.
+
+### Encode ProRes, MPEG-2 and MPEG-4
+
+```sh
+bmpeg -i clip.mp4 -c:v prores -profile:v hq -c:a pcm_s16le edit.mov
+bmpeg -i clip.mp4 -c:v mpeg4 -q:v 4 clip.avi
+bmpeg -i clip.mp4 -c:v mpeg2video -b:v 6M disc.mpg
+```
+
+`-c:v prores` and `prores_ks` write the 422 profiles `proxy`, `lt`, `standard` and `hq` to MOV. `mpeg4` and `libxvid` go to MP4, MOV, AVI or MKV. `mpeg2video` and `mpeg1video` go to MPEG-TS, MKV, `.mpg`, `.m2v` or `.m1v`. A `.mpg` file is an MPEG-2 program stream with MP3 sound. Set the quality with `-q:v`, or the bitrate with `-b:v`, `-maxrate` and `-bufsize`; without either the target is 200 kb/s, as in FFmpeg. Pictures are progressive, and MPEG-1 and MPEG-2 need one of their coded frame rates. The packets of a file may take up to 1 GiB.
+
+### Work with FLV and Ogg video
+
+```sh
+bmpeg -i recording.flv -c copy recording.mp4
+bmpeg -i clip.mp4 -c copy clip.flv
+bmpeg -i lecture.ogv -crf 20 lecture.mp4
+```
+
+FLV holds H.264 or HEVC with AAC or MP3, and FLV output always needs a video track. Converting to FLV writes a temporary MP4 file next to the output. Ogg video is input only: Theora with Vorbis sound in an `.ogv` file, up to 256 MiB, always encoded again.
 
 ### Save and read pictures
 
@@ -98,16 +118,19 @@ bmpeg -i clip.mp4 -ss 2 -frames:v 1 poster.png
 bmpeg -i clip.mp4 -vf fps=1 -q:v 3 shot-%03d.jpg
 bmpeg -framerate 24 -i frame-%04d.png -crf 20 frames.mp4
 bmpeg -i clip.mp4 -vf fps=10,scale=320:-2 clip.gif
+bmpeg -i sticker.gif -crf 20 sticker.mp4
+bmpeg -i scan.tiff scan.png
+bmpeg -pattern_type glob -framerate 5 -i 'shots/*.png' shots.mp4
 ```
 
-PNG, JPEG, BMP and PPM work in both directions, GIF is output only. Pictures need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg. `-frames:v` also ends a video made from pictures.
+PNG, JPEG, BMP, PPM, PGM, PAM and GIF work in both directions. TIFF and lossless WebP are input only. Lossless pictures convert to each other at any size and keep 16-bit samples and transparency where the output format can hold them. Video and JPEG need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg. `-frames:v` also ends a video made from pictures.
 
 ### Work with other codecs
 
-On Apple silicon, install the optional libraries **before building** to enable all of these examples. VP9 and AV1 require headers at build time. Rebuild if you installed them later.
+Install the optional libraries **before building**. The commands below use Homebrew on Apple silicon. On Debian, `apt install libvpx-dev libopus-dev libmp3lame-dev libmpg123-dev` covers all but AV1 encoding. HEVC encoding needs no library. AV1 and VP9 decoding need no library. VP9 and AV1 encoding require headers at build time. Rebuild if you installed them later.
 
 ```sh
-brew install mpg123 lame opus libvpx dav1d svt-av1
+brew install mpg123 lame opus libvpx svt-av1
 make build
 bmpeg -i recording.mp3 -ac 1 -ar 16000 -af volume=0.5 speech.wav
 bmpeg -i speech.wav -c:a libopus -b:a 64k speech.opus
@@ -126,11 +149,14 @@ bmpeg -i talk.webm -vn decoded.wav
 ```
 
 - AC-3, E-AC-3, Ogg Vorbis and Apple Lossless inputs are decoded without a library, up to 256 MiB each. `-c:a alac` writes Apple Lossless to M4A. AC-3, E-AC-3 and Apple Lossless can be copied into MP4 and, except E-AC-3, into M4A. Vorbis can be converted but not copied.
-- MP3 uses mpg123 and LAME. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass`, `areverse`, `adelay`, `atrim`, `asetpts`, `aresample`, `pan`, `equalizer`, `bass`, `treble` and `silencedetect`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo, also to mix 5.1 down.
-- VP9 uses libvpx. AV1 decoding uses dav1d. Encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
+- `-c:a ac3`, `-c:a mp2` and `-c:a vorbis` encode without a library, with `-b:a` or, for Vorbis, `-q:a`. MP1 and MP2 files can be inputs. The MPEG program stream output keeps MP3 sound.
+- MP3 uses mpg123 and LAME. Without `-b:a`, MP3 takes LAME's bitrate for the sample rate and channels: 128 kbit/s for stereo and 64 for mono at 44.1 and 48 kHz. Other values take the closest bitrate that MP3 has. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass`, `areverse`, `adelay`, `atrim`, `asetpts`, `aresample`, `pan`, `equalizer`, `bass`, `treble` and `silencedetect`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo, also to mix 5.1 down. The level of the mix follows FFmpeg: into AAC, and from float sound into MP3 or Opus, it is about 3 dB louder than into WAV or FLAC, and loud passages can clip.
+- VP9 from IVF, WebM and MKV is decoded in Blood in profiles 0 to 3. 4:2:2, 4:4:0 and 4:4:4 can only be written as Y4M, and a picture size that changes is refused. VP9 encoding uses libvpx. AV1 from IVF, WebM and MKV is decoded in Blood: 4:2:0 with 8 or 10 bits, including film grain. 12-bit, monochrome, 4:2:2, 4:4:4, spatial layers and a picture size that changes are refused. 10-bit video stays 10-bit only in Y4M without filters. AV1 encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
 - WebM combines constant-rate VP9 or AV1 with one mono or stereo Opus track. Packet copy preserves the audio pre-skip and end trim. Use `-an` to drop audio when converting to video-only IVF. Laced tracks, timestamp gaps and multiple audio tracks are unsupported. For AAC in MP4 or FFV1 MKV, specify `-c:a opus` to include audio.
-- HEVC can be copied into MP4 from an MP4 or a raw stream on every platform, including Main 10. On Linux, a Blood decoder handles 4:2:0 I, P and B pictures in Main and Main 10. On macOS, HEVC Main encoding and decoding use Apple VideoToolbox. The encoder can use Apple's software fallback. Output is raw Annex B with no container timestamps. Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
-- Keep clips short when encoding HEVC, AV1 or VP9. These paths buffer up to 256 MiB of Y4M frames before encoding.
+- HEVC can be copied into MP4 from an MP4 or a raw stream on every platform, including Main 10. On Linux, a Blood decoder handles 4:2:0 I, P and B pictures in Main and Main 10. On macOS, HEVC Main decoding uses Apple VideoToolbox.
+- HEVC encoding with `-c:v libx265` or `-c:v hevc` is written in Blood: Main profile, 8-bit 4:2:0, progressive. It takes one of `-crf`, `-qp` and `-b:v`, plus `-preset`, `-g`, `-bf` and `-tag:v hvc1` or `hev1`. The output is MP4, MOV, MKV, MPEG-TS or a raw stream. It also takes `-maxrate` with `-bufsize`, two passes with `-pass`, `-level`, and `-tune` with `psnr`, `ssim` or `zerolatency`. Other tunes and `-x265-params` are refused. On macOS, `-c:v hevc_videotoolbox` uses the Apple encoder and writes raw Annex B with no timestamps.
+- Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
+- Keep clips short when encoding AV1 or VP9, or HEVC with VideoToolbox. These paths buffer up to 256 MiB of Y4M frames before encoding.
 
 ### Mix audio
 
@@ -154,7 +180,7 @@ bmpeg -i https://example.org/show.m3u8 -c copy show.ts
 bmpeg -i https://example.org/live.m3u8 -t 30 -c copy capture.ts
 ```
 
-Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and expects a 200 response without redirects. The filename must end in the format extension. Downloads are buffered up to 256 MiB. HLS accepts live or finished playlists with TS segments on the same origin. Each segment can be up to 64 MiB. A master playlist selects the variant with the largest picture. Discontinuities, AES-128 keys and byte ranges work. Separate audio renditions, SAMPLE-AES, fragmented MP4 segments and low-latency parts are refused. A local `.m3u8` path works too.
+Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and expects a 200 response. Only HLS playlists, keys and segments may redirect, up to five times and within the same origin. The filename must end in the format extension. Downloads are buffered up to 256 MiB. HLS accepts live or finished playlists with MPEG-TS, fragmented MP4, AAC, MP3 or AC-3 segments on the same origin. Each segment can be up to 64 MiB. A master playlist selects the variant with the largest picture. Separate audio renditions, discontinuities, AES-128 keys, byte ranges and a changing initialization section work. SAMPLE-AES and low-latency parts are refused. A local `.m3u8` path works too, and so does a static MPEG-DASH manifest (`.mpd`) with MP4 segments.
 
 Live capture starts with the last three listed segments and writes each segment as it arrives. Use `-f mpegts -` to pipe it. With `-t` capture stops after the segment that reaches the requested duration. Otherwise it follows updates until the playlist ends. A missing sequence number or stalled stream stops capture with an error and leaves complete segments on disk.
 
@@ -173,7 +199,7 @@ bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:dur
 bmpeg -i one.mp4 -i music.wav -filter_complex "[0:v]hflip[v];[0:a][1:a]amix=inputs=2:duration=first[a]" -map "[v]" -map "[a]" scored.mp4
 ```
 
-Every branch can use the filters of `-vf`, except `drawtext`, `subtitles` and `ass`, and the filters of `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `concat`, `xfade`, `acrossfade` and `amix`. `xfade` knows `fade`, `dissolve`, `fadeblack`, `fadewhite`, and `wipe` and `slide` to the left, right, up and down. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
+Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `concat`, `xfade`, `acrossfade` and `amix`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 ### Encode and remux
 
@@ -221,11 +247,17 @@ ffmpeg -v error -i out/source.mp4 -f yuv4mpegpipe - | bmpeg -i - -b:v 600k -f mp
 bmpeg -i out/source.mp4 -c copy out/transport.ts
 bmpeg -i out/source.mp4 -g 24 -hls_time 1 -b:v 600k -c:a aac -b:a 96k out/show.m3u8
 bmpeg -i out/source.mp4 -movflags +empty_moov out/fragmented.mp4
+bmpeg -i out/source.mp4 -c copy -f dash out/show.mpd
+bmpeg -re -i out/source.mp4 -c copy -f mpegts udp://127.0.0.1:5000
 ```
 
 Y4M files and stdin (`-` or `pipe:0`) are read one frame at a time. Send Annex B H.264, MPEG-TS or fragmented MP4 to stdout with `-f h264`, `-f mpegts` or `-f mp4` and `-` or `pipe:1`. The first frame can leave before the next one arrives. Fragmented MP4 uses one fragment per packet. Use `-c copy` to preserve H.264 packets, including B-frames, when converting a regular MP4 to fragmented MP4. ADTS audio can also go to stdout with `-f adts` after encoding finishes.
 
 HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory. Use `-hls_segment_type fmp4` for fragmented MP4 segments, `-hls_playlist_type vod` for a finished playlist, or `-hls_list_size N` to keep only the last segments in it. Serve those files with a separate HTTP server. Segments start at IDR pictures, so use a regular keyframe interval close to `-hls_time` (1–60 seconds, default 2). An unexpectedly long keyframe gap can exceed the published target duration and stop the stream. Each segment is limited to 64 MiB, with up to 100,000 segments. MPEG-TS and HLS stop with the video. Fragmented MP4 keeps the full audio track. They can leave partial output if a later frame fails.
+
+`-var_stream_map` writes several HLS playlists from one input, with `%v` in the output name, and `-master_pl_name` adds the master playlist. `agroup:NAME` makes a group of separate sound. `-hls_key_info_file` encrypts MPEG-TS segments with AES-128. The rate of a variant in the master playlist includes the sound of its group.
+
+DASH output is a static manifest that appears when everything is written, with fragmented MP4 segments for each stream. `udp://`, `rtp://` and `tcp://` addresses carry MPEG-TS, and a TCP input may also be Matroska. A UDP or RTP input ends after five seconds of silence. An output to the network is made in full before the first byte is sent. There is no RTMP, RTSP or SRT.
 
 ### Use the Mac's video hardware
 
@@ -246,7 +278,7 @@ bmpeg -i out/archive.mkv -vf gray out/gray.mkv
 
 Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska supports FFV1 v3 video with an optional AAC-LC track, including files written by `bmpeg`. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
 
-Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif` (progressive pictures only), `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
+Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif`, `bwdif`, `interlace`, `tinterlace`, `setfield`, `fieldorder`, `framerate`, `minterpolate` (`mi_mode` `dup` or `blend`), `thumbnail`, `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
 
 Draw text or burn in a subtitle file with `-vf`:
 

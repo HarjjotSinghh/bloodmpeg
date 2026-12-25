@@ -1,0 +1,484 @@
+namespace app
+
+// Filters for interlaced pictures: `yadif`, `bwdif`, `setfield`, `fieldorder`, `interlace` and
+// `tinterlace`. A picture holds two fields, the even rows (top) and the odd rows (bottom).
+//
+// Limit: the decoders do not report interlaced pictures, so every input counts as progressive
+// until `setfield` or one of these filters says otherwise. That matters for `deint=interlaced` and
+// `parity=auto`, which takes the top field first for progressive pictures.
+
+/// What `Reel.field` says about the pictures of a link.
+const FIELD_NONE: u64 = 0
+const FIELD_TOP: u64 = 1
+const FIELD_BOTTOM: u64 = 2
+/// Top and bottom field first in turn, which `interlacex2` makes.
+const FIELD_MIXED: u64 = 3
+
+/// The pixel work of one recipe. The deinterlacers use the pictures before and after as well.
+/// Bit 0 of the recipe's `x` is the parity of the rows to make, bit 1 tells that they belong to
+/// the first field in time. `y` is 1 when a picture has no neighbours in time for `bwdif`.
+@derive(Copy)
+enum FieldJob {
+    Yadif { spatial: bool },
+    Bwdif,
+    /// Even rows from the first picture and odd rows from the second, where a missing picture is
+    /// black. `tall` takes all rows of both and doubles the height. `lowpass` is 1 or 2 for the
+    /// simple and the complex vertical filter.
+    Weave { tall: bool, lowpass: u64 },
+    /// Moves all rows by one, up or down.
+    Shift { by: i64 },
+}
+
+/// Reads a choice given by name or by number.
+priv fn field_choice(args: Args, key: str, usual: u64, names: [str]) -> u64 fails { Problem } {
+    let .Some(text) = args.get(key) else { return usual }
+    for i in 0..names.len() { if text == names[i] || text == "$i" { return i } }
+    let known = ""
+    for i in 0..names.len() { known = if i == 0 { names[i].clone() } else { "$known, ${names[i]}" } }
+    fail Problem { message: "${args.filter} $key must be $known, not '$text'" }
+}
+
+/// The options that `yadif` and `bwdif` share.
+@derive(Copy)
+struct FieldPlan { rate: bool, spatial: bool, parity: u64, only: bool }
+
+fn field_plan(name: str, text: str) -> FieldPlan fails { Problem } {
+    let args = parse_args(name, text, ["mode", "parity", "deint"])?
+    let yadif = name == "yadif"
+    let modes: Vec<str> = if yadif { ["send_frame", "send_field", "send_frame_nospatial", "send_field_nospatial"] } else { ["send_frame", "send_field"] }
+    let mode = field_choice(args, "mode", if yadif { 0 } else { 1 }, modes)?
+    let parity: u64 = if args.text("parity", "auto") == "auto" || args.text("parity", "-1") == "-1" { FIELD_NONE }
+        else { field_choice(args, "parity", 0, ["tff", "bff"])? + 1 }
+    FieldPlan { rate: mode % 2 == 1, spatial: mode < 2, parity, only: field_choice(args, "deint", 0, ["all", "interlaced"])? == 1 }
+}
+
+/// True when the filter `name` needs the graph engine. `yadif` that only wants interlaced pictures
+/// and keeps the frame rate has nothing to do without it.
+fn field_needs(name: str, text: str) -> bool {
+    if name != "yadif" { return field_is(name) }
+    try { let p = field_plan(name, text)?; !p.only || p.rate } catch { Problem { .. } => true }
+}
+
+fn field_is(name: str) -> bool { graph_among(["yadif", "bwdif", "setfield", "fieldorder", "interlace", "tinterlace"], name) }
+
+/// Plans one of the filters of this file.
+fn field_reel(mut board: Board, name: str, text: str, move r: Reel) -> Reel fails { Problem } {
+    if name == "setfield" {
+        let args = parse_args(name, text, ["mode"])?
+        if args.text("mode", "auto") == "auto" || args.text("mode", "") == "-1" { return move r }
+        r.field = [FIELD_BOTTOM, FIELD_TOP, FIELD_NONE][field_choice(args, "mode", 2, ["bff", "tff", "prog"])?]
+        return move r
+    }
+    if name == "fieldorder" { return field_order(mut board, text, move r)? }
+    if name == "interlace" || name == "tinterlace" { return field_weave(mut board, name, text, r)? }
+    field_deint(mut board, name, text, r)?
+}
+
+// The chroma goes to 4:2:2 and straight back. FFmpeg stays in 4:2:2 when more filters follow, and
+// then scales the chroma in another way: the result is near, but the same only with
+// `format=yuv420p` right after.
+priv fn field_order(mut board: Board, text: str, move r: Reel) -> Reel fails { Problem } {
+    let top = field_choice(parse_args("fieldorder", text, ["order"])?, "order", 1, ["bff", "tff"])? == 1
+    let want = if top { FIELD_TOP } else { FIELD_BOTTOM }
+    field_room("fieldorder", r, 6)?
+    field_known("fieldorder", r)?
+    // FFmpeg leaves the last chroma row of an odd height unset.
+    if r.h % 2 != 0 { fail Problem { message: "fieldorder: the height must be even" } }
+    // Pictures that need no shift still take the way through 4:2:2, which softens their chroma.
+    let by: i64 = if r.field == FIELD_NONE || r.field == want { 0 } else if top { 1 } else { -1 }
+    let op = board.op(.Field { job: .Shift { by } })
+    let made = reel_clone(r)
+    for i in 0..r.shots.len() { made.shots[i].pic = field_pic(mut board, op, [r.shots[i].pic], 0, 0)? }
+    if by != 0 { made.field = want }
+    made
+}
+
+priv fn field_room(name: str, r: Reel, least: u64) fails { Problem } {
+    if r.w < least || r.h < least { fail Problem { message: "$name needs a picture of at least ${least}x$least" } }
+}
+
+priv fn field_known(name: str, r: Reel) fails { Problem } {
+    if r.field == FIELD_MIXED { fail Problem { message: "$name cannot tell which field comes first after interlacex2" } }
+}
+
+// A recipe on the pictures `from`, which always fill three links.
+priv fn field_pic(mut board: Board, op: u64, from: [u64], x: i64, y: i64) -> u64 fails { Problem } {
+    let first = board.links.len()
+    for i in 0..3 { board.links.push(if i < from.len() { from[i] } else { REEL_NONE }) }
+    let pic = board_plain(op, first)
+    pic.x = x
+    pic.y = y
+    board.pic(pic)?
+}
+
+/// `yadif` and `bwdif`. Times count in half units, because the second field of a picture is shown
+/// half way to the next picture.
+priv fn field_deint(mut board: Board, name: str, given: str, r: Reel) -> Reel fails { Problem } {
+    let (text, enable) = video_take(given, "enable")?
+    let plan = field_plan(name, text)?
+    field_room(name, r, 8)?
+    if plan.parity == FIELD_NONE { field_known(name, r)? }
+    let made = reel_like(r, [], r.end * 2)
+    made.tb = video_ratio(r.tb.num, r.tb.den * 2)
+    if plan.rate && r.rate.num > 0 { made.rate = video_ratio(r.rate.num * 2, r.rate.den) }
+    if !(plan.only && r.field == FIELD_NONE) { made.field = FIELD_NONE }
+    let op = board.op(.Field { job: if name == "yadif" { FieldJob.Yadif { spatial: plan.spatial } } else { FieldJob.Bwdif } })
+    let first = if plan.parity != FIELD_NONE { plan.parity } else if r.field == FIELD_NONE { FIELD_TOP } else { r.field }
+    // The rows of the first field are kept, so the others are made: the odd ones for a top field.
+    let odd: i64 = if first == FIELD_TOP { 1 } else { 0 }
+    let count = r.shots.len()
+    for i in 0..count {
+        let s = r.shots[i]
+        let after = if i + 1 < count { r.shots[i + 1] } else { s }
+        // FFmpeg looks at `enable` when the next picture arrives.
+        let on = if enable is .Some(when) { video_enabled(when, r, std.num.min(i + 1, count - 1), after.t)? } else { true }
+        if !on || (plan.only && r.field == FIELD_NONE) {
+            reel_push(mut made.shots, Shot { t: s.t * 2, dur: s.dur * 2, pic: s.pic })?
+            continue
+        }
+        let from = [if i > 0 { r.shots[i - 1].pic } else { s.pic }, s.pic, after.pic]
+        // FFmpeg takes the only picture of a film for its last one.
+        let alone: i64 = if i == 0 && count > 1 { 1 } else { 0 }
+        let span: i64 = if plan.rate { s.dur } else { s.dur * 2 }
+        reel_push(mut made.shots, Shot { t: s.t * 2, dur: span, pic: field_pic(mut board, op, from, odd + 2, alone)? })?
+        if !plan.rate { continue }
+        let next = if i + 1 < count { after.t } else if i > 0 { s.t * 2 - r.shots[i - 1].t } else { s.t + s.dur }
+        let last: i64 = if i + 1 == count { 1 } else { 0 }
+        reel_push(mut made.shots, Shot { t: s.t + next, dur: span, pic: field_pic(mut board, op, from, 1 - odd, last)? })?
+    }
+    made
+}
+
+/// The modes of `tinterlace`, in FFmpeg's order.
+priv const WEAVE_MERGE: u64 = 0
+priv const WEAVE_DROP_EVEN: u64 = 1
+priv const WEAVE_DROP_ODD: u64 = 2
+priv const WEAVE_PAD: u64 = 3
+priv const WEAVE_TOP: u64 = 4
+priv const WEAVE_BOTTOM: u64 = 5
+priv const WEAVE_TWICE: u64 = 6
+priv const WEAVE_MERGE_TWICE: u64 = 7
+
+// The mode and the lowpass of `interlace` or `tinterlace`.
+priv fn weave_parse(name: str, text: str) -> (u64, u64) fails { Problem } {
+    if name == "interlace" {
+        let args = parse_args(name, text, ["scan", "lowpass"])?
+        let mode = field_choice(args, "scan", 0, ["tff", "bff"])? + WEAVE_TOP
+        return (mode, field_choice(args, "lowpass", 1, ["off", "linear", "complex"])?)
+    }
+    let args = parse_args(name, text, ["mode", "flags"])?
+    let mode = field_choice(args, "mode", 0, ["merge", "drop_even", "drop_odd", "pad", "interleave_top", "interleave_bottom", "interlacex2", "mergex2"])?
+    let lowpass: u64 = 0
+    for flag in args.text("flags", "").split("+") {
+        if flag == "low_pass_filter" || flag == "vlpf" { lowpass = std.num.max(lowpass, 1) }
+        else if flag == "complex_filter" || flag == "cvlpf" { lowpass = 2 }
+        else if !flag.is_empty() { fail Problem { message: "tinterlace does not support the flag '$flag'" } }
+    }
+    if mode != WEAVE_TOP && mode != WEAVE_BOTTOM { lowpass = 0 }
+    (mode, lowpass)
+}
+
+priv fn field_weave(mut board: Board, name: str, text: str, r: Reel) -> Reel fails { Problem } {
+    let (mode, lowpass) = weave_parse(name, text)?
+    field_room(name, r, 6)?
+    let tall = mode == WEAVE_MERGE || mode == WEAVE_PAD || mode == WEAVE_MERGE_TWICE
+    if tall && (r.h * 2 > 4096 || r.h % 2 != 0) { fail Problem { message: "$name: the height must be even and at most 2048" } }
+    let made = reel_like(r, [], r.end)
+    if tall { made.h = r.h * 2 }
+    let halves = mode != WEAVE_PAD && mode != WEAVE_TWICE && mode != WEAVE_MERGE_TWICE
+    if halves && r.rate.num > 0 { made.rate = video_ratio(r.rate.num, r.rate.den * 2) }
+    if mode == WEAVE_PAD { made.field = r.field }
+    else if mode != WEAVE_DROP_EVEN && mode != WEAVE_DROP_ODD { made.field = if mode == WEAVE_BOTTOM { FIELD_BOTTOM } else { FIELD_TOP } }
+    if name == "interlace" && r.field != FIELD_NONE { fail Problem { message: "interlace: the pictures are interlaced already" } }
+    // The complex filter reads two rows of a field to either side, also in the smaller chroma.
+    if lowpass == 2 && r.h < 11 { fail Problem { message: "$name with the complex filter needs a height of at least 11" } }
+    let op = board.op(.Field { job: .Weave { tall, lowpass } })
+    if mode == WEAVE_TWICE { return weave_twice(mut board, op, r, move made)? }
+    let i: u64 = 0
+    while i + 1 < r.shots.len() {
+        let a = r.shots[i]
+        let b = r.shots[i + 1]
+        let out = a
+        if mode == WEAVE_DROP_ODD { out = b }
+        else if mode == WEAVE_PAD {
+            out.pic = field_pic(mut board, op, if i % 2 == 0 { [a.pic, REEL_NONE] } else { [REEL_NONE, a.pic] }, 0, 0)?
+        } else if mode != WEAVE_DROP_EVEN {
+            let swap = mode == WEAVE_BOTTOM || (mode == WEAVE_MERGE_TWICE && i % 2 == 1)
+            out.pic = field_pic(mut board, op, if swap { [b.pic, a.pic] } else { [a.pic, b.pic] }, 0, 0)?
+        }
+        if halves { out.dur = a.dur + b.dur }
+        made.shots.push(out)
+        i += if halves { 2 } else { 1 }
+    }
+    if made.shots.is_empty() { fail Problem { message: "$name needs at least two pictures" } }
+    made
+}
+
+// `interlacex2`: a woven picture between every two pictures.
+priv fn weave_twice(mut board: Board, op: u64, r: Reel, move made: Reel) -> Reel fails { Problem } {
+    made.tb = video_ratio(r.tb.num, r.tb.den * 2)
+    made.end = r.end * 2
+    made.field = FIELD_MIXED
+    if r.rate.num > 0 { made.rate = video_ratio(r.rate.num * 2, r.rate.den) }
+    for i in 0..r.shots.len() {
+        if i + 1 == r.shots.len() { break }
+        let a = r.shots[i]
+        let b = r.shots[i + 1]
+        reel_push(mut made.shots, Shot { t: a.t * 2, dur: a.dur, pic: a.pic })?
+        let from = if r.field == FIELD_TOP { [b.pic, a.pic] } else { [a.pic, b.pic] }
+        reel_push(mut made.shots, Shot { t: a.t + b.t, dur: a.dur, pic: field_pic(mut board, op, from, 0, 0)? })?
+    }
+    if made.shots.is_empty() { fail Problem { message: "tinterlace needs at least two pictures" } }
+    made
+}
+
+/// One plane of the pictures a job reads, `w` by `h` from `base` on.
+@derive(Copy)
+struct FieldPlane { base: u64, w: u64, h: u64, tint: bool }
+
+/// Runs `job` on up to three pictures of the same size. `x` and `y` are those of the recipe.
+fn field_cel(job: FieldJob, move cels: Vec<Option<Cel>>, x: i64, y: i64) -> Cel fails { Problem } {
+    let size: Option<(u64, u64, i64, bool)> = .None
+    for c in cels { if c is .Some(cel) { if size.is_none() { size = .Some((cel.w, cel.h, cel.site, !cel.alpha.is_empty())) } } }
+    let .Some((w, h, site, veiled)) = size else { fail Problem { message: "invalid filter graph" } }
+    let tall = match job { .Weave { tall, .. } => tall, _ => false }
+    let high = if tall { h * 2 } else { h }
+    let out = cel_new(w, high, Vec.with_capacity<u8>(cel_size(w, high)), site)
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    let luma = w * h
+    let pix: Vec<Vec<u8>> = []
+    let alpha: Vec<Vec<u8>> = []
+    for i in 0..cels.len() {
+        let taken = cels[i].take()
+        if move taken is .Some(cel) {
+            if cel.w != w || cel.h != h || (veiled && cel.alpha.len() != luma) { fail Problem { message: "invalid filter graph" } }
+            pix.push(std.mem.replace(mut cel.pix, []))
+            alpha.push(std.mem.replace(mut cel.alpha, []))
+        } else {
+            pix.push([])
+            alpha.push([])
+        }
+    }
+    let planes = [FieldPlane { base: 0, w, h, tint: false }, FieldPlane { base: luma, w: cw, h: ch, tint: true }, FieldPlane { base: luma + cw * ch, w: cw, h: ch, tint: true }]
+    for i in 0..3 { field_plane(job, pix, planes[i], x, y, if i == 0 { 16 } else { 128 }, mut out.pix) }
+    if veiled { field_plane(job, alpha, planes[0], x, y, 0, mut out.alpha) }
+    out
+}
+
+priv fn field_plane(job: FieldJob, from: Vec<Vec<u8>>, p: FieldPlane, x: i64, y: i64, black: u8, mut out: Vec<u8>) {
+    match job {
+        .Yadif { spatial } => deint_plane(from[0], from[1], from[2], p, x, spatial, mut out),
+        .Bwdif => bwdif_plane(from[0], from[1], from[2], p, x, y == 1, mut out),
+        .Weave { tall, lowpass } => {
+            for row in 0..(if tall { p.h * 2 } else { p.h }) {
+                let source = from[row % 2]
+                if source.is_empty() { for _ in 0..p.w { out.push(black) }; continue }
+                let line = if tall { row / 2 } else { row }
+                if lowpass > 0 { weave_soft(source, p, line, lowpass == 2, mut out) }
+                else { out.push_bytes(source[p.base + line * p.w..p.base + line * p.w + p.w]) }
+            }
+        },
+        .Shift { by } => {
+            let plane = from[0][p.base..p.base + p.w * p.h]
+            if !p.tint { for row in 0..p.h { out.push_bytes(field_row(plane, p.w, p.h, row, by)) }; return }
+            // Chroma is moved at the full height of the picture.
+            let tall = Vec.with_capacity<u8>(p.w * p.h * 2)
+            scale_tall(plane, p.w, p.h, p.h * 2, mut tall)
+            for row in 0..p.h {
+                let a = field_row(tall, p.w, p.h * 2, row * 2, by)
+                let b = field_row(tall, p.w, p.h * 2, row * 2 + 1, by)
+                for i in 0..p.w { out.push(((a[i].to_u32() + b[i].to_u32() + 1) >> 1).to_u8()) }
+            }
+        },
+    }
+}
+
+// Row `row` of a plane moved by one row, up for 1 and down for -1. The row that has no source
+// repeats its neighbour in the same field.
+priv fn field_row(plane: [u8], w: u64, h: u64, row: u64, by: i64) -> [u8] {
+    let line = if by == 0 { row } else if by > 0 { if row + 1 < h { row + 1 } else { row - 1 } } else if row > 0 { row - 1 } else { 1 }
+    plane[line * w..line * w + w]
+}
+
+// One row of a field with the rows above and below mixed in, against flicker. The first and last
+// rows of each field count as their own neighbours, two of them for the complex filter.
+priv fn weave_soft(src: [u8], p: FieldPlane, line: u64, complex: bool, mut out: Vec<u8>) {
+    let rows = (p.h + 1 - line % 2) / 2
+    let at = p.base + line * p.w
+    let edge: u64 = if complex { 1 } else { 0 }
+    let left = rows - line / 2
+    let above = if left + edge >= rows { 0 } else { p.w }
+    let below = if above > 0 && left <= 1 + edge { 0 } else { p.w }
+    // A field of few rows has no row on either side.
+    if at + below * (1 + edge) + p.w > src.len() { below = 0 }
+    let here = src[at..at + p.w]
+    let up = src[at - above..at - above + p.w]
+    let down = src[at + below..at + below + p.w]
+    if !complex {
+        for i in 0..p.w { out.push(((1 + here[i].to_u32() * 2 + up[i].to_u32() + down[i].to_u32()) >> 2).to_u8()) }
+        return
+    }
+    let up2 = src[at - above * 2..at - above * 2 + p.w]
+    let down2 = src[at + below * 2..at + below * 2 + p.w]
+    for i in 0..p.w {
+        let c = here[i].to_i32()
+        let sides = up[i].to_i32() + down[i].to_i32()
+        let v = std.num.clamp((4 + ((c * 3 + sides) << 1) - up2[i].to_i32() - down2[i].to_i32()) >> 3, 0, 255)
+        // No sharper than the row itself.
+        if sides > c * 2 { if v < c { v = c } } else if v > c { v = c }
+        out.push(v.to_u8())
+    }
+}
+
+/// The rows around the one to make. `up` and `down` are the rows next to it, mirrored at the
+/// edges of the picture.
+@derive(Copy)
+struct DeintRow { at: u64, up: u64, down: u64, w: u64 }
+
+priv fn deint_row(p: FieldPlane, row: u64) -> DeintRow {
+    let at = p.base + row * p.w
+    let down = if row + 1 < p.h { at + p.w } else { at - p.w }
+    DeintRow { at, up: if row > 0 { at - p.w } else { at + p.w }, down, w: p.w }
+}
+
+// The other row of the same field, two rows away over `near`.
+priv fn deint_far(at: u64, near: u64) -> u64 { if near > at { near + (near - at) } else { near - (at - near) } }
+
+/// yadif on one plane: the rows of the wanted parity are guessed from the rows next to them, along
+/// the edge direction that fits best, and held near what the pictures before and after show.
+priv fn deint_plane(before: [u8], cur: [u8], after: [u8], p: FieldPlane, x: i64, spatial: bool, mut out: Vec<u8>) {
+    let parity = (x & 1).to_u64()
+    for row in 0..p.h {
+        let r = deint_row(p, row)
+        if row % 2 != parity { out.push_bytes(cur[r.at..r.at + p.w]); continue }
+        let far = spatial && row != 1 && row + 2 != p.h
+        if x & 2 != 0 { deint_line(before, cur, after, before, cur, r, far, mut out) }
+        else { deint_line(before, cur, after, cur, after, r, far, mut out) }
+    }
+}
+
+priv fn deint_gap(a: u8, b: u8) -> i32 { if a > b { (a - b).to_i32() } else { (b - a).to_i32() } }
+
+// `old` and `new` are the pictures that hold the missing row just before and just after.
+priv fn deint_line(before: [u8], cur: [u8], after: [u8], old: [u8], new: [u8], r: DeintRow, far: bool, mut out: Vec<u8>) {
+    let w = r.w
+    let up = cur[r.up..r.up + w]
+    let down = cur[r.down..r.down + w]
+    let before_up = before[r.up..r.up + w]
+    let before_down = before[r.down..r.down + w]
+    let after_up = after[r.up..r.up + w]
+    let after_down = after[r.down..r.down + w]
+    let old_row = old[r.at..r.at + w]
+    let new_row = new[r.at..r.at + w]
+    let up2 = if far { deint_far(r.at, r.up) } else { r.at }
+    let down2 = if far { deint_far(r.at, r.down) } else { r.at }
+    let old_up2 = old[up2..up2 + w]
+    let new_up2 = new[up2..up2 + w]
+    let old_down2 = old[down2..down2 + w]
+    let new_down2 = new[down2..down2 + w]
+    for i in 0..w {
+        let c = up[i].to_i32()
+        let e = down[i].to_i32()
+        let d = (old_row[i].to_i32() + new_row[i].to_i32()) >> 1
+        let still = deint_gap(old_row[i], new_row[i]) >> 1
+        let was = (deint_gap(before_up[i], up[i]) + deint_gap(before_down[i], down[i])) >> 1
+        let will = (deint_gap(after_up[i], up[i]) + deint_gap(after_down[i], down[i])) >> 1
+        let diff = std.num.max(still, std.num.max(was, will))
+        let guess = (c + e) >> 1
+        // The three pixels at either end are not searched for edges.
+        if i >= 3 && i + 3 < w { guess = deint_edge(up, down, i, guess) }
+        if far {
+            let b = (old_up2[i].to_i32() + new_up2[i].to_i32()) >> 1
+            let f = (old_down2[i].to_i32() + new_down2[i].to_i32()) >> 1
+            let high = std.num.max(std.num.max(d - e, d - c), std.num.min(b - c, f - e))
+            let low = std.num.min(std.num.min(d - e, d - c), std.num.max(b - c, f - e))
+            diff = std.num.max(diff, std.num.max(low, 0 - high))
+        }
+        out.push((if guess > d + diff { d + diff } else if guess < d - diff { d - diff } else { guess }).to_u8())
+    }
+}
+
+// Tries slanted edges to both sides, and steeper ones where the first step helped.
+priv fn deint_edge(up: [u8], down: [u8], i: u64, straight: i32) -> i32 {
+    let guess = straight
+    let best = deint_gap(up[i - 1], down[i - 1]) + deint_gap(up[i], down[i]) + deint_gap(up[i + 1], down[i + 1]) - 1
+    // Leaning left: the pixel above lies `k` to the left and the one below `k` to the right.
+    for k in 1..3 {
+        let score = deint_gap(up[i - k - 1], down[i + k - 1]) + deint_gap(up[i - k], down[i + k]) + deint_gap(up[i - k + 1], down[i + k + 1])
+        if score >= best { break }
+        best = score
+        guess = (up[i - k].to_i32() + down[i + k].to_i32()) >> 1
+    }
+    for k in 1..3 {
+        let score = deint_gap(up[i + k - 1], down[i - k - 1]) + deint_gap(up[i + k], down[i - k]) + deint_gap(up[i + k + 1], down[i - k + 1])
+        if score >= best { break }
+        best = score
+        guess = (up[i + k].to_i32() + down[i - k].to_i32()) >> 1
+    }
+    guess
+}
+
+/// bwdif on one plane: like yadif without the search for edges, but with the longer filters of
+/// the BBC's w3fdif. `alone` is for a field with no pictures around it in time.
+priv fn bwdif_plane(before: [u8], cur: [u8], after: [u8], p: FieldPlane, x: i64, alone: bool, mut out: Vec<u8>) {
+    let parity = (x & 1).to_u64()
+    for row in 0..p.h {
+        let r = deint_row(p, row)
+        if row % 2 != parity { out.push_bytes(cur[r.at..r.at + p.w]); continue }
+        if alone { bwdif_alone(cur, p, r, row, mut out) }
+        else if x & 2 != 0 { bwdif_line(before, cur, after, before, cur, p, r, row, mut out) }
+        else { bwdif_line(before, cur, after, cur, after, p, r, row, mut out) }
+    }
+}
+
+priv fn bwdif_alone(cur: [u8], p: FieldPlane, r: DeintRow, row: u64, mut out: Vec<u8>) {
+    let up3 = if row > 2 { r.at - 3 * p.w } else { r.down }
+    let down3 = if row + 3 < p.h { r.at + 3 * p.w } else { r.up }
+    for i in 0..p.w {
+        let near = cur[r.up + i].to_i32() + cur[r.down + i].to_i32()
+        let wide = cur[up3 + i].to_i32() + cur[down3 + i].to_i32()
+        out.push(std.num.clamp((5077 * near - 981 * wide) >> 13, 0, 255).to_u8())
+    }
+}
+
+priv fn bwdif_line(before: [u8], cur: [u8], after: [u8], old: [u8], new: [u8], p: FieldPlane, r: DeintRow, row: u64, mut out: Vec<u8>) {
+    let w = p.w
+    let inner = row >= 4 && row + 5 <= p.h
+    let far = row >= 2 && row + 3 <= p.h
+    let two = if far { w * 2 } else { 0 }
+    let three = if inner { w * 3 } else { 0 }
+    let four = if inner { w * 4 } else { 0 }
+    for i in 0..w {
+        let at = r.at + i
+        let up = r.up + i
+        let down = r.down + i
+        let c = cur[up].to_i32()
+        let e = cur[down].to_i32()
+        let both = old[at].to_i32() + new[at].to_i32()
+        let d = both >> 1
+        let still = deint_gap(old[at], new[at])
+        let was = (deint_gap(before[up], cur[up]) + deint_gap(before[down], cur[down])) >> 1
+        let will = (deint_gap(after[up], cur[up]) + deint_gap(after[down], cur[down])) >> 1
+        let diff = std.num.max(still >> 1, std.num.max(was, will))
+        if diff == 0 { out.push(d.to_u8()); continue }
+        let high2 = old[at - two].to_i32() + new[at - two].to_i32()
+        let low2 = old[at + two].to_i32() + new[at + two].to_i32()
+        if far {
+            let b = (high2 >> 1) - c
+            let f = (low2 >> 1) - e
+            let most = std.num.max(std.num.max(d - e, d - c), std.num.min(b, f))
+            let least = std.num.min(std.num.min(d - e, d - c), std.num.max(b, f))
+            diff = std.num.max(diff, std.num.max(least, 0 - most))
+        }
+        let guess = (c + e) >> 1
+        if inner {
+            let wide = cur[at - three].to_i32() + cur[at + three].to_i32()
+            if std.num.max(c - e, e - c) > still {
+                let four_ = old[at - four].to_i32() + new[at - four].to_i32() + old[at + four].to_i32() + new[at + four].to_i32()
+                guess = (((5570 * both - 3801 * (high2 + low2) + 1016 * four_) >> 2) + 4309 * (c + e) - 213 * wide) >> 13
+            } else { guess = (5077 * (c + e) - 981 * wide) >> 13 }
+        }
+        out.push(std.num.clamp(std.num.clamp(guess, d - diff, d + diff), 0, 255).to_u8())
+    }
+}
