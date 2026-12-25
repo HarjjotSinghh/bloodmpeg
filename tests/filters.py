@@ -6,10 +6,12 @@ Usage: python3 tests/filters.py /absolute/path/to/bmpeg
 Each case converts a y4m fixture (testsrc2 or noise, small odd-ratio sizes) with bmpeg and
 with FFmpeg, then compares every byte of every frame. `exact` cases must be identical; the
 others must stay within a stated maximum error and minimum PSNR, and the worst values seen
-are printed so the limits stay honest.
+are printed so the limits stay honest. Processors other than x86 have their own limits for `scale`:
+see PLAIN_SCALES.
 """
 import math
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -236,6 +238,41 @@ CASES = [
     ("gblur=1.5:2:15:0.7", None, 0, 0),
 ]
 
+# bmpeg rounds like the x86 code of FFmpeg's scaler. On other processors FFmpeg scales with plain C code, which
+# gives some samples the next value, and with `sinc` a few the one after. So these cases, and no others, have
+# there a maximum error and a minimum PSNR, just under the worst here for FFmpeg without its x86 code.
+SAME_ROUNDING = platform.machine() in ("x86_64", "AMD64")
+PLAIN_SCALES = {
+    "scale=48:32:flags=bilinear": (1, 59.5), "scale=iw*2:ih*2:flags=bilinear": (1, 63), "scale=48:32": (1, 58),
+    "scale=iw*2:ih*2": (1, 59), "scale=-2:32:flags=bicubic": (1, 58),
+    "scale=64:64:force_original_aspect_ratio=decrease": (1, 59.5), "scale=48:32:flags=lanczos": (1, 57.5),
+    "scale=iw*2:ih*2:flags=lanczos": (1, 58.5), "scale=w=32:h=ow/2": (1, 56), "scale=w=oh*2:h=32": (1, 58),
+    "scale=48:32:flags=area": (1, 59.5), "scale=48:32:flags=spline": (1, 55.5),
+    "scale=48:32:flags=gauss": (1, 59), "scale=48:32:flags=sinc": (2, 51.5),
+    "scale=48:32:flags=bicublin": (1, 58.5), "scale=iw*2:ih*2:flags=area": (1, 63),
+    "scale=iw*2:ih*2:flags=spline": (1, 57), "scale=iw*2:ih*2:flags=gauss": (1, 59.5),
+    "scale=iw*2:ih*2:flags=sinc": (1, 54), "scale=iw*2:ih*2:flags=bicublin": (1, 60), "scale=150:16": (1, 56),
+    "scale=iw:32": (1, 58), "scale=48:32:flags=print_info+area+full_chroma_int": (1, 59.5),
+    "scale=48:32:in_range=limited:out_range=full": (1, 58),
+    "scale=48:32:in_range=pc:out_range=tv:flags=lanczos": (1, 57),
+    "scale=iw*2:ih*2:in_range=tv:out_range=pc:flags=bilinear": (1, 60), "scale=48:32:in_range=pc": (1, 58),
+    "scale=20:18": (1, 56), "scale=100:20:flags=bicubic+accurate_rnd": (1, 78.5), "scale=iw/2:ih/2": (1, 57.5),
+    "scale=64:iw/2+8:flags=area": (1, 63), "scale=64:iw/2+8:flags=spline": (1, 57.5),
+    "scale=64:iw/2+8:flags=gauss": (1, 59.5), "scale=64:iw/2+8:flags=sinc": (1, 54),
+    "scale=64:iw/2+8:flags=bicublin": (1, 60.5),
+}
+PLAIN_FILM_SCALES = {
+    "scale=160:120": (1, 61), "scale=48:32": (1, 59), "scale=160:120:flags=bilinear": (1, 62),
+    "hflip,scale=128:96": (1, 60.5), "fps=5,scale=160:120": (1, 61),
+}
+PLAIN_GRAPH_SCALES = {"[0:v]scale='min(iw,40)':'min(ih,24)',vflip[out]": (1, 60.5)}
+
+
+def limits(plain, spec, limit=0, floor=0):
+    """The maximum error and minimum PSNR of a case on this processor."""
+    return (limit, floor) if SAME_ROUNDING else plain.get(spec, (limit, floor))
+
+
 REFUSALS = [
     "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=out_range=pc", "scale=in_range=most", "scale=64:32:flags=nosuch", "scale=64:32:flags=bicubic+lanczos", "scale=64:32:flags=experimental", "scale=0:0:0:0:0:0:0:0:0",
     "scale=iw*0.75:ih*0.75", "scale=64:32:force_original_aspect_ratio=maybe", "scale=1/0:32",
@@ -281,7 +318,8 @@ def check_graph_quoting():
                                 env={**os.environ, "PATH": "/nonexistent"}, capture_output=True, timeout=60)
         assert result.returncode == 0, (spec, result.stderr)
         worst, psnr = compare(raw(target), want)
-        assert worst == 0, (spec, worst, psnr)
+        limit, floor = limits(PLAIN_GRAPH_SCALES, spec)
+        assert worst <= limit and psnr >= floor, (spec, worst, psnr)
     for spec, reason in GRAPH_QUOTING_REFUSALS:
         target = work / "graph-refused.y4m"
         target.unlink(missing_ok=True)
@@ -307,7 +345,8 @@ def check_film_scales():
     for spec, limit in FILM_SCALES:
         want, got = raw(film, spec), bmpeg_raw(film, spec)
         worst, psnr = compare(got, want)
-        if worst > limit:
+        limit, floor = limits(PLAIN_FILM_SCALES, spec, limit)
+        if worst > limit or psnr < floor:
             failures.append((spec, worst, round(psnr, 1)))
     assert not failures, failures
     print(f"PASS {len(FILM_SCALES)} scales of an H.264 film")
@@ -336,6 +375,7 @@ def main():
                 key = spec.split("=")[0] + ("/" + spec.split("flags=")[1] if "flags=" in spec else "")
                 old = worst_by_kind.get(key, (0, 99.0))
                 worst_by_kind[key] = (max(old[0], worst), min(old[1], psnr))
+                limit, floor = limits(PLAIN_SCALES, spec, limit, floor)
                 assert worst <= limit and psnr >= floor, (kind, size, spec, worst, psnr)
                 count += 1
                 compared.add(spec)
