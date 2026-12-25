@@ -1,0 +1,296 @@
+namespace vp9dec
+
+// The loop filter, section 8.8. In each superblock the vertical edges of a plane go first, then the
+// horizontal ones, and superblocks go in raster order. Edges lie on transform blocks; the inside of a
+// skipped inter block has none.
+
+/// The strengths of a frame.
+@derive(Copy)
+struct Levels {
+    /// The level by segment, reference frame and whether an inter block moves: `segment * 8 + ref * 2 + moves`.
+    of: [u8; 64]
+    /// The most that neighbouring samples may differ, by level.
+    inner: [u8; 64]
+    /// Any level is above 0.
+    any: bool
+    /// Bits per sample above 8.
+    shift: i32
+}
+
+fn Levels.new(h: Header, s: Standing) -> Levels {
+    let v = Levels { of: [0; 64], inner: [0; 64], any: h.level > 0, shift: (s.format.bits - 8).to_i32() }
+    if h.level == 0 { return v }
+    for i in 0u64..8 {
+        let base = s.segments.adjust(i, SEG_LEVEL, h.level.to_i64(), 63)
+        for k in 0u64..8 {
+            let level = base
+            if s.deltas {
+                let scale = 1i64 << (base >> 5)
+                level += s.ref_delta[k / 2] * scale
+                if k >= 2 { level += s.mode_delta[k & 1] * scale }
+                level = std.num.clamp(level, 0, 63)
+            }
+            v.of[i * 8 + k] = level.to_u8()
+        }
+    }
+    let down: u64 = if h.sharp > 4 { 2 } else if h.sharp > 0 { 1 } else { 0 }
+    for level in 0u64..64 {
+        let most = level >> down
+        if h.sharp > 0 { most = std.num.min(most, 9 - h.sharp) }
+        v.inner[level] = std.num.max(most, 1).to_u8()
+    }
+    v
+}
+
+@inline
+fn Levels.block(v: Levels, b: Block) -> u8 {
+    let moves: u64 = if b.ref0 > 0 && b.modes[3] != ZERO { 1 } else { 0 }
+    v.of[b.segment.to_u64() * 8 + b.ref0.to_u64() * 2 + moves]
+}
+
+/// How an edge is filtered: not, or changing up to 2, 3 or 7 samples on each side.
+priv const NONE: u8 = 0
+priv const SHORT: u8 = 1
+priv const MIDDLE: u8 = 2
+priv const FAR: u8 = 3
+
+/// The edges at the top and left side of an 8x8 of a plane, and those 4 samples into it.
+@derive(Copy)
+struct Mark { left: u8 = 0, above: u8 = 0, middle_x: bool = false, middle_y: bool = false, level: u8 = 0 }
+
+/// Filters the superblock at column `col`, in blocks of 8x8, of the row at work. The row above it
+/// must be complete up to this column.
+fn Row.deblock<S: Sample + std.Copy + std.Storable>(mut w: Row<S>, f: Shared, p: Plan, t: Tile, row: u64, col: u64) {
+    for plane in 0u64..3 {
+        let sx = if plane > 0 { p.shape.sx } else { 0 }
+        let sy = if plane > 0 { p.shape.sy } else { 0 }
+        let stride = p.shape.stride(plane)
+        let at = p.shape.origin(plane) + (col * 8 >> sx)
+        let across = (std.num.min(f.cols - col, 8) + sx) >> sx
+        let down = (std.num.min(f.rows - row, 8) + sy) >> sy
+        for y in 0..down {
+            for x in 0..across {
+                let m = mark_of(f, p, t, row, col, x, y, plane, sx, sy)
+                w.marks[y * 8 + x] = m
+                if m.level == 0 { continue }
+                let spot = at + y * 8 * stride + x * 8
+                let k = Strength.new(p.levels, m.level)
+                if m.left != NONE { edge(mut w.data, spot, 1, stride, m.left, k) }
+                if m.middle_x { edge(mut w.data, spot + 4, 1, stride, SHORT, k) }
+            }
+        }
+        for y in 0..down {
+            for x in 0..across {
+                let m = w.marks[y * 8 + x]
+                if m.level == 0 { continue }
+                let spot = at + y * 8 * stride + x * 8
+                let k = Strength.new(p.levels, m.level)
+                if m.above != NONE { edge(mut w.data, spot, stride, 1, m.above, k) }
+                if m.middle_y { edge(mut w.data, spot + 4 * stride, stride, 1, SHORT, k) }
+            }
+        }
+    }
+}
+
+/// The edges of the 8x8 at (x, y) of a plane of a superblock. Halved chroma follows the first of the
+/// luma blocks it covers. Where the picture ends in the middle of an 8x8 of chroma, its edges are
+/// shorter and it has none inside.
+priv fn mark_of(f: Shared, p: Plan, t: Tile, row: u64, col: u64, x: u64, y: u64, plane: u64, sx: u64, sy: u64) -> Mark {
+    let c = col + (x << sx)
+    let r = row + (y << sy)
+    let b = t.blocks[t.grid[r * (t.right - t.left) + c - t.left].to_u64()]
+    let m = Mark { level: p.levels.block(b) }
+    if m.level == 0 { return m }
+    let size = b.size.to_u64()
+    let transform = (if plane > 0 { b.transform_uv } else { b.transform }).to_u64()
+    let hollow = b.skip && b.inter()
+    let cut_x = sx == 1 && c + 1 == f.cols
+    let cut_y = sy == 1 && r + 1 == f.rows
+    if c > 0 && (!hollow || c & (WIDE[size].to_u64() - 1) == 0) { m.left = kind_of(transform, x, cut_x) }
+    if r > 0 && (!hollow || r & (HIGH[size].to_u64() - 1) == 0) { m.above = kind_of(transform, y, cut_y) }
+    if !hollow && transform == 0 {
+        let both = sx + sy == 2
+        m.middle_x = !cut_x && !(both && cut_y)
+        m.middle_y = !cut_x && !cut_y
+    }
+    m
+}
+
+/// The filter of an edge that is `i` blocks of 8 samples into its superblock.
+@inline
+priv fn kind_of(transform: u64, i: u64, cut: bool) -> u8 {
+    if transform >= 2 {
+        let step = 1u64 << (transform - 1)
+        return if i & (step - 1) != 0 { NONE } else if cut { MIDDLE } else { FAR }
+    }
+    if transform == 1 || i & 3 == 0 { MIDDLE } else { SHORT }
+}
+
+/// The limits of one edge, scaled to the sample size.
+@derive(Copy)
+struct Strength {
+    /// The most that the step over the edge may be.
+    outer: i32
+    /// The most that neighbours on one side may differ.
+    inner: i32
+    /// Above this a side is busy, and only its first sample changes.
+    busy: i32
+    /// Below this a side is flat.
+    flat: i32
+    /// The middle of the sample range.
+    half: i32
+}
+
+@inline
+priv fn Strength.new(v: Levels, level: u8) -> Strength {
+    let inner = v.inner[level.to_u64()].to_i32()
+    let l = level.to_i32()
+    Strength {
+        outer: (2 * (l + 2) + inner) << v.shift, inner: inner << v.shift, busy: (l >> 4) << v.shift
+        flat: 1i32 << v.shift, half: 128i32 << v.shift
+    }
+}
+
+/// Filters 8 samples along an edge. `next` leads from a sample to the one behind it as seen from
+/// the edge, `along` to its neighbour on the edge.
+@overflow(wrap)
+priv fn edge<S: Sample + std.Copy + std.Storable>(mut d: [S], at: u64, next: u64, along: u64, kind: u8, k: Strength) {
+    let v = [NO_LANES; 16]
+    let reach: u64 = if kind == FAR { 8 } else { 4 }
+    if along == 1 {
+        for i in 8 - reach..8 + reach {
+            let s = d[at + i * next - 8 * next..at + i * next - 8 * next + 8]
+            for l in 0u64..8 { v[i][l] = s[l].wide() }
+        }
+    } else {
+        for l in 0u64..8 {
+            let s = d[at + l * along - reach..at + l * along + reach]
+            for i in 0..reach * 2 { v[8 - reach + i][l] = s[i].wide() }
+        }
+    }
+    let mask = NO_LANES
+    let busy = NO_LANES
+    let flat = NO_LANES
+    let far = NO_LANES
+    let some: i32 = 0
+    let level: i32 = 0
+    for l in 0u64..8 {
+        let p3 = v[4][l]
+        let p2 = v[5][l]
+        let p1 = v[6][l]
+        let p0 = v[7][l]
+        let q0 = v[8][l]
+        let q1 = v[9][l]
+        let q2 = v[10][l]
+        let q3 = v[11][l]
+        let a = std.num.max(gap(p1, p0), gap(q1, q0))
+        let b = std.num.max(std.num.max(gap(p3, p2), gap(p2, p1)), std.num.max(gap(q2, q1), gap(q3, q2)))
+        let c = gap(p0, q0) * 2 + (gap(p1, q1) >> 1)
+        let e = std.num.max(std.num.max(gap(p2, p0), gap(q2, q0)), std.num.max(gap(p3, p0), gap(q3, q0)))
+        mask[l] = if std.num.max(a, b) <= k.inner && c <= k.outer { -1 } else { 0 }
+        busy[l] = if a > k.busy { -1 } else { 0 }
+        flat[l] = if std.num.max(a, e) <= k.flat { mask[l] } else { 0 }
+        some = some | mask[l]
+        level = level | flat[l]
+    }
+    if some == 0 { return }
+    if kind == SHORT { flat = NO_LANES }
+    if kind == FAR && level != 0 {
+        for l in 0u64..8 {
+            let a: i32 = 0
+            for i in 0u64..4 { a = std.num.max(a, std.num.max(gap(v[i][l], v[7][l]), gap(v[15 - i][l], v[8][l]))) }
+            far[l] = if a <= k.flat { flat[l] } else { 0 }
+        }
+    }
+    let o = v
+    narrow(mut o, v, mask, busy, k.half)
+    if kind != SHORT && level != 0 {
+        smooth_8(mut o, v, flat)
+        if kind == FAR { smooth_16(mut o, v, far) }
+    }
+    let change: u64 = if kind == SHORT { 2 } else if kind == MIDDLE { 3 } else { 7 }
+    if along == 1 {
+        for i in 8 - change..8 + change {
+            put_lanes(mut d[at + i * next - 8 * next..at + i * next - 8 * next + 8], o[i])
+        }
+    } else {
+        for l in 0u64..8 { put_across(mut d[at + l * along - change..at + l * along + change], o, 8 - change, l) }
+    }
+}
+
+@inline(always)
+priv fn put_lanes<S: Sample + std.Copy + std.Storable>(mut d: [S], a: [i32; 8]) {
+    for l in 0u64..8 { d[l] = Sample.cut<S>(a[l]) }
+}
+
+/// Writes lane `l` of the numbers from `first` on.
+@inline(always)
+priv fn put_across<S: Sample + std.Copy + std.Storable>(mut d: [S], o: [[i32; 8]; 16], first: u64, l: u64) {
+    for i in 0..d.len() { d[i] = Sample.cut<S>(o[first + i][l]) }
+}
+
+@inline @overflow(wrap)
+priv fn gap(a: i32, b: i32) -> i32 { std.num.max(a - b, b - a) }
+
+/// Moves up to two samples on each side of the edge.
+@inline @overflow(wrap)
+priv fn narrow(mut o: [[i32; 8]; 16], v: [[i32; 8]; 16], mask: [i32; 8], busy: [i32; 8], half: i32) {
+    let low = 0 - half
+    let high = half - 1
+    for l in 0u64..8 {
+        let p1 = v[6][l] - half
+        let p0 = v[7][l] - half
+        let q0 = v[8][l] - half
+        let q1 = v[9][l] - half
+        let a = std.num.clamp(p1 - q1, low, high) & busy[l]
+        let b = std.num.clamp(a + 3 * (q0 - p0), low, high) & mask[l]
+        let c = std.num.min(b + 4, high) >> 3
+        let e = std.num.min(b + 3, high) >> 3
+        let g = ((c + 1) >> 1) & (busy[l] ^ -1)
+        o[6][l] = std.num.clamp(p1 + g, low, high) + half
+        o[7][l] = std.num.clamp(p0 + e, low, high) + half
+        o[8][l] = std.num.clamp(q0 - c, low, high) + half
+        o[9][l] = std.num.clamp(q1 - g, low, high) + half
+    }
+}
+
+/// Replaces three samples on each side by means of 8 where both sides are flat.
+@inline @overflow(wrap)
+priv fn smooth_8(mut o: [[i32; 8]; 16], v: [[i32; 8]; 16], on: [i32; 8]) {
+    for l in 0u64..8 {
+        let s = v[4][l] * 3 + v[5][l] * 2 + v[6][l] + v[7][l] + v[8][l] + 4
+        let keep = on[l] ^ -1
+        o[5][l] = ((s >> 3) & on[l]) | (o[5][l] & keep)
+        s += v[6][l] + v[9][l] - v[4][l] - v[5][l]
+        o[6][l] = ((s >> 3) & on[l]) | (o[6][l] & keep)
+        s += v[7][l] + v[10][l] - v[4][l] - v[6][l]
+        o[7][l] = ((s >> 3) & on[l]) | (o[7][l] & keep)
+        s += v[8][l] + v[11][l] - v[4][l] - v[7][l]
+        o[8][l] = ((s >> 3) & on[l]) | (o[8][l] & keep)
+        s += v[9][l] + v[11][l] - v[5][l] - v[8][l]
+        o[9][l] = ((s >> 3) & on[l]) | (o[9][l] & keep)
+        s += v[10][l] + v[11][l] - v[6][l] - v[9][l]
+        o[10][l] = ((s >> 3) & on[l]) | (o[10][l] & keep)
+    }
+}
+
+/// Replaces seven samples on each side by means of 16 where both sides are flat far out.
+@inline @overflow(wrap)
+priv fn smooth_16(mut o: [[i32; 8]; 16], v: [[i32; 8]; 16], on: [i32; 8]) {
+    let s = NO_LANES
+    for l in 0u64..8 {
+        s[l] = v[0][l] * 7 + v[1][l] * 2 + v[2][l] + v[3][l] + v[4][l] + v[5][l] + v[6][l] + v[7][l] + v[8][l] + 8
+        o[1][l] = ((s[l] >> 4) & on[l]) | (o[1][l] & (on[l] ^ -1))
+    }
+    for i in 2u64..15 {
+        // The window moves by one: the first sample or the last one stand in for those outside.
+        let gone = v[if i <= 8 { 0u64 } else { i - 8 }]
+        let come = v[if i >= 8 { 15u64 } else { i + 7 }]
+        let old = v[i - 1]
+        let new = v[i]
+        for l in 0u64..8 {
+            s[l] += new[l] + come[l] - old[l] - gone[l]
+            o[i][l] = ((s[l] >> 4) & on[l]) | (o[i][l] & (on[l] ^ -1))
+        }
+    }
+}
