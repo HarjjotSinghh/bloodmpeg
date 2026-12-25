@@ -515,7 +515,7 @@ def incompatible():
         ("-c:v", "copy", "bad.wav"), ("-map", "1:a", "bad.m4a"), ("-map", "0:v", "-vn", "bad.mp4"),
         ("-vf", "vflip", "-c:v", "copy", "bad.mp4"), ("-qp", "52", "bad.mp4"),
         ("-qp", "23", "bad.mkv"), ("-vn", "-an", "bad.wav"), ("-c", "copy", "bad.wav"),
-        ("-c:v", "hevc", "bad.mp4"), ("-c:a", "opus", "bad.mp4"), ("-vf", "hflip", "bad.m4a"),
+        ("-c:v", "theora", "bad.mp4"), ("-c:a", "opus", "bad.mp4"), ("-vf", "hflip", "bad.m4a"),
         ("-i", "av1.mp4", "-an", "bad.mp4"),
     ]:
         convert("-i", "av2.mp4", *args, reject=True)
