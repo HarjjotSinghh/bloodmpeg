@@ -1,0 +1,256 @@
+namespace app
+
+// The moves of all blocks between two pictures for `minterpolate`, and how they are kept in the
+// graph: as the state of a picture without pixels, so that the search for the next picture can
+// start from them.
+
+/// What `minterpolate` looks for. `both` searches from each picture to the ones before and after,
+/// otherwise blocks between two pictures move through both. Blocks have 1 << `log` pixels a side.
+/// `soft` gives less weight to moves that fit the blocks around badly, and `split` divides blocks
+/// at the edges of areas that move alike. At a change of at least `scene` percent the nearer
+/// picture is shown.
+@derive(Copy)
+struct MotionJob { way: MotionWay, both: bool, log: u64, reach: i64, soft: bool, split: bool, scene: f64 }
+
+/// The moves of one search. `now` has one for each block, or first the ones to the picture before
+/// and then the ones to the picture after with `both`. `old` are the moves of the search before.
+/// `costs` tells how well each block fits, and `trees` how blocks are split: 0 for a whole one, or 1
+/// and then for each quarter its move and its own tree. Both are empty when nobody asked for them.
+/// `near` is the move that was expected last.
+struct MotionMap { near: (i64, i64), now: Vec<(i64, i64)>, old: Vec<(i64, i64)>, costs: Vec<u64>, trees: Vec<u16> }
+
+// Moves are stored with this added. Pictures are smaller than that.
+priv const MOTION_ZERO: i64 = 32768
+/// Most areas that move alike.
+priv const MOTION_AREAS: u64 = 128
+/// Blocks whose moves differ by more do not move alike.
+priv const MOTION_ALIKE: i64 = 4
+
+priv fn motion_word(v: i64) -> u16 { std.num.clamp(v + MOTION_ZERO, 0, 65535).to_u16() }
+
+priv fn motion_unword(v: u16) -> i64 { v.to_i64() - MOTION_ZERO }
+
+/// A move out of a list of words.
+fn motion_read(words: [u16], at: u64) -> (i64, i64) { (motion_unword(words[at]), motion_unword(words[at + 1])) }
+
+// The move at `i`, where an empty table has no moves yet.
+priv fn motion_at(table: [(i64, i64)], i: u64) -> (i64, i64) { if table.is_empty() { (0, 0) } else { table[i] } }
+
+/// Blocks in a row and rows of blocks.
+fn MotionJob.blocks(job: MotionJob, w: u64, h: u64) -> (u64, u64) { (w >> job.log, h >> job.log) }
+
+/// The scan of a job for pictures of `w` by `h`. `near` is the expected move.
+fn MotionJob.scan(job: MotionJob, w: u64, h: u64, near: (i64, i64)) -> MotionScan {
+    let (across, down) = job.blocks(w, h)
+    let far_x = ((across - 1) << job.log).to_i64()
+    let far_y = ((down - 1) << job.log).to_i64()
+    MotionScan { w: w.to_i64(), far_x, far_y, reach: job.reach, edge: 0, side: 0, both: job.both, x: 0, y: 0, px: near.0, py: near.1 }
+        .sized(1i64 << job.log.to_i64(), true)
+}
+
+/// Packs a map into a picture without pixels.
+fn motion_pack(m: MotionMap) -> Cel {
+    let state: Vec<u16> = [motion_word(m.near.0), motion_word(m.near.1)]
+    for n in [m.now.len(), m.old.len(), m.costs.len()] {
+        state.push((n & 65535).to_u16())
+        state.push((n >> 16).to_u16())
+    }
+    for v in m.now { state.push(motion_word(v.0)); state.push(motion_word(v.1)) }
+    for v in m.old { state.push(motion_word(v.0)); state.push(motion_word(v.1)) }
+    for v in m.costs { state.push((v & 65535).to_u16()); state.push(((v >> 16) & 65535).to_u16()) }
+    for v in m.trees { state.push(v) }
+    let cel = cel_new(0, 0, [], SITE_LEFT)
+    cel.state = state
+    cel
+}
+
+/// Undoes `motion_pack`.
+fn motion_unpack(cel: Cel) -> MotionMap {
+    let s = cel.state
+    let size = [s[k].to_u64() | (s[k + 1].to_u64() << 16) for k in [2u64, 4, 6]]
+    let at: u64 = 8
+    let now = [motion_read(s, at + k * 2) for k in 0..size[0]]
+    at += size[0] * 2
+    let old = [motion_read(s, at + k * 2) for k in 0..size[1]]
+    at += size[1] * 2
+    let costs = [s[at + k * 2].to_u64() | (s[at + k * 2 + 1].to_u64() << 16) for k in 0..size[2]]
+    at += size[2] * 2
+    let trees = [s[k] for k in at..s.len()]
+    MotionMap { near: motion_read(s, 0), now, old, costs, trees }
+}
+
+/// Searches the moves of the blocks of `cur`. With `both` they go to `back` and to `next`,
+/// otherwise blocks between `cur` and `next` move. `prior` is the search before, if it matters.
+fn motion_cel(job: MotionJob, cur: Cel, next: Cel, back: Option<Cel>, prior: Option<Cel>) -> Cel {
+    let last = if prior is .Some(cel) { motion_unpack(cel) } else { MotionMap { near: (0, 0), now: [], old: [], costs: [], trees: [] } }
+    let s = job.scan(cur.w, cur.h, if job.both { (0, 0) } else { last.near })
+    let (across, down) = job.blocks(cur.w, cur.h)
+    let now: Vec<(i64, i64)> = Vec.with_capacity(across * down)
+    if back is .Some(b) { motion_table(job, across, down, cur.pix, b.pix, last, mut s, mut now) }
+    motion_table(job, across, down, cur.pix, next.pix, last, mut s, mut now)
+    let made = MotionMap { near: (0, 0), now, old: last.now.clone(), costs: [], trees: [] }
+    if !job.both && job.soft {
+        let plain = s.sized(1i64 << job.log.to_i64(), false)
+        for i in 0..made.now.len() { made.costs.push(motion_fit(job, plain, cur.pix, next.pix, across, i, made.now[i])) }
+    }
+    if !job.both && job.split { made.trees = motion_trees(job, mut s, cur.pix, next.pix, across, down, made.now) }
+    made.near = (s.px, s.py)
+    motion_pack(made)
+}
+
+/// How well block `i` fits when it moves by `move_`.
+fn motion_fit(job: MotionJob, s: MotionScan, cur: [u8], next: [u8], across: u64, i: u64, move_: (i64, i64)) -> u64 {
+    let at = s
+    at.x = ((i % across) << job.log).to_i64()
+    at.y = ((i / across) << job.log).to_i64()
+    motion_cost(at, cur, next, at.x + move_.0, at.y + move_.1, std.u64.MAX)
+}
+
+// Adds the moves of all blocks to `now`.
+priv fn motion_table(job: MotionJob, across: u64, down: u64, cur: [u8], next: [u8], last: MotionMap, mut s: MotionScan, mut now: Vec<(i64, i64)>) {
+    let first = now.len()
+    for by in 0..down {
+        for bx in 0..across {
+            s.x = (bx << job.log).to_i64()
+            s.y = (by << job.log).to_i64()
+            let hints: Vec<(i64, i64)> = []
+            if job.way is .Predict || job.way is .Uneven {
+                hints = motion_hints(now[first..], bx, by, across, job.way is .Uneven)
+                s.px = hints[0].0
+                s.py = hints[0].1
+            }
+            if job.way is .Predict { motion_memories(last, first, bx, by, across, down, mut hints) }
+            let best = motion_seek(job.way, s, cur, next, hints)
+            now.push((best.x - s.x, best.y - s.y))
+        }
+    }
+}
+
+priv fn motion_middle(a: i64, b: i64, c: i64) -> i64 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+// The move to expect from the blocks around, no move, and the moves of the blocks to the left, above
+// and above to the right. `corner` takes the one above to the left at the right side.
+priv fn motion_hints(now: [(i64, i64)], bx: u64, by: u64, across: u64, corner: bool) -> Vec<(i64, i64)> {
+    let i = by * across + bx
+    let hints: Vec<(i64, i64)> = [(0i64, 0i64), (0, 0)]
+    if bx > 0 { hints.push(now[i - 1]) }
+    if by > 0 {
+        hints.push(now[i - across])
+        if bx + 1 < across { hints.push(now[i - across + 1]) }
+        else if corner && bx > 0 { hints.push(now[i - across - 1]) }
+    }
+    let n = hints.len()
+    if n == 3 { hints[0] = hints[2] }
+    if n > 3 {
+        // Without a third one, no move takes its place.
+        let c: (i64, i64) = if n == 5 { hints[4] } else { (0, 0) }
+        hints[0] = (motion_middle(hints[2].0, hints[3].0, c.0), motion_middle(hints[2].1, hints[3].1, c.1))
+    }
+    hints
+}
+
+// Adds moves of the search before: of this block, the same with the change since the one before
+// that, and of the blocks around.
+priv fn motion_memories(last: MotionMap, first: u64, bx: u64, by: u64, across: u64, down: u64, mut hints: Vec<(i64, i64)>) {
+    let i = first + by * across + bx
+    let was = motion_at(last.now, i)
+    let older = motion_at(last.old, i)
+    hints.push(was)
+    hints.push((was.0 * 2 - older.0, was.1 * 2 - older.1))
+    if bx > 0 { hints.push(motion_at(last.now, i - 1)) }
+    if by > 0 { hints.push(motion_at(last.now, i - across)) }
+    if bx + 1 < across { hints.push(motion_at(last.now, i + 1)) }
+    if by + 1 < down { hints.push(motion_at(last.now, i + across)) }
+}
+
+// Areas of blocks that move alike, as a number for each block.
+priv fn motion_areas(now: [(i64, i64)], across: u64, down: u64) -> Vec<u64> {
+    let area = Vec.filled<u64>(now.len(), 0)
+    let sums = Vec.filled<(i64, i64, i64)>(MOTION_AREAS, (0i64, 0i64, 0i64))
+    for v in now { sums[0] = (sums[0].0 + v.0, sums[0].1 + v.1, sums[0].2 + 1) }
+    let most: u64 = 0
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..now.len() {
+            let own = area[i]
+            let (x, y, count) = sums[own]
+            let v = now[i]
+            if count < 2 || ((x / count - v.0).abs() <= MOTION_ALIKE && (y / count - v.1).abs() <= MOTION_ALIKE) { continue }
+            let to = motion_join(area, i, across, down) ?? most + 1
+            if to >= MOTION_AREAS { continue }
+            sums[to] = (sums[to].0 + v.0, sums[to].1 + v.1, sums[to].2 + 1)
+            sums[own] = (x - v.0, y - v.1, count - 1)
+            most = std.num.max(most, to)
+            area[i] = to
+            changed = true
+        }
+    }
+    area
+}
+
+// The lowest area above the block's own within four blocks of it. Areas only go up, so the search
+// for them ends.
+priv fn motion_join(area: [u64], i: u64, across: u64, down: u64) -> Option<u64> {
+    let (bx, by) = (i % across, i / across)
+    let best: Option<u64> = .None
+    for y in by - std.num.min(by, 4)..std.num.min(by + 5, down) {
+        for x in bx - std.num.min(bx, 4)..std.num.min(bx + 5, across) {
+            let a = area[y * across + x]
+            if a > area[i] && a < (best ?? std.u64.MAX) { best = .Some(a) }
+        }
+    }
+    best
+}
+
+// How each block is split. Blocks inside the picture are tried once for each side where another
+// area starts while the opposite side is in their own, and the last try counts.
+priv fn motion_trees(job: MotionJob, mut s: MotionScan, cur: [u8], next: [u8], across: u64, down: u64, now: [(i64, i64)]) -> Vec<u16> {
+    let area = motion_areas(now, across, down)
+    let trees: Vec<u16> = []
+    for i in 0..now.len() {
+        let tree: Vec<u16> = [0u16]
+        let (bx, by) = (i % across, i / across)
+        if bx > 0 && by > 0 && bx + 1 < across && by + 1 < down {
+            let sides = [area[i - across], area[i - 1], area[i + 1], area[i + across]]
+            for k in 0..4 {
+                if sides[k] == area[i] || sides[3 - k] != area[i] { continue }
+                tree = []
+                motion_split(mut s, cur, next, ((bx << job.log).to_i64(), (by << job.log).to_i64()), now[i], job.log.to_i64(), mut tree)
+            }
+        }
+        for v in tree { trees.push(v) }
+    }
+    trees
+}
+
+// Splits the block of 1 << `n` pixels at `at` if its quarters fit four times better near `whole`,
+// the move of the block. FFmpeg starts all four at the place of the block, so they move alike.
+priv fn motion_split(mut s: MotionScan, cur: [u8], next: [u8], at: (i64, i64), whole: (i64, i64), n: i64, mut tree: Vec<u16>) {
+    let (x, y) = (at.0 + whole.0, at.1 + whole.1)
+    let block = s.sized(1i64 << n, true)
+    block.x = at.0
+    block.y = at.1
+    let cost = motion_cost(block, cur, next, x, y, std.u64.MAX)
+    if cost == 0 { tree.push(0); return }
+    s.px = whole.0
+    s.py = whole.1
+    let part = s.sized(1i64 << (n - 1), true)
+    part.reach = 2
+    part.x = x
+    part.y = y
+    let best = motion_diamond(part, cur, next, x, y)
+    if best.cost >= cost / 4 { tree.push(0); return }
+    tree.push(1)
+    let own = (best.x - at.0, best.y - at.1)
+    for k in 0i64..4 {
+        s.px = whole.0
+        s.py = whole.1
+        tree.push(motion_word(own.0))
+        tree.push(motion_word(own.1))
+        if n > 1 {
+            let corner = (at.0 + ((k % 2) << (n - 1)), at.1 + ((k / 2) << (n - 1)))
+            motion_split(mut s, cur, next, corner, own, n - 1, mut tree)
+        } else { tree.push(0) }
+    }
+}
