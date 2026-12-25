@@ -83,4 +83,16 @@ for name, spec, count in (("keys", r"select=eq(pict_type\,I)", 4), ("cut", "sele
     for mode in ("-vsync", "-fps_mode"):
         run(*args, mode, "vfr", name + mode + "%d.png")
         assert len(list(Path(".").glob(name + mode + "*.png"))) == count
+
+ff("-i", "keys.mp4", "-f", "lavfi", "-i", "sine=d=4", "-c:v", "copy",
+   "-metadata:s:a:0", "language=eng", "eng.mp4")
+args = ["-i", "eng.mp4", "-map", "0:m:language:eng", "-c", "copy"]
+ff(*args, "ref.mp4")
+run(*args, "out.mp4")
+assert not packets("out.mp4")
+for path in ("ref.mp4", "out.mp4"):
+    info = subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", path])
+    streams = json.loads(info)["streams"]
+    assert len(streams) == 1 and streams[0]["tags"]["language"] == "eng"
+run("-i", "eng.mp4", "-map", "0:m:language:fra", "-c", "copy", "bad.mp4", refusal="-map")
 print(f"{checks} cases passed")
