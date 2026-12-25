@@ -133,4 +133,18 @@ for ext in ("mov", "mp4"):
     out = streams_of("out." + ext)
     assert out[0]["display_aspect_ratio"] == ref[0]["display_aspect_ratio"] == "4:3"
     assert out[1]["tags"]["timecode"] == ref[1]["tags"]["timecode"] == "01:00:00:00"
+
+for q in ("2", "8"):
+    args = ["-i", "eng.mp4", "-vn", "-q:a", q]
+    ff(*args, "ref.mp3")
+    run(*args, "out.mp3")
+    assert b"Xing" in Path("out.mp3").read_bytes()[:2048]
+    def samples(path):
+        return len(subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"]))
+    assert samples("ref.mp3") == samples("out.mp3")
+    if q == "2":
+        fine = Path("out.mp3").stat().st_size
+    else:
+        assert fine > Path("out.mp3").stat().st_size
+run("-i", "eng.mp4", "-vn", "-q:a", "10", "bad.mp3", refusal="-q:a")
 print(f"{checks} cases passed")
