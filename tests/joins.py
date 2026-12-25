@@ -269,6 +269,32 @@ def silence_for_a_mute_film():
     near(sound("o.mp4")[0] / 44100, 4, 0.06, "sound")
 
 
+def cut_list():
+    # A closed GOP every second lets the seek land before the requested start.
+    film("gop.mp4", 3, "-g", "25", "-bf", "0", "-sc_threshold", "0")
+    for k, text in enumerate(["file gop.mp4\ninpoint 00:00:01.500\noutpoint 2.0\n",
+                              "file gop.mp4\noutpoint 0.8\nfile gop.mp4\ninpoint 1\noutpoint 1.6\n",
+                              "file b.mp4\ninpoint 0.5\n"]):
+        Path("in.txt").write_text(text)
+        args = ["-f", "concat", "-i", "in.txt"]
+        ours, theirs = f"o.{k}.mp4", f"o.ff.{k}.mp4"
+        ok(*args, "-c", "copy", ours)
+        ffmpeg(*args, "-c", "copy", theirs)
+        same_film(ours, theirs)
+        same_packets(ours, theirs)
+        # Compare DTS as well as decoded frame PTS. The muxers round edits to
+        # milliseconds, so allow one millisecond plus half a rounding step.
+        def decode_times(path):
+            return [float(p["dts_time"]) for p in probe(path, "packet=dts_time", "v")["packets"]]
+        a, b = decode_times(ours), decode_times(theirs)
+        assert len(a) == len(b), (k, len(a), len(b))
+        for x, y in zip(a, b):
+            near(x - a[0], y - b[0], 0.0015, "cut DTS")
+        ok(*args, "-c:v", "libx264", "-an", "o.enc%d.mp4" % k)
+        ffmpeg(*args, "-c:v", "libx264", "-an", "o.ff.enc%d.mp4" % k)
+        assert [x[0] for x in shown("o.enc%d.mp4" % k)] == [x[0] for x in shown("o.ff.enc%d.mp4" % k)]
+
+
 def refusals():
     Path("wide.txt").write_text("file a.mp4\nfile wide.mp4\n")
     refuse("encoded differently", "-f", "concat", "-i", "wide.txt", "-c", "copy", "o.mp4")
@@ -277,14 +303,14 @@ def refusals():
     refuse("none.mp4", "-f", "concat", "-i", "none.txt", "-c", "copy", "o.mp4")
     Path("empty.txt").write_text("# nothing\n")
     refuse("no files", "-f", "concat", "-i", "empty.txt", "-c", "copy", "o.mp4")
-    Path("in.txt").write_text("file b.mp4\ninpoint 0.5\n")
+    Path("in.txt").write_text("file b.mp4\ninpoint 0.5\noutpoint 0.2\n")
     refuse("inpoint", "-f", "concat", "-i", "in.txt", "-c", "copy", "o.mp4")
     refuse("already exists", *LIST, "-c", "copy", "a.mp4")
 
 
 for f in [copied_list, copied_list_other_containers, lists_of_other_containers, encoded_list, pictures_copied_sound_encoded,
           nothing_is_heard_where_files_meet, sounds_in_a_list, copied_sounds, repeated_copy, repeated_encode, repeated_until,
-          music_under_a_film, film_under_music, names_and_folders, lengths_from_the_list, silence_for_a_mute_film, refusals]:
+          music_under_a_film, film_under_music, names_and_folders, lengths_from_the_list, silence_for_a_mute_film, cut_list, refusals]:
     case(f)
 print(f"{passed} of {passed + len(failed)} cases passed")
 sys.exit(1 if failed else 0)
