@@ -1,0 +1,481 @@
+namespace app
+
+// Compiled arithmetic expressions for filters that work one out for every pixel: `geq`, `blend`,
+// the lookup tables and the `custom` transition of `xfade`. The syntax and the results are those of
+// FFmpeg's expressions, so a division by zero gives infinity here and the caller decides what to do
+// with a result that is no number.
+//
+// A text of at most 4096 bytes, nested at most 64 levels deep, becomes a list of steps for a small
+// stack machine. `while` may go round 100000 times in one evaluation.
+//
+// Not there: `random`, `randomi`, `root`, `taylor`, `print`, `time` and unit suffixes such as 5k.
+const CODE_MAX_TEXT: u64 = 4096
+const CODE_DEPTH: u64 = 64
+const CODE_ROUNDS: u64 = 100000
+
+// What a number that does not fit into 64 bits becomes.
+priv const CODE_LOWEST: i64 = -9223372036854775807 - 1
+
+/// One step. Values are popped from and pushed to the stack.
+@derive(Copy)
+enum ExprStep {
+    Push { value: f64 },
+    Var { slot: u64 },
+    /// The sample at x, y of plane `plane`: nearest, or mixed from its neighbours.
+    Pixel { plane: u64 },
+    /// The sum of the samples of a plane from its corner to x, y.
+    Sum { plane: u64 },
+    /// Goes on at step `to`, always or when the popped value is zero or not zero.
+    Jump { to: u64 }, JumpZero { to: u64 }, JumpSet { to: u64 },
+    /// Like `Jump`, but counts the rounds of a loop.
+    Back { to: u64 },
+    /// Forgets the value on top, `ld` and `st`.
+    Drop, Load, Store,
+    Add, Sub, Mul, Div, Pow, Mod, Min, Max, Less, More, LessSame, MoreSame, Same, Hypot, Atan2, And, Or, Gcd,
+    Between, Lerp, Clip,
+    Negate, Abs, Trunc, Floor, Ceil, Round, Sqrt, Exp, Log, Sgn, Not, IsNan, IsInf, Squish, Gauss,
+    Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh,
+}
+
+/// Where a plane starts in the samples of an `ExprPixels`, and its size.
+@derive(Copy)
+struct ExprPlane { base: u64, w: u64, h: u64 }
+
+/// What `Pixel` and `Sum` steps read. `sums` lies like `data` and may be empty when no step asks
+/// for it. `smooth` mixes four samples.
+struct ExprPixels { data: Vec<u8>, planes: Vec<ExprPlane>, sums: Vec<f64>, smooth: bool }
+
+/// Nothing to read, for expressions without pixels.
+fn expr_no_pixels() -> ExprPixels { ExprPixels { data: [], planes: [], sums: [], smooth: false } }
+
+/// A compiled expression.
+struct ExprCode { steps: Vec<ExprStep>, text: str }
+
+/// The memory of a run: the stack and the ten numbers of `st` and `ld`, which last from one
+/// evaluation to the next.
+struct ExprRun { stack: Vec<f64>, kept: Vec<f64> }
+
+fn ExprRun.new() -> ExprRun { ExprRun { stack: [], kept: Vec.filled<f64>(10, 0.0) } }
+
+/// The names an expression may use. `vars` are slots of the values given to `ExprCode.run`,
+/// `pixels` are functions of x and y that read plane number n, and so are `sums`.
+struct ExprNames { vars: Vec<str>, pixels: Vec<(str, u64)>, sums: Vec<(str, u64)> }
+
+priv struct Coder { text: str, at: u64, depth: u64, names: ExprNames, steps: Vec<ExprStep> }
+
+priv fn Coder.bad(c: Coder, what: str) -> Problem { Problem { message: "invalid expression '${c.text}': $what" } }
+
+// The next byte that is not a blank, or 0 at the end.
+priv fn Coder.peek(mut c: Coder) -> u8 {
+    while c.at < c.text.len() && (c.text.byte(c.at) == 32 || (c.text.byte(c.at) >= 9 && c.text.byte(c.at) <= 13)) { c.at += 1 }
+    if c.at < c.text.len() { c.text.byte(c.at) } else { 0u8 }
+}
+
+priv fn Coder.take(mut c: Coder, want: u8) -> bool {
+    if c.peek() != want { return false }
+    c.at += 1
+    true
+}
+
+priv fn code_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn code_word(b: u8) -> bool { code_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+/// Compiles `text`.
+fn expr_code(text: str, move names: ExprNames) -> ExprCode fails { Problem } {
+    if text.len() > CODE_MAX_TEXT { fail Problem { message: "expression longer than 4096 bytes" } }
+    let c = Coder { text: text.clone(), at: 0, depth: 0, names: names, steps: [] }
+    c.list()?
+    if c.peek() != 0 || c.at < c.text.len() { fail c.bad("unexpected character") }
+    ExprCode { steps: c.steps.clone(), text: text.clone() }
+}
+
+// Expressions separated by `;`. The last one is the value.
+priv fn Coder.list(mut c: Coder) fails { Problem } {
+    c.depth += 1
+    if c.depth > CODE_DEPTH { fail c.bad("nested too deeply") }
+    c.sum()?
+    while c.take(59) {
+        c.steps.push(.Drop)
+        c.sum()?
+    }
+    c.depth -= 1
+}
+
+priv fn Coder.sum(mut c: Coder) fails { Problem } {
+    c.product()?
+    while true {
+        if c.take(43) { c.signed_product()?; c.steps.push(.Add) }
+        else if c.take(45) { c.signed_product()?; c.steps.push(.Sub) }
+        else { return }
+    }
+}
+
+// A product after `+` or `-`. FFmpeg has used up the sign there, so one more in front of a number
+// belongs to the number: 1+-2^2 is 5.
+priv fn Coder.signed_product(mut c: Coder) fails { Problem } {
+    let minus = c.sign()
+    let number = code_digit(c.peek()) || c.peek() == 46
+    c.atom()?
+    if minus && number { c.steps.push(.Negate) }
+    c.exponents()?
+    if minus && !number { c.steps.push(.Negate) }
+    c.more_factors()?
+}
+
+priv fn Coder.product(mut c: Coder) fails { Problem } {
+    c.power()?
+    c.more_factors()?
+}
+
+priv fn Coder.more_factors(mut c: Coder) fails { Problem } {
+    while true {
+        if c.take(42) { c.power()?; c.steps.push(.Mul) }
+        else if c.take(47) { c.power()?; c.steps.push(.Div) }
+        else { return }
+    }
+}
+
+// A sign in front belongs to the whole power: -2^2 is -4.
+priv fn Coder.power(mut c: Coder) fails { Problem } {
+    let minus = c.sign()
+    c.atom()?
+    c.exponents()?
+    if minus { c.steps.push(.Negate) }
+}
+
+priv fn Coder.exponents(mut c: Coder) fails { Problem } {
+    while c.take(94) {
+        let below = c.sign()
+        c.atom()?
+        if below { c.steps.push(.Negate) }
+        c.steps.push(.Pow)
+    }
+}
+
+priv fn Coder.sign(mut c: Coder) -> bool {
+    if c.take(43) { return false }
+    c.take(45)
+}
+
+priv fn Coder.atom(mut c: Coder) fails { Problem } {
+    let b = c.peek()
+    if c.take(40) {
+        c.list()?
+        if !c.take(41) { fail c.bad("missing ')'") }
+        return
+    }
+    if code_digit(b) || b == 46 {
+        let value = c.number()?
+        c.steps.push(.Push { value })
+        return
+    }
+    if !code_word(b) { fail c.bad(if b == 0 { "it ends too early" } else { "unexpected character" }) }
+    let start = c.at
+    while c.at < c.text.len() && code_word(c.text.byte(c.at)) { c.at += 1 }
+    let name: str = c.text[start..c.at].clone()
+    if c.take(40) { c.call(name)?; return }
+    c.steps.push(c.name(name)?)
+}
+
+priv fn Coder.number(mut c: Coder) -> f64 fails { Problem } {
+    let start = c.at
+    let end = c.at
+    while end < c.text.len() && (code_digit(c.text.byte(end)) || c.text.byte(end) == 46) { end += 1 }
+    // An exponent counts only when digits follow it, as strtod does.
+    if end < c.text.len() && (c.text.byte(end) == 101 || c.text.byte(end) == 69) {
+        let from = end + 1
+        if from < c.text.len() && (c.text.byte(from) == 43 || c.text.byte(from) == 45) { from += 1 }
+        if from < c.text.len() && code_digit(c.text.byte(from)) {
+            end = from
+            while end < c.text.len() && code_digit(c.text.byte(end)) { end += 1 }
+        }
+    }
+    c.at = end
+    let digits: str = c.text[start..end].clone()
+    try { std.num.parse_f64(digits)? } catch { _ => fail c.bad("bad number") }
+}
+
+priv fn Coder.name(c: Coder, name: str) -> ExprStep fails { Problem } {
+    for i in 0..c.names.vars.len() { if c.names.vars[i] == name { return .Var { slot: i } } }
+    if name == "PI" { return .Push { value: std.f64.PI } }
+    if name == "E" { return .Push { value: 2.718281828459045 } }
+    if name == "PHI" { return .Push { value: 1.618033988749895 } }
+    fail c.bad("unknown variable '$name'")
+}
+
+priv fn Coder.call(mut c: Coder, name: str) fails { Problem } {
+    if name == "if" || name == "ifnot" { return c.branch(name)? }
+    if name == "while" { return c.repeat()? }
+    let step = c.function(name)?
+    c.list()?
+    let given: u64 = 1
+    while c.take(44) {
+        c.list()?
+        given += 1
+    }
+    if !c.take(41) { fail c.bad("expected ',' or ')'") }
+    if given != step.1 { fail c.bad("$name takes ${step.1} arguments") }
+    c.steps.push(step.0)
+}
+
+priv fn Coder.comma(mut c: Coder, name: str) fails { Problem } {
+    if !c.take(44) { fail c.bad("$name needs more arguments") }
+}
+
+// Only the branch that is taken runs, so its `st` does not happen otherwise.
+priv fn Coder.branch(mut c: Coder, name: str) fails { Problem } {
+    c.list()?
+    let gate = c.steps.len()
+    c.steps.push(.Drop)
+    c.comma(name)?
+    c.list()?
+    let skip = c.steps.len()
+    c.steps.push(.Drop)
+    let other = c.steps.len()
+    c.steps[gate] = if name == "if" { .JumpZero { to: other } } else { .JumpSet { to: other } }
+    if c.take(44) { c.list()? } else { c.steps.push(.Push { value: 0.0 }) }
+    c.steps[skip] = .Jump { to: c.steps.len() }
+    if !c.take(41) { fail c.bad("$name takes 2 or 3 arguments") }
+}
+
+// The value is that of the last round, or no number when there was none.
+priv fn Coder.repeat(mut c: Coder) fails { Problem } {
+    c.steps.push(.Push { value: std.f64.NAN })
+    let start = c.steps.len()
+    c.list()?
+    let gate = c.steps.len()
+    c.steps.push(.Drop)
+    c.steps.push(.Drop)
+    c.comma("while")?
+    c.list()?
+    c.steps.push(.Back { to: start })
+    c.steps[gate] = .JumpZero { to: c.steps.len() }
+    if !c.take(41) { fail c.bad("while takes 2 arguments") }
+}
+
+// The step of a function and how many arguments it takes.
+priv fn Coder.function(c: Coder, name: str) -> (ExprStep, u64) fails { Problem } {
+    for p in c.names.pixels { if p.0 == name { return (.Pixel { plane: p.1 }, 2) } }
+    for p in c.names.sums { if p.0 == name { return (.Sum { plane: p.1 }, 2) } }
+    match name {
+        "abs" => (.Abs, 1), "trunc" => (.Trunc, 1), "floor" => (.Floor, 1), "ceil" => (.Ceil, 1),
+        "round" => (.Round, 1), "sqrt" => (.Sqrt, 1), "exp" => (.Exp, 1), "log" => (.Log, 1),
+        "sgn" => (.Sgn, 1), "not" => (.Not, 1), "isnan" => (.IsNan, 1), "isinf" => (.IsInf, 1),
+        "squish" => (.Squish, 1), "gauss" => (.Gauss, 1), "sin" => (.Sin, 1), "cos" => (.Cos, 1),
+        "tan" => (.Tan, 1), "asin" => (.Asin, 1), "acos" => (.Acos, 1), "atan" => (.Atan, 1),
+        "sinh" => (.Sinh, 1), "cosh" => (.Cosh, 1), "tanh" => (.Tanh, 1), "ld" => (.Load, 1),
+        "st" => (.Store, 2), "mod" => (.Mod, 2), "pow" => (.Pow, 2), "min" => (.Min, 2), "max" => (.Max, 2),
+        "lt" => (.Less, 2), "gt" => (.More, 2), "lte" => (.LessSame, 2), "gte" => (.MoreSame, 2),
+        "eq" => (.Same, 2), "hypot" => (.Hypot, 2), "atan2" => (.Atan2, 2), "bitand" => (.And, 2),
+        "bitor" => (.Or, 2), "gcd" => (.Gcd, 2), "between" => (.Between, 3), "lerp" => (.Lerp, 3),
+        "clip" => (.Clip, 3),
+        _ => fail c.bad("unknown function '$name'"),
+    }
+}
+
+/// Whether the expression reads a sum of samples, so that `ExprPixels.sums` must be there.
+fn ExprCode.sums(code: ExprCode) -> bool {
+    for s in code.steps { if s is .Sum { .. } { return true } }
+    false
+}
+
+// `a` divided by zero.
+priv fn code_over(a: f64) -> f64 { a * (1.0e308 * 10.0) }
+
+priv fn code_truth(yes: bool) -> f64 { if yes { 1.0 } else { 0.0 } }
+
+// A number as a 64-bit integer; what does not fit becomes the smallest one, as on x86.
+priv fn code_whole(v: f64) -> i64 {
+    if v > -9000000000000000000.0 && v < 9000000000000000000.0 { std.f64.trunc(v).to_i64() } else { CODE_LOWEST }
+}
+
+priv fn code_gcd(a: f64, b: f64) -> f64 {
+    let x = if a.abs() < 9000000000000000000.0 { std.f64.trunc(a.abs()).to_u64() } else { 0 }
+    let y = if b.abs() < 9000000000000000000.0 { std.f64.trunc(b.abs()).to_u64() } else { 0 }
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x.to_f64()
+}
+
+// `v` kept between 0 and `top`. What is no number counts as 0.
+@inline
+priv fn code_place(v: f64, top: u64) -> f64 { if v > 0.0 { std.f64.min(v, top.to_f64()) } else { 0.0 } }
+
+/// The sample of plane `plane` at x, y. Places outside give the nearest one inside.
+fn ExprPixels.sample(p: ExprPixels, plane: u64, x: f64, y: f64) -> f64 {
+    let at = p.planes[plane]
+    if !p.smooth {
+        let px = code_place(x, at.w - 1).to_u64()
+        let py = code_place(y, at.h - 1).to_u64()
+        return p.data[at.base + py * at.w + px].to_f64()
+    }
+    // FFmpeg mixes from the last but one column and row at most, so the last ones never show alone.
+    let fx = code_place(x, std.num.max(at.w, 2) - 2)
+    let fy = code_place(y, std.num.max(at.h, 2) - 2)
+    let px = fx.to_u64()
+    let py = fy.to_u64()
+    let k = at.base + py * at.w + px
+    // A plane of one column or row mixes with itself.
+    let right: u64 = if px + 1 < at.w { 1 } else { 0 }
+    let below = if py + 1 < at.h { at.w } else { 0 }
+    let u = fx - px.to_f64()
+    let v = fy - py.to_f64()
+    let top = (1.0 - u) * p.data[k].to_f64() + u * p.data[k + right].to_f64()
+    let low = (1.0 - u) * p.data[k + below].to_f64() + u * p.data[k + below + right].to_f64()
+    (1.0 - v) * top + v * low
+}
+
+// The place inside 0..n that place `i` outside mirrors to, with what the sum there counts:
+// the sum up to `i` is `twice` times the sum up to the edge plus `sign` times the one at the place.
+priv fn code_fold(i: i64, n: i64) -> (f64, f64, i64) {
+    if i >= n { return (2.0, -1.0, 2 * (n - 1) - i) }
+    if i == -1 { return (0.0, 0.0, 0) }
+    if i < 0 { return (0.0, -1.0, -i - 2) }
+    (0.0, 1.0, i)
+}
+
+// The sum along one row of a table of sums whose first entry is `base`, up to column `i`.
+priv fn code_row_sum(sums: [f64], base: u64, w: u64, i: i64) -> f64 {
+    let at = i
+    let sign = 1.0f64
+    let total = 0.0f64
+    for _ in 0..4 {
+        let (twice, turn, next) = code_fold(at, w.to_i64())
+        total += sign * twice * sums[base + w - 1]
+        if turn == 0.0 { return total }
+        if turn == 1.0 { return total + sign * sums[base + at.to_u64()] }
+        sign = -sign
+        at = next
+    }
+    total
+}
+
+priv fn ExprPixels.total(p: ExprPixels, plane: u64, x: f64, y: f64) -> f64 {
+    let at = p.planes[plane]
+    let w = at.w.to_f64()
+    let h = at.h.to_f64()
+    let px = std.f64.round_ties_even(if x > -w { std.f64.min(x, 2.0 * w) } else { -w }).to_i64()
+    let row = std.f64.round_ties_even(if y > -h { std.f64.min(y, 2.0 * h) } else { -h }).to_i64()
+    let sign = 1.0f64
+    let total = 0.0f64
+    for _ in 0..4 {
+        let (twice, turn, next) = code_fold(row, at.h.to_i64())
+        if twice != 0.0 { total += sign * twice * code_row_sum(p.sums, at.base + (at.h - 1) * at.w, at.w, px) }
+        if turn == 0.0 { return total }
+        if turn == 1.0 { return total + sign * code_row_sum(p.sums, at.base + row.to_u64() * at.w, at.w, px) }
+        sign = -sign
+        row = next
+    }
+    total
+}
+
+/// The tables of sums for all planes of `p`.
+fn ExprPixels.add_up(mut p: ExprPixels) {
+    let sums = Vec.filled<f64>(p.data.len(), 0.0)
+    for at in p.planes {
+        for y in 0..at.h {
+            let line = 0.0f64
+            for x in 0..at.w {
+                let k = at.base + y * at.w + x
+                line += p.data[k].to_f64()
+                sums[k] = line + (if y > 0 { sums[k - at.w] } else { 0.0 })
+            }
+        }
+    }
+    p.sums = sums
+}
+
+/// Works the expression out. `vars` holds the values of the variables in the order of their names.
+fn ExprCode.run(code: ExprCode, vars: [f64], pixels: ExprPixels, mut run: ExprRun) -> f64 fails { Problem } {
+    run.stack.clear()
+    let rounds: u64 = 0
+    let at: u64 = 0
+    // The value on top of the stack is kept here.
+    let top = 0.0f64
+    while at < code.steps.len() {
+        let step = code.steps[at]
+        at += 1
+        match step {
+            .Push { value } => { run.stack.push(top); top = value },
+            .Var { slot } => { run.stack.push(top); top = vars[slot] },
+            .Drop => { top = run.stack.pop() ?? 0.0 },
+            .Jump { to } => { at = to },
+            .JumpZero { to } => { if top == 0.0 { at = to }; top = run.stack.pop() ?? 0.0 },
+            .JumpSet { to } => { if top != 0.0 { at = to }; top = run.stack.pop() ?? 0.0 },
+            .Back { to } => {
+                rounds += 1
+                if rounds > CODE_ROUNDS { fail Problem { message: "expression '${code.text}' does not come to an end" } }
+                at = to
+            },
+            .Load => { top = run.kept[code_place(top, 9).to_u64()] },
+            .Between => {
+                let low = run.stack.pop() ?? 0.0
+                let x = run.stack.pop() ?? 0.0
+                top = code_truth(x >= low && x <= top)
+            },
+            .Clip => {
+                let low = run.stack.pop() ?? 0.0
+                let x = run.stack.pop() ?? 0.0
+                top = if x != x || !(low <= top) { std.f64.NAN } else if x < low { low } else if x > top { top } else { x }
+            },
+            .Lerp => {
+                let b = run.stack.pop() ?? 0.0
+                let a = run.stack.pop() ?? 0.0
+                top = a + (b - a) * top
+            },
+            .Negate => { top = -top }, .Abs => { top = top.abs() }, .Trunc => { top = std.f64.trunc(top) },
+            .Floor => { top = std.f64.floor(top) }, .Ceil => { top = std.f64.ceil(top) }, .Round => { top = std.f64.round(top) },
+            .Sqrt => { top = std.f64.sqrt(top) }, .Exp => { top = std.f64.exp(top) }, .Log => { top = std.f64.ln(top) },
+            .Sgn => { top = code_truth(top > 0.0) - code_truth(top < 0.0) }, .Not => { top = code_truth(top == 0.0) },
+            .IsNan => { top = code_truth(top != top) }, .IsInf => { top = code_truth(top == top && !std.f64.is_finite(top)) },
+            .Squish => { top = 1.0 / (1.0 + std.f64.exp(4.0 * top)) },
+            .Gauss => { top = std.f64.exp(-top * top / 2.0) / std.f64.sqrt(2.0 * std.f64.PI) },
+            .Sin => { top = std.f64.sin(top) }, .Cos => { top = std.f64.cos(top) },
+            .Tan => { top = std.f64.sin(top) / std.f64.cos(top) },
+            .Asin => { top = std.f64.atan2(top, std.f64.sqrt(1.0 - top * top)) },
+            .Acos => { top = std.f64.atan2(std.f64.sqrt(1.0 - top * top), top) },
+            .Atan => { top = std.f64.atan2(top, 1.0) },
+            .Sinh => { top = (std.f64.exp(top) - std.f64.exp(-top)) / 2.0 },
+            .Cosh => { top = (std.f64.exp(top) + std.f64.exp(-top)) / 2.0 },
+            .Tanh => { let e = std.f64.exp(-2.0 * top.abs()); top = (if top < 0.0 { -1.0 } else { 1.0 }) * (1.0 - e) / (1.0 + e) },
+            _ => {
+                let a = run.stack.pop() ?? 0.0
+                top = code_pair(step, a, top, pixels, mut run)
+            },
+        }
+    }
+    top
+}
+
+// The steps with two values.
+@inline
+priv fn code_pair(step: ExprStep, a: f64, b: f64, pixels: ExprPixels, mut run: ExprRun) -> f64 {
+    match step {
+        .Add => a + b, .Sub => a - b, .Mul => a * b,
+        .Div => if b != 0.0 { a / b } else { code_over(a) },
+        .Pixel { plane } => pixels.sample(plane, a, b),
+        .Sum { plane } => pixels.total(plane, a, b),
+        .Store => { run.kept[code_place(a, 9).to_u64()] = b; b },
+        .Pow => std.f64.pow(a, b),
+        .Mod => a - std.f64.floor(if b != 0.0 { a / b } else { code_over(a) }) * b,
+        .Min => if a < b { a } else { b },
+        .Max => if a > b { a } else { b },
+        .Less => code_truth(a < b), .More => code_truth(a > b),
+        .LessSame => code_truth(a <= b), .MoreSame => code_truth(a >= b), .Same => code_truth(a == b),
+        .Hypot => std.f64.sqrt(a * a + b * b), .Atan2 => std.f64.atan2(a, b),
+        .And => if a != a || b != b { std.f64.NAN } else { (code_whole(a) & code_whole(b)).to_f64() },
+        .Or => if a != a || b != b { std.f64.NAN } else { (code_whole(a) | code_whole(b)).to_f64() },
+        .Gcd => code_gcd(a, b),
+        _ => 0.0,
+    }
+}
+
+/// A result stored as FFmpeg stores a pixel: cut to an integer whose lowest eight bits count.
+fn expr_byte(v: f64) -> u8 {
+    if !(v > -2147483649.0 && v < 2147483648.0) { return 0u8 }
+    (std.f64.trunc(v).to_i64() & 255).to_u8()
+}
