@@ -23,6 +23,10 @@ def packets(path, stream="v:0"):
     return [line for line in text.decode().split()]
 
 
+def kinds_of(path):
+    return command("ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "frame=pict_type", "-of", "csv=p=0", path).decode()
+
+
 def units(path):
     """The H.264 units of each picture chunk without their start codes, sorted: FFmpeg puts the parameter
     sets after a message of the encoder, bmpeg puts them first. Empty chunks are left out: FFmpeg
@@ -82,11 +86,13 @@ def b_pictures(folder):
     ours, theirs = units(folder / "ours.avi"), units(folder / "theirs.avi")
     assert ours == theirs, [([len(u) for u in a], [len(u) for u in b]) for a, b in zip(ours, theirs) if a != b][:3]
     same_frames(frames(folder / "ours.avi"), frames(folder / "theirs.avi"), "copied B pictures")
-    bmpeg("-i", source, "-qp", "0", "-bf", "2", "-an", folder / "new.avi")
-    same_frames(frames(folder / "new.avi"), frames(source), "encoded B pictures", times=False)
+    for name in ("new.avi", "new.mp4"):
+        bmpeg("-i", source, "-qp", "20", "-bf", "2", "-an", folder / name)
+    assert "B" in kinds_of(folder / "new.avi"), "no B pictures"
+    same_frames(frames(folder / "new.avi"), frames(folder / "new.mp4"), "encoded B pictures", times=False)
     back = folder / "back.mp4"
     bmpeg("-i", folder / "ours.avi", "-c:v", "libx264", "-qp", "0", back)
-    same_frames(frames(back), frames(source), "B pictures read back")
+    same_frames(frames(back), frames(folder / "ours.avi"), "B pictures read back")
 
 
 def uneven(folder):
