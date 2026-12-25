@@ -1,0 +1,354 @@
+namespace app
+
+// Sound that no file holds: FFmpeg's sources sine and anullsrc. They are inputs (`-f lavfi -i
+// sine=f=440:d=2`) or stand at the start of a graph. Before a job runs, each becomes a WAV file next
+// to the output, and the job reads that file like any other input. The file is removed afterwards.
+
+/// A source as its options describe it.
+struct Tone {
+    rate: u64
+    channels: u64
+    /// Samples of one channel, or nothing for a source without an end.
+    count: Option<u64>
+    tone: ToneTurn
+    beep: ToneTurn
+}
+
+/// How far a sine turns with each sample, where a whole turn is 2 to the power of 32: `step`, and
+/// `part` of `parts` more. Silence does not turn.
+@derive(Copy)
+struct ToneTurn { step: u64, part: u64, parts: u64 }
+
+/// A source in a job: where its text stands, and how much of it the job can use at most.
+struct ToneUse { at: u64, spec: str, limit: Option<u64> }
+
+/// How far an input or an output reaches.
+enum ToneSpan { Known(u64), Endless, Unknown }
+
+// Extra sound after the cut that `-t` and `-shortest` make, which other code places exactly.
+priv const TONE_SPARE_NS: u64 = 1000000000
+priv const TONE_HEADER: u64 = 68
+priv const TONE_TABLE: u64 = 32768
+
+/// True for the name of a source of sound.
+fn tone_is(name: str) -> bool { name == "sine" || name == "anullsrc" }
+
+// True for a filter that is a source of sound, with or without output labels.
+priv fn tone_starts(item: str) -> bool {
+    let (name, _) = build_item(item[0..graph_label_start(item, 0)])
+    tone_is(name)
+}
+
+priv fn tone_channels(name: str) -> u64 fails { Problem } {
+    match name {
+        "mono" | "1" | "1c" | "FC" => 1,
+        "stereo" | "2" | "2c" | "FL+FR" => 2,
+        "5.1" | "6" | "6c" => 6,
+        _ => fail Problem { message: "anullsrc supports mono, stereo and 5.1, got '$name'" }
+    }
+}
+
+/// Reads a source such as `sine=f=1000:b=4:r=48000:d=2` or `anullsrc=r=44100:cl=mono`.
+fn tone_parse(item: str) -> Tone fails { Problem } {
+    let (name, text) = build_item(item)
+    let keys: Vec<str> = if name == "sine" {
+        ["frequency|f", "beep_factor|b", "sample_rate|r", "duration|d", "samples_per_frame"]
+    } else { ["channel_layout|cl", "sample_rate|r", "nb_samples|n", "duration|d"] }
+    let args = parse_args(name, text, keys)?
+    let rate = number(args.text("sample_rate", "44100"))?
+    if rate < 1000 || rate > 192000 { fail Problem { message: "$name needs a sample rate from 1000 to 192000" } }
+    let channels = if name == "sine" { 1u64 } else { tone_channels(args.text("channel_layout", "stereo"))? }
+    let length = args.text("duration", "-1")
+    let count: Option<u64> = .None
+    if !length.starts_with("-") {
+        let us = time_ns(length)? / 1000
+        if us > 1000000000000 { fail Problem { message: "$name: the duration is too long" } }
+        // For sine, 0 means no end.
+        if us > 0 { count = .Some((us * rate + 500000) / 1000000) }
+        else if name != "sine" { fail Problem { message: "$name needs a duration above 0" } }
+    }
+    let still = ToneTurn { step: 0, part: 0, parts: 1 }
+    let tone = still
+    let beep = still
+    if name == "sine" {
+        let pitch = pixel_number(args, "frequency", "440", 0.0, 1000000.0)?
+        let factor = pixel_number(args, "beep_factor", "0", 0.0, 1000.0)?
+        tone = tone_turn(pitch, rate)
+        beep = tone_turn(pitch * factor, rate)
+    }
+    Tone { rate, channels, count, tone, beep }
+}
+
+// The turn for a frequency. The part of the frequency after the point is taken as a fraction, so a
+// sine stays exact however long it lasts.
+priv fn tone_turn(pitch: f64, rate: u64) -> ToneTurn {
+    let r = rate.to_f64()
+    let hz = pitch - std.f64.floor(pitch / r) * r
+    let most: u64 = 2147483647 / rate
+    let scale: u64 = 1 << 62
+    let after = ffp_reduce(std.f64.floor((hz - std.f64.floor(hz)) * scale.to_f64() + 0.5).to_u64(), scale, most)
+    let parts = std.num.max(1, std.num.min(after.den, most)) * rate
+    let exact = hz * 4294967296.0 / r
+    let step = std.f64.floor(exact)
+    let part = std.f64.floor((exact - step) * parts.to_f64() + 0.5).to_u64()
+    if part >= parts { return ToneTurn { step: step.to_u64() + 1, part: 0, parts } }
+    ToneTurn { step: step.to_u64(), part, parts }
+}
+
+/// Where the sine stands in the table at sample `n`.
+priv fn ToneTurn.at(t: ToneTurn, n: u64) -> u64 {
+    (n * t.step + (n * t.part + t.parts / 2) / t.parts & 0xffffffff) >> 17
+}
+
+/// True for a sine that makes no sound.
+fn ToneTurn.still(t: ToneTurn) -> bool { t.step == 0 && t.part == 0 }
+
+// One turn of a sine with an amplitude of 4095, made with whole numbers by halving angles. This
+// repeats FFmpeg's rounding, which a rounded sine does not match everywhere.
+priv fn tone_table() -> Vec<i64> {
+    let half = TONE_TABLE / 4
+    let top: u64 = 4095 << 3
+    let s: Vec<u64> = [0 for _ in 0..half + 1]
+    s[half] = top
+    let scale = (top * top & 0xffffffff) << 32
+    let step = half
+    while step > 1 {
+        let k: u64 = 0x10000
+        let i: u64 = 0
+        while i < half / 2 {
+            let a = s[i] + s[i + step]
+            let c = s[half - i] + s[half - i - step]
+            let square = a * a + c * c
+            // Newton's method for the factor that brings the middle back onto the circle.
+            while true {
+                let next = (k + scale / (k * square) + 1) >> 1
+                if next == k { break }
+                k = next
+            }
+            s[i + step / 2] = (k * a + 0x7fff) >> 16
+            s[half - i - step / 2] = (k * c + 0x8000) >> 16
+            i += step
+        }
+        step /= 2
+    }
+    let turn: Vec<i64> = Vec.with_capacity(TONE_TABLE)
+    for i in 0..half { turn.push(((s[i] + 4) >> 3).to_i64()) }
+    for i in 0..half { turn.push(((s[half - i] + 4) >> 3).to_i64()) }
+    for i in 0..half * 2 { turn.push(-turn[i]) }
+    turn
+}
+
+/// The WAV file with the first `count` samples of the source.
+fn Tone.wav(t: Tone, count: u64) -> Vec<u8> fails { Problem } {
+    let align = t.channels * 2
+    if count > (LIMIT - TONE_HEADER) / align {
+        fail Problem { message: "a sound source may make at most 256 MiB, use a shorter duration" }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(count * align)
+    if t.tone.still() {
+        for _ in 0..count * align { bytes.push(0) }
+    } else {
+        let table = tone_table()
+        for n in 0..count {
+            let v = table[t.tone.at(n)]
+            // A beep is the first 25th of every second. It goes on where the last one stopped.
+            let beep = t.rate / 25
+            if !t.beep.still() && n % t.rate < beep {
+                v += table[t.beep.at(n / t.rate * beep + n % t.rate)] * 2
+            }
+            bytes.push((v & 0xff).to_u8())
+            bytes.push((v >> 8 & 0xff).to_u8())
+        }
+    }
+    let mask: u64 = if t.channels == 1 { 4 } else if t.channels == 2 { 3 } else { 0x3f }
+    let made = sound.Wide { rate: t.rate, channels: t.channels, mask, coding: .Int16, bytes }
+    try { sound.wide_to_wav(made)? } catch { e => fail Problem { message: "PCM output: $e" } }
+}
+
+/// The sound of a whole `-i` text: the source and the filters after it.
+fn tone_sound(spec: str, limit: Option<u64>) -> Vec<u8> fails { Problem } {
+    let items = split_top(spec, 44)?
+    let last = items[items.len() - 1]
+    if graph_label_start(last, 0) < last.len() { fail Problem { message: "labels in -f lavfi are not supported: $spec" } }
+    let t = tone_parse(items[0])?
+    let count = t.count
+    if limit is .Some(ns) {
+        // Beyond the file size limit in any case, and small enough for 64 bits.
+        let most = std.num.min(ns, LONGEST_NS / 1000) / 1000 * t.rate / 1000000 + 1
+        count = .Some(std.num.min(count ?? most, most))
+    }
+    let .Some(n) = count else {
+        fail Problem { message: "the sound source '$spec' never ends, add d=SECONDS to it or -t SECONDS before -i" }
+    }
+    if n == 0 { fail Problem { message: "the sound source '$spec' makes no samples" } }
+    let wav = t.wav(n)?
+    if items.len() == 1 { return wav }
+    if t.channels > 2 { fail Problem { message: "filters after a source need mono or stereo sound" } }
+    let o = Options { format: "wav", af: std.text.join([items[i].clone() for i in 1..items.len()], ",") }
+    edit_wav(wav, o)?
+}
+
+// True when `text` has a filter that changes how long sound or pictures last, or which part is used.
+// The end of the output then does not say how much of a source is needed.
+priv fn tone_warps(text: str) -> bool {
+    for name in ["trim", "tempo", "setpts", "setrate", "silenceremove", "tpad", "loop", "concat", "fade=", "delay",
+        "select", "apad", "zoompan", "reverse", "tile"] {
+        if text.contains(name) { return true }
+    }
+    false
+}
+
+// The length that the options in front of an input or an output leave, counted from the start of the
+// material: `-t` after `-ss`, or `-to`, which counts from there already.
+priv fn tone_until(list: [str]) -> Option<u64> fails { Problem } {
+    let start: u64 = 0
+    let last: Option<u64> = .None
+    let until: Option<u64> = .None
+    let i: u64 = 0
+    while i + 1 < list.len() {
+        if cli_flag(list[i]) { i += 1; continue }
+        if list[i] == "-ss" { start = time_ns(list[i + 1])? }
+        if list[i] == "-t" { last = .Some(time_ns(list[i + 1])?) }
+        if list[i] == "-to" { until = .Some(time_ns(list[i + 1])?) }
+        i += 2
+    }
+    if last is .Some(ns) {
+        if ns > LONGEST_NS || start > LONGEST_NS { fail Problem { message: "a time is too long" } }
+        return .Some(start + ns)
+    }
+    until
+}
+
+priv fn tone_value(list: [str], key: str) -> str {
+    let i: u64 = 0
+    let found: str = ""
+    while i + 1 < list.len() {
+        if cli_flag(list[i]) { i += 1; continue }
+        if list[i] == key { found = list[i + 1].clone() }
+        i += 2
+    }
+    found
+}
+
+// How long an input that is not a source of sound lasts.
+priv fn tone_other(group: [str], path: str) -> ToneSpan needs { std.sys.Fs, netinput.Native } {
+    let cut = try { tone_until(group)? } catch { Problem { .. } => .None }
+    if cut is .Some(ns) { return .Known(ns) }
+    if tone_value(group, "-f") == "lavfi" {
+        return try {
+            let s = source_parse(split_top(path, 44)?[0])?
+            match s.count {
+                .Some(n) => .Known(n * s.rate.den * 1000000000 / s.rate.num),
+                .None => .Endless
+            }
+        } catch { Problem { .. } => .Unknown }
+    }
+    if tone_value(group, "-loop") == "1" { return .Endless }
+    if !tone_value(group, "-stream_loop").is_empty() || !tone_value(group, "-f").is_empty() { return .Unknown }
+    try { .Known(cli_length(path)?) } catch { Problem { .. } => .Unknown, std.sys.IoError { .. } => .Unknown }
+}
+
+/// Finds the sources of sound of a job. Returns the job with each of them as an input of its own and
+/// without its `-f lavfi`, and the places to put the file names in.
+fn tone_uses(job: [str]) -> (Vec<str>, Vec<ToneUse>) needs { std.sys.Fs, netinput.Native } fails { Problem } {
+    let out: Vec<str> = []
+    let uses: Vec<ToneUse> = []
+    let group: Vec<str> = []
+    // The longest of the other inputs, for -shortest.
+    let longest: Option<u64> = .None
+    let unknown = false
+    let others: Vec<(Vec<str>, str)> = []
+    let inputs: u64 = 0
+    let i: u64 = 0
+    while i < job.len() {
+        let key = job[i]
+        i += 1
+        group.push(key.clone())
+        if cli_flag(key) || i == job.len() { continue }
+        let value = job[i]
+        i += 1
+        group.push(value.clone())
+        if key != "-i" { continue }
+        inputs += 1
+        if tone_value(group, "-f") == "lavfi" && tone_starts(split_top(value, 44)?[0].trim()) {
+            let limit = tone_until(group)?
+            let k: u64 = 0
+            while k < group.len() {
+                if cli_flag(group[k]) || k + 1 == group.len() { out.push(group[k].clone()); k += 1; continue }
+                if group[k] != "-f" { out.push(group[k].clone()); out.push(group[k + 1].clone()) }
+                k += 2
+            }
+            uses.push(ToneUse { at: out.len() - 1, spec: value.clone(), limit })
+        } else {
+            for item in group { out.push(item.clone()) }
+            others.push((group.clone(), value.clone()))
+        }
+        group = []
+    }
+    // `group` now has the options of the output. Sources in its graph become inputs before it.
+    let graph = tone_value(group, "-filter_complex")
+    if inputs > 0 || !graph.is_empty() {
+        let lifted = tone_lift(graph, inputs, mut out, mut uses)?
+        if lifted != graph {
+            for k in 1..group.len() { if group[k - 1] == "-filter_complex" { group[k] = lifted.clone() } }
+        }
+    }
+    if uses.is_empty() { return ([item.clone() for item in job], uses) }
+    let bound = tone_until(group)?
+    if bound.is_none() && group.contains("-shortest") {
+        for (options, path) in others {
+            match tone_other(options, path) {
+                .Known(ns) => { longest = .Some(std.num.max(longest ?? 0, ns)) }
+                .Unknown => { unknown = true }
+                .Endless => {}
+            }
+        }
+        for u in uses {
+            let t = tone_parse(split_top(u.spec, 44)?[0])?
+            if t.count is .Some(n) { longest = .Some(std.num.max(longest ?? 0, n * 1000000000 / t.rate)) }
+            else if u.limit is .Some(ns) { longest = .Some(std.num.max(longest ?? 0, ns)) }
+        }
+        if !unknown { bound = longest }
+    }
+    if tone_warps(graph) || tone_warps(tone_value(group, "-af")) || tone_warps(tone_value(group, "-vf")) { bound = .None }
+    for k in 0..uses.len() {
+        let limit = if uses[k].limit.is_none() { bound } else { uses[k].limit }
+        if tone_warps(uses[k].spec) { limit = .None }
+        uses[k].limit = match limit { .Some(ns) => .Some(ns + TONE_SPARE_NS), .None => .None }
+    }
+    for item in group { out.push(item.clone()) }
+    (out, uses)
+}
+
+// Moves the sources at the starts of the chains of `spec` into inputs at the end of `out`, and returns
+// the graph that reads them. `inputs` counts the inputs before them.
+priv fn tone_lift(spec: str, inputs: u64, mut out: Vec<str>, mut uses: Vec<ToneUse>) -> str fails { Problem } {
+    if !spec.contains("sine") && !spec.contains("anullsrc") { return spec.clone() }
+    let chains: Vec<str> = []
+    let place = inputs
+    for chain in split_top(spec, 59)? {
+        let items = split_top(chain, 44)?
+        let first = items[0].trim().clone()
+        if tone_starts(first) {
+            let end = graph_label_start(first, 0)
+            out.push("-i")
+            out.push("")
+            uses.push(ToneUse { at: out.len() - 1, spec: first[0..end].trim().clone(), limit: .None })
+            items[0] = "[$place:a]anull${first[end..first.len()]}"
+            place += 1
+        }
+        chains.push(std.text.join(items, ","))
+    }
+    std.text.join(chains, ";")
+}
+
+/// A free name for the file of a source, next to the output when that is a file.
+fn tone_name(output: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let plain = output != "-" && !output.contains(":") && !output.starts_with("/dev/")
+    let base = if plain { output.clone() } else { "bmpeg" }
+    for n in 0..100u64 {
+        let name = "$base.$n.tmp.wav"
+        if !std.sys.Fs.exists(name)? { return name }
+    }
+    fail Problem { message: "no free name for a temporary file next to $base" }
+}
