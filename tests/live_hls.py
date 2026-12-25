@@ -236,11 +236,31 @@ def duration_across_reload():
     joined("reload.ts", range(4))
 
 
+def growing_fragments():
+    """A live playlist of fragmented MP4, with an initialization section, that grows into one MP4 file."""
+    Path("www/f").mkdir()
+    ffmpeg("-i", "clip.mp4", "-c", "copy", "-hls_time", str(SECONDS), "-hls_segment_type", "fmp4", "-hls_playlist_type", "vod",
+           "-hls_segment_filename", "www/f/part%d.m4s", "www/f/made.m3u8")
+
+    def grown(last, ended=False):
+        text = window(0, last, ended).decode().replace("part", "f/part").replace(".ts", ".m4s")
+        return text.replace("#EXTINF", '#EXT-X-MAP:URI="f/init.mp4"\n#EXTINF', 1).encode()
+    with live(grown(2), "grown.mp4") as reader:
+        for last in range(3, SEGMENTS):
+            reader.until(lambda: f"/f/part{last - 1}.m4s" in reader.server.requested, f"segment {last - 1}")
+            reader.server.playlist = grown(last, last == SEGMENTS - 1)
+        reader.finish()
+        assert reader.server.requested.count("/f/init.mp4") == 1, reader.server.requested
+    before, after = times("clip.mp4"), times("grown.mp4")
+    assert len(before) == len(after) and all(abs(a - b) < 0.0015 for a, b in zip(before, after))
+    assert pixels("grown.mp4") == pixels("clip.mp4")
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("usage: live_hls.py BMPEG")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    tests = (sliding_window, gap_refusal, duration_stop, duration_across_reload)
+    tests = (sliding_window, gap_refusal, duration_stop, duration_across_reload, growing_fragments)
     failed = []
     with tempfile.TemporaryDirectory(prefix="bmpeg-live-hls-") as directory:
         os.chdir(directory)
