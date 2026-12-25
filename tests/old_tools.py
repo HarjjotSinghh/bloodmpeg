@@ -5,7 +5,9 @@ call FFmpeg or any other program.
 """
 import json
 import os
+import re
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -48,24 +50,28 @@ def bmpeg(*args, reject=None):
 
 
 def small_memory(limit, *args):
-    """Run the tool and fail when it needs more than `limit` bytes of memory.
+    """Run the tool and fail when it needs more than `limit` bytes of memory of its own.
 
-    Linux enforces the limit. macOS refuses to set one, so there the peak is measured.
+    Pages of a mapped input file do not count. Linux enforces the limit. macOS refuses to set one, so
+    there `time` reports the peak footprint, which leaves mapped files out too (`ru_maxrss` does not).
     """
     mac = sys.platform == "darwin"
     with tempfile.TemporaryFile() as errors:
-        child = subprocess.Popen([binary, *map(str, args)], env={"PATH": "/nonexistent"}, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=errors,
+        child = subprocess.Popen([*(["/usr/bin/time", "-l"] if mac else []), binary, *map(str, args)],
+                                 env={"PATH": "/nonexistent"}, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
                                  preexec_fn=None if mac else lambda: resource.setrlimit(resource.RLIMIT_DATA, (limit, limit)))
-        limit_time = threading.Timer(600, child.kill)
+        limit_time = threading.Timer(600, os.killpg, (child.pid, signal.SIGKILL))
         limit_time.start()
-        _, status, usage = os.wait4(child.pid, 0)
+        code = child.wait()
         limit_time.cancel()
-        child.returncode = os.waitstatus_to_exitcode(status)
         errors.seek(0)
-        assert child.returncode == 0, (args, child.returncode, errors.read()[-300:])
-    # macOS counts bytes.
-    assert not mac or usage.ru_maxrss < limit, (args, usage.ru_maxrss)
+        text = errors.read().decode(errors="replace")
+    assert code == 0, (args, code, text[-300:])
+    if mac:
+        peak = re.search(r"(\d+)\s+peak memory footprint", text)
+        assert peak, ("no footprint in the report of time", text[-2000:])
+        assert int(peak[1]) < limit, (args, int(peak[1]))
 
 
 def survives(path, out, *options):
