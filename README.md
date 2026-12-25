@@ -26,7 +26,7 @@ bmpeg -show_streams -of json clip.mp4
 
 Optional libraries add MP3, Opus, VP9 and AV1 encoding. On a Mac, VideoToolbox adds hardware H.264 and HEVC.
 
-This is a prototype for trusted files, and it covers part of FFmpeg. H.264 decoding handles progressive 8-bit 4:2:0 only. The [parity list](docs/parity.md) names every tracked feature, its state and the test that proves it. The [guide](docs/guide.md#compatibility-and-limits) lists the limits. An existing output file is never replaced unless you pass `-y`.
+This is a prototype for trusted files, and it covers part of FFmpeg. H.264 and HEVC encoding write 8-bit 4:2:0 only. The [parity list](docs/parity.md) names every tracked feature, its state and the test that proves it. The [guide](docs/guide.md#compatibility-and-limits) lists the limits. An existing output file is never replaced unless you pass `-y`.
 
 ## Short clips vs FFmpeg
 
@@ -34,7 +34,7 @@ This is a prototype for trusted files, and it covers part of FFmpeg. H.264 decod
 
 These two-second jobs include startup. [See the checks and raw timings](docs/benchmarks.md) or run `make benchmark` on your machine.
 
-Longer jobs look different. On 720p and 1080p video, FFmpeg decodes about 2 to 6 times faster and x264 encodes 3 to 37 times faster, depending on the preset. Copying MP4 to MKV is still much faster in bmpeg, and encoding five minutes of WAV to AAC or FLAC is level or faster.
+Longer jobs look different. On 720p and 1080p video, FFmpeg decodes H.264 and HEVC about 2 to 3 times faster. x264 encodes a 720p clip 1.6 times faster with `ultrafast` and 4.3 times faster with `veryfast`, while `slow` is level. bmpeg decodes MPEG-2, MPEG-4 and Motion JPEG faster than FFmpeg does. Copying MP4 to MKV is still much faster in bmpeg, and encoding five minutes of WAV to AAC or FLAC is level or faster.
 
 ## Build
 
