@@ -21,6 +21,7 @@ RATES = [
 ]
 
 # Every way to search and to draw. Everything is whole numbers, so the pictures are equal on any machine.
+# Only motion_clear, which goes through RGB, uses the scaler: see SCALED in graphs.py.
 MOTION = [("", "fps=50"), ("ntsc", "fps=60000/1001:mc_mode=aobmc"), ("slower", "fps=10"), ("both", "me_mode=bidir"), ("both_all", "fps=40:me_mode=bidir:mc_mode=aobmc:vsbmc=1:me=umh")] \
     + [(way, f"fps=40:me={way}") for way in ("esa", "tss", "tdls", "ntss", "fss", "ds", "hexbs", "umh")] \
     + [(f"both_{way}", f"fps=40:me_mode=bidir:me={way}") for way in ("esa", "tss", "ds")] \
@@ -33,7 +34,7 @@ def motion():
     joined = "[0:v][1:v]concat=n=2:v=1:a=0,"
     table("minterpolate with motion", [(f"motion_{name}", i("a.mp4"), f"[0:v]minterpolate={spec}") for name, spec in MOTION]
           + [(f"motion_{name}_ab", i("a.mp4", "b.mp4"), f"{joined}minterpolate={spec}") for name, spec in MOTION if name in ("", "both", "split_soft", "uncut")]
-          + [("motion_clear", i("b.mp4", "a.mp4"), "[1:v]colorkey=red:0.4:0.2,format=yuva420p,minterpolate=fps=25[x];[0:v][x]overlay=shortest=1")])
+          + [("motion_clear", i("b.mp4", "a.mp4"), "[1:v]colorkey=red:0.4:0.2,format=yuva420p,minterpolate=fps=25[x];[0:v][x]overlay=shortest=1", graphs.SCALED)])
 
 
 def rates():
