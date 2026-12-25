@@ -225,6 +225,15 @@ bmpeg -i film.mp4 -stream_loop -1 -i music.mp3 -map 0:v -map 1:a -c:v copy -shor
 
 Names in the list are relative to the list. Without `-safe 0` they may hold only letters, digits, `_`, `-`, `.` and `/`. The files need the same picture size, codec and codec settings. `duration` sets how long a file lasts. `inpoint`, `outpoint`, pictures and URLs are refused. bmpeg writes the joined tracks to a temporary file next to the output and removes it afterwards. Sound that is not copied is decoded file by file, so nothing is heard where two files meet. `-stream_loop -1` needs `-t` or `-shortest`.
 
+Cut a film or a recording into numbered pieces:
+
+```sh
+bmpeg -i film.mp4 -c copy -map 0 -f segment -segment_time 10 -reset_timestamps 1 part%03d.mp4
+bmpeg -i talk.mp3 -c copy -f segment -segment_time 60 -segment_list parts.csv talk%03d.mp3
+```
+
+A piece starts at the first key picture at or after each multiple of `-segment_time`, or at the times in `-segment_times 5,12.5`. Without `-c copy` the film is encoded once into a temporary file next to the output and then cut.
+
 A graph can also make only sound, for a sound file or a film file without pictures:
 
 ```sh

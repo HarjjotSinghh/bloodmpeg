@@ -886,6 +886,10 @@ def joins():
     suite("joins.py")
 
 
+def segments():
+    suite("segments.py")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -975,6 +979,7 @@ with tempfile.TemporaryDirectory() as tmp:
     opus_decode()
     ffprobe_output()
     joins()
+    segments()
     sound_copies()
     stream_choice()
     made_tags()
