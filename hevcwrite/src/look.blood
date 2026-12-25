@@ -1,0 +1,249 @@
+namespace hevcwrite
+
+// The queue of pictures to come. It cuts the pictures into groups: an anchor (an I or a P picture)
+// and the B pictures before it, where the one in the middle serves the two halves.
+
+/// Bytes of waiting pictures that shorten the look ahead.
+const AHEAD_BYTES: u64 = 192 << 20
+
+/// Pictures `start + 1..=end`, coded after the anchor `start`. A key group is one I picture.
+@derive(Copy)
+struct Group {
+    start: u64
+    end: u64
+    key: bool
+}
+
+/// One picture of a group in coding order. `a` and `b` are the pictures it is predicted from.
+@derive(Copy)
+struct Turn {
+    at: u64
+    a: u64
+    b: u64
+    /// Whether others are predicted from it, and how many halvings lead to it.
+    used: bool
+    depth: u64
+}
+
+struct Look {
+    f: Field
+    /// Waiting pictures; the first is number `first`, the last anchor that was handed out.
+    views: Vec<View>
+    first: u64
+    guesses: Vec<(u64, Guess)>
+    groups: Vec<Group>
+    /// Pictures already in groups, and the number of the last key picture.
+    settled: u64
+    key: u64
+    /// Pictures in a group at most, pictures to look ahead, and pictures between key pictures.
+    span: u64
+    ahead: u64
+    every: u64
+    cuts: bool
+    aq: f64
+    tree: f64
+}
+
+/// The pictures of a group in coding order.
+fn Group.turns(g: Group) -> Vec<Turn> {
+    let out: Vec<Turn> = [Turn { at: g.end, a: g.start, b: g.start, used: true, depth: 0 }]
+    if !g.key { halves(g.start, g.end, 1, mut out) }
+    out
+}
+
+priv fn halves(a: u64, b: u64, depth: u64, mut out: Vec<Turn>) {
+    if b - a < 2 { return }
+    let m = (a + b) / 2
+    out.push(Turn { at: m, a, b, used: b - a > 2, depth })
+    halves(a, m, depth + 1, mut out)
+    halves(m, b, depth + 1, mut out)
+}
+
+fn Look.count(l: Look) -> u64 { l.first + l.views.len() }
+
+priv fn Look.guess(l: Look, k: u64, a: u64, b: u64) -> Option<u64> {
+    for i in 0..l.guesses.len() {
+        if l.guesses[i].0 == k && l.guesses[i].1.from[0] == a && l.guesses[i].1.from[1] == b { return .Some(i) }
+    }
+    .None
+}
+
+/// Makes sure that the predictions `(picture, from, and from)` are known.
+priv fn Look.learn(mut l: Look, wanted: [(u64, u64, u64)]) needs { std.tasks.Tasks } {
+    let missing: Vec<(u64, u64, u64)> = []
+    for (k, a, b) in wanted { if l.guess(k, a, b).is_none() { missing.push((k, a, b)) } }
+    if missing.is_empty() { return }
+    let f = l.f
+    let first = l.first
+    let views: [View] = l.views
+    let made = std.tasks.par_map_dynamic(missing, 1, |m| {
+        let g = f.compare(views, m.1 - first, m.0 - first, m.2 - first)
+        g.from = [m.1, m.2]
+        g
+    })
+    let i: u64 = 0
+    for g in move made {
+        l.guesses.push((missing[i].0, move g))
+        i += 1
+    }
+}
+
+priv fn Look.cost(l: Look, k: u64, a: u64, b: u64) -> i64 {
+    if l.guess(k, a, b) is .Some(i) { l.guesses[i].1.total() } else { 0 }
+}
+
+/// Whether picture `n` shares little with picture `from`.
+priv fn Look.differs(l: Look, n: u64, from: u64) -> bool {
+    let intra: i64 = 0
+    for c in l.views[n - l.first].intra { intra += c }
+    // Soon after a key picture it takes a clearer cut.
+    let since = std.num.min(n - l.key, 25).to_i64()
+    l.cost(n, from, from) * 1000 >= intra * (900 - since * 12)
+}
+
+/// Whether a scene starts at picture `n`; a flash of one picture does not count.
+priv fn Look.starts_scene(mut l: Look, n: u64) -> bool needs { std.tasks.Tasks } {
+    if !l.cuts || !l.differs(n, n - 1) { return false }
+    if n + 1 >= l.count() { return true }
+    l.learn([(n + 1, n - 1, n - 1)])
+    l.differs(n + 1, n - 1)
+}
+
+/// Puts waiting pictures into groups, all of them if there are no more to come.
+priv fn Look.settle(mut l: Look, last: bool) needs { std.tasks.Tasks } {
+    while l.settled < l.count() {
+        let next = l.settled
+        if next == 0 || next - l.key >= l.every {
+            l.start_key(next)
+            continue
+        }
+        let s = next - 1
+        // One picture more than the group tells a flash from a cut.
+        if !last && l.count() - next < l.span + 1 { return }
+        let end = std.num.min(std.num.min(s + l.span, l.count() - 1), l.key + l.every - 1)
+        let steps: Vec<(u64, u64, u64)> = []
+        for n in next..end + 1 { steps.push((n, n - 1, n - 1)) }
+        l.learn(steps)
+        let cut = next
+        while cut <= end && !l.starts_scene(cut) { cut += 1 }
+        if cut == next {
+            l.start_key(next)
+            continue
+        }
+        end = std.num.min(end, cut - 1)
+        while end - s > 1 {
+            let m = (s + end) / 2
+            l.learn([(end, s, s), (m, s, end), (m, s, s), (end, m, m)])
+            // B pictures take fewer bits than their error says, since nothing depends on them.
+            let between = l.cost(end, s, s) + l.cost(m, s, end)
+            let apart = l.cost(m, s, s) + l.cost(end, m, m)
+            if between * 100 <= apart * 104 { break }
+            end = m
+        }
+        let g = Group { start: s, end, key: false }
+        let steps: Vec<(u64, u64, u64)> = []
+        for t in g.turns() { steps.push((t.at, t.a, t.b)) }
+        l.learn(steps)
+        l.groups.push(g)
+        l.settled = end + 1
+    }
+}
+
+priv fn Look.start_key(mut l: Look, n: u64) {
+    l.groups.push(Group { start: n, end: n, key: true })
+    l.key = n
+    l.settled = n + 1
+}
+
+/// Whether the first group can be handed out.
+fn Look.ready(mut l: Look, last: bool) -> bool needs { std.tasks.Tasks } {
+    l.settle(last)
+    !l.groups.is_empty() && (last || l.count() - 1 - l.groups[0].end >= l.ahead)
+}
+
+/// What each block of the first group's pictures is worth to other pictures, in coding order.
+priv fn Look.worth(l: Look) -> Vec<Vec<i64>> {
+    let size = l.f.cols * l.f.rows
+    let all: Vec<Vec<i64>> = []
+    for _ in 0..l.views.len() { all.push(Vec.filled(size, 0)) }
+    let i = l.groups.len()
+    while i > 0 {
+        i -= 1
+        let g = l.groups[i]
+        if g.key { continue }
+        let turns = g.turns()
+        let n = turns.len()
+        while n > 0 {
+            n -= 1
+            let t = turns[n]
+            let .Some(k) = l.guess(t.at, t.a, t.b) else { continue }
+            let a = std.mem.take(mut all[t.a - l.first])
+            let b = if t.b != t.a { std.mem.take(mut all[t.b - l.first]) } else { [] }
+            l.f.pass(l.views[t.at - l.first].intra, l.guesses[k].1, all[t.at - l.first], mut a, mut b)
+            all[t.a - l.first] = move a
+            if t.b != t.a { all[t.b - l.first] = move b }
+        }
+    }
+    let out: Vec<Vec<i64>> = []
+    for t in l.groups[0].turns() { out.push(std.mem.take(mut all[t.at - l.first])) }
+    out
+}
+
+/// What the look ahead says about one picture.
+struct Shot {
+    turn: Turn
+    view: View
+    /// Quantizer offsets of the 16x16 blocks in 1/256.
+    offsets: Vec<i64>
+    /// The error of its prediction, of intra prediction for a key picture.
+    cost: i64
+}
+
+priv fn sum_of(v: [i64]) -> i64 {
+    let sum: i64 = 0
+    for c in v { sum += c }
+    sum
+}
+
+/// The cost of a picture as its group codes it.
+priv fn Look.cost_in(l: Look, g: Group, t: Turn) -> i64 {
+    if g.key { sum_of(l.views[t.at - l.first].intra) } else { l.cost(t.at, t.a, t.b) }
+}
+
+/// Hands out the first group in coding order, with its number and whether it is a key group.
+fn Look.next(mut l: Look) -> (Group, Vec<Shot>) {
+    let worth: Vec<Vec<i64>> = if l.tree > 0.0 { l.worth() } else { [] }
+    let g = l.groups.remove(0) ?? Group { start: 0, end: 0, key: true }
+    let out: Vec<Shot> = []
+    let i: u64 = 0
+    for turn in g.turns() {
+        let cost = l.cost_in(g, turn)
+        let v = std.mem.replace(mut l.views[turn.at - l.first], View { y: [], cb: [], cr: [], time: 0, low: Low { phases: [], stride: 0 }, intra: [], busy: [] })
+        let offsets = v.busy.clone()
+        if l.tree > 0.0 { for k in 0..offsets.len() { offsets[k] -= lift(v.intra[k], worth[i][k], l.tree) } }
+        out.push(Shot { turn, view: move v, offsets, cost })
+        i += 1
+    }
+    // The anchor stays as what the next group is predicted from.
+    let low = std.mem.replace(mut out[0].view.low, Low { phases: [], stride: 0 })
+    let intra = out[0].view.intra.clone()
+    let left: Vec<View> = []
+    let n = l.first
+    for v in move std.mem.take(mut l.views) {
+        if n >= g.end { left.push(move v) }
+        n += 1
+    }
+    l.views = move left
+    l.views[0].low = move low
+    l.views[0].intra = move intra
+    l.first = g.end
+    let kept: Vec<(u64, Guess)> = []
+    for e in move std.mem.take(mut l.guesses) { if e.0 > g.end { kept.push(move e) } }
+    l.guesses = move kept
+    (g, out)
+}
+
+/// How much finer a block should be that is worth `worth` to others.
+priv fn lift(intra: i64, worth: i64, strength: f64) -> i64 {
+    (strength * 256.0 * std.f64.log2((intra + worth).to_f64() / intra.to_f64())).to_i64()
+}

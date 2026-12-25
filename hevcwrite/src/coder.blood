@@ -1,0 +1,173 @@
+namespace hevcwrite
+
+// The CABAC engine. The analysis of a coding tree unit runs it to price bins and to keep them as
+// tokens. A later pass turns the tokens of a whole row into bytes.
+
+/// Contexts, the price of the bins so far in 1/1024 bits, and the bins themselves when `keep` is set.
+///
+/// A token below 0x8000 is a bin with a context, `context * 2 + bin`. The others hold up to 11
+/// bins without one: their count in bits 11 to 14 and their values below that.
+struct Coder {
+    ctx: [u8; 156]
+    bits: u64
+    keep: bool
+    tokens: Vec<u16>
+}
+
+/// The contexts at the start of a slice. `kind` is 0 for B, 1 for P and 2 for I.
+fn first_contexts(kind: u64, qp: i64) -> [u8; 156] {
+    let out = [0u8; 156]
+    for i in 0..C_COUNT {
+        let v = if kind == 2 { INIT_I[i] } else if kind == 1 { INIT_P[i] } else { INIT_B[i] }
+        let slope = (v >> 4).to_i64() * 5 - 45
+        let offset = ((v & 15).to_i64() << 3) - 16
+        let pre = std.num.clamp(((slope * std.num.clamp(qp, 0, 51)) >> 4) + offset, 1, 126)
+        out[i] = if pre <= 63 { ((63 - pre) << 1).to_u8() } else { (((pre - 64) << 1) | 1).to_u8() }
+    }
+    out
+}
+
+fn Coder.with(ctx: [u8; 156], keep: bool) -> Coder {
+    Coder { ctx, bits: 0, keep, tokens: [] }
+}
+
+@inline(always)
+@overflow(wrap)
+fn Coder.bin(mut c: Coder, ctx: u64, bin: u64) {
+    let s = c.ctx[ctx].to_u64()
+    let off = (s ^ bin) & 1
+    c.bits += BIN_BITS[(s & 126) | off].to_u64()
+    c.ctx[ctx] = NEXT_STATE[(s & 127) | (off << 7)]
+    if c.keep { c.tokens.push(((ctx << 1) | bin).to_u16()) }
+}
+
+/// `count` bins without a context, at most 32.
+@overflow(wrap)
+fn Coder.raw(mut c: Coder, value: u64, count: u64) {
+    c.bits += count << 10
+    if !c.keep { return }
+    let left = count
+    while left > 0 {
+        let n = std.num.min(left, 11)
+        left -= n
+        c.tokens.push((0x8000 | (n << 11) | ((value >> left) & ((1 << n) - 1))).to_u16())
+    }
+}
+
+/// The arithmetic coder of one substream.
+struct Arith {
+    ctx: [u8; 156]
+    out: Vec<u8>
+    low: u64
+    range: u64
+    /// Free bits of `low` before a byte has to leave it.
+    left: u64
+    /// The last byte, which a carry may still change, and the 0xFF bytes after it, plus one.
+    held: u64
+    waiting: u64
+}
+
+fn Arith.with(ctx: [u8; 156]) -> Arith {
+    Arith { ctx, out: [], low: 0, range: 510, left: 23, held: 255, waiting: 0 }
+}
+
+@overflow(wrap)
+priv fn Arith.shed(mut a: Arith) {
+    let lead = a.low >> (24 - a.left)
+    a.left += 8
+    a.low = a.low & (0xFFFFFFFFu64 >> a.left)
+    if lead == 0xFF {
+        a.waiting += 1
+    } else if a.waiting > 0 {
+        let carry = lead >> 8
+        a.out.push(((a.held + carry) & 255).to_u8())
+        while a.waiting > 1 {
+            a.out.push(((0xFF + carry) & 255).to_u8())
+            a.waiting -= 1
+        }
+        a.held = lead & 255
+    } else {
+        a.waiting = 1
+        a.held = lead
+    }
+}
+
+@inline
+@overflow(wrap)
+fn Arith.bin(mut a: Arith, ctx: u64, bin: u64) {
+    let s = a.ctx[ctx].to_u64()
+    let lps = RANGE_LPS[(s >> 1) & 63][(a.range >> 6) & 3].to_u64()
+    let off = (s ^ bin) & 1
+    a.ctx[ctx] = NEXT_STATE[(s & 127) | (off << 7)]
+    a.range -= lps
+    if off != 0 {
+        let n = std.u64.leading_zeros(lps) - 55
+        a.low = (a.low + a.range) << n
+        a.range = lps << n
+        a.left -= n
+    } else {
+        if a.range >= 256 { return }
+        a.low = a.low << 1
+        a.range = a.range << 1
+        a.left -= 1
+    }
+    if a.left < 12 { a.shed() }
+}
+
+/// Up to 11 bins without a context.
+@overflow(wrap)
+fn Arith.raw(mut a: Arith, value: u64, count: u64) {
+    let n = count
+    if n > 8 {
+        n = 8
+        a.low = (a.low << 8) + a.range * (value >> (count - 8))
+        a.left -= 8
+        if a.left < 12 { a.shed() }
+        n = count - 8
+    }
+    a.low = (a.low << n) + a.range * (value & ((1 << n) - 1))
+    a.left -= n
+    if a.left < 12 { a.shed() }
+}
+
+/// The bin that ends a slice or a substream when it is one.
+@overflow(wrap)
+fn Arith.end(mut a: Arith, last: bool) {
+    a.range -= 2
+    if last {
+        a.low = (a.low + a.range) << 7
+        a.range = 256
+        a.left -= 7
+    } else {
+        if a.range >= 256 { return }
+        a.low = a.low << 1
+        a.range = a.range << 1
+        a.left -= 1
+    }
+    if a.left < 12 { a.shed() }
+}
+
+fn Arith.replay(mut a: Arith, tokens: [u16]) {
+    for t in tokens {
+        let t = t.to_u64()
+        if t < 0x8000 { a.bin(t >> 1, t & 1) } else { a.raw(t & 0x7FF, (t >> 11) & 15) }
+    }
+}
+
+/// The bytes of the substream, after `end(true)`: what is left in `low`, a one and zeros up to a
+/// whole byte.
+@overflow(wrap)
+fn Arith.take(move a: Arith) -> Vec<u8> {
+    let carry = a.low >> (32 - a.left)
+    if a.waiting > 0 { a.out.push(((a.held + carry) & 255).to_u8()) }
+    while a.waiting > 1 {
+        a.out.push(((0xFF + carry) & 255).to_u8())
+        a.waiting -= 1
+    }
+    a.low = a.low & ((1u64 << (32 - a.left)) - 1)
+    let tail = Bits.empty()
+    tail.put(a.low >> 8, 24 - a.left)
+    tail.close()
+    push_all(mut a.out, tail.data)
+    a.out
+}
