@@ -1,0 +1,136 @@
+namespace mp3dec
+
+/// The bits of a scale factor in MPEG-1, in the low and in the high bands, by `Granule.squeeze`.
+const LOW_BITS: [u64; 16] = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+const HIGH_BITS: [u64; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+
+/// How many scale factors each of the four sizes is for in MPEG-2: a row for each way to split them, as
+/// long, short and mixed blocks. The last three ways are for the right channel in intensity stereo.
+const SPLITS: [[[u64; 4]; 3]; 6] = [
+    [[6, 5, 5, 5], [9, 9, 9, 9], [6, 9, 9, 9]],
+    [[6, 5, 7, 3], [9, 9, 12, 6], [6, 9, 12, 6]],
+    [[11, 10, 0, 0], [18, 18, 0, 0], [15, 18, 0, 0]],
+    [[7, 7, 7, 0], [12, 12, 12, 0], [6, 15, 12, 0]],
+    [[6, 6, 6, 3], [12, 9, 9, 6], [6, 12, 9, 6]],
+    [[8, 8, 5, 0], [15, 12, 9, 0], [6, 18, 9, 0]],
+]
+
+/// Reads the scale factors of an MPEG-1 granule from bit `at` on. `scales` holds those of the granule
+/// before, some of which may stay. Long bands come first, then three windows for each short band.
+fn read_scales(d: [u8], mut at: u64, g: Granule, mut scales: [u8; 40]) {
+    let low = LOW_BITS[g.squeeze]
+    let high = HIGH_BITS[g.squeeze]
+    if g.kind == SHORT {
+        let count: u64 = if g.mixed { 17 } else { 18 }
+        for i in 0..count { scales[i] = take(d, mut at, low).to_u8() }
+        for i in count..count + 18 { scales[i] = take(d, mut at, high).to_u8() }
+        for i in count + 18..40 { scales[i] = 0 }
+        return
+    }
+    let i: u64 = 0
+    for group in 0u64..4 {
+        let stop = [6u64, 11, 16, 21][group]
+        if g.shared & (8 >> group) != 0 {
+            i = stop
+            continue
+        }
+        while i < stop {
+            scales[i] = take(d, mut at, if group < 2 { low } else { high }).to_u8()
+            i += 1
+        }
+    }
+    for k in 21u64..40 { scales[k] = 0 }
+}
+
+/// The same for MPEG-2, where nothing stays. `right` says that this is the right channel of a frame with
+/// intensity stereo, whose scale factors give directions. May set `g.boosted`.
+fn read_scales_2(d: [u8], mut at: u64, mut g: Granule, right: bool, mut scales: [u8; 40]) {
+    let s = g.squeeze
+    let way: u64 = 0
+    let sizes: [u64; 4] = [0; 4]
+    if right {
+        s = s >> 1
+        if s < 180 {
+            way = 3
+            sizes = [s / 36, s % 36 / 6, s % 6, 0]
+        } else if s < 244 {
+            way = 4
+            s -= 180
+            sizes = [s >> 4 & 3, s >> 2 & 3, s & 3, 0]
+        } else {
+            way = 5
+            s -= 244
+            sizes = [s / 3, s % 3, 0, 0]
+        }
+    } else if s < 400 {
+        sizes = [(s >> 4) / 5, (s >> 4) % 5, s >> 2 & 3, s & 3]
+    } else if s < 500 {
+        way = 1
+        s -= 400
+        sizes = [(s >> 2) / 5, (s >> 2) % 5, s & 3, 0]
+    } else {
+        way = 2
+        s -= 500
+        sizes = [s / 3, s % 3, 0, 0]
+        g.boosted = true
+    }
+    let shape: u64 = if g.kind != SHORT { 0 } else if g.mixed { 2 } else { 1 }
+    let i: u64 = 0
+    for part in 0u64..4 {
+        for _ in 0..SPLITS[way][shape][part] {
+            scales[i] = take(d, mut at, sizes[part]).to_u8()
+            i += 1
+        }
+    }
+    for k in i..40 { scales[k] = 0 }
+}
+
+/// Fills in what each pair of lines is multiplied with, in the order the lines are sent in. `less` lowers
+/// it by a number of quarter powers of two.
+fn fill_steps(g: Granule, bands: u64, scales: [u8; 40], less: i64, quarters: [f32], mut steps: [f32]) {
+    let gain = g.gain.to_i64() - less
+    let shift: i64 = if g.coarse { 2 } else { 1 }
+    let long = g.long_lines(bands)
+    let band: u64 = 0
+    while LONG_BANDS[bands][band] < long {
+        let boost = if g.boosted { BOOST[band] } else { 0 }
+        let step = quarters[quarter_at(gain - ((scales[band].to_i64() + boost) << shift))]
+        for i in LONG_BANDS[bands][band] >> 1..LONG_BANDS[bands][band + 1] >> 1 { steps[i] = step }
+        band += 1
+    }
+    if g.kind != SHORT { return }
+    let k = band
+    for b in (if long == 0 { 0u64 } else { 3 })..13 {
+        let wide = SHORT_BANDS[bands][b + 1] - SHORT_BANDS[bands][b]
+        for w in 0u64..3 {
+            let step = quarters[quarter_at(gain - (g.window_gains[w].to_i64() << 3) - (scales[k].to_i64() << shift))]
+            let start = SHORT_BANDS[bands][b] * 3 + w * wide
+            for i in start >> 1..(start + wide) >> 1 { steps[i] = step }
+            k += 1
+        }
+    }
+}
+
+/// The quarter powers of two that a gain can reach: the smallest one that counts is 2 ^ -110.
+const QUARTERS: u64 = 512
+
+/// Where `quarters` holds 2 ^ ((gain - 210) / 4).
+@inline
+fn quarter_at(gain: i64) -> u64 { std.num.max(gain + 256, 0).to_u64() }
+
+fn quarters_new() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(QUARTERS)
+    for i in 0..QUARTERS { v.push(std.f64.pow(2.0, (i.to_f64() - 466.0) / 4.0).to_f32()) }
+    v
+}
+
+/// x ^ (4 / 3) for every value a line can have, and behind each its negative.
+fn powers_new() -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(16416)
+    for i in 0u64..8208 {
+        let p = std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32()
+        v.push(p)
+        v.push(-p)
+    }
+    v
+}
