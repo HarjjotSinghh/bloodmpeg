@@ -8,7 +8,8 @@ changes, with stretches of digital silence. Never play them.
 
 Every case runs one chain through bmpeg and through FFmpeg and compares the 16-bit WAV files. The
 channel count, the sample rate and the number of frames must be identical, and every sample must be
-within 1 step. Filters that only copy samples must be exact, and so must atempo, but for its end:
+within 1 step. Filters that only copy samples must be exact, and so must atempo on x86 (FFmpeg rounds
+differently on ARM, so there 1 step is allowed), but for its end:
 FFmpeg may align the last fragment twice, depending on the size of the packets it reads, so its own
 length changes with them. Where the lengths differ, all but the last two windows must be exact.
 
@@ -27,6 +28,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# FFmpeg's compiler joins a product and a sum into one rounding on ARM, but not on x86. bmpeg follows x86.
+SAME_ROUNDING = platform.machine() in ("x86_64", "AMD64")
 
 
 def ffmpeg(*args, level="error"):
@@ -119,7 +123,7 @@ def dynamics():
     # For s= FFmpeg turns a number that is too large into an integer. ARM and x86 give another result
     # for that, and with it another curve. bmpeg follows x86.
     squeezed = ["s=5", "r=0.2:s=3", "n=0:s=5", "b=1:s=3:g=4:f=100", "f=300:g=61:n=0:c=1:s=4"]
-    if platform.machine() not in ("x86_64", "AMD64"):
+    if not SAME_ROUNDING:
         squeezed = []
     return (
         all_of("acompressor", both, ["", "threshold=0.05:ratio=8:makeup=2", "detection=peak:threshold=0.05",
@@ -149,7 +153,8 @@ def tempo():
                 assert abs(len(m) - len(t)) < window * channels, (name, body, "samples", len(m), len(t))
                 uneven += 1
                 m, t = m[:len(t) - 2 * window * channels], t[:len(t) - 2 * window * channels]
-            assert len(m) > 0 and m == t, (name, body, "samples differ")
+            worst = max((abs(x - y) for x, y in zip(m, t)), default=0)
+            assert len(m) > 0 and worst <= (0 if SAME_ROUNDING else 1), (name, body, "worst difference", worst)
     assert uneven <= 6, ("atempo ended differently in too many cases", uneven)
     print(f"ok atempo: 18 cases, {uneven} with another end")
     return 18
@@ -157,6 +162,8 @@ def tempo():
 
 def edits():
     quiet = "stop_periods=-1:stop_duration=0.2"
+    # The rounding errors of a window of one sample decide where this one cuts.
+    narrow = [f"{quiet}:stop_threshold=0.01:window=0"] if SAME_ROUNDING else []
     return (
         tempo()
         + all_of("silenceremove", ["g.wav"], [
@@ -166,7 +173,7 @@ def edits():
             f"{quiet}:stop_threshold=-40dB", f"{quiet}:stop_threshold=0.01:stop_silence=0.1",
             f"{quiet}:stop_threshold=0.02:stop_mode=any", "stop_periods=2:stop_duration=0.2:stop_threshold=0.01",
             f"{quiet}:stop_threshold=-40dB:detection=peak", f"{quiet}:stop_threshold=-40dB:detection=avg",
-            f"{quiet}:stop_threshold=-40dB:detection=dev", f"{quiet}:stop_threshold=0.01:window=0"], 0)
+            f"{quiet}:stop_threshold=-40dB:detection=dev"] + narrow, 0)
         + all_of("aecho", ["d.wav", "m.wav"], ["", "0.6:0.3:1000:0.3", "0.6:0.3:3050:0.3", "0.8:0.9:40|75.5:0.4|0.3"])
         + all_of("anull", ["d.wav", "m.wav"], [""], 0)
         + all_of("channelmap", ["d.wav"], ["1|0", "map=FR-FL|FL-FR:channel_layout=stereo"], 0)
