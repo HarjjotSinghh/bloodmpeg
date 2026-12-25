@@ -147,4 +147,9 @@ for q in ("2", "8"):
     else:
         assert fine > Path("out.mp3").stat().st_size
 run("-i", "eng.mp4", "-vn", "-q:a", "10", "bad.mp3", refusal="-q:a")
+
+args = ["-r", "10", "-i", "plain.mp4", "-an", "-bf", "0"]
+ff(*args, "ref.mp4")
+run(*args, "out.mp4")
+assert [p[0] for p in packets("ref.mp4")] == [p[0] for p in packets("out.mp4")]
 print(f"{checks} cases passed")
