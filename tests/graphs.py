@@ -167,21 +167,21 @@ def overlays():
 def stills():
     a = i("a.mp4")
     table("PNG and JPEG inputs, with alpha", [
-        ("png_plain", a + i("plain.png"), "[0:v][1:v]overlay=10:10", {"floor": 40}),
-        ("png_logo", a + i("logo.png"), "[0:v][1:v]overlay=20:12", {"floor": 40}),
-        ("png_logo_odd", a + i("logo.png"), "[0:v][1:v]overlay=21:13", {"floor": 38}),
-        ("png_logo_corner", a + i("logo.png"), "[0:v][1:v]overlay=W-w-10:H-h-10", {"floor": 40}),
-        ("png_logo_enable", a + i("logo.png"), "[0:v][1:v]overlay=8:8:enable='between(t,0.3,0.9)'", {"floor": 40}),
+        ("png_plain", a + i("plain.png"), "[0:v][1:v]overlay=10:10"),
+        ("png_logo", a + i("logo.png"), "[0:v][1:v]overlay=20:12"),
+        ("png_logo_odd", a + i("logo.png"), "[0:v][1:v]overlay=21:13"),
+        ("png_logo_corner", a + i("logo.png"), "[0:v][1:v]overlay=W-w-10:H-h-10"),
+        ("png_logo_enable", a + i("logo.png"), "[0:v][1:v]overlay=8:8:enable='between(t,0.3,0.9)'"),
         ("png_logo_scaled", a + i("logo.png"), "[1:v]scale=96:64[l];[0:v][l]overlay=20:12", {"floor": 36}),
         ("png_logo_turned", a + i("logo.png"), "[1:v]rotate=PI/6:ow=64:oh=64[l];[0:v][l]overlay=20:12", {"floor": 34}),
         ("png_logo_turning", a + ["-loop", "1", "-t", "0.8", "-i", "logo.png"], "[1:v]rotate=t:ow=64:oh=64[l];[0:v][l]overlay=20:12", {"floor": 34}),
         ("png_logo_faint", a + i("logo.png"), "[1:v]format=rgba,colorchannelmixer=aa=0.5[l];[0:v][l]overlay=20:12", {"floor": 38}),
-        ("png_edge", a + i("logo.png"), "[0:v][1:v]overlay=-10:80", {"floor": 40}),
+        ("png_edge", a + i("logo.png"), "[0:v][1:v]overlay=-10:80"),
         ("jpeg", a + i("photo.jpg"), "[0:v][1:v]overlay=10:10", {"floor": 38}),
         ("png_looped", a + ["-loop", "1", "-t", "0.8", "-i", "logo.png"], "[1:v]fade=in:0:10:alpha=1[l];[0:v][l]overlay=20:12", {"floor": 38}),
-        ("png_main", ["-loop", "1", "-t", "1", "-i", "wide.png"] + i("small.mp4"), "[0:v][1:v]overlay=30:20", {"floor": 38}),
-        ("png_rate", ["-loop", "1", "-framerate", "10", "-t", "1", "-i", "wide.png"] + i("small.mp4"), "[0:v][1:v]overlay=30:20", {"floor": 38}),
-        ("png_intro", ["-loop", "1", "-t", "0.4", "-i", "wide.png"] + a, "[0:v][1:v]concat=n=2:v=1:a=0", {"floor": 38}),
+        ("png_main", ["-loop", "1", "-t", "1", "-i", "wide.png"] + i("small.mp4"), "[0:v][1:v]overlay=30:20"),
+        ("png_rate", ["-loop", "1", "-framerate", "10", "-t", "1", "-i", "wide.png"] + i("small.mp4"), "[0:v][1:v]overlay=30:20"),
+        ("png_intro", ["-loop", "1", "-t", "0.4", "-i", "wide.png"] + a, "[0:v][1:v]concat=n=2:v=1:a=0"),
     ])
 
 
