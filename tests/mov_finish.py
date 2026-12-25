@@ -139,15 +139,19 @@ def test_fragments_of_a_coarse_clock(tmp):
          "-i src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof out.mov")
 
 
-def test_fragments_of_encoded_prores(tmp):
+def test_fragments_of_encoded_pictures(tmp):
+    """Same packets as the plain file, at the times that FFmpeg gives them."""
     film(tmp)
-    words = ("-i", tmp / "src.mp4", "-c:v", "prores")
-    bmpeg(*words, tmp / "plain.mov")
-    bmpeg(*words, "-movflags", "frag_keyframe+empty_moov", tmp / "parts.mov")
-    ffmpeg(*words, "-movflags", "frag_keyframe+empty_moov", tmp / "ff.mov")
-    plain, parts, theirs = (probe(tmp / f"{n}.mov") for n in ("plain", "parts", "ff"))
-    assert [p[3:] for p in parts[3][0]] == [p[3:] for p in plain[3][0]]
-    assert [p[:3] for p in parts[3][0]] == [p[:3] for p in theirs[3][0]], (parts[3][0][:3], theirs[3][0][:3])
+    for codec, end in (("prores", "mov"), ("mpeg4", "mp4")):
+        words = ("-i", tmp / "src.mp4", "-c:v", codec, *(("-g", "12", "-bf", "0") if codec == "mpeg4" else ()))
+        flags = ("-movflags", "frag_keyframe+empty_moov")
+        bmpeg(*words, tmp / f"plain.{end}")
+        bmpeg(*words, *flags, tmp / f"parts.{end}")
+        ffmpeg(*words, *flags, tmp / f"ff.{end}")
+        plain, parts, theirs = (probe(tmp / f"{n}.{end}")[3][0] for n in ("plain", "parts", "ff"))
+        assert b"moof" in (tmp / f"parts.{end}").read_bytes()
+        assert [p[3:] for p in parts] == [p[3:] for p in plain], codec
+        assert [p[:3] for p in parts] == [p[:3] for p in theirs], (codec, parts[:3], theirs[:3])
 
 
 def test_fragments_without_empty_header(tmp):
