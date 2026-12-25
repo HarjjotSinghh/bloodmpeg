@@ -19,7 +19,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out. 5.1 Opus files are not read |
 | MPEG-TS output | done | `e2e.py` streaming | |
 | MPEG-TS input | done | `ts_input.py`, `large_ts.py` | Files of any size and stdin. Time stamps that go back are refused |
-| HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 do not go to MP4 |
+| HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 also go to MP4 |
 | WebM with VP9, AV1 and Opus | partial | `new_video.py`, `webm_audio.py` | Opt-in, needs codec libraries |
 | AVI input and output | partial | `avi.py` | Up to 256 MiB. Output needs a constant frame rate and takes H.264 or MJPEG without B-frames, with PCM or MP3 |
 | FLV, Ogg video | missing | | |
@@ -30,12 +30,15 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| HLS output | done | `e2e.py` streaming, `hls_fmp4.py` | EVENT, VOD and sliding playlists. No master playlist with several variants |
+| HLS output | done | `e2e.py` streaming, `hls_fmp4.py` | EVENT, VOD and sliding playlists, AES-128, one file, append and sound alone. No encrypted fragmented MP4 |
 | HLS input, finished and live | done | `workflows.py`, `live_hls.py` | |
-| HLS master playlists | partial | `hls_master.py`, `hls_fmp4.py` | One separate audio rendition is read, none is written |
+| HLS master playlists | done | `hls_master.py`, `hls_fmp4.py` | Several variants and groups of sound, read and written |
 | HLS discontinuities, AES-128, byte ranges | done | `hls_master.py` | The joined timeline is continuous and differs from FFmpeg's |
-| HLS with fragmented MP4 segments | partial | `hls_fmp4.py` | Input up to 256 MiB, with one initialization segment |
-| DASH, RTMP, RTSP, SRT, UDP | missing | | |
+| HLS with fragmented MP4 segments | done | `hls_fmp4.py`, `large_ts.py` | A new initialization section has to describe the same tracks |
+| DASH output | partial | `dash.py` | Static manifests. H.264 and HEVC video. No Opus, VP9 or AV1 |
+| DASH input | partial | `dash.py` | One static period with MP4 segments and one stream of video, without encryption |
+| MPEG-TS over UDP, RTP and TCP | partial | `net_streams.py` | An output is made in full before it is sent. No RTCP |
+| RTMP, RTSP, SRT | missing | | |
 
 ## Video codecs
 
