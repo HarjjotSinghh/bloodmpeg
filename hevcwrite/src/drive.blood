@@ -24,23 +24,27 @@ struct Job {
 struct Engine {
     shape: Shape
     tables: Tables
-    prices: Vec<Price>
     effort: Effort
     /// Pictures at most in each list.
     refs: [u64; 2]
     sao: bool
     held: Vec<Held>
+    /// The buffer of the decoder, if every picture has to fit into it.
+    tank: Option<Tank>
 }
 
 fn Engine.make(shape: Shape, effort: Effort, refs: [u64; 2], sao: bool) -> Engine {
-    Engine { shape, tables: Tables.make(), prices: price_list(), effort, refs, sao, held: [] }
+    Engine { shape, tables: Tables.make(), effort, refs, sao, held: [], tank: .None }
 }
 
 /// What a coded picture is made of.
 struct Done {
+    poc: i64
     data: Vec<u8>
     /// The picture as a decoder shows it, still with its border.
     frame: Frame
+    /// How much coarser it is than its job asked for, to fit into the buffer.
+    raised: f64
 }
 
 /// The motion of a picture as later ones see it.
@@ -80,65 +84,137 @@ priv fn nearest(held: Vec<Held>, poc: i64, after: bool) -> Vec<u64> {
 }
 
 /// Fills list `l` of the plan with at most `most` of the pictures `from`.
-priv fn Plan.fill_list(mut p: Plan, l: u64, from: Vec<u64>, most: u64) {
+priv fn Plan.fill_list(mut p: Plan, held: Vec<Held>, l: u64, from: Vec<u64>, most: u64) {
     let n = std.num.min(from.len(), most)
     for i in 0..n {
         p.lists[l][i] = from[i].to_u8()
-        p.pocs[l][i] = p.refs[from[i]].poc
+        p.pocs[l][i] = held[from[i]].poc
     }
     p.rules.count[l] = n
 }
 
-/// Codes one picture and returns its NAL unit, with the parameter sets when decoding can start here.
-fn Engine.code(mut e: Engine, move job: Job) -> Done needs { std.tasks.Tasks } {
+/// A picture whose references are chosen.
+struct Begun {
+    plan: Plan
+    info: SliceInfo
+    fresh: bool
+    used: bool
+}
+
+/// Lets go of the kept pictures that do not stay for `job`.
+priv fn Engine.forget(mut e: Engine, job: Job) {
     let kept: Vec<Held> = []
     for h in move std.mem.take(mut e.held) {
         let stays = false
         for k in job.keep { if k == h.poc { stays = true } }
         if stays && !job.fresh { kept.push(move h) }
     }
+    e.held = kept
+}
+
+/// Chooses the reference lists of a picture among the kept ones.
+priv fn Engine.begin(e: Engine, move job: Job) -> Begun {
     let w = coded_size(e.shape.width)
     let h = coded_size(e.shape.height)
     let Job { y, cb, cr, kind, fresh, poc, used, qps, qp, .. } = move job
-    let before = nearest(kept, poc, false)
-    let after = nearest(kept, poc, true)
+    let before = nearest(e.held, poc, false)
+    let after = nearest(e.held, poc, true)
     let plan = Plan {
         y, cb, cr, w, h, rules: Rules { kind, count: [0, 0], merges: 3, deep_tu: e.shape.deep_tu, hide: e.shape.hide },
-        effort: e.effort, qps, across: (w + 63) / 64 * 2, slice_qp: qp, prices: std.mem.take(mut e.prices), poc, refs: kept,
+        effort: e.effort, qps, across: (w + 63) / 64 * 2, slice_qp: qp, prices: price_list(), poc,
         lists: [[0u8; 16]; 2], pocs: [[0i64; 16]; 2], lists_used: 0, temporal_on: false, motion_from: 0, motion_list: 0, no_later: true
     }
     if kind != 2 {
-        plan.fill_list(0, before, e.refs[0])
+        plan.fill_list(e.held, 0, before, e.refs[0])
         plan.lists_used = 1
         plan.temporal_on = true
         if kind == 0 {
-            plan.fill_list(1, after, e.refs[1])
+            plan.fill_list(e.held, 1, after, e.refs[1])
             plan.lists_used = 2
             plan.motion_list = 1
             plan.no_later = false
         }
         plan.motion_from = plan.lists[plan.motion_list.to_u64()][0]
     }
-    let rows = code_rows(e.tables, plan)
-    let f = Frame.make(w, h)
-    f.join(rows)
-    let all: Vec<Offsets> = if e.sao { choose_offsets(plan, f) } else { [] }
-    let has = if e.sao { has_offsets(all) } else { [false, false] }
-    if has[0] || has[1] { f = f.offset(plan, all) }
     let info = SliceInfo {
         kind, nal: if fresh { NAL_IDR } else if used { NAL_TRAIL_R } else { NAL_TRAIL_N }, poc, before: [], after: [],
-        count: plan.rules.count, qp, merges: 3, motion_from_1: plan.motion_list == 1, temporal: plan.temporal_on, sao: has
+        count: plan.rules.count, qp, merges: 3, motion_from_1: plan.motion_list == 1, temporal: plan.temporal_on, sao: [false, false]
     }
-    for i in 0..before.len() { info.before.push((plan.refs[before[i]].poc, i < plan.rules.count[0])) }
-    for i in 0..after.len() { info.after.push((plan.refs[after[i]].poc, i < plan.rules.count[1])) }
-    let data: Vec<u8> = if fresh { parameter_sets(e.shape) } else { [] }
-    push_all(mut data, finish_picture(info, pack(plan, rows, offset_rows(plan, rows, all, has))))
-    let past: Vec<Past> = if used { past_of(plan, rows) } else { [] }
-    e.held = std.mem.take(mut plan.refs)
-    e.prices = std.mem.take(mut plan.prices)
-    if used {
-        f.border()
-        e.held.push(hold(f, poc, move past))
+    for i in 0..before.len() { info.before.push((e.held[before[i]].poc, i < plan.rules.count[0])) }
+    for i in 0..after.len() { info.after.push((e.held[after[i]].poc, i < plan.rules.count[1])) }
+    Begun { plan, info, fresh, used }
+}
+
+/// Filters a coded picture and writes it.
+priv fn Engine.write(e: Engine, mut b: Begun, rows: Vec<RowOut>) -> (Vec<u8>, Frame) needs { std.tasks.Tasks } {
+    let f = Frame.make(b.plan.w, b.plan.h)
+    f.join(rows)
+    let all: Vec<Offsets> = if e.sao { choose_offsets(b.plan, f) } else { [] }
+    let has = if e.sao { has_offsets(all) } else { [false, false] }
+    if has[0] || has[1] { f = f.offset(b.plan, all) }
+    b.info.sao = has
+    let data: Vec<u8> = if b.fresh { parameter_sets(e.shape) } else { [] }
+    push_all(mut data, finish_picture(b.info, pack(b.plan, rows, offset_rows(b.plan, rows, all, has))))
+    (data, f)
+}
+
+/// How much coarser a picture has to be that is `over` times too large, 1 at least.
+priv fn coarser_by(over: f64) -> i64 {
+    std.num.clamp((6.0 * std.f64.log2(std.num.max(over, 1.0))).to_i64() + 1, 1, 51)
+}
+
+/// Makes the quantizers of a picture coarser. Returns false if all are the coarsest already.
+priv fn Begun.coarsen(mut b: Begun, by: i64) -> bool {
+    let changed = false
+    for i in 0..b.plan.qps.len() {
+        let q = b.plan.qps[i].to_i64()
+        changed = changed || q < 51
+        b.plan.qps[i] = std.num.min(q + by, 51).to_i8()
     }
-    Done { data, frame: f }
+    b.plan.slice_qp = std.num.min(b.plan.slice_qp + by, 51)
+    b.info.qp = b.plan.slice_qp
+    changed
+}
+
+/// Codes pictures side by side and returns their NAL units, with the parameter sets when decoding
+/// can start there. Only the last of them may be used by others, and they keep what the first keeps.
+/// A picture that does not fit into the buffer is coded again with coarser quantizers, until it
+/// fits or has the coarsest there are.
+fn Engine.code(mut e: Engine, move jobs: Vec<Job>) -> Vec<Done> needs { std.tasks.Tasks } {
+    if jobs.is_empty() { return [] }
+    e.forget(jobs[0])
+    let begun: Vec<Begun> = []
+    for job in move jobs { begun.push(e.begin(move job)) }
+    let rows = code_rows(e.tables, begun, e.held)
+    let out: Vec<Done> = []
+    let i: u64 = 0
+    for b in move begun {
+        let one: Vec<Begun> = [move b]
+        let own = std.mem.take(mut rows[i])
+        i += 1
+        let (data, frame) = e.write(mut one[0], own)
+        let raised: i64 = 0
+        if e.tank is .Some(tank) {
+            while (data.len() * 8).to_f64() > tank.fill {
+                let by = coarser_by((data.len() * 8).to_f64() / std.num.max(tank.fill, 1.0))
+                if !one[0].coarsen(by) { break }
+                raised += by
+                let again = code_rows(e.tables, one, e.held)
+                own = std.mem.take(mut again[0])
+                let (less, coarser) = e.write(mut one[0], own)
+                data = move less
+                frame = move coarser
+            }
+            let next = tank
+            next.take((data.len() * 8).to_f64())
+            e.tank = .Some(next)
+        }
+        let poc = one[0].plan.poc
+        if one[0].used {
+            frame.border()
+            e.held.push(hold(frame, poc, move past_of(one[0].plan, own)))
+        }
+        out.push(Done { poc, data, frame, raised: raised.to_f64() })
+    }
+    out
 }
