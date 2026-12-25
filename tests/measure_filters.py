@@ -31,7 +31,16 @@ def report(text, name):
     return [line.split("] ", 1)[1] for line in lines if re.match(rf"\[(Parsed_)?{name}(_\d+)?( @ \w+)?\] ", line)]
 
 
-def both(label, filter_, inputs, option, spec, few=1):
+def drawn(label, ours, reference):
+    """For pictures that start as RGB: equal on x86, and at most 1 away on other processors, where the C
+    code of FFmpeg's scaler rounds in another way (see SCALED in graphs.py)."""
+    if graphs.SAME_ROUNDING:
+        return base.same_video(label, ours, reference)
+    assert base.size(ours) == base.size(reference), (label, base.size(ours), base.size(reference))
+    graphs.near_chroma(label, ours, reference, 0)
+
+
+def both(label, filter_, inputs, option, spec, few=1, same=base.same_video):
     """Runs one command with both programs and compares the reports and the pictures."""
     ref = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", *inputs, option, spec, *written(f"ref_{label}")],
                          check=True, capture_output=True, timeout=300).stderr
@@ -42,7 +51,7 @@ def both(label, filter_, inputs, option, spec, few=1):
     for a, b in zip(ours, theirs):
         assert a == b, (label, "ours", a, "FFmpeg", b)
     assert len(ours) == len(theirs), (label, len(ours), "lines, FFmpeg", len(theirs), ours[-1:], theirs[-1:])
-    base.same_video(label, f"out_{label}.mkv", f"ref_{label}.mkv")
+    same(label, f"out_{label}.mkv", f"ref_{label}.mkv")
 
 
 def crops():
@@ -95,7 +104,7 @@ def black_frames():
              ("frame_chain", "open.mp4", "fps=10,hflip,blackframe=0")]
     for name, path, spec in cases:
         both(name, "blackframe", i(path), "-vf", spec)
-    both("frame_still", "blackframe", ["-loop", "1", "-t", "0.4", *i("logo.png")], "-vf", "blackframe=0")
+    both("frame_still", "blackframe", ["-loop", "1", "-t", "0.4", *i("logo.png")], "-vf", "blackframe=0", same=drawn)
     both("frame_made", "blackframe", ["-f", "lavfi", "-t", "0.4", *i("color=black:s=64x48:r=25")], "-vf", "blackframe")
     print(f"PASS {len(cases) + 2} reports of blackframe", flush=True)
 
@@ -161,12 +170,12 @@ def equal_share():
     compared("identity", [])
 
 
-def sifted(name, inputs, option, spec):
+def sifted(name, inputs, option, spec, same=base.same_video):
     """The same pictures at the same times."""
     base.ffmpeg(*inputs, option, spec, *written(f"ref_{name}"))
     done = base.bmpeg(*inputs, option, spec, *written(f"out_{name}"))
     assert done.returncode == 0, (name, done.stderr[-600:])
-    base.same_video(name, f"out_{name}.mkv", f"ref_{name}.mkv")
+    same(name, f"out_{name}.mkv", f"ref_{name}.mkv")
 
 
 def alikes():
@@ -207,10 +216,10 @@ def waves():
              ("mono", "mono.wav", "showwaves=s=200x100:mode=line"), ("samples", "tone.wav", "showwaves=s=320x120:n=5:mode=line"),
              ("share", "mono.wav", "showwaves=s=200x100:n=3/2:mode=cline"), ("slow", "mono.wav", "showwaves=s=64x64:r=10:mode=p2p")]
     for name, path, spec in cases:
-        sifted(f"wave_{name}", i(path), "-filter_complex", f"[0:a]{spec}")
+        sifted(f"wave_{name}", i(path), "-filter_complex", f"[0:a]{spec}", same=drawn)
     sifted("wave_over", [*i("a.mp4"), *i("tone.wav")], "-filter_complex",
-           "[1:a]showwaves=s=176x60:mode=line:colors=white[w];[0:v][w]overlay=0:main_h-overlay_h:shortest=1")
-    sifted("wave_chain", i("tone.wav"), "-filter_complex", "[0:a]showwaves=s=320x120:mode=cline:rate=25,format=yuv420p,hflip")
+           "[1:a]showwaves=s=176x60:mode=line:colors=white[w];[0:v][w]overlay=0:main_h-overlay_h:shortest=1", same=drawn)
+    sifted("wave_chain", i("tone.wav"), "-filter_complex", "[0:a]showwaves=s=320x120:mode=cline:rate=25,format=yuv420p,hflip", same=drawn)
     print(f"PASS {len(cases) + 2} films with showwaves", flush=True)
 
 
