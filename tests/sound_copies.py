@@ -71,7 +71,10 @@ def run(kind, *options):
 
 def whole(kind):
     ours, theirs = run(kind, "-c", "copy")
-    assert samples(ours) == samples(theirs)
+    # The copy plays exactly like its source. FFmpeg 9.1 drops the cut at the end of an Ogg file, so its
+    # own copy of Vorbis can play a little longer.
+    assert samples(ours) == samples(f"in.{kind}")
+    assert samples(theirs).startswith(samples(ours))
     if kind != "wav":
         assert packets(ours) == packets(theirs)
 
@@ -79,9 +82,12 @@ def whole(kind):
 def cut(kind, *options):
     ours, theirs = run(kind, *options, "-c:a", "copy")
     if kind == "wav":
-        # FFmpeg cuts at its packets of 4096 bytes, and bmpeg at the sample.
+        # FFmpeg cuts at its packets, 4096 bytes before version 9 and 4096 samples now, and bmpeg at the
+        # sample.
         a, b = len(samples(ours)), len(samples(theirs))
-        assert abs(a - b) <= 2 * 4096, (a, b)
+        packet = int(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "packet=size", "-of", "csv=p=0",
+                                              "in.wav"], timeout=300).split()[0])
+        assert abs(a - b) <= 2 * packet, (a, b)
         return
     a, b = packets(ours), packets(theirs)
     assert a and inside(a, b, 1), (len(a), len(b))
