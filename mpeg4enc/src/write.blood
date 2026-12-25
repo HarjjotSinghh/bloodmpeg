@@ -1,0 +1,164 @@
+namespace mpeg4enc
+
+// The codes of macroblocks in the order of the stream.
+
+/// What blocks predict their first row, first column and DC value from.
+@derive(Copy)
+struct Edge {
+    dc: i32
+    row: [i32; 8]
+    column: [i32; 8]
+}
+
+const NO_EDGE: Edge = Edge { dc: 1024, row: [0; 8], column: [0; 8] }
+
+/// The blocks that the next ones of a plane look at, with one more to the left: the last row of the
+/// macroblocks above, and the one or two rows of these.
+struct Border { rows: Vec<Vec<Edge>> }
+
+fn border(wide: u64, rows: u64) -> Border { Border { rows: [Vec.filled<Edge>(wide + 1, NO_EDGE) for _ in 0..rows + 1] } }
+
+fn Border.next_row(mut b: Border) {
+    let last = b.rows.len() - 1
+    b.rows.swap(0, last)
+    for r in 1..last + 1 { for i in 0..b.rows[r].len() { b.rows[r][i] = NO_EDGE } }
+}
+
+struct Pen {
+    w: mpeg2enc.Writer
+    planes: [Border; 3]
+    /// Vectors of the row above and of this one.
+    above: Vec<mpeg2enc.Vector>
+    row: Vec<mpeg2enc.Vector>
+}
+
+fn pen(move w: mpeg2enc.Writer, across: u64) -> Pen {
+    Pen { w: move w, planes: [border(across * 2, 2), border(across, 1), border(across, 1)], above: Vec.filled(across, mpeg2enc.STILL),
+        row: Vec.filled(across, mpeg2enc.STILL) }
+}
+
+/// An intra block with its levels as they are, and less those predicted from a neighbour.
+struct Split {
+    dc: i32
+    plain: [i32; 64]
+    less: [i32; 64]
+}
+
+/// Predicts a block at place `x` in row `r` of its macroblocks and remembers it for the next ones.
+fn Border.split(mut b: Border, x: u64, r: u64, levels: [i32; 64], count: u64, step: i32) -> Split {
+    let left = b.rows[r + 1][x]
+    let corner = b.rows[r][x].dc
+    let above = b.rows[r][x + 1]
+    let up = (left.dc - corner).abs() < (corner - above.dc).abs()
+    let guess = if up { above.dc } else { left.dc }
+    let out = Split { dc: levels[0] - (guess + step / 2) / step, plain: levels, less: [0; 64] }
+    out.plain[0] = 0
+    let flat = [0i32; 64]
+    for k in 1..count { flat[mpeg2.ZIGZAG[k]] = levels[k] }
+    let e = Edge { dc: std.num.min(levels[0] * step, 2047), row: [0; 8], column: [0; 8] }
+    for i in 1u64..8 {
+        e.row[i] = flat[i]
+        e.column[i] = flat[i * 8]
+    }
+    b.rows[r + 1][x + 1] = e
+    for i in 1u64..8 { if up { flat[i] -= above.row[i] } else { flat[i * 8] -= left.column[i] } }
+    for k in 1u64..64 { out.less[k] = flat[if up { ACROSS[k] } else { mpeg2.ALTERNATE[k] }] }
+    out
+}
+
+fn covered(levels: [i32; 64], n: u64) -> u64 { if last_of(levels, 1) == 64 { 0 } else { 32 >> n } }
+
+fn Pen.write_intra(mut p: Pen, plan: Plan, t: Tables, m: Made, mx: u64) {
+    let blocks: Vec<Split> = Vec.with_capacity(6)
+    let plain: u64 = 0
+    let less: u64 = 0
+    let bits: u64 = 0
+    let other: u64 = 0
+    for n in 0u64..6 {
+        let step = step_of(plan.q, n < 4)
+        let plane = if n < 4 { 0 } else { n - 3 }
+        let x = if n < 4 { mx * 2 + (n & 1) } else { mx }
+        let s = p.planes[plane].split(x, if n < 4 { n >> 1 } else { 0 }, m.levels.levels[n], m.levels.counts[n], step)
+        plain |= covered(s.plain, n)
+        less |= covered(s.less, n)
+        bits += t.intra.price(s.plain, 1)
+        other += t.intra.price(s.less, 1)
+        blocks.push(s)
+    }
+    let better = other + COVER[less >> 2].1 < bits + COVER[plain >> 2].1
+    let pattern = if better { less } else { plain }
+    if plan.kind == .P {
+        p.w.put(0, 1)
+        put_kind(mut p.w, KIND_P, 4 | pattern & 3)
+    } else {
+        put_kind(mut p.w, KIND_I, pattern & 3)
+    }
+    p.w.put(if better { 1 } else { 0 }, 1)
+    let (code, length, _) = COVER[pattern >> 2]
+    p.w.put(code, length)
+    for n in 0u64..6 {
+        put_dc(mut p.w, blocks[n].dc, n < 4)
+        if pattern & (32 >> n) != 0 { put_levels(mut p.w, t.intra, if better { blocks[n].less } else { blocks[n].plain }, 1) }
+    }
+}
+
+fn Pen.write_levels(mut p: Pen, t: Tables, m: mpeg2enc.Trial) {
+    for n in 0u64..6 { if m.pattern & (32 >> n) != 0 { put_levels(mut p.w, t.inter, m.levels[n], 0) } }
+}
+
+fn Pen.write_vector(mut p: Pen, v: mpeg2enc.Vector, last: mpeg2enc.Vector, f: u64) {
+    put_motion(mut p.w, v.x - last.x, f)
+    put_motion(mut p.w, v.y - last.y, f)
+}
+
+/// Writes a macroblock of an I or P picture.
+fn Pen.write_forward(mut p: Pen, plan: Plan, t: Tables, m: Made, mx: u64, my: u64) {
+    p.row[mx] = m.ahead
+    if m.way == .Intra { p.write_intra(plan, t, m, mx); return }
+    if m.way == .Skip { p.w.put(1, 1); return }
+    let left = if mx > 0 { p.row[mx - 1] } else { mpeg2enc.STILL }
+    let guess = expected(left, p.above, mx, my, p.row.len())
+    p.w.put(0, 1)
+    put_kind(mut p.w, KIND_P, m.levels.pattern & 3)
+    let (code, length, _) = COVER[(m.levels.pattern >> 2) ^ 15]
+    p.w.put(code, length)
+    p.write_vector(m.ahead, guess, plan.ahead)
+    p.write_levels(t, m.levels)
+}
+
+/// Writes a row of a B picture.
+fn Pen.write_between(mut p: Pen, plan: Plan, t: Tables, row: [Made]) {
+    let ahead = mpeg2enc.STILL
+    let back = mpeg2enc.STILL
+    for m in row {
+        if m.way == .Skip { continue }
+        let bare = m.levels.pattern == 0
+        if bare && m.way == .Direct { p.w.put(1, 1); continue }
+        p.w.put(if bare { 1 } else { 0 }, 2)
+        p.w.put(1, match m.way { .Direct => 1, .Both => 2, .Back => 3, _ => 4 })
+        if !bare { p.w.put(m.levels.pattern, 6) }
+        // The quantizer stays.
+        if !bare && m.way != .Direct { p.w.put(0, 1) }
+        // A direct macroblock may correct its vectors. This one does not.
+        if m.way == .Direct { p.w.put(3, 2) }
+        if m.way == .Ahead || m.way == .Both { p.write_vector(m.ahead, ahead, plan.ahead); ahead = m.ahead }
+        if m.way == .Back || m.way == .Both { p.write_vector(m.back, back, plan.back); back = m.back }
+        p.write_levels(t, m.levels)
+    }
+}
+
+/// Writes all macroblocks and the bits that end a picture.
+fn Pen.write_rows(mut p: Pen, plan: Plan, t: Tables, rows: [Row]) {
+    for my in 0..rows.len() {
+        if plan.kind == .B {
+            p.write_between(plan, t, rows[my].made)
+        } else {
+            for mx in 0..rows[my].made.len() { p.write_forward(plan, t, rows[my].made[mx], mx, my) }
+            std.mem.swap(mut p.above, mut p.row)
+            for n in 0u64..3 { p.planes[n].next_row() }
+        }
+    }
+    let rest = 8 - p.w.size() % 8
+    p.w.put((1u64 << (rest - 1)) - 1, rest)
+    p.w.align()
+}
