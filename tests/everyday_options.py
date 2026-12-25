@@ -53,4 +53,23 @@ for codec in ("libx264", "libx265"):
             assert Path("out.mp4").stat().st_size > coarse
 run("-i", "a.y4m", "-qmax", "52", "bad.mp4", refusal="-qmax")
 run("-i", "a.y4m", "-force_key_frames", "expr:bad(t)", "bad.mp4", refusal="-force_key_frames")
+
+def report(data):
+    return dict(line.split("=", 1) for line in data.decode().splitlines() if "=" in line)
+
+
+args = ["-i", "a.y4m", "-c:v", "libx264", "-bf", "0"]
+ff("-progress", "oracle.txt", *args, "ref.mp4")
+oracle = report(Path("oracle.txt").read_bytes())
+for dest in ("-", "pipe:1", "pipe:2", "status.txt"):
+    result = run("-progress", dest, "-benchmark", *args, "out.mp4")
+    assert b"bench: utime=" in result.stderr and b" stime=" in result.stderr and b" rtime=" in result.stderr
+    data = result.stderr if dest == "pipe:2" else result.stdout
+    status = report(Path(dest).read_bytes() if dest == "status.txt" else data)
+    assert int(status["total_size"]) == Path("out.mp4").stat().st_size
+    for key in ("frame", "out_time_us", "out_time_ms", "out_time", "progress"):
+        assert status[key] == oracle[key], (key, status, oracle)
+    for key in ("fps", "stream_0_0_q", "bitrate", "speed", "dup_frames", "drop_frames"):
+        assert status[key]
+run("-progress", "a.y4m", *args, "bad.mp4", refusal="-progress")
 print(f"{checks} cases passed")
