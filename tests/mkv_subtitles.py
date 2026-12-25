@@ -165,9 +165,6 @@ def test_extract(tmp):
         bmpeg("-i", film(tmp), "-map", f"0:s:{number}", "-c", "copy", ours)
         ffmpeg("-i", film(tmp), "-map", f"0:s:{number}", "-c", "copy", theirs)
         a, b = ours.read_bytes(), theirs.read_bytes()
-        if ext == "vtt":
-            # FFmpeg leaves out the hours when they are zero; both forms are WebVTT.
-            a = a.replace(b"00:00:0", b"00:0")
         assert a.split() == b.split() if ext == "vtt" else a == b, (ext, a, b)
     # The first subtitle track is the default, and SubRip and WebVTT turn into each other.
     bmpeg("-i", film(tmp), tmp / "first.srt")

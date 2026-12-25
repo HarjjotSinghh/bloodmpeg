@@ -173,7 +173,7 @@ def refusals(folder):
             (["-crf", "20"], "does not take the options of H.264"), (["-q:v", "3", "-b:v", "1M"], "either -q:v or -b:v"),
             (["-q:v", "0"], ""), (["-q:v", "32"], ""), (["-g", "601"], "-g"), (["-bf", "17"], ""),
             (["-pix_fmt", "yuv422p10le"], "yuv420p"), (["-profile:v", "3"], "need ProRes"), (["-maxrate", "1M"], "-b:v"),
-            (["-c:a", "pcm_s16le"], "takes -c:a"), (["-movflags", "frag_keyframe+empty_moov"], "-movflags")):
+            (["-c:a", "pcm_s16le"], "takes -c:a"), (["-movflags", "rtphint"], "-movflags")):
         bmpeg(*base, *more, out, reject=text)
         assert not out.exists()
     for name in ("out.ts", "out.webm", "out.mpg", "out.m2v"):
