@@ -10,12 +10,14 @@ The samples must be identical too, except where a case names a tolerance:
 
   * aresample: both use windowed-sinc conversion with different kernels. Frame counts are exact,
     and the signal-to-noise ratio between the two outputs on a smooth signal must exceed 50 dB.
+  * equalizer, bass, treble, highpass and lowpass away from x86: FFmpeg rounds differently there.
 
 Broken chains are refused with an explanation; the cases below check the refusal and that no output
 file is left behind. The loudness, dynamics and tempo filters have their own suite, audio_dynamics.py.
 """
 import math
 import os
+import platform
 import random
 import struct
 import subprocess
@@ -94,6 +96,18 @@ def snr(a, b):
     signal = sum(x * x for x in a) or 1
     noise = sum((x - y) ** 2 for x, y in zip(a, b)) or 1e-9
     return 10 * math.log10(signal / noise)
+
+
+# FFmpeg's compiler joins a product and a sum into one rounding on ARM, but not on x86. Its float filters
+# feed that back into themselves, so their results differ a little between the two. bmpeg follows x86.
+SAME_ROUNDING = platform.machine() in ("x86_64", "AMD64")
+
+
+def compare_rounded(label, source, spec, tolerance=0):
+    """Like `compare` on x86. Elsewhere the difference has to stay 60 dB below the sound."""
+    if SAME_ROUNDING:
+        return compare(label, source, spec, tolerance)
+    return compare(label, source, spec, minimum_snr=60)
 
 
 def compare(label, source, spec, tolerance=0, minimum_snr=None, extra=()):
@@ -182,12 +196,15 @@ def biquad_cases():
         (stereo, "treble=g=3:f=8000:t=k:w=3"), (mono, "treble=g=-9"),
         (stereo, "bass=g=6,treble=g=-3"), (stereo, "equalizer=f=1000:g=3,bass=g=3:f=150"),
         (stereo, "atrim=start=0.2,treble=g=4,adelay=10"),
-        (stereo, "highpass=f=1"), (stereo, "highpass=f=200"), (mono, "highpass=f=30:p=1"),
+        (stereo, "highpass=f=200"), (mono, "highpass=f=30:p=1"),
         (stereo, "lowpass=f=22000"), (mono, "lowpass=f=3000"), (stereo, "bass=f=20:g=12"),
     ]
+    if SAME_ROUNDING:
+        # So close to zero that its rounding errors grow to full scale: ARM gives another sound.
+        cases.append((stereo, "highpass=f=1"))
     for source, spec in cases:
-        compare("biquad", source, spec)
-    print(f"ok {len(cases)} biquad cases, all exact")
+        compare_rounded("biquad", source, spec)
+    print(f"ok {len(cases)} biquad cases" + (", all exact" if SAME_ROUNDING else ""))
     return len(cases)
 
 
@@ -202,7 +219,8 @@ def resample_cases():
              # Samples above full scale and between two 16-bit steps survive a change of rate in a float chain.
              (wide, "volume=4,aresample=48000,volume=0.25"), (wide, "bass=g=20,aresample=48000,volume=0.1"), (wide, "volume=0.002,aresample=48000,volume=300")]
     for source, spec in cases:
-        compare("resample", source, spec, minimum_snr=75)
+        rounded = "bass" in spec and not SAME_ROUNDING
+        compare("resample", source, spec, minimum_snr=60 if rounded else 75)
     compare("resample", wide, "aresample=44100")
     # -ar and -ac after a chain that ends in float clip last.
     after = [("volume=3", "-ar", "16000"), ("volume=3", "-ac", "1"), ("volume=3", "-ar", "48000", "-ac", "1"),
@@ -211,6 +229,68 @@ def resample_cases():
         compare("convert", wide, spec, minimum_snr=50, extra=extra)
     print(f"ok {len(cases) + 1 + len(after)} resample cases, frame counts exact")
     return len(cases) + 1 + len(after)
+
+
+def loudness(path):
+    """The RMS level in dB of the middle of a sound, decoded by FFmpeg."""
+    raw = work / "level.raw"
+    done = ffmpeg("-ss", "0.3", "-t", "0.4", "-i", path, "-map", "0:a", "-f", "s16le", raw)
+    assert done.returncode == 0, done.stderr
+    values = struct.unpack("<%dh" % (raw.stat().st_size // 2), raw.read_bytes())
+    return 10 * math.log10(sum(v * v for v in values) / len(values))
+
+
+def level_cases():
+    """-ac into lossy codecs. FFmpeg mixes between floats at full gain and is quieter elsewhere, so
+    the level depends on the source and on the encoder. The coded sounds differ by a little."""
+    stereo = "0.2*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)"
+    six = "|".join(f"0.1*sin(2*PI*{f}*t)" for f in (440, 440, 440, 60, 440, 440)) + ":c=5.1"
+    codecs = os.environ.get("BMPEG_TEST_CODECS") == "1"
+    outputs = ["m4a", "wav"] + (["mp3", "opus"] if codecs else [])
+    sources = [(stereo, "16.wav", "pcm_s16le"), (stereo, "24.wav", "pcm_s24le"), (stereo, "f.wav", "pcm_f32le"),
+               (stereo, "a.m4a", "aac"), (six, "16.wav", "pcm_s16le"), (six, "f.wav", "pcm_f32le"),
+               (six, "a.m4a", "aac"), (six, "a.ac3", "ac3")]
+    if codecs:
+        sources += [(stereo, "m.mp3", "libmp3lame"), (stereo, "o.opus", "libopus")]
+    count = 0
+    for number, (wave, suffix, codec) in enumerate(sources):
+        source = work / f"level{number}{suffix}"
+        made = ffmpeg("-f", "lavfi", "-i", f"aevalsrc={wave}:s=48000:d=1", "-c:a", codec, source)
+        assert made.returncode == 0, made.stderr
+        for channels in ("1", "2") if wave is six else ("1",):
+            for suffix in outputs:
+                ours, theirs = work / f"level.{suffix}", work / f"wanted.{suffix}"
+                ours.unlink(missing_ok=True)
+                bmpeg("-i", source, "-ac", channels, ours)
+                done = ffmpeg("-i", source, "-ac", channels, theirs)
+                assert done.returncode == 0, done.stderr
+                gap = loudness(ours) - loudness(theirs)
+                assert abs(gap) < 0.3, (source.name, channels, suffix, gap)
+                count += 1
+    # The same from films, whose sound takes other readers.
+    video = ("-f", "lavfi", "-i", "testsrc2=size=64x64:rate=25:duration=1")
+    films = [(stereo, "a.mp4", "aac"), (stereo, "l.mp4", "alac"), (six, "d.mp4", "ac3"),
+             (stereo, "16.mov", "pcm_s16le"), (stereo, "f.mov", "pcm_f32le")]
+    for number, (wave, suffix, codec) in enumerate(films):
+        source = work / f"film{number}{suffix}"
+        made = ffmpeg(*video, "-f", "lavfi", "-i", f"aevalsrc={wave}:s=48000:d=1", "-c:v", "libx264",
+                      "-pix_fmt", "yuv420p", "-c:a", codec, source)
+        assert made.returncode == 0, made.stderr
+        for suffix in ["mp4"] + outputs:
+            ours, theirs = work / f"level.{suffix}", work / f"wanted.{suffix}"
+            ours.unlink(missing_ok=True)
+            plain = () if suffix == "mp4" else ("-vn",)
+            bmpeg("-i", source, *plain, "-ac", "1", ours)
+            done = ffmpeg("-i", source, *plain, "-ac", "1", theirs)
+            assert done.returncode == 0, done.stderr
+            gap = loudness(ours) - loudness(theirs)
+            assert abs(gap) < 0.3, (source.name, suffix, gap)
+            count += 1
+    # A filter that reports runs on the mix of more than two channels.
+    noted = bmpeg("-i", work / "level4" "16.wav", "-af", "volumedetect", "-ac", "2", work / "noted.m4a")
+    assert b"max_volume" in noted.stderr, noted.stderr
+    print(f"ok {count + 1} mix level cases")
+    return count + 1
 
 
 def chain_with_filters():
@@ -222,7 +302,7 @@ def chain_with_filters():
                ("bass=g=20,volume=0.1", 0), ("bass=g=20,alimiter=limit=0.3", 1), ("bass=g=20,ebur128,volume=0.1", 0),
                ("afade=t=in:d=0.5,atrim=end=1.5", 0), ("adelay=50,afade=t=out:st=1.5:d=0.5", 0)]
     for spec, tolerance in untimed:
-        compare("chain", stereo, spec, tolerance)
+        compare_rounded("chain", stereo, spec, tolerance)
     # Samples keep their original times after atrim, and later filters read them, until asetpts resets them.
     timed = ["atrim=start=1,afade=d=2", "atrim=start=1,afade=t=out:st=1.5:d=0.5", "atrim=start=0.5,atrim=start=1",
              "atrim=start=0.5,atrim=end=1", "atrim=start=1,asetpts=PTS,afade=d=2",
@@ -231,7 +311,7 @@ def chain_with_filters():
              "atrim=start=1,atempo=1.5,afade=d=2", "atrim=start=1,adelay=500,afade=d=2",
              "atrim=start=1,aecho,afade=d=2", "atrim=start=0.3,atrim=start=0.6,atrim=end=1.1"]
     for spec in timed:
-        compare("chain", stereo, spec)
+        compare_rounded("chain", stereo, spec)
     print(f"ok {len(untimed) + len(timed)} chained cases")
     return len(untimed) + len(timed)
 
@@ -342,7 +422,7 @@ def main():
         rng = random.Random(7)
         write_wav(work / "neg.wav", 2, 8000, [rng.choice([-32768, -20001, -3, -2, -1, 0, 1, 2, 5, 17000, 32767])
                                               for _ in range(4000)] * 1)
-        total = (exact_cases() + biquad_cases() + resample_cases() + chain_with_filters()
+        total = (exact_cases() + biquad_cases() + resample_cases() + level_cases() + chain_with_filters()
                  + silence_cases() + flac_output() + refusals())
         print(f"ok {total} cases")
 

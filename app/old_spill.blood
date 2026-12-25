@@ -1,0 +1,140 @@
+namespace app
+
+// Writing an AVI file as it is made. The pictures come from the packets of an MP4 file in memory, or
+// for Motion JPEG from a temporary file next to the output, so that their size is not limited by
+// the memory. The output is written in pieces too.
+
+/// How much is read or written at a time, unless one picture is larger.
+const OLD_PIECE: u64 = 8388608
+
+/// The coded pictures for an AVI file, in the order of decoding. They lie one after the other in the
+/// file `spill`, or in `packets` when that has no name.
+struct OldReel {
+    codec: str
+    width: u64
+    height: u64
+    frame_ns: u64
+    spill: str = ""
+    packets: Vec<Vec<u8>> = []
+    sizes: Vec<u64> = []
+    /// When each picture is shown, in nanoseconds.
+    stamps: Vec<u64> = []
+    keys: Vec<bool> = []
+}
+
+/// Writes all of `data` at position `at`.
+fn old_put(fd: std.os.Fd, at: u64, data: [u8], path: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, data[done..data.len()])?
+        if n == 0 { fail Problem { message: "cannot write $path" } }
+        done += n
+    }
+}
+
+/// Adds pictures to the temporary file, which is made for the first ones.
+fn old_spill(path: str, at: u64, data: [u8]) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, if at == 0 { .CreateNew } else { .ReadWrite })?
+    defer std.sys.Fs.close_quiet(move fd)
+    old_put(fd, at, data, path)?
+}
+
+priv fn old_spill_read(path: str, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, at, size)?
+}
+
+/// Removes a file that was left unfinished. Devices and pipes stay.
+fn old_drop(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() && carry_exists(path) { carry_remove(path) }
+}
+
+/// What `convert` returns in place of a file when the pictures went to a temporary one: the picture
+/// size, the frame period, and the size and time of each picture.
+fn old_reel_list(size: Geometry, frame_ns: u64, sizes: [u64], stamps: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(24 + sizes.len() * 16)
+    for v in [size.w, size.h, frame_ns] { out.push_u64_le(v) }
+    for i in 0..sizes.len() {
+        out.push_u64_le(sizes[i])
+        out.push_u64_le(stamps[i])
+    }
+    out
+}
+
+fn old_reel_read(list: [u8], spill: str) -> OldReel fails { Problem } {
+    old_refuse(list.len() < 40, "no video frames")?
+    let r = OldReel {
+        codec: "MJPG", width: std.bytes.load_u64_le(list, 0), height: std.bytes.load_u64_le(list, 8)
+        frame_ns: std.bytes.load_u64_le(list, 16), spill: spill.clone()
+    }
+    for i in 0..(list.len() - 24) / 16 {
+        r.sizes.push(std.bytes.load_u64_le(list, 24 + i * 16))
+        r.stamps.push(std.bytes.load_u64_le(list, 32 + i * 16))
+        r.keys.push(true)
+    }
+    move r
+}
+
+priv fn old_avi_problem(e: avi.Error) -> Problem { Problem { message: "AVI: ${e.reason}" } }
+
+/// Writes the file that `path` names, which has to be new, and returns its size.
+fn old_avi_save(path: str, reel: OldReel, plan: OldPlan, move track: Option<avi.Sound>) -> u64
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let shape = avi.Picture { codec: reel.codec.clone(), width: reel.width, height: reel.height, scale: plan.scale, rate: plan.rate }
+    let w = try { avi.Writer.new(move shape, move track, avi.SEGMENT)? } catch { e => fail old_avi_problem(e) }
+    cli_write_file(path, [])?
+    try { old_avi_stream(path, reel, plan, mut w)? } catch {
+        Problem { message } => {
+            old_drop(path)
+            fail Problem { message }
+        },
+        std.sys.IoError { path: at, kind } => {
+            old_drop(path)
+            fail std.sys.IoError { path: at, kind }
+        }
+    }
+    w.position()
+}
+
+priv fn old_avi_stream(path: str, reel: OldReel, plan: OldPlan, mut w: avi.Writer) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (next, from, slot) = (0u64, 0u64, 0u64)
+    while next < plan.slots.len() {
+        let (last, size) = (next, 0u64)
+        while last < plan.slots.len() && (last == next || size + reel.sizes[last] <= OLD_PIECE) {
+            size += reel.sizes[last]
+            last += 1
+        }
+        let piece: Vec<u8> = if reel.spill.is_empty() { [] } else { old_spill_read(reel.spill, from, size)? }
+        from += size
+        let at: u64 = 0
+        for i in next..last {
+            // An empty chunk leaves the picture before it on screen.
+            while slot < plan.slots[i] { old_avi_frame(mut w, [], false)?; slot += 1 }
+            let end = at + reel.sizes[i]
+            old_avi_frame(mut w, if reel.spill.is_empty() { reel.packets[i].view_of() } else { piece[at..end] }, reel.keys[i])?
+            at = end
+            slot += 1
+        }
+        next = last
+        old_avi_flush(fd, mut w, path)?
+    }
+    try { w.finish()? } catch { e => fail old_avi_problem(e) }
+    old_avi_flush(fd, mut w, path)?
+    for p in w.patches() {
+        let bytes: Vec<u8> = []
+        bytes.push_u32_le(p.value)
+        old_put(fd, p.at, bytes, path)?
+    }
+}
+
+priv fn old_avi_frame(mut w: avi.Writer, data: [u8], key: bool) fails { Problem } {
+    try { w.frame(data, key)? } catch { e => fail old_avi_problem(e) }
+}
+
+priv fn old_avi_flush(fd: std.os.Fd, mut w: avi.Writer, path: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let at = w.position() - w.waiting()
+    old_put(fd, at, w.take(), path)?
+}
