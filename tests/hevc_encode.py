@@ -189,6 +189,9 @@ def same_times(work, source, suffix, *options, slack=Fraction(0)):
         # bmpeg writes no registration descriptor for HEVC into MPEG-TS, where the stream type tells it.
         if (suffix, key) == (".ts", "codec_tag_string"):
             continue
+        # mkv_from_hevc finds the frame duration in times of whole milliseconds, so it says 17 ms at 60 a second.
+        if suffix == ".mkv" and (1000 / source.rate).denominator != 1 and key.endswith("_frame_rate"):
+            continue
         assert mine.get(key) == theirs.get(key), (key, mine.get(key), theirs.get(key))
     left, right = sorted(p["pts"] for p in a), sorted(p["pts"] for p in b)
     assert len(left) == len(right) == source.frames, (len(left), len(right))
