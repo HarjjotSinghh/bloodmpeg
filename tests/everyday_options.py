@@ -1,0 +1,46 @@
+"""Compare native keyframe schedules with FFmpeg. Run with an absolute bmpeg path."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+binary = str(Path(sys.argv[1]).resolve())
+work = tempfile.TemporaryDirectory(prefix="bmpeg-options-")
+os.chdir(work.name)
+checks = 0
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], check=True, timeout=30)
+
+
+def packets(path):
+    data = subprocess.check_output(["ffprobe", "-v", "error", "-show_packets", "-select_streams",
+                                    "v", "-of", "json", path], timeout=10)
+    return sorted((float(p["pts_time"]), "K" in p["flags"]) for p in json.loads(data)["packets"])
+
+
+def run(*args, refusal=None):
+    global checks
+    result = subprocess.run([binary, "-y", *args], capture_output=True, timeout=30,
+                            env={**os.environ, "PATH": "/nonexistent"})
+    if refusal:
+        assert result.returncode and refusal.encode() in result.stderr, (args, result.stderr)
+    else:
+        assert result.returncode == 0, (args, result.stderr)
+    checks += 1
+    return result
+
+
+ff("-f", "lavfi", "-i", "testsrc2=s=64x64:r=4:d=4", "-pix_fmt", "yuv420p", "a.y4m")
+for codec in ("libx264", "libx265"):
+    base = ["-i", "a.y4m", "-c:v", codec]
+    for spec in ("0,1.5,3", "expr:gte(t,n_forced*1)", "expr:eq(mod(n,5),0)"):
+        args = [*base, "-force_key_frames", spec]
+        ff(*args, "ref.mp4")
+        run(*args, "out.mp4")
+        assert packets("out.mp4") == packets("ref.mp4"), (args, packets("out.mp4"), packets("ref.mp4"))
+run("-i", "a.y4m", "-force_key_frames", "expr:bad(t)", "bad.mp4", refusal="-force_key_frames")
+print(f"{checks} cases passed")
