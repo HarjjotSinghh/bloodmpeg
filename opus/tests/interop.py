@@ -20,9 +20,8 @@ def convert(mode, rate, source, target):
 
 
 def samples(name):
-    """PCM as FFmpeg sees it, through libopus when the file is Opus."""
-    codec = ["-c:a", "libopus"] if name.endswith((".opus", ".ogg")) else []
-    out = ffmpeg(*codec, "-i", path(name), "-f", "s16le", "-c:a", "pcm_s16le", "-")
+    """PCM as FFmpeg reads it, with its own decoder when the file is Opus."""
+    out = ffmpeg("-i", path(name), "-f", "s16le", "-c:a", "pcm_s16le", "-")
     assert not out.stderr, out.stderr
     return array.array("h", out.stdout)
 
