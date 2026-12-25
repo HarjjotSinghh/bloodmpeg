@@ -1,0 +1,438 @@
+namespace vp8enc
+
+// Key frames: every macroblock is tried with the modes that the effort allows, and the one with the
+// best balance of size and error stays.
+
+/// Planes of whole macroblocks. `hidden` says for each macroblock that nobody can see it.
+struct Picture { wide: u64, high: u64, y: Vec<u8>, u: Vec<u8>, v: Vec<u8>, hidden: Vec<bool> }
+
+/// A plane of whole blocks of `n` pixels, with the last column and the last row repeated.
+priv fn padded(from: [u8], w: u64, h: u64, wide: u64, high: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(wide * high)
+    for y in 0..high {
+        let row = from[std.num.min(y, h - 1) * w..std.num.min(y, h - 1) * w + w]
+        out.push_bytes(row)
+        for _ in w..wide { out.push(row[w - 1]) }
+    }
+    out
+}
+
+fn Picture.new(yuv: [u8], hidden: [bool], w: u64, h: u64) -> Picture {
+    let (wide, high) = ((w + 15) / 16, (h + 15) / 16)
+    let (half, low) = ((w + 1) / 2, (h + 1) / 2)
+    let u = w * h
+    let v = u + half * low
+    Picture {
+        wide, high, y: padded(yuv[0..u], w, h, wide * 16, high * 16)
+        u: padded(yuv[u..v], half, low, wide * 8, high * 8), v: padded(yuv[v..v + half * low], half, low, wide * 8, high * 8)
+        hidden: if hidden.is_empty() { Vec.filled<bool>(wide * high, false) } else { std.slice.to_vec(hidden) }
+    }
+}
+
+/// One way to code the luma or the chroma of a macroblock: levels of 16 for each block, how many of
+/// them count, and the pixels.
+struct Way { score: u64, mode: u64, levels: Vec<i32>, counts: Vec<u64>, pixels: Vec<u8> }
+
+priv fn Way.new() -> Way {
+    Way { score: 0, mode: 0, levels: Vec.filled<i32>(17 * 16, 0), counts: Vec.filled<u64>(17, 0), pixels: Vec.filled<u8>(256, 0) }
+}
+
+/// The block of luma means comes after the 16 luma blocks.
+priv const MEAN_BLOCK: u64 = 16
+
+/// How many neighbours a macroblock has in the lists of blocks with levels: 4 of luma, 2 of each
+/// chroma plane, and the one of the means.
+priv const NEAR: u64 = 9
+
+/// How many of the 4x4 modes are tried with all steps, by effort.
+priv const FINE_TRIES: [u64; 7] = [0, 1, 2, 4, 10, 10, 10]
+
+/// The state while a picture is coded.
+struct Coder {
+    from: Picture
+    /// The decoded picture.
+    y: Vec<u8>
+    u: Vec<u8>
+    v: Vec<u8>
+    segments: Segments
+    costs: Costs
+    modes: ModeCosts
+    tries: u64
+    tokens: Tokens = Tokens {}
+    macros: Vec<Macro> = []
+    /// The 4x4 modes, 16 for every macroblock.
+    fine: Vec<u8>
+    /// The blocks above and to the left that have levels, and their 4x4 modes.
+    tops: Vec<u64>
+    sides: Vec<u64>
+    above: Vec<u8>
+    side: Vec<u8>
+    /// Coefficients at work, the way that is tried, and the best one of luma and of chroma.
+    c: Vec<i32>
+    means: Vec<i32>
+    trial: Way
+    luma: Way
+    chroma: Way
+}
+
+fn Coder.new(move from: Picture, move segments: Segments, effort: u64) -> Coder {
+    let costs = Costs.new()
+    let modes = ModeCosts.new(costs)
+    let n = from.wide * from.high
+    Coder {
+        y: Vec.filled<u8>(n * 256, 0), u: Vec.filled<u8>(n * 64, 0), v: Vec.filled<u8>(n * 64, 0)
+        fine: Vec.filled<u8>(n * 16, 0), tops: Vec.filled<u64>(from.wide * NEAR, 0), sides: Vec.filled<u64>(NEAR, 0)
+        above: Vec.filled<u8>(from.wide * 4, 0), side: Vec.filled<u8>(4, 0)
+        from, segments, costs, modes, tries: FINE_TRIES[effort]
+        c: Vec.filled<i32>(256, 0), means: Vec.filled<i32>(16, 0), trial: Way.new(), luma: Way.new(), chroma: Way.new()
+    }
+}
+
+/// Codes all macroblocks with the probabilities known so far.
+fn Coder.pass(mut c: Coder) {
+    c.tokens = Tokens {}
+    c.macros = []
+    std.slice.fill(mut c.tops[0..c.tops.len()], 0)
+    std.slice.fill(mut c.above[0..c.above.len()], 0)
+    for y in 0..c.from.high {
+        std.slice.fill(mut c.sides[0..NEAR], 0)
+        std.slice.fill(mut c.side[0..4], 0)
+        for x in 0..c.from.wide { c.macroblock(x, y) }
+    }
+}
+
+priv fn Coder.macroblock(mut c: Coder, x: u64, y: u64) {
+    let i = y * c.from.wide + x
+    let s = c.segments.list[c.segments.map[i].to_u64()]
+    if c.from.hidden[i] {
+        c.hide(x, y)
+    } else {
+        for mode in 0u64..4 { c.try_whole(s, mode, x, y) }
+        if c.tries > 0 { c.try_fine(s, x, y) }
+        if c.luma.mode != vp8dec.FINE { keep_pixels(c.luma.pixels, mut c.y, y * 256 * c.from.wide + x * 16, c.from.wide * 16, 16) }
+        for mode in 0u64..4 { c.try_chroma(s, mode, x, y) }
+        let at = y * 64 * c.from.wide + x * 8
+        keep_pixels(c.chroma.pixels[0..64], mut c.u, at, c.from.wide * 8, 8)
+        keep_pixels(c.chroma.pixels[64..128], mut c.v, at, c.from.wide * 8, 8)
+    }
+    let mb = Macro { luma: c.luma.mode, chroma: c.chroma.mode, segment: c.segments.map[i].to_u64() }
+    let some: u64 = 0
+    for n in c.luma.counts { some += n }
+    for n in c.chroma.counts { some += n }
+    mb.bare = some == 0
+    if mb.luma != vp8dec.FINE {
+        std.slice.fill(mut c.above[x * 4..x * 4 + 4], mb.luma.to_u8())
+        std.slice.fill(mut c.side[0..4], mb.luma.to_u8())
+    }
+    c.emit(mb, x)
+    c.macros.push(mb)
+}
+
+// A macroblock that nobody sees is as flat as it can be and has no levels.
+priv fn Coder.hide(mut c: Coder, x: u64, y: u64) {
+    let wide = c.from.wide
+    vp8dec.predict_square(mut c.y, y * 256 * wide + x * 16, wide * 16, 16, vp8dec.DC, y > 0, x > 0)
+    vp8dec.predict_square(mut c.u, y * 64 * wide + x * 8, wide * 8, 8, vp8dec.DC, y > 0, x > 0)
+    vp8dec.predict_square(mut c.v, y * 64 * wide + x * 8, wide * 8, 8, vp8dec.DC, y > 0, x > 0)
+    c.luma.mode = vp8dec.DC
+    c.chroma.mode = vp8dec.DC
+    std.slice.fill(mut c.luma.counts[0..17], 0)
+    std.slice.fill(mut c.chroma.counts[0..17], 0)
+}
+
+// Writes a square block of kept pixels back into a plane.
+priv fn keep_pixels(from: [u8], mut to: [u8], at: u64, stride: u64, n: u64) {
+    for y in 0..n { for x in 0..n { to[at + y * stride + x] = from[y * n + x] } }
+}
+
+priv fn take_pixels(from: [u8], at: u64, stride: u64, n: u64, mut to: [u8]) {
+    for y in 0..n { for x in 0..n { to[y * n + x] = from[at + y * stride + x] } }
+}
+
+// Whether a block has levels, as its neighbours count it.
+@inline(always)
+priv fn some(count: u64) -> u64 { if count > 0 { 1 } else { 0 } }
+
+// Codes luma with one mode for all of it. The best way so far stays in `c.luma`.
+@overflow(wrap)
+priv fn Coder.try_whole(mut c: Coder, s: Segment, mode: u64, x: u64, y: u64) {
+    let stride = c.from.wide * 16
+    let at = y * 16 * stride + x * 16
+    vp8dec.predict_square(mut c.y, at, stride, 16, mode, y > 0, x > 0)
+    for i in 0u64..16 { forward(c.from.y, c.y, at + (i >> 2) * 4 * stride + (i & 3) * 4, stride, mut c.c[i * 16..i * 16 + 16]) }
+    gather_means(c.c, mut c.means)
+    let tops = [c.tops[x * NEAR], c.tops[x * NEAR + 1], c.tops[x * NEAR + 2], c.tops[x * NEAR + 3]]
+    let sides = [c.sides[0], c.sides[1], c.sides[2], c.sides[3]]
+    let n = s.means.squash(mut c.means, 0, mut c.trial.levels[256..272])
+    c.trial.counts[MEAN_BLOCK] = n
+    let bits = c.modes.luma[mode] + c.costs.block(vp8dec.MEANS, 0, c.tops[x * NEAR + 8] + c.sides[8], c.trial.levels[256..272], n)
+    for i in 0u64..16 {
+        let n = s.luma.squash(mut c.c[i * 16..i * 16 + 16], 1, mut c.trial.levels[i * 16..i * 16 + 16])
+        c.trial.counts[i] = n
+        bits += c.costs.block(vp8dec.REST, 1, tops[i & 3] + sides[i >> 2], c.trial.levels[i * 16..i * 16 + 16], n)
+        tops[i & 3] = some(n)
+        sides[i >> 2] = some(n)
+    }
+    vp8dec.spread_means(c.means, mut c.c)
+    for i in 0u64..16 {
+        if c.trial.counts[i] > 0 || c.c[i * 16] != 0 {
+            vp8dec.add_block(mut c.c[i * 16..i * 16 + 16], mut c.y, at + (i >> 2) * 4 * stride + (i & 3) * 4, stride)
+        }
+    }
+    let score = distance(c.from.y, c.y, at, stride, 16) * 256 + bits * s.price
+    if mode > 0 && score >= c.luma.score { return }
+    c.trial.score = score
+    c.trial.mode = mode
+    take_pixels(c.y, at, stride, 16, mut c.trial.pixels)
+    std.mem.swap(mut c.trial, mut c.luma)
+}
+
+priv fn four(p: [u8], at: u64) -> [u8; 4] { [p[at], p[at + 1], p[at + 2], p[at + 3]] }
+
+// The pixels above and to the right of a macroblock, which the last blocks of all four rows use.
+priv fn above_right(p: [u8], stride: u64, at: u64, x: u64, y: u64, wide: u64) -> [u8; 4] {
+    if y == 0 { return [127, 127, 127, 127] }
+    if x + 1 < wide { return four(p, at + 16 - stride) }
+    let v = p[at + 15 - stride]
+    [v, v, v, v]
+}
+
+// Codes luma with a mode for each 4x4 block. That becomes the way of `c.luma` when it is better, and
+// then its pixels are in place.
+@overflow(wrap)
+priv fn Coder.try_fine(mut c: Coder, s: Segment, x: u64, y: u64) {
+    let stride = c.from.wide * 16
+    let at = y * 16 * stride + x * 16
+    let tops = [c.tops[x * NEAR], c.tops[x * NEAR + 1], c.tops[x * NEAR + 2], c.tops[x * NEAR + 3]]
+    let sides = [c.sides[0], c.sides[1], c.sides[2], c.sides[3]]
+    let above = [c.above[x * 4].to_u64(), c.above[x * 4 + 1].to_u64(), c.above[x * 4 + 2].to_u64(), c.above[x * 4 + 3].to_u64()]
+    let side = [c.side[0].to_u64(), c.side[1].to_u64(), c.side[2].to_u64(), c.side[3].to_u64()]
+    let score = c.modes.luma[vp8dec.FINE] * s.price
+    let corner = above_right(c.y, stride, at, x, y, c.from.wide)
+    let first = (y * c.from.wide + x) * 16
+    for i in 0u64..16 {
+        let (col, row) = (i & 3, i >> 2)
+        let to = at + row * 4 * stride + col * 4
+        let right = if col == 3 { corner } else if y == 0 && row == 0 { [127u8, 127, 127, 127] } else { four(c.y, to + 4 - stride) }
+        let edge = vp8dec.fine_edge(c.y, to, stride, y > 0 || row > 0, x > 0 || col > 0, right)
+        let near = (above[col] * 10 + side[row]) * FINE_MODES
+        let (best, mode) = c.fine_block(s, i, to, edge, near, tops[col] + sides[row])
+        score += best
+        if score >= c.luma.score { return }
+        c.fine[first + i] = mode.to_u8()
+        above[col] = mode
+        side[row] = mode
+        tops[col] = some(c.trial.counts[i])
+        sides[row] = some(c.trial.counts[i])
+    }
+    c.trial.score = score
+    c.trial.mode = vp8dec.FINE
+    c.trial.counts[MEAN_BLOCK] = 0
+    std.mem.swap(mut c.trial, mut c.luma)
+    for i in 0u64..4 {
+        c.above[x * 4 + i] = above[i].to_u8()
+        c.side[i] = side[i].to_u8()
+    }
+}
+
+// Finds the mode of 4x4 block `i`, leaves its levels in the trial and its pixels in place, and returns
+// its score and the mode. `near` is the place of the costs of its modes.
+@overflow(wrap)
+priv fn Coder.fine_block(mut c: Coder, s: Segment, i: u64, to: u64, edge: [i64; 15], near: u64, next: u64) -> (u64, u64) {
+    let stride = c.from.wide * 16
+    let rough: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if c.tries < FINE_MODES {
+        for mode in 0..FINE_MODES {
+            vp8dec.predict_fine(mut c.y, to, stride, mode, edge)
+            rough[mode] = distance(c.from.y, c.y, to, stride, 4) * 256 + c.modes.fine[near + mode] * s.price
+        }
+    }
+    let best = std.u64.MAX
+    let kept: u64 = 0
+    let pixels: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for k in 0..c.tries {
+        let mode = k
+        if c.tries < FINE_MODES {
+            for m in 0..FINE_MODES { if rough[m] < rough[mode] { mode = m } }
+            rough[mode] = std.u64.MAX
+        }
+        vp8dec.predict_fine(mut c.y, to, stride, mode, edge)
+        forward(c.from.y, c.y, to, stride, mut c.c[0..16])
+        // The levels of the mode at work stand where a whole mode has its means.
+        let n = s.luma.squash(mut c.c[0..16], 0, mut c.trial.levels[256..272])
+        if n > 0 { vp8dec.add_block(mut c.c[0..16], mut c.y, to, stride) }
+        let bits = c.modes.fine[near + mode] + c.costs.block(vp8dec.WHOLE, 0, next, c.trial.levels[256..272], n)
+        let score = distance(c.from.y, c.y, to, stride, 4) * 256 + bits * s.price
+        if score >= best { continue }
+        best = score
+        kept = mode
+        c.trial.counts[i] = n
+        for j in 0u64..16 { c.trial.levels[i * 16 + j] = c.trial.levels[256 + j] }
+        take_pixels(c.y, to, stride, 4, mut pixels)
+    }
+    keep_pixels(pixels, mut c.y, to, stride, 4)
+    (best, kept)
+}
+
+// Codes both chroma planes with one mode. The best way so far stays in `c.chroma`.
+@overflow(wrap)
+priv fn Coder.try_chroma(mut c: Coder, s: Segment, mode: u64, x: u64, y: u64) {
+    let stride = c.from.wide * 8
+    let at = y * 8 * stride + x * 8
+    vp8dec.predict_square(mut c.u, at, stride, 8, mode, y > 0, x > 0)
+    vp8dec.predict_square(mut c.v, at, stride, 8, mode, y > 0, x > 0)
+    let bits = c.modes.chroma[mode]
+    for plane in 0u64..2 {
+        let top = x * NEAR + 4 + plane * 2
+        let tops = [c.tops[top], c.tops[top + 1]]
+        let sides = [c.sides[4 + plane * 2], c.sides[5 + plane * 2]]
+        for k in 0u64..4 {
+            let i = plane * 4 + k
+            let to = at + (k >> 1) * 4 * stride + (k & 1) * 4
+            if plane == 0 { forward(c.from.u, c.u, to, stride, mut c.c[0..16]) } else { forward(c.from.v, c.v, to, stride, mut c.c[0..16]) }
+            let n = s.chroma.squash(mut c.c[0..16], 0, mut c.trial.levels[i * 16..i * 16 + 16])
+            c.trial.counts[i] = n
+            bits += c.costs.block(vp8dec.CHROMA, 0, tops[k & 1] + sides[k >> 1], c.trial.levels[i * 16..i * 16 + 16], n)
+            tops[k & 1] = some(n)
+            sides[k >> 1] = some(n)
+            if n == 0 { continue }
+            if plane == 0 { vp8dec.add_block(mut c.c[0..16], mut c.u, to, stride) } else { vp8dec.add_block(mut c.c[0..16], mut c.v, to, stride) }
+        }
+    }
+    let score = (distance(c.from.u, c.u, at, stride, 8) + distance(c.from.v, c.v, at, stride, 8)) * 256 + bits * s.price
+    if mode > 0 && score >= c.chroma.score { return }
+    c.trial.score = score
+    c.trial.mode = mode
+    for i in 8u64..17 { c.trial.counts[i] = 0 }
+    take_pixels(c.u, at, stride, 8, mut c.trial.pixels[0..64])
+    take_pixels(c.v, at, stride, 8, mut c.trial.pixels[64..128])
+    std.mem.swap(mut c.trial, mut c.chroma)
+}
+
+// Appends the levels of the chosen ways, and notes for later blocks which ones have any.
+priv fn Coder.emit(mut c: Coder, mb: Macro, x: u64) {
+    let top = x * NEAR
+    let whole = mb.luma != vp8dec.FINE
+    if mb.bare {
+        let n = if whole { NEAR } else { NEAR - 1 }
+        std.slice.fill(mut c.tops[top..top + n], 0)
+        std.slice.fill(mut c.sides[0..n], 0)
+        return
+    }
+    if whole {
+        let n = c.luma.counts[MEAN_BLOCK]
+        c.tokens.block(c.costs, vp8dec.MEANS, 0, c.tops[top + 8] + c.sides[8], c.luma.levels[256..272], n)
+        c.tops[top + 8] = some(n)
+        c.sides[8] = some(n)
+    }
+    let kind = if whole { vp8dec.REST } else { vp8dec.WHOLE }
+    let first: u64 = if whole { 1 } else { 0 }
+    for i in 0u64..16 {
+        let n = c.luma.counts[i]
+        c.tokens.block(c.costs, kind, first, c.tops[top + (i & 3)] + c.sides[i >> 2], c.luma.levels[i * 16..i * 16 + 16], n)
+        c.tops[top + (i & 3)] = some(n)
+        c.sides[i >> 2] = some(n)
+    }
+    for i in 0u64..8 {
+        let up = 4 + (i >> 2) * 2 + (i & 1)
+        let left = 4 + (i >> 2) * 2 + ((i >> 1) & 1)
+        let n = c.chroma.counts[i]
+        c.tokens.block(c.costs, vp8dec.CHROMA, 0, c.tops[top + up] + c.sides[left], c.chroma.levels[i * 16..i * 16 + 16], n)
+        c.tops[top + up] = some(n)
+        c.sides[left] = some(n)
+    }
+}
+
+/// The most bytes that the part with the modes can have.
+priv const MODES_MOST: u64 = 524287
+
+/// The most pixels of a picture; more of them could need more bytes for the modes than a frame can say.
+pub const AREA_MOST: u64 = 8192 * 8192
+
+/// Codes a 4:2:0 picture of `w` by `h` pixels, at most 16383 a side and `AREA_MOST` in all, as a VP8 key
+/// frame. `quality` goes from 0 to 100 and `effort` from 0 to 6. `hidden` says for each macroblock that
+/// its pixels do not matter; it may be empty.
+pub fn encode(yuv: [u8], hidden: [bool], w: u64, h: u64, quality: u64, effort: u64) -> Vec<u8> {
+    let from = Picture.new(yuv, hidden, w, h)
+    let segments = Segments.new(from, quality, true)
+    let c = Coder.new(from, segments, effort)
+    loop {
+        let probs: Vec<u8> = []
+        for _ in 0u64..if effort > 2 { 2 } else { 1 } {
+            if !probs.is_empty() { c.costs.learn(probs) }
+            c.pass()
+            probs = c.tokens.probs(c.costs)
+        }
+        let modes = c.header(probs)
+        // Modes for 4x4 blocks take most of the space there.
+        if modes.len() > MODES_MOST && c.tries > 0 { c.tries = 0; continue }
+        let body = Writer {}
+        c.tokens.write(mut body, probs)
+        return frame(modes, body.finish(), w, h)
+    }
+}
+
+fn frame(modes: [u8], body: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(modes.len() + body.len() + 10)
+    // A key frame that is shown.
+    let tag = modes.len() << 5 | 16
+    for v in [tag & 255, (tag >> 8) & 255, tag >> 16, 0x9D, 0x01, 0x2A, w & 255, w >> 8, h & 255, h >> 8] { out.push(v.to_u8()) }
+    out.push_bytes(modes)
+    out.push_bytes(body)
+    out
+}
+
+// The part of the frame before the coefficients.
+fn Coder.header(c: Coder, probs: [u8]) -> Vec<u8> {
+    let w = Writer {}
+    // The colour space, and that values can go out of range.
+    w.number(0, 2)
+    let tree = c.put_segments(mut w)
+    let first = c.segments.list[0]
+    // The normal filter, its level and sharpness, no changes of it, one partition.
+    w.number(0, 1)
+    w.number(first.level, 6)
+    w.number(0, 6)
+    w.number(first.q, 7)
+    for v in [0i64, 0, 0, CHROMA_DC, 0] { w.maybe_signed(v, 4) }
+    // The probabilities hold for later frames, of which there are none.
+    w.number(1, 1)
+    for i in 0..PROBS {
+        let new = probs[i] != vp8dec.TOKEN_PROBS[i]
+        w.put(if new { 1 } else { 0 }, vp8dec.TOKEN_CHANGES[i].to_u64())
+        if new { w.number(probs[i].to_u64(), 8) }
+    }
+    let bare: u64 = 0
+    for mb in c.macros { if mb.bare { bare += 1 } }
+    let full = best_prob(c.macros.len() - bare, bare)
+    w.number(1, 1)
+    w.number(full, 8)
+    let above = Vec.filled<u8>(c.from.wide * 4, 0)
+    let side = Vec.filled<u8>(4, 0)
+    for i in 0..c.macros.len() {
+        let mb = c.macros[i]
+        let x = i % c.from.wide
+        if x == 0 { std.slice.fill(mut side[0..4], 0) }
+        if !tree.is_empty() {
+            w.put(mb.segment >> 1, tree[0])
+            w.put(mb.segment & 1, tree[1 + (mb.segment >> 1)])
+        }
+        w.put(if mb.bare { 1 } else { 0 }, full)
+        c.modes.write(mut w, mb, c.fine[i * 16..i * 16 + 16], mut above[x * 4..x * 4 + 4], mut side)
+    }
+    w.finish()
+}
+
+// Writes the groups of macroblocks. Returns the probabilities of their tree, or nothing for one group.
+priv fn Coder.put_segments(c: Coder, mut w: Writer) -> Vec<u64> {
+    if c.segments.list.len() == 1 { w.number(0, 1); return [] }
+    // There are groups, each macroblock names its own, and their values follow, which are absolute.
+    w.number(15, 4)
+    for s in c.segments.list { w.maybe_signed(s.q.to_i64(), 7) }
+    for s in c.segments.list { w.maybe_signed(s.level.to_i64(), 6) }
+    let n = Vec.filled<u64>(4, 0)
+    for v in c.segments.map { n[v.to_u64()] += 1 }
+    let tree: Vec<u64> = [best_prob(n[0] + n[1], n[2] + n[3]), best_prob(n[0], n[1]), best_prob(n[2], n[3])]
+    for p in tree { w.put(if p == 255 { 0 } else { 1 }, EVEN); if p != 255 { w.number(p, 8) } }
+    tree
+}
