@@ -1,0 +1,283 @@
+namespace app
+
+// `-map_metadata -1` and `-map_chapters -1`. Every way through bmpeg takes tags and chapters from the
+// input by itself, so the input is shown to all of them without: a few bytes of an MP4, MOV or Matroska
+// file read differently from what is on disk, and nothing in the file moves or changes.
+
+/// What the command line leaves behind.
+struct BareAsk {
+    args: Vec<str>
+    tags: bool
+    chapters: bool
+}
+
+/// Bytes that are read in place of those at `at`.
+struct BarePatch {
+    at: u64
+    bytes: Vec<u8>
+}
+
+/// An input and what reads differently in it.
+struct BareFile {
+    seen: std.sys.Stat
+    patches: Vec<BarePatch>
+}
+
+/// The moov box, and an element of a Matroska file that is not a cluster.
+const BARE_MOST: u64 = 64 * 1024 * 1024
+/// The language that says nothing, in the 15 bits of an mdhd box.
+const BARE_UNKNOWN: [u8; 2] = [0x55, 0xC4]
+
+/// Takes the two options out of a command line. Nothing when neither is there.
+fn bare_args(args: [str]) -> Option<BareAsk> fails { Problem } {
+    let tags: u64 = 0
+    let chapters: u64 = 0
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 < args.len() && args[i + 1] == "-1" && (args[i] == "-map_metadata" || args[i] == "-map_chapters") {
+            if args[i] == "-map_metadata" { tags += 1 } else { chapters += 1 }
+            i += 2
+            continue
+        }
+        rest.push(args[i].clone())
+        i += 1
+    }
+    if tags == 0 && chapters == 0 { return .None }
+    let outputs = cli_split(rest)?.jobs.len()
+    if tags != 0 && tags < outputs { fail Problem { message: "-map_metadata -1 must be given for every output or for none" } }
+    if chapters != 0 && chapters < outputs { fail Problem { message: "-map_chapters -1 must be given for every output or for none" } }
+    .Some(BareAsk { args: rest, tags: tags > 0, chapters: chapters > 0 })
+}
+
+/// The inputs of a command line that have something to leave behind.
+fn bare_inputs(ask: BareAsk) -> Vec<BareFile> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let out: Vec<BareFile> = []
+    for i in 1..ask.args.len() {
+        if ask.args[i - 1] != "-i" { continue }
+        let path = ask.args[i].clone()
+        if netinput.is_url(path) { fail Problem { message: "-map_metadata -1 and -map_chapters -1 need an input file, not a URL" } }
+        // What is missing or not a file is refused by those that read it.
+        if path == "-" || path.starts_with("pipe:") || !std.sys.Fs.exists(path)? || !(std.sys.Fs.stat(path)?.kind is .File) { continue }
+        let patches = bare_file(path, ask.tags, ask.chapters)?
+        if patches.len() > 0 { out.push(BareFile { seen: std.sys.Fs.stat(path)?, patches }) }
+    }
+    out
+}
+
+/// Bytes of a file. Fewer than asked for at its end.
+priv fn bare_bytes(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let room = std.bytes.Bytes.with_capacity(size)
+    let _ = std.sys.Fs.read_at(fd, at, size, mut room)?
+    room.into_vec()
+}
+
+priv fn bare_be(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + size { v = v << 8 | d[i].to_u64() }
+    v
+}
+
+priv fn bare_named(d: [u8], at: u64, name: str) -> bool { std.bytes.eq(d[at + 4..at + 8], std.bytes.of_str(name)) }
+
+priv fn bare_file(path: str, tags: bool, chapters: bool) -> Vec<BarePatch> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    let head = bare_bytes(fd, 0, 12)?
+    let out: Vec<BarePatch> = []
+    if head.len() < 12 { return out }
+    if bare_be(head, 0, 4) == 0x1A45DFA3 { bare_mkv(fd, size, tags, chapters, mut out)?; return out }
+    if !ffp_boxes(head) { return out }
+    let at: u64 = 0
+    while at < size {
+        let d = bare_bytes(fd, at, 16)?
+        if d.len() < 8 { return out }
+        let long = bare_be(d, 0, 4) == 1 && d.len() == 16
+        let whole = if long { bare_be(d, 8, 8) } else { bare_be(d, 0, 4) }
+        if whole == 0 { whole = size - at }
+        if whole < 8 || whole > size - at { return out }
+        if bare_named(d, 0, "moov") {
+            if whole <= BARE_MOST { bare_boxes(bare_bytes(fd, at, whole)?, if long { 16 } else { 8 }, whole, at, "moov", tags, chapters, mut out) }
+            return out
+        }
+        at += whole
+    }
+    out
+}
+
+/// Looks at the boxes in `from..to` of `d`, which starts at `base` in the file.
+priv fn bare_boxes(d: [u8], from: u64, to: u64, base: u64, parent: str, tags: bool, chapters: bool, mut out: Vec<BarePatch>) {
+    let at = from
+    while to - at >= 8 {
+        let size = bare_be(d, at, 4)
+        if size == 0 { size = to - at }
+        if size < 8 || size > to - at { return }
+        let end = at + size
+        let gone = false
+        if parent == "ilst" { gone = tags && !bare_named(d, at, "covr") }
+        else if parent == "udta" {
+            // Texts of QuickTime, and the names of tracks.
+            if d[at + 4] == 0xA9 || bare_named(d, at, "name") || bare_named(d, at, "titl") { gone = tags }
+            else if bare_named(d, at, "meta") {
+                let plain = size >= 16 && bare_named(d, at + 8, "hdlr")
+                if tags && size >= 12 { bare_boxes(d, at + (if plain { 8u64 } else { 12 }), end, base, "meta", tags, chapters, mut out) }
+            } else if bare_named(d, at, "chpl") {
+                gone = chapters
+                if tags && !chapters { bare_chpl(d, at + 8, end, base, mut out) }
+            }
+        } else if parent == "mdia" {
+            if tags && bare_named(d, at, "mdhd") && size >= 32 {
+                let place = at + (if d[at + 8] == 1 { 40u64 } else { 28 })
+                if place + 2 <= end { out.push(BarePatch { at: base + place, bytes: std.slice.to_vec(BARE_UNKNOWN) }) }
+            }
+            // The name of the program that wrote the track is after a type and a maker.
+            if tags && bare_named(d, at, "hdlr") && size > 32 { out.push(BarePatch { at: base + at + 32, bytes: std.Vec.filled(size - 32, 0u8) }) }
+        } else {
+            for name in ["udta", "trak", "mdia", "ilst"] {
+                let into = match name { "ilst" => parent == "meta", "mdia" => parent == "trak", _ => parent != "meta" }
+                if into && bare_named(d, at, name) { bare_boxes(d, at + 8, end, base, name, tags, chapters, mut out) }
+            }
+        }
+        if gone { out.push(BarePatch { at: base + at + 4, bytes: std.slice.to_vec(std.bytes.of_str("free")) }) }
+        at = end
+    }
+}
+
+/// The same chapters without their titles.
+priv fn bare_chpl(d: [u8], from: u64, end: u64, base: u64, mut out: Vec<BarePatch>) {
+    if end - from < 9 { return }
+    let at = from + (if d[from] == 0 { 4u64 } else { 8 })
+    let count = d[at].to_u64()
+    at += 1
+    let list = at
+    let o: Vec<u8> = []
+    for i in 0..count {
+        if end - at < 9 || d[at + 8].to_u64() > end - at - 9 { break }
+        o.push_bytes(d[at..at + 8])
+        o.push(0)
+        at += 9 + d[at + 8].to_u64()
+    }
+    // What the titles leave free is not looked at, as the count ends the list.
+    if o.len() > 0 { out.push(BarePatch { at: base + list, bytes: move o }) }
+}
+
+/// An element of a Matroska file: its id, where its content starts and ends, and the bytes of its id.
+priv struct BareElement {
+    id: u64
+    start: u64
+    end: u64
+    named: u64
+}
+
+/// The element at `at`, with places that count from the start of `d`. `limit` is where its parent ends.
+priv fn bare_element(d: [u8], at: u64, limit: u64) -> Option<BareElement> {
+    if at >= d.len() || d[at] < 16 { return .None }
+    let named: u64 = if d[at] >= 128 { 1 } else if d[at] >= 64 { 2 } else if d[at] >= 32 { 3 } else { 4 }
+    let p = at + named
+    if p >= d.len() || d[p] == 0 { return .None }
+    let width: u64 = 1
+    let mark: u64 = 128
+    while d[p].to_u64() < mark { mark = mark >> 1; width += 1 }
+    if p + width > d.len() { return .None }
+    let size = bare_be(d, p, width) - (mark << (8 * (width - 1)))
+    let start = p + width
+    // All ones say that the size is not known.
+    if size + 1 == mark << (8 * (width - 1)) { return .Some(BareElement { id: bare_be(d, at, named), start, end: limit, named }) }
+    if start > limit || size > limit - start { return .None }
+    .Some(BareElement { id: bare_be(d, at, named), start, end: start + size, named })
+}
+
+/// Turns the element at `at` of the file into a Void one of the same length.
+priv fn bare_void(at: u64, e: BareElement, from: u64, mut out: Vec<BarePatch>) {
+    let whole = e.end - from
+    let width = std.num.min(8, e.start - from - 1)
+    let size = whole - 1 - width
+    let bytes: Vec<u8> = [0xEC]
+    for i in 0..width {
+        let part = size >> (8 * (width - 1 - i)) & 255
+        bytes.push((if i == 0 { part | 128 >> (width - 1) } else { part }).to_u8())
+    }
+    out.push(BarePatch { at, bytes: move bytes })
+}
+
+priv fn bare_mkv(fd: std.os.Fd, size: u64, tags: bool, chapters: bool, mut out: Vec<BarePatch>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < size {
+        let d = bare_bytes(fd, at, 16)?
+        let .Some(e) = bare_element(d, 0, size - at) else { return }
+        // The segment and clusters without a size are entered: what follows them is on the same level.
+        if e.id == 0x18538067 || (e.id == 0x1F43B675 && e.end == size - at) { at += e.start; continue }
+        if e.id == 0x1254C367 { if tags { bare_void(at, e, 0, mut out) } }
+        else if e.id == 0x1043A770 && chapters { bare_void(at, e, 0, mut out) }
+        else if tags && e.end <= BARE_MOST && (e.id == 0x1043A770 || e.id == 0x1549A966 || e.id == 0x1654AE6B) {
+            bare_elements(bare_bytes(fd, at, e.end)?, e.start, e.end, at, mut out)
+        }
+        at += e.end
+    }
+}
+
+/// Hides the title of the file, the names and languages of tracks and the titles of chapters.
+priv fn bare_elements(d: [u8], from: u64, to: u64, base: u64, mut out: Vec<BarePatch>) {
+    let at = from
+    while at < to {
+        let .Some(e) = bare_element(d, at, to) else { return }
+        // A track, an edition, and a chapter, which may hold others.
+        if e.id == 0xAE || e.id == 0x45B9 || e.id == 0xB6 { bare_elements(d, e.start, e.end, base, mut out) }
+        else if e.id == 0x7BA9 || e.id == 0x536E || e.id == 0x22B59D || e.id == 0x80 { bare_void(base + at, e, at, mut out) }
+        else if e.id == 0x22B59C && e.end - e.start >= 3 {
+            let bytes: Vec<u8> = std.Vec.filled(e.end - e.start, 0u8)
+            for i in 0..3u64 { bytes[i] = std.bytes.of_str("und")[i] }
+            out.push(BarePatch { at: base + e.start, bytes: move bytes })
+        }
+        at = e.end
+    }
+}
+
+/// Whether anything in `at..at + size` reads differently.
+priv fn bare_meets(f: BareFile, at: u64, size: u64) -> bool {
+    for p in f.patches { if p.at < at + size && at < p.at + p.bytes.len() { return true } }
+    false
+}
+
+/// `data` starts at `at` in the file.
+priv fn bare_apply(f: BareFile, at: u64, mut data: Vec<u8>) {
+    for p in f.patches {
+        for i in 0..p.bytes.len() {
+            let place = p.at + i
+            if place >= at && place - at < data.len() { data[place - at] = p.bytes[i] }
+        }
+    }
+}
+
+priv fn bare_same(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.file_id() == b.file_id() && a.len == b.len }
+
+/// Shows the inputs without what is left behind.
+layer std.sys.Fs.BareInput(files: Vec<BareFile>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let data = std.sys.Fs.read(path)?
+        let info = std.sys.Fs.stat(path)?
+        for f in files { if bare_same(f.seen, info) { bare_apply(f, 0, mut data) } }
+        data
+    }
+    fn read_at(fd: std.os.Fd, at: u64, max: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        for f in files {
+            if !bare_meets(f, at, max) || !bare_same(f.seen, std.sys.Fs.stat_fd(fd)?) { continue }
+            let part = bare_bytes(fd, at, max)?
+            bare_apply(f, at, mut part)
+            into.push_bytes(part)
+            return part.len()
+        }
+        std.sys.Fs.read_at(fd, at, max, mut into)?
+    }
+    ..
+}
+
+/// Runs a command line. The options that leave tags or chapters behind are for all of what it does.
+fn bare_run(args: Vec<str>) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    if ffprobe_wanted(args) { stream_run(args)?; return }
+    let .Some(ask) = bare_args(args)? else { stream_run(args)?; return }
+    let files = bare_inputs(ask)?
+    let rest = ask.args.clone()
+    provide { std.sys.Fs.BareInput(files) } { stream_run(rest)? }
+}
