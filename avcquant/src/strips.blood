@@ -1,0 +1,241 @@
+namespace avcquant
+
+// Strips: large pictures of the simple coder are cut into slices of whole macroblock rows that are
+// coded at the same time. How many there are depends on the size of the picture alone, so the
+// stream does not depend on the number of threads. The edges between strips are not deblocked, so
+// each strip is deblocked on its own as well.
+
+/// Macroblock rows of a picture for each strip, and the most strips of a picture. Every border
+/// between two strips costs prediction, so small pictures stay in one piece.
+const STRIP_ROWS: u64 = 11
+const STRIP_MOST: u64 = 8
+
+/// How far a block may lie outside the picture, in samples, before moving it further changes
+/// nothing: all it reads is the repeated edge.
+const STRIP_OUTSIDE: i64 = 24
+
+/// Some rows of a picture and the slice they become. It is kept from one picture to the next.
+struct Strip {
+    /// The state of these rows, whose first row has nothing above it, as in any slice.
+    pic: Picture
+    source: Vec<u8>
+    bits: Bits
+    /// The NAL unit.
+    unit: Vec<u8>
+    fault: Option<str> = .None
+}
+
+/// What the strips of one picture have in common.
+@derive(Copy)
+struct StripPlan {
+    kind: u64
+    qp: i64
+    frame_num: u64
+}
+
+/// The number of strips of a picture with so many macroblock rows.
+fn strip_count(rows: u64) -> u64 { std.num.clamp(rows / STRIP_ROWS, 1, STRIP_MOST) }
+
+/// Rows from `top` on of a picture `tall` rows high.
+fn Strip.new(cols: u64, top: u64, rows: u64, tall: u64, qp: i64) -> Strip {
+    let pic = Picture.new(cols, rows, qp)
+    pic.top = top
+    pic.tall = tall
+    // Those are for references and B pictures.
+    pic.reference = []
+    pic.older = []
+    pic.scratch = []
+    pic.grid = []
+    pic.column = []
+    Strip { pic: move pic, source: [], bits: Bits.empty(), unit: [] }
+}
+
+/// Copies the rows of the strip out of a packed picture.
+priv fn Strip.load(mut s: Strip, source: [u8]) {
+    let area = s.pic.cols * s.pic.tall * 256
+    s.source.truncate(0)
+    for c in 0..3 {
+        let row = if c == 0 { s.pic.cols * 256 } else { s.pic.cols * 64 }
+        let from = plane_start(area, c) + s.pic.top * row
+        s.source.push_bytes(source[from..from + s.pic.rows * row])
+    }
+}
+
+/// Copies the coded rows of the strip into a packed picture.
+priv fn Strip.store(s: Strip, mut whole: Picture) {
+    let area = s.pic.cols * s.pic.tall * 256
+    let own = s.pic.cols * s.pic.rows * 256
+    for c in 0..3 {
+        let row = if c == 0 { s.pic.cols * 256 } else { s.pic.cols * 64 }
+        let to = plane_start(area, c) + s.pic.top * row
+        let from = plane_start(own, c)
+        std.slice.copy_bytes(mut whole.cur[to..to + s.pic.rows * row], s.pic.cur[from..from + s.pic.rows * row])
+    }
+}
+
+/// Codes a strip. The search planes of the reference picture are in `e.pic`.
+priv fn Encoder.strip(e: Encoder, mut s: Strip, plan: StripPlan) fails { Error } {
+    let key = plan.kind == KEY
+    s.pic.effort = e.effort
+    s.bits.rewind(0)
+    e.slice(mut s.bits, plan.kind, plan.qp, plan.frame_num, 0, s.pic.top * s.pic.cols, true)
+    let _ = s.pic.code(mut s.bits, s.source, e.pic.search, key, plan.qp, 1 << 62)?
+}
+
+/// Codes all strips and returns the bits they take.
+priv fn Encoder.run_strips(e: Encoder, mut strips: Vec<Strip>, plan: StripPlan) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    std.tasks.par_for_chunks_mut(mut strips, 1, |_, mut c| {
+        try { e.strip(mut c[0], plan)? } catch { Error { reason } => { c[0].fault = .Some(reason) } }
+    })
+    let sum: u64 = 0
+    for s in strips {
+        if s.fault is .Some(reason) { fail Error { reason: reason.clone() } }
+        sum += s.bits.pos
+    }
+    sum
+}
+
+/// Takes the strips of the encoder with their part of the next picture in place.
+priv fn Encoder.load_strips(mut e: Encoder, source: [u8]) -> Vec<Strip> needs { std.tasks.Tasks } {
+    let strips = std.mem.take(mut e.strips)
+    if strips.is_empty() {
+        let rows = e.pic.rows
+        let n = strip_count(rows)
+        for i in 0..n {
+            let top = rows * i / n
+            strips.push(Strip.new(e.pic.cols, top, rows * (i + 1) / n - top, rows, e.qp))
+        }
+    }
+    let strength = e.aq
+    let varied = e.crf >= 0
+    std.tasks.par_for_chunks_mut(mut strips, 1, |_, mut c| {
+        c[0].load(source)
+        if varied { c[0].pic.offsets = aq_offsets(c[0].source, c[0].pic.cols, c[0].pic.rows, strength) }
+    })
+    strips
+}
+
+/// Codes a picture without B pictures around it in strips and returns its access unit.
+priv fn Encoder.picture_strips(mut e: Encoder, source: [u8], key: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    if key { e.since = 0 }
+    let kind = if key { KEY } else { PREDICTED }
+    let frame_num: u64 = if key { 0 } else { (e.refnum + 1) % (1u64 << FRAME_BITS) }
+    let plan = if e.adaptive { e.rate.plan(source, e.pic.cols, e.pic.rows, e.since, e.gop) }
+        else { Plan.fixed(e.quantizer(kind)) }
+    e.pic.prepare(key)
+    let strips = e.load_strips(source)
+    let sum = e.run_strips(mut strips, StripPlan { kind, qp: plan.qp, frame_num })?
+    if e.adaptive {
+        // A picture far over its budget is coded again.
+        for _ in 0..2 {
+            if plan.qp >= MAX_QP || sum.to_f64() <= plan.most * 1.3 { break }
+            plan = e.rate.again(plan, sum.to_f64())
+            sum = e.run_strips(mut strips, StripPlan { kind, qp: plan.qp, frame_num })?
+        }
+        e.rate.learn(plan, sum, key)
+    }
+    std.tasks.par_for_chunks_mut(mut strips, 1, |_, mut c| {
+        c[0].bits.finish()
+        c[0].unit = nal(if key { 0x65 } else { 0x61 }, c[0].bits.data)
+        try { c[0].pic.smooth()? } catch { Error { reason } => { c[0].fault = .Some(reason) } }
+    })
+    let out: Vec<u8> = []
+    for s in strips {
+        if s.fault is .Some(reason) { fail Error { reason: reason.clone() } }
+        s.store(mut e.pic)
+        push_unit(mut out, s.unit)
+    }
+    e.strips = move strips
+    e.pic.follow()
+    e.since += 1
+    if key { e.keys += 1 }
+    e.refnum = frame_num
+    out
+}
+
+/// Appends a NAL unit after its length in 4 bytes.
+fn push_unit(mut out: Vec<u8>, unit: [u8]) {
+    for shift in [24u64, 16, 8, 0] { out.push((unit.len() >> shift & 0xFF).to_u8()) }
+    out.push_bytes(unit)
+}
+
+/// `push` for an encoder without B pictures and without `set_depth`.
+fn Encoder.push_strips(mut e: Encoder, pixels: [u8], time: i64) -> Vec<Coded> needs { std.tasks.Tasks } fails { Error } {
+    if pixels.len() != e.width * e.height * 3 / 2 { fail Error { reason: "picture size does not match the H.264 encoder" } }
+    let source = pad(pixels, e.width, e.height, e.w, e.h)
+    let key = e.count == 0 || e.count >= e.gop
+    let data = e.picture_strips(source, key)?
+    e.count = if key { 1 } else { e.count + 1 }
+    [Coded { data, time }]
+}
+
+/// A position in quarter samples along a side of `size` samples, moved to where the search planes
+/// reach. It keeps the fraction, and the prediction stays the same.
+@inline(always)
+priv fn strip_near(v: i64, size: i64) -> i64 { std.num.clamp(v >> 2, -STRIP_OUTSIDE, size + 8) * 4 + (v & 3) }
+
+/// The luma prediction of a macroblock at quarter sample position `x`, `y` of the reference, into
+/// `out` at `at`.
+@overflow(wrap)
+fn strip_luma(r: Planes, mut out: [u8], at: u64, stride: u64, x: i64, y: i64) {
+    let (one, two, s) = r.pair(x, y)
+    let first = r.numbered(one)
+    let second = r.numbered(two)
+    for row in 0..16 {
+        let i = s.a + row * s.stride
+        let j = s.b + row * s.stride
+        let to = at + row * stride
+        deep_mean_row(mut out[to..to + 16], first[i..i + 16], second[j..j + 16], 16)
+    }
+}
+
+/// The prediction of a macroblock's 8x8 samples in one chroma plane of `w` by `h` samples, at `x`,
+/// `y` in eighths of a sample (8.4.2.2.2).
+@overflow(wrap)
+fn strip_chroma(plane: [u8], w: i64, h: i64, mut out: [u8], at: u64, stride: u64, x: i64, y: i64) {
+    let fx = (x & 7).to_u16()
+    let fy = (y & 7).to_u16()
+    let a = (8 - fx) * (8 - fy)
+    let b = fx * (8 - fy)
+    let c = (8 - fx) * fy
+    let e = fx * fy
+    let px = std.num.clamp(x >> 3, -9, w)
+    let py = std.num.clamp(y >> 3, -9, h)
+    if px >= 0 && py >= 0 && px + 9 <= w && py + 9 <= h {
+        let step = w.to_u64()
+        let from = py.to_u64() * step + px.to_u64()
+        for row in 0..8 {
+            let i = from + row * step
+            let to = at + row * stride
+            deep_blend_row(mut out[to..to + 8], plane[i..i + 9], plane[i + step..i + step + 9], a, b, c, e, 8)
+        }
+        return
+    }
+    // Partly outside: from a copy that repeats the edge.
+    let near: [u8; 81] = [0; 81]
+    for i in 0u64..81 {
+        let col = std.num.clamp(px + (i % 9).to_i64(), 0, w - 1)
+        let row = std.num.clamp(py + (i / 9).to_i64(), 0, h - 1)
+        near[i] = plane[(row * w + col).to_u64()]
+    }
+    for row in 0..8 {
+        let to = at + row * stride
+        deep_blend_row(mut out[to..to + 8], near[row * 9..row * 9 + 9], near[row * 9 + 9..row * 9 + 18], a, b, c, e, 8)
+    }
+}
+
+/// Predicts the macroblock at `x`, `y` with one vector from the reference picture `r`.
+fn Picture.compensate(mut p: Picture, r: Planes, x: u64, y: u64, m: Motion) {
+    let w = (p.cols * 16).to_i64()
+    let h = (p.tall * 16).to_i64()
+    let column = (x * 4).to_i64() + m.x
+    let line = ((p.top * 16 + y) * 4).to_i64() + m.y
+    strip_luma(r, mut p.cur, y * p.cols * 16 + x, p.cols * 16, strip_near(column, w), strip_near(line, h))
+    let area = p.cols * p.rows * 256
+    let quarter = p.cols * p.tall * 64
+    for c in 0u64..2 {
+        // Quarters of a luma sample are eighths of a chroma sample.
+        let at = area + c * area / 4 + y / 2 * p.cols * 8 + x / 2
+        strip_chroma(r.color[c * quarter..(c + 1) * quarter], w / 2, h / 2, mut p.cur, at, p.cols * 8, column, line)
+    }
+}

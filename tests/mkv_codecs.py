@@ -116,6 +116,7 @@ CONTENT_ENCODINGS = 0x6D80
 
 
 def read_id(data, pos):
+    assert data[pos], ("no element starts here", pos)
     length = 1
     while not data[pos] & (0x80 >> (length - 1)):
         length += 1
@@ -123,6 +124,7 @@ def read_id(data, pos):
 
 
 def read_size(data, pos):
+    assert data[pos], ("no size starts here", pos)
     length = 1
     while not data[pos] & (0x80 >> (length - 1)):
         length += 1
@@ -201,6 +203,9 @@ def relayout(source, target, *, lacing=0, groups=False, strip=False, audio_durat
         if ident == TRACKS:
             entries = b""
             for entry, s0, s1 in children(data, start, stop):
+                if entry != TRACK_ENTRY:  # FFmpeg's CRC-32: four random bytes, not elements
+                    entries += element(entry, data[s0:s1])
+                    continue
                 number = kind = None
                 kept = b""
                 for field, f0, f1 in children(data, s0, s1):

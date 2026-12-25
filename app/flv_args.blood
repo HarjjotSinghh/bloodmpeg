@@ -1,0 +1,227 @@
+namespace app
+
+// Command lines with FLV on either side. A stream copy goes through the copy engine. Every other job
+// goes through an MP4 file next to the output that holds the same packets, or takes them from one.
+
+/// A command line with FLV in it, cut into what the rest needs.
+priv struct FlvJob {
+    /// The arguments without the names of the format.
+    args: Vec<str>
+    /// Position of `-i` in `args`.
+    at: u64
+    input: str
+    output: str
+    from: bool = false
+    into: bool = false
+    stdin: bool = false
+}
+
+/// Reads a command line, or gives none if neither side is FLV.
+priv fn flv_job(args: [str]) -> Option<FlvJob> {
+    if args.len() < 3 { return .None }
+    let .Some(first) = carry_first_input(args) else { return .None }
+    if first + 2 >= args.len() { return .None }
+    let last = args.len() - 1
+    let job = FlvJob { args: [], at: 0, input: args[first + 1].clone(), output: args[last].clone() }
+    let named = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if i < last && args[i] == "-f" && (i < first || i > first + 1) {
+            let value = args[i + 1]
+            if i < first && value == "flv" { job.from = true; i += 2; continue }
+            if i > first {
+                named = value.clone()
+                if value == "flv" && i + 1 < last { job.into = true; i += 2; continue }
+            }
+        }
+        if i == first { job.at = job.args.len() }
+        job.args.push(args[i].clone())
+        i += 1
+    }
+    job.stdin = job.from && carry_is_stdin(job.input)
+    job.from = job.from || job.input.ends_with(".flv")
+    job.into = job.into || (named.is_empty() && job.output.ends_with(".flv"))
+    if job.from || job.into { .Some(job) } else { .None }
+}
+
+priv fn flv_is_pipe(path: str) -> bool { path == "-" || path == "pipe:" || path == "pipe:1" }
+
+/// Runs a job that reads or writes FLV. False for all others.
+fn flv_call(args: Vec<str>) -> bool needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let .Some(job) = flv_job(args) else { return false }
+    let o = Options { input: job.input.clone(), output: job.output.clone() }
+    if !flv_is_pipe(o.output) { carry_free(o)? }
+    if job.stdin {
+        let spool = carry_temp(o, "flv")?
+        defer carry_remove(spool)
+        carry_spool(spool)?
+        job.input = spool.clone()
+        job.args[job.at + 1] = spool.clone()
+        flv_run(job, o)?
+        return true
+    }
+    if netinput.is_url(job.input) || netinput.is_url(job.output) { return false }
+    if !carry_exists(job.input) { fail Problem { message: "input not found: ${job.input}" } }
+    flv_run(job, o)?
+    true
+}
+
+priv fn flv_run(job: FlvJob, o: Options) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    if flv_copies(job)? is .Some(copy) { flv_copy(job, copy)?; return }
+    if job.into { flv_into(job, o)? } else { flv_from(job, o)? }
+}
+
+/// The job for the copy engine, if every track is copied. FLV output is called a transport stream there,
+/// since the engine takes the same options for both.
+priv fn flv_copies(job: FlvJob) -> Option<CarryJob> fails { Problem } {
+    let args = job.args.clone()
+    if job.into {
+        let output = args.pop() ?? ""
+        for word in ["-f", "mpegts"] { args.push(word.clone()) }
+        args.push(if flv_is_pipe(output) { "-" } else { output })
+    }
+    let .Some(copy) = carry_job(args)? else { return .None }
+    if !copy.copy || carry_is_text(copy.o.format) { return .None }
+    if !job.into && copy.o.to_pipe() && copy.o.format != "mpegts" { return .None }
+    .Some(copy)
+}
+
+priv fn flv_copy(job: FlvJob, move copy: CarryJob) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let o = copy.o.clone()
+    let input = flv_open(job, true, !o.no_audio)?
+    if !job.into {
+        // Sound that is not MP3 or a track that `-map` leaves out needs no more than the engine does.
+        if o.format != "mp4" || !flv_has_mp3(input) { carry_write(copy, move input)?; return }
+        let p = carry_plan(mut input, copy.maps, copy.no_subs, o)?
+        if p.tracks.len() == 2 { flv_mp3_to_mp4(move p, input.from, o)? } else { carry_to_mp4(p, input.from, o.output, copy.fast)? }
+        carry_said(o)?
+        return
+    }
+    let p = carry_plan(mut input, copy.maps, copy.no_subs, o)?
+    carry_to_flv(p, input.from, o.output, o.to_pipe())?
+    if !o.to_pipe() { carry_said(o)? }
+}
+
+priv fn flv_has_mp3(input: CarryInput) -> bool {
+    for t in input.tracks { if t.kind == .Mpeg { return true } }
+    false
+}
+
+/// Opens the input of a stream copy by its name.
+priv fn flv_open(job: FlvJob, video: bool, sound: bool) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if job.from { return flv_input(job.input, video, sound)? }
+    if carry_is_ts(job.input) { return carry_from_ts(job.input)? }
+    if job.input.ends_with(".mkv") || job.input.ends_with(".webm") { return carry_from_mkv(job.input)? }
+    flv_from_tracks(job.input)?
+}
+
+/// Runs any other job on an FLV file: the packets go into an MP4 file or, without video, a file of sound.
+priv fn flv_from(job: FlvJob, o: Options) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let input = flv_input(job.input, !job.args.contains("-vn"), !job.args.contains("-an"))?
+    let song = input.tracks[0].sort == 2
+    let middle = carry_temp(o, if !song { "mp4" } else if input.tracks[0].kind == .Aac { "m4a" } else { "mp3" })?
+    defer carry_remove(middle)
+    let target = Options { input: job.input.clone(), output: middle.clone() }
+    if song { flv_song(input, target)? } else {
+        let mp3 = flv_has_mp3(input)
+        let p = carry_plan(mut input, [], true, Options {})?
+        if mp3 { flv_mp3_to_mp4(move p, input.from, target)? } else { carry_to_mp4(p, input.from, middle, false)? }
+    }
+    let next = job.args.clone()
+    next[job.at + 1] = middle.clone()
+    if !job.into { cli_convert(next)?; return }
+    flv_into(FlvJob { args: next, input: middle.clone(), from: false, ..job.clone() }, o)?
+}
+
+/// Writes the only track of an FLV file, a song, into a file of sound, through memory up to 256 MiB.
+priv fn flv_song(input: CarryInput, o: Options) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = input.tracks[0]
+    let r = CarryReader.new(input.from)?
+    let packets: Vec<Vec<u8>> = []
+    let size: u64 = 0
+    for u in t.units {
+        size += u.len
+        ts_in_need(size <= LIMIT, "the sound exceeds 256 MiB")?
+        packets.push(r.read(input.from, t, u)?)
+    }
+    if t.kind != .Aac {
+        let all: Vec<u8> = Vec.with_capacity(size)
+        for p in packets { all.push_bytes(p) }
+        std.sys.Fs.write_atomic(o.output, all)?
+        return
+    }
+    let zero = t.units[0].pts
+    let times_ms = [carry_ms(u.pts - zero) for u in t.units]
+    try {
+        let held = mp4write.copy_held(mp4read.Audio { config: t.config.clone(), rate: t.rate, channels: t.channels, packets, times_ms, delay_ns: 0, padding_ns: 0 })?
+        let files = [move held]
+        let picks = [mp4write.copy_pick(files, 0, 0)?]
+        let _ = mp4write.copy_tracks(files, picks, mp4write.CopyForm { quicktime: false, sound_only: true, extra: [] }, o.output)?
+    } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" }
+        mp4write.Error { reason } => fail Problem { message: "MP4: $reason" }
+        _ => ?
+    }
+}
+
+/// The options after the input that shape the video, and those that shape the sound, each with a space on
+/// both sides. All have a value.
+const FLV_VIDEO_OPTIONS: str = " -c:v -vcodec -vf -filter:v -qp -crf -b:v -maxrate -bufsize -preset -tune -profile:v -g -r -s -bf -bframes -coder -pix_fmt -movflags "
+const FLV_SOUND_OPTIONS: str = " -c:a -acodec -b:a -af -filter:a -ar -ac "
+
+/// The arguments with another output and without the options in `leave` and their values after the input.
+priv fn flv_less(job: FlvJob, leave: str, output: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < job.args.len() {
+        if i > job.at + 1 && leave.contains(" ${job.args[i]} ") { i += 2; continue }
+        kept.push(job.args[i].clone())
+        i += 1
+    }
+    kept.push(output.clone())
+    kept
+}
+
+priv fn flv_wants_mp3(job: FlvJob) -> bool {
+    for i in 1..job.args.len() {
+        if (job.args[i - 1] == "-c:a" || job.args[i - 1] == "-acodec") && (job.args[i] == "libmp3lame" || job.args[i] == "mp3") { return true }
+    }
+    false
+}
+
+/// Runs any other job with FLV output: it writes an MP4 file, whose packets then go into the FLV file.
+priv fn flv_into(job: FlvJob, o: Options) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let middle = carry_temp(o, "mp4")?
+    defer carry_remove(middle)
+    if flv_wants_mp3(job) { flv_with_mp3(job, Options { output: middle.clone(), ..o.clone() })? } else { cli_convert(flv_less(job, "", middle))? }
+    let input = flv_from_tracks(middle)?
+    let p = carry_plan(mut input, [], true, Options {})?
+    let pipe = flv_is_pipe(o.output)
+    carry_to_flv(p, input.from, o.output, pipe)?
+    if !pipe { carry_said(o)? }
+}
+
+/// Makes an MP4 file with MP3 sound, which no other job writes: the video and the sound are encoded by a
+/// job each and then put together.
+priv fn flv_with_mp3(job: FlvJob, o: Options) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let video = carry_temp(o, "mp4")?
+    defer carry_remove(video)
+    let still = flv_less(job, FLV_SOUND_OPTIONS, video)
+    let _ = still.pop() ?? ""
+    still.push("-an")
+    still.push(video.clone())
+    cli_convert(still)?
+    let sound = carry_temp(o, "mp3")?
+    defer carry_remove(sound)
+    cli_convert(flv_less(job, FLV_VIDEO_OPTIONS, sound))?
+    let data = load(sound)?
+    try {
+        let files = [mp4read.open_tracks(video)?, raw_mp3(move data)?]
+        let picks = [mp4write.copy_pick(files, 0, 0)?, mp4write.copy_pick(files, 1, 0)?]
+        let _ = mp4write.copy_tracks(files, picks, mp4write.CopyForm { quicktime: false, sound_only: false, extra: [] }, o.output)?
+    } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" }
+        mp4write.Error { reason } => fail Problem { message: "MP4: $reason" }
+        _ => ?
+    }
+}
