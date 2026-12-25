@@ -838,6 +838,10 @@ def cli_options():
     suite("cli_options.py")
 
 
+def null_output():
+    suite("null_output.py")
+
+
 def ffprobe_output():
     suite("ffprobe_output.py")
 
@@ -925,6 +929,7 @@ with tempfile.TemporaryDirectory() as tmp:
     draw_text()
     ass_subtitles()
     cli_options()
+    null_output()
     ffprobe_output()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
