@@ -51,6 +51,14 @@ def keys():
         ("chroma_yuv", "chromakey=0x806050:0.3:0:yuv=1"), ("chroma_blend", "chromakey=blue:0.1:0.5")])
 
 
+def moved():
+    single("noise", [
+        ("noise", "noise=alls=20"), ("noise_t", "noise=alls=20:allf=t"), ("noise_u", "noise=alls=20:allf=u"),
+        ("noise_tu", "noise=alls=30:allf=t+u"), ("noise_at", "noise=alls=30:allf=a+t"), ("noise_a", "noise=alls=30:allf=a"),
+        ("noise_p", "noise=c0s=40:c0f=p+t"), ("noise_seed", "noise=alls=20:all_seed=7"), ("noise_one", "noise=c1s=20"),
+    ])
+
+
 def ranges():
     single("scale from one range to another", [
         ("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
@@ -59,7 +67,8 @@ def ranges():
 
 def refusals():
     alone = ["lut=y=nosuch", "lutrgb=r='1/0*0'", "lutrgb=q=1", "geq", "geq='p(X'", "geq=lum=1:r=1",
-             "geq='nosuch(X,Y)'", "colorkey=nocolor", "colorkey=red:2", "chromakey=red:-1", "chromakey=red:0.1:3"]
+             "geq='nosuch(X,Y)'", "colorkey=nocolor", "colorkey=red:2", "chromakey=red:-1", "chromakey=red:0.1:3",
+             "noise=alls=101", "noise=allf=q", "noise=alls=-1"]
     cases = [(i("a.mp4"), f"[0:v]{spec}") for spec in alone]
     for args, graph in cases:
         base.refuse(*args, "-filter_complex", graph, "bad.mkv", output="bad.mkv")
@@ -67,4 +76,4 @@ def refusals():
 
 
 if __name__ == "__main__":
-    graphs.main((tables, keys, ranges, refusals))
+    graphs.main((tables, keys, moved, ranges, refusals))
