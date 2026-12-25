@@ -1230,7 +1230,7 @@ def check_tiff(work):
 
 
 def check_webp(work):
-    """Lossless WebP, in all the forms the encoder picks. Lossy and animated files are refused."""
+    """Lossless WebP, in all the forms the encoder picks. webp.py covers lossy and animated files."""
     src = work / "in.webp"
     flat = "color=c=red:s=31x17"
     few = "testsrc=size=50x37,format=pal8"
@@ -1244,8 +1244,6 @@ def check_webp(work):
             a, b = (ffmpeg("-i", str(p), "-pix_fmt", "rgba", "-f", "rawvideo", "-") for p in (got, want))
             assert a == b, (source, level)
     hostile(work, src)
-    ffmpeg("-y", "-f", "lavfi", "-i", "testsrc2=size=64x48", "-pix_fmt", "yuv420p", "-c:v", "libwebp", "-frames:v", "1", "-update", "1", str(src))
-    assert "lossy" in bmpeg("-i", str(src), "-frames:v", "1", str(work / "lossy.png"), reject=True)
 
 
 def hostile(work, src):

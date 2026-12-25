@@ -1,0 +1,276 @@
+namespace app
+
+// `palettegen` and `paletteuse` in a filter graph, and what is written from their pictures. The work
+// on colours is in the package `palette`. Both filters keep state from picture to picture, so each has
+// a bench on the easel, and its recipes form a chain that runs in order.
+
+/// What one palette filter remembers. `before` is the last picture of `stats_mode=diff`, and `source`
+/// is the number of the picture that `mapper` got its palette from.
+struct PaletteBench { gather: palette.Gather, before: Vec<u32>, mapper: Option<palette.Mapper>, source: u64 }
+
+fn PaletteBench.new() -> PaletteBench { PaletteBench { gather: palette.Gather.new(), before: [], mapper: .None, source: REEL_NONE } }
+
+/// Bytes that the 256 colours of a drawn picture take in front of its entries in `Cel.exact`.
+priv const PALETTE_BYTES: u64 = 1024
+
+/// Most colours that `palettegen` counts in one picture reel, a bound on its memory: 32 Mi.
+const PALETTE_SHADES: u64 = 33554432
+
+priv fn palette_switch(args: Args, key: str, fallback: str) -> bool fails { Problem } {
+    let v = args.text(key, fallback)
+    if v == "1" || v == "true" { return true }
+    if v == "0" || v == "false" { return false }
+    fail Problem { message: "option '$key' must be 0 or 1" }
+}
+
+priv fn palette_number(args: Args, key: str, low: u64, high: u64, fallback: u64) -> u64 fails { Problem } {
+    let .Some(text) = args.get(key) else { return fallback }
+    let v = number(text)?
+    if v < low || v > high { fail Problem { message: "option '$key' must be from $low to $high" } }
+    v
+}
+
+/// The options of `palettegen`. `most` is how many colours are found besides `clear`, the transparent one.
+struct PaletteMake { most: u64, clear: Option<u32>, diff: bool, single: bool }
+
+fn palette_make_parse(text: str) -> PaletteMake fails { Problem } {
+    let args = parse_args("palettegen", text, ["max_colors", "reserve_transparent", "transparency_color", "stats_mode"])?
+    let most = palette_number(args, "max_colors", 2, 256, 256)?
+    let clear: Option<u32> = .None
+    let ink = color_parts(args.text("transparency_color", "lime"))?
+    if palette_switch(args, "reserve_transparent", "1")? {
+        if most < 3 { fail Problem { message: "palettegen max_colors=2 needs reserve_transparent=0" } }
+        most -= 1
+        clear = .Some((ink.r.to_u32() << 16) | (ink.g.to_u32() << 8) | ink.b.to_u32())
+    }
+    let mode = args.text("stats_mode", "full")
+    let diff = mode == "diff" || mode == "1"
+    let single = mode == "single" || mode == "2"
+    if !diff && !single && mode != "full" && mode != "0" { fail Problem { message: "palettegen stats_mode must be full, diff or single, not '$mode'" } }
+    PaletteMake { most, clear, diff, single }
+}
+
+/// The options of `paletteuse`.
+struct PaletteUse { dither: palette.Dither, changes: bool, renew: bool, limit: u64 }
+
+fn palette_use_parse(text: str) -> PaletteUse fails { Problem } {
+    let args = parse_args("paletteuse", text, ["dither", "bayer_scale", "diff_mode", "new", "alpha_threshold", "debug_kdtree"])?
+    if args.get("debug_kdtree").is_some() { fail Problem { message: "paletteuse does not support debug_kdtree" } }
+    let scale = palette_number(args, "bayer_scale", 0, 5, 2)?
+    let name = args.text("dither", "sierra2_4a")
+    let dither: palette.Dither = match name {
+        "none" | "0" => .None,
+        "bayer" | "1" => .Bayer { scale },
+        "heckbert" | "2" => .Heckbert,
+        "floyd_steinberg" | "3" => .FloydSteinberg,
+        "sierra2" | "4" => .Sierra2,
+        "sierra2_4a" | "5" => .Sierra24a,
+        "sierra3" | "6" => .Sierra3,
+        "burkes" | "7" => .Burkes,
+        "atkinson" | "8" => .Atkinson,
+        _ => fail Problem { message: "paletteuse does not support dither=$name" },
+    }
+    let mode = args.text("diff_mode", "none")
+    let changes = mode == "rectangle" || mode == "1"
+    if !changes && mode != "none" && mode != "0" { fail Problem { message: "paletteuse diff_mode must be none or rectangle, not '$mode'" } }
+    PaletteUse { dither, changes, renew: palette_switch(args, "new", "0")?, limit: palette_number(args, "alpha_threshold", 0, 255, 128)? }
+}
+
+/// `palettegen`: one picture of 16 by 16 colours after the last picture, or one for each picture with
+/// `stats_mode=single`.
+fn palette_make_reel(mut board: Board, text: str, r: Reel) -> Reel fails { Problem } {
+    let spec = palette_make_parse(text)?
+    if r.endless { fail Problem { message: "palettegen needs an input that ends, give -t" } }
+    let made = reel_clone(r)
+    made.w = 16
+    made.h = 16
+    made.alpha = true
+    let slot = board.benches
+    board.benches += 1
+    let make = board.op(.PaletteMake { slot, most: spec.most, clear: spec.clear, single: spec.single })
+    if spec.single {
+        for s in mut made.shots { s.pic = board.pic(board_plain(make, s.pic))? }
+        return made
+    }
+    let count = board.op(.PaletteCount { slot, diff: spec.diff })
+    let before = REEL_NONE
+    for s in r.shots {
+        let pic = board_plain(count, s.pic)
+        pic.b = before
+        before = board.pic(pic)?
+    }
+    made.shots = [Shot { t: 0, dur: 1, pic: board.pic(board_plain(make, before))? }]
+    made.end = 1
+    made
+}
+
+/// `paletteuse`: the pictures of the first reel in the colours of the second.
+fn palette_use_reel(mut board: Board, text: str, reels: [Reel]) -> Reel fails { Problem } {
+    let spec = palette_use_parse(text)?
+    let colors = reels[1]
+    if colors.w * colors.h != 256 {
+        fail Problem { message: "the palette of paletteuse must have exactly 256 pixels, such as 16x16, not ${colors.w}x${colors.h}" }
+    }
+    let made = reel_clone(reels[0])
+    let slot = board.benches
+    board.benches += 1
+    let op = board.op(.PaletteUse { slot, dither: spec.dither, limit: spec.limit, changes: spec.changes })
+    let before = REEL_NONE
+    let k: u64 = 0
+    for s in mut made.shots {
+        // Without `new` the first palette stays.
+        while spec.renew && k + 1 < colors.shots.len() && reel_convert(colors.shots[k + 1].t, colors.tb, made.tb, .Up) <= s.t { k += 1 }
+        let at = board.links.len()
+        board.links.push(s.pic)
+        board.links.push(colors.shots[k].pic)
+        board.links.push(before)
+        before = board.pic(board_plain(op, at))?
+        s.pic = before
+    }
+    made
+}
+
+/// The pixels as 0xAARRGGBB, exact where the picture still knows them.
+fn palette_pixels(c: Cel) -> Vec<u32> {
+    let n = c.w * c.h
+    if c.palette_drawn() {
+        let table = palette_table(c)
+        return [table[c.exact[PALETTE_BYTES + i].to_u64()] for i in 0..n]
+    }
+    if !c.exact.is_empty() { return [palette_word(c.exact, i) for i in 0..n] }
+    let rgb = image_from_frame(c.pix, c.w, c.h)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a: u32 = if c.alpha.is_empty() { 255 } else { c.alpha[i].to_u32() }
+        out.push((a << 24) | (rgb[i * 3].to_u32() << 16) | (rgb[i * 3 + 1].to_u32() << 8) | rgb[i * 3 + 2].to_u32())
+    }
+    out
+}
+
+// Colour `i` of bytes in the order red, green, blue, alpha.
+priv fn palette_word(d: [u8], i: u64) -> u32 {
+    (d[i * 4 + 3].to_u32() << 24) | (d[i * 4].to_u32() << 16) | (d[i * 4 + 1].to_u32() << 8) | d[i * 4 + 2].to_u32()
+}
+
+priv fn palette_put(mut out: Vec<u8>, color: u32) { for shift in [16u32, 8, 0, 24] { out.push(((color >> shift) & 255).to_u8()) } }
+
+/// True for a picture of `paletteuse` that no other filter has changed.
+fn Cel.palette_drawn(c: Cel) -> bool { c.exact.len() == PALETTE_BYTES + c.w * c.h }
+
+/// The 256 colours of such a picture.
+fn palette_table(c: Cel) -> Vec<u32> { [palette_word(c.exact, i) for i in 0u64..256] }
+
+/// The entries of such a picture.
+fn palette_entries(c: Cel) -> [u8] { c.exact[PALETTE_BYTES..] }
+
+// A picture with the planes that other filters and encoders read, from its exact colours.
+priv fn palette_cel(pixels: [u32], w: u64, h: u64, site: i64) -> Cel {
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    let alpha: Vec<u8> = []
+    let clear = false
+    for p in pixels {
+        for shift in [16u32, 8, 0] { rgb.push(((p >> shift) & 255).to_u8()) }
+        if p >> 24 != 255 { clear = true }
+    }
+    if clear { alpha = [(p >> 24).to_u8() for p in pixels] }
+    cel_from_rgb(rgb, move alpha, w, h, site)
+}
+
+/// Counts the colours of a picture. The result is empty and only keeps the order.
+fn palette_count(mut bench: PaletteBench, c: Cel, diff: bool) -> Cel fails { Problem } {
+    let pixels = palette_pixels(c)
+    if diff && bench.before.len() == pixels.len() { bench.gather.add_changes(pixels, bench.before) } else { bench.gather.add(pixels) }
+    if diff { bench.before = move pixels }
+    if bench.gather.len() > PALETTE_SHADES { fail Problem { message: "palettegen counts at most $PALETTE_SHADES colours" } }
+    cel_new(0, 0, [], SITE_LEFT)
+}
+
+/// The picture with the palette of everything counted.
+fn palette_make(bench: PaletteBench, most: u64, clear: Option<u32>) -> Cel {
+    let colors = bench.gather.palette(most, clear)
+    let cel = palette_cel(colors, 16, 16, SITE_LEFT)
+    for c in colors { palette_put(mut cel.exact, c) }
+    cel
+}
+
+/// Draws a picture in the colours of `sheet`, which is picture number `source`.
+fn palette_draw(mut bench: PaletteBench, c: Cel, sheet: Cel, source: u64, dither: palette.Dither, limit: u64, changes: bool) -> Cel fails { Problem } {
+    if bench.source != source {
+        let colors = palette_pixels(sheet)
+        let mapper = bench.mapper.take()
+        if mapper.take() is .Some(m) {
+            m.recolor(move colors)
+            bench.mapper = .Some(move m)
+        } else {
+            bench.mapper = .Some(palette.Mapper.new(move colors, dither, limit, changes))
+        }
+        bench.source = source
+    }
+    let .Some(mapper) = bench.mapper.take() else { fail Problem { message: "invalid filter graph" } }
+    let entries = mapper.draw(palette_pixels(c), c.w, c.h)
+    let table = mapper.colors()
+    let pixels: Vec<u32> = [table[e.to_u64()] for e in entries]
+    let cel = palette_cel(pixels, c.w, c.h, c.site)
+    let exact: Vec<u8> = Vec.with_capacity(PALETTE_BYTES + entries.len())
+    for color in table { palette_put(mut exact, color) }
+    exact.push_bytes(entries)
+    cel.exact = move exact
+    bench.mapper = .Some(move mapper)
+    cel
+}
+
+/// The picture file of a cel that still knows its exact colours.
+fn palette_picture(c: Cel, alpha: bool, o: Options) -> Vec<u8> fails { Problem } {
+    let pixels = palette_pixels(c)
+    let clear = alpha
+    if c.palette_drawn() { clear = false; for p in pixels { if p >> 24 != 255 { clear = true } } }
+    if clear && o.format == "png" {
+        let data: Vec<u8> = Vec.with_capacity(pixels.len() * 4)
+        for p in pixels { palette_put(mut data, p) }
+        try { return png.encode_samples(c.w, c.h, 4, false, data, 6)? } catch { png.Error { reason } => fail Problem { message: "PNG: $reason" } }
+    }
+    image_encode(o.format, c.w, c.h, palette_rgb(pixels), o.img.quality)?
+}
+
+priv fn palette_rgb(pixels: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pixels.len() * 3)
+    for p in pixels { for shift in [16u32, 8, 0] { out.push(((p >> shift) & 255).to_u8()) } }
+    out
+}
+
+/// A GIF file made from the pictures of a graph. Pictures of `paletteuse` keep their entries, all others
+/// get a palette from the GIF encoder itself.
+struct GraphGif { plain: gif.Encoder, drawn: Option<gif.Indexed>, count: u64, loops: Option<u64> }
+
+fn GraphGif.new(loops: Option<u64>) -> GraphGif {
+    let plain = gif.Encoder.new()
+    plain.repeat(loops)
+    GraphGif { plain, drawn: .None, count: 0, loops }
+}
+
+/// Adds a picture that shows from `at` on, in 1/100 s.
+fn GraphGif.add(mut g: GraphGif, c: Cel, at: u64) fails { Problem } {
+    try {
+        if !c.palette_drawn() {
+            if g.drawn.is_some() { fail Problem { message: "a GIF holds pictures with paletteuse or pictures without it, not both" } }
+            g.plain.add(c.w, c.h, palette_rgb(palette_pixels(c)), at)?
+        } else {
+            let table = palette_table(c)
+            if g.count == 0 { g.drawn = .Some(gif.Indexed.new(c.w, c.h, table.clone(), g.loops, 0)?) }
+            let .Some(drawn) = g.drawn.take() else { fail Problem { message: "a GIF holds pictures with paletteuse or pictures without it, not both" } }
+            drawn.add(table, palette_entries(c), at)?
+            g.drawn = .Some(move drawn)
+        }
+        g.count += 1
+    } catch {
+        gif.Error { reason } => fail Problem { message: "GIF: $reason" },
+        Problem { message } => fail Problem { message },
+    }
+}
+
+fn GraphGif.finish(mut g: GraphGif, end: u64) -> Vec<u8> fails { Problem } {
+    try {
+        if g.drawn.take() is .Some(drawn) { return drawn.finish(end)? }
+        return g.plain.finish(end)?
+    } catch { gif.Error { reason } => fail Problem { message: "GIF: $reason" } }
+}

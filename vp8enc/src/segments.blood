@@ -1,0 +1,125 @@
+namespace vp8enc
+
+// Quantizers. Macroblocks with little detail show errors most, so they get finer steps: the picture is
+// divided into four groups by how much detail its macroblocks have.
+
+/// How far the groups differ, as a part of the exponent for each of 127 steps away from the mean.
+priv const SPREAD: f64 = 0.0035
+
+/// The strength of the loop filter: this many 256ths of a quarter of the step.
+priv const FILTER: u64 = 300
+
+/// The first coefficients of chroma are this many quantizer numbers finer.
+const CHROMA_DC: i64 = -2
+
+/// What a macroblock group is coded with. `price` is the cost of a bit in squared differences, both
+/// times 256.
+@derive(Copy)
+struct Segment { q: u64, level: u64, luma: Quant, means: Quant, chroma: Quant, price: u64 }
+
+/// The groups, one or four, and the group of every macroblock.
+struct Segments { list: Vec<Segment>, map: Vec<u8> }
+
+priv fn dc_step(q: i64) -> i64 { vp8dec.DC_STEPS[std.num.clamp(q, 0, 127).to_u64()].to_i64() }
+
+/// `strength` is the divisor of the loop filter level, 256 for all of it.
+fn Segment.new(q: u64, strength: u64) -> Segment {
+    let n = q.to_i64()
+    let ac = vp8dec.AC_STEPS[q].to_i64()
+    let level = std.num.min(std.num.min(ac.to_u64() / 4, 63) * FILTER / strength, 63)
+    Segment {
+        q, level: if level < 2 { 0 } else { level }
+        luma: Quant.new(dc_step(n), ac, 100, 108)
+        means: Quant.new(dc_step(n) * 2, std.num.max(ac * 155 / 100, 8), 100, 108)
+        chroma: Quant.new(std.num.min(dc_step(n + CHROMA_DC), 132), ac, 110, 114)
+        price: std.num.max((ac * ac * 3).to_u64() / 128, 1)
+    }
+}
+
+/// The part of the scale from the coarsest to the finest steps that a quality from 0 to 100 stands for.
+/// A file has about this part of its size at quality 100, which is why the root follows.
+priv fn fineness(quality: u64) -> f64 {
+    let part = quality.to_f64() / 100.0
+    let line = if part < 0.75 { part * 2.0 / 3.0 } else { 2.0 * part - 1.0 }
+    std.f64.cbrt(line)
+}
+
+priv fn number_of(fine: f64) -> u64 { std.num.clamp(std.f64.floor(127.0 * (1.0 - fine)).to_i64(), 0, 127).to_u64() }
+
+/// How many values the measure of detail has.
+priv const DETAILS: u64 = 256
+
+// The detail of a macroblock: 16 times the logarithm of the mean variance of its 4x4 blocks.
+@overflow(wrap)
+priv fn detail(luma: [u8], at: u64, stride: u64) -> u64 {
+    let all: u64 = 0
+    for i in 0u64..16 {
+        let from = at + (i >> 2) * 4 * stride + (i & 3) * 4
+        let (sum, squares) = (0u64, 0u64)
+        for y in 0u64..4 {
+            for x in 0u64..4 {
+                let v = luma[from + y * stride + x].to_u64()
+                sum += v
+                squares += v * v
+            }
+        }
+        all += squares * 16 - sum * sum
+    }
+    // At most 16 * 256 * 127 * 128, so the logarithm stays below 16.
+    let mean = all.to_f64() / 4096.0
+    std.num.min((std.f64.log2(1.0 + mean) * 16.0).to_u64(), DETAILS - 1)
+}
+
+/// Divides the macroblocks of a picture. `groups` is false for a picture with one quantizer.
+fn Segments.new(p: Picture, quality: u64, groups: bool) -> Segments {
+    let base = fineness(quality)
+    let many = p.wide * p.high
+    let one = Segments { list: [Segment.new(number_of(base), 256)], map: Vec.filled<u8>(many, 0) }
+    if !groups || many < 4 { return one }
+    let details = Vec.with_capacity<u8>(many)
+    let counts = Vec.filled<u64>(DETAILS, 0)
+    for i in 0..many {
+        let d = detail(p.y, i / p.wide * 256 * p.wide + i % p.wide * 16, p.wide * 16)
+        if !p.hidden[i] { counts[d] += 1 }
+        details.push(d.to_u8())
+    }
+    let (centers, group) = clusters(counts)
+    let low = centers[0]
+    let range = centers[3] - low
+    if range < 1.0 { return one }
+    let sum: f64 = 0.0
+    let seen: u64 = 0
+    for d in 0..DETAILS { sum += counts[d].to_f64() * centers[group[d]]; seen += counts[d] }
+    let middle = sum / seen.to_f64()
+    let list: Vec<Segment> = []
+    for c in centers {
+        let smooth = std.f64.clamp(255.0 * (middle - c) / range, -127.0, 127.0)
+        let rough = 255.0 * (centers[3] - c) / range
+        list.push(Segment.new(number_of(std.f64.pow(base, 1.0 - SPREAD * smooth)), 256 + rough.to_u64()))
+    }
+    if list[0].q == list[3].q { return one }
+    Segments { list, map: [group[d.to_u64()].to_u8() for d in details] }
+}
+
+// Four groups of values that lie close together, by their counts: the means in rising order, and the
+// group of each value.
+priv fn clusters(counts: [u64]) -> (Vec<f64>, Vec<u64>) {
+    let (low, high) = (DETAILS, 0u64)
+    for d in 0..DETAILS { if counts[d] > 0 { low = std.num.min(low, d); high = d } }
+    if low > high { low = high }
+    let centers: Vec<f64> = [low.to_f64() + (high - low).to_f64() * (2 * k + 1).to_f64() / 8.0 for k in 0u64..4]
+    let group = Vec.filled<u64>(DETAILS, 0)
+    for _ in 0u64..8 {
+        let sums = Vec.filled<u64>(4, 0)
+        let seen = Vec.filled<u64>(4, 0)
+        let k: u64 = 0
+        for d in 0..DETAILS {
+            while k < 3 && d.to_f64() * 2.0 > centers[k] + centers[k + 1] { k += 1 }
+            group[d] = k
+            sums[k] += d * counts[d]
+            seen[k] += counts[d]
+        }
+        for i in 0u64..4 { if seen[i] > 0 { centers[i] = sums[i].to_f64() / seen[i].to_f64() } }
+    }
+    (centers, group)
+}

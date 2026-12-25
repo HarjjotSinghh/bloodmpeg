@@ -1,0 +1,232 @@
+namespace webp
+
+// Lossless pictures (VP8L), from the format's description: a list of transforms, then the pixels as
+// steps with prefix codes, five for each group of tiles.
+
+/// The longest side of a picture.
+pub const SIDE_MOST: u64 = 16383
+
+priv const TRANSFORM_GUESS: u64 = 0
+priv const TRANSFORM_SHARE: u64 = 1
+priv const TRANSFORM_GREEN: u64 = 2
+priv const TRANSFORM_PALETTE: u64 = 3
+
+/// How many earlier places are looked at for every pixel when nothing else is asked for.
+pub const TRIES: u64 = 24
+
+/// One picture without loss as the content of a `VP8L` chunk. Pixels are 0xAARRGGBB, `w * h` of them with
+/// sides of 1 to 16383. The colour of a pixel that is wholly transparent is not kept.
+/// More `tries` for repeats give a smaller file and take longer.
+pub fn lossless(pixels: [u32], w: u64, h: u64, tries: u64) -> Vec<u8> {
+    let p: Vec<u32> = [if v >> 24 == 0 { 0 } else { v } for v in pixels]
+    let s = BitSink.new()
+    s.put(0x2f, 8)
+    s.put(w - 1, 14)
+    s.put(h - 1, 14)
+    s.put(if has_alpha(p) { 1 } else { 0 }, 1)
+    s.put(0, 3)
+    let out = s.finish()
+    // The header has 40 bits.
+    out.push_bytes(stream(p, w, h, tries))
+    out
+}
+
+/// Whether a pixel is not fully opaque.
+pub fn has_alpha(pixels: [u32]) -> bool {
+    for v in pixels { if v >> 24 != 255 { return true } }
+    false
+}
+
+/// A plane of bytes as a lossless picture without a header, as the `ALPH` chunk of a lossy picture has it.
+pub fn plane(bytes: [u8], w: u64, h: u64) -> Vec<u8> {
+    let green: Vec<u32> = [v.to_u32() << 8 for v in bytes]
+    stream(green, w, h, TRIES)
+}
+
+// The smallest of the ways to store the picture that are worth a try.
+priv fn stream(p: [u32], w: u64, h: u64, tries: u64) -> Vec<u8> {
+    if palette_of(p) is .Some(colors) {
+        let packed = with_palette(p, w, h, colors, tries)
+        if colors.len() <= 16 { return packed }
+        let other = with_guesses(p, w, h, true, tries)
+        return if other.len() < packed.len() { other } else { packed }
+    }
+    let plain = plain_stream(p, w, h, tries)
+    let guessed = with_guesses(p, w, h, true, tries)
+    let best = if guessed.len() < plain.len() { guessed } else { plain }
+    // Taking green out does not help pictures whose channels have little in common.
+    if w * h <= 65536 {
+        let kept = with_guesses(p, w, h, false, tries)
+        if kept.len() < best.len() { return kept }
+    }
+    best
+}
+
+/// The colours of a picture in order, when there are at most 256.
+fn palette_of(p: [u32]) -> Option<Vec<u32>> {
+    // Open addressing over 1024 slots; a slot holds a colour plus 1.
+    let slots = Vec.filled<u64>(1024, 0)
+    let colors: Vec<u64> = []
+    let last: u64 = 0
+    for v in p {
+        let key = v.to_u64() + 1
+        if key == last { continue }
+        last = key
+        let at = cache_slot(v, 10)
+        while slots[at] != 0 && slots[at] != key { at = (at + 1) & 1023 }
+        if slots[at] == key { continue }
+        if colors.len() == 256 { return .None }
+        slots[at] = key
+        colors.push(v.to_u64())
+    }
+    colors.sort_u64()
+    let list: Vec<u32> = [c.to_u32() for c in colors]
+    .Some(list)
+}
+
+priv fn with_palette(p: [u32], w: u64, h: u64, colors: [u32], tries: u64) -> Vec<u8> {
+    let n = colors.len()
+    // Several numbers share a pixel when they are small.
+    let pack: u64 = if n <= 2 { 3 } else if n <= 4 { 2 } else if n <= 16 { 1 } else { 0 }
+    let s = BitSink.trying(tries)
+    s.put(1, 1)
+    s.put(TRANSFORM_PALETTE, 2)
+    s.put(n - 1, 8)
+    let steps: Vec<u32> = [if i == 0 { colors[0] } else { pixel_sub(colors[i], colors[i - 1]) } for i in 0..n]
+    s.image(steps, n, 1, false)
+    s.put(0, 1)
+    let across = cells(w, pack)
+    let out = Vec.filled<u32>(across * h, 0)
+    let width: u32 = (8u64 >> pack).to_u32()
+    let last: u32 = 0
+    let number: u32 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let v = p[y * w + x]
+            if v != last || (x == 0 && y == 0) { last = v; number = color_number(colors, v) }
+            let at = y * across + (x >> pack)
+            out[at] = out[at] | (number << (8 + width * (x & ((1u64 << pack) - 1)).to_u32()))
+        }
+    }
+    let numbers: Vec<u32> = [v | 0xff000000 for v in out]
+    s.image(numbers, across, h, true)
+    s.finish()
+}
+
+priv fn color_number(colors: [u32], v: u32) -> u32 {
+    let low: u64 = 0
+    let high = colors.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if colors[mid] <= v { low = mid } else { high = mid }
+    }
+    low.to_u32()
+}
+
+priv fn less_green(p: [u32]) -> Vec<u32> {
+    [pixel_sub(v, ((v >> 8) & 255) * 0x10001) for v in p]
+}
+
+// Without guesses, with green taken out of red and blue when that leaves fewer bits.
+priv fn plain_stream(p: [u32], w: u64, h: u64, tries: u64) -> Vec<u8> {
+    let s = BitSink.trying(tries)
+    let less = less_green(p)
+    let kept = channel_bits(p)
+    let taken = channel_bits(less)
+    if taken < kept { s.put(1, 1); s.put(TRANSFORM_GREEN, 2) }
+    s.put(0, 1)
+    s.image(if taken < kept { less } else { p.to_vec() }, w, h, true)
+    s.finish()
+}
+
+priv fn channel_bits(p: [u32]) -> u64 {
+    let t = Tally { seen: Vec.filled<u64>(1024, 0), cost: [], total: 0 }
+    for v in p { t.count(v) }
+    count_bits(t.seen[0..256]) + count_bits(t.seen[256..512]) + count_bits(t.seen[512..768]) + count_bits(t.seen[768..1024])
+}
+
+priv fn with_guesses(p: [u32], w: u64, h: u64, green: bool, tries: u64) -> Vec<u8> {
+    let s = BitSink.trying(tries)
+    if green { s.put(1, 1); s.put(TRANSFORM_GREEN, 2) }
+    let bits: u64 = if w * h <= 65536 { 3 } else if w * h <= 1048576 { 4 } else { 5 }
+    let guessed = guess_tiles(if green { less_green(p) } else { p.to_vec() }, w, h, bits)
+    s.put(1, 1)
+    s.put(TRANSFORM_GUESS, 2)
+    s.put(bits - 2, 3)
+    s.image(guessed.tiles, cells(w, bits), cells(h, bits), false)
+    let shared = share_tiles(guessed.pixels, w, h, bits)
+    if channel_bits(shared.pixels) + 16 * 3 * shared.tiles.len() < channel_bits(guessed.pixels) {
+        s.put(1, 1)
+        s.put(TRANSFORM_SHARE, 2)
+        s.put(bits - 2, 3)
+        s.image(shared.tiles, cells(w, bits), cells(h, bits), false)
+        s.put(0, 1)
+        s.image(shared.pixels, w, h, true)
+    } else {
+        s.put(0, 1)
+        s.image(guessed.pixels, w, h, true)
+    }
+    s.finish()
+}
+
+/// Writes the pixels of a picture or of a transform. Only the picture itself, `outer`, has groups.
+fn BitSink.image(mut s: BitSink, p: [u32], w: u64, h: u64, outer: bool) {
+    let reach = reach_symbols()
+    let near = Nearby.new(w)
+    let found = Repeats.find(p, w, s.tries)
+    let steps = found.eager(near, p)
+    let cache: u32 = if outer { best_cache(p, steps, reach) } else { 0 }
+    let hits = cache_hits(p, cache)
+    if cache > 0 { steps = cached(steps, hits, cache) }
+    for _ in 0u64..2 {
+        steps = found.cheapest(near, p, hits, cache, Prices.of(counts_of(steps, cache, reach)))
+    }
+    if cache == 0 { s.put(0, 1) } else { s.put(1, 1); s.put(cache.to_u64(), 4) }
+    let groups = if outer { Groups.of(steps, w, h, cache, reach) } else { Groups { bits: 0, of: [], all: [counts_of(steps, cache, reach)] } }
+    if outer {
+        s.put(if groups.bits > 0 { 1 } else { 0 }, 1)
+        if groups.bits > 0 {
+            s.put(groups.bits - 2, 3)
+            // Red and green hold the number of the group.
+            let names: Vec<u32> = [0xff000000 | (g << 8) for g in groups.of]
+            s.image(names, cells(w, groups.bits), cells(h, groups.bits), false)
+        }
+    }
+    let codes: Vec<Vec<Prefix>> = []
+    for c in groups.all {
+        let five: Vec<Prefix> = []
+        for (from, to) in c.bounds() {
+            let counts: Vec<u64> = [n.to_u64() for n in c.n[from..to]]
+            five.push(s.prefix(counts))
+        }
+        codes.push(five)
+    }
+    s.steps(steps, w, groups, codes)
+}
+
+priv fn BitSink.steps(mut s: BitSink, steps: [Step], w: u64, groups: Groups, codes: [Vec<Prefix>]) {
+    let across = cells(w, groups.bits)
+    let x: u64 = 0
+    let y: u64 = 0
+    for t in steps {
+        let g = if groups.bits == 0 { 0 } else { groups.of[(y >> groups.bits) * across + (x >> groups.bits)].to_u64() }
+        let v = t.value.to_u64()
+        if t.kind == STEP_PIXEL {
+            s.symbol(codes[g][0], (v >> 8) & 255)
+            s.symbol(codes[g][1], (v >> 16) & 255)
+            s.symbol(codes[g][2], v & 255)
+            s.symbol(codes[g][3], v >> 24)
+        } else if t.kind == STEP_CACHE {
+            s.symbol(codes[g][0], 280 + v)
+        } else {
+            let (len, n, extra) = reach_parts(t.len.to_u64())
+            s.symbol(codes[g][0], 256 + len)
+            s.put(extra, n)
+            let (far, m, more) = reach_parts(t.far.to_u64())
+            s.symbol(codes[g][4], far)
+            s.put(more, m)
+        }
+        x += t.len.to_u64()
+        while x >= w { x -= w; y += 1 }
+    }
+}
