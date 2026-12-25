@@ -236,7 +236,42 @@ def tests(work):
     yield "tracks that start late", lambda: check_late(work, src)
     yield "turned pictures", lambda: check_turns(work, src)
     yield "two pictures at the same time", lambda: check_twice(work, src)
+    yield "lossless H.264", lambda: check_lossless(work)
+    yield "fragments with an empty edit", lambda: check_fragments(work)
     yield "damaged edit lists", lambda: check_damaged(work, src)
+
+
+def check_lossless(work):
+    """x264 names lossless 4:2:0 video profile 244. Copies keep it, also into Matroska and after a cut."""
+    src = source(work, "lossless.mp4", ["-c:v", "libx264", "-qp", "0", "-preset", "ultrafast", "-g", "25", "-pix_fmt", "yuv420p"], "2")
+    data = src.read_bytes()
+    assert data[data.index(b"avcC") + 5] == 244, "the fixture is not profile 244"
+    for ext, flags in (("mp4", []), ("mkv", []), ("mp4", ["-ss", "1"])):
+        out, ref = work / f"lossless_out.{ext}", work / f"lossless_ref.{ext}"
+        bmpeg("-i", str(src), *flags, "-c", "copy", str(out))
+        ffmpeg("-i", str(src), *flags, "-c", "copy", str(ref))
+        assert payloads(out) == payloads(ref), (ext, flags, "packets")
+        out.unlink()
+        ref.unlink()
+
+
+def check_fragments(work):
+    """A fragmented file that starts a track late with an empty edit in its moov box."""
+    src = work / "fragments.mp4"
+    ffmpeg(*SIZE, "-itsoffset", "0.5", *SOUND, "-t", "3", *AVC, "-bf", "0", "-c:a", "aac", "-ac", "2",
+           "-movflags", "+frag_keyframe+delay_moov", str(src))
+    data = src.read_bytes()
+    assert b"elst" in data and b"moof" in data, "the fixture has no edit list or no fragments"
+    out = work / "fragments_out.mp4"
+    bmpeg("-i", str(src), "-c", "copy", str(out))
+    assert payloads(out) == payloads(src), "pictures"
+    assert payloads(out, "0:a:0") == payloads(src, "0:a:0"), "sound"
+    times = [float(ffmpeg_start(path)) for path in (src, out)]
+    assert abs(times[0] - times[1]) < 0.002, ("start of the sound", times)
+
+
+def ffmpeg_start(path):
+    return probe(path, "a:0")[0]["start_time"]
 
 
 def check_foreign(work, src, label):
