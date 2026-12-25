@@ -354,7 +354,7 @@ def refusals(work, source):
         ("no distance", y4m, (*codec, "-g", "0"), "mp4"), ("long row", y4m, (*codec, "-bf", "17"), "mp4"),
         ("tag", y4m, (*codec, "-tag:v", "avc1"), "mp4"), ("tag in MKV", y4m, (*codec, "-tag:v", "hvc1"), "mkv"),
         ("profile", y4m, (*codec, "-profile:v", "main10"), "mp4"), ("tune", y4m, (*codec, "-tune", "grain"), "mp4"),
-        ("x265 parameters", y4m, (*codec, "-x265-params", "ref=4"), "mp4"),
+        ("x265 parameters", y4m, (*codec, "-x265-params", "ctu=32"), "mp4"),
         ("largest rate", y4m, (*codec, "-maxrate", "1M"), "mp4"), ("two passes", y4m, (*codec, "-pass", "1"), "mp4"),
         ("buffer alone", y4m, (*codec, "-bufsize", "1M"), "mp4"), ("level", y4m, (*codec, "-level", "7"), "mp4"),
         ("low level", y4m, (*codec, "-level", "1"), "mp4"),
