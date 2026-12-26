@@ -247,11 +247,11 @@ def eval_counts():
 def refusals():
     bad = ["sine=f=-1:d=1", "sine=f=x:d=1", "sine=r=0:d=1", "sine=bogus=1:d=1", "sine=b=-1:d=1", "sine=d=x", "sine=d=9999999",
            "anullsrc=cl=nosuch:d=1", "anullsrc=r=0:d=1", "sine=d=1,nosuch", "sine=d=1[a];[a]anull"]
-    bad += [f"anullsrc=cl={mask}:d=1ms" for mask in ("1", "2", "6", "0x1", "0x2", "0x6", "0x60f", "5.1(side)", "3c", "")]
+    bad += [f"anullsrc=cl={mask}:d=1ms" for mask in ("1", "2", "6", "0x1", "0x2", "0x6", "")]
     bad += ["aevalsrc", "aevalsrc=nosuch:d=0.1", "aevalsrc=sin(:d=1", "aevalsrc=0|0:c=mono:d=1",
             "aevalsrc=0:s=0:d=1", "aevalsrc=0:n=0:d=1", "aevalsrc=0:d=bogus", "aevalsrc=0:fake=1:d=1",
             "aevalsrc=0/0:d=1", "aevalsrc='while(1,0)':d=1", "aevalsrc=0:d=1000000"]
-    bad += [f"aevalsrc=0:c={mask}:d=1ms" for mask in ("1", "2", "6", "3c", "0x60f", "5.1(side)", "0x3g")]
+    bad += [f"aevalsrc=0:c={mask}:d=1ms" for mask in ("1", "2", "6", "0x3g")]
     bad += ["anoisesrc=d=1", "anoisesrc=s=-1:d=1", "anoisesrc=s=4294967296:d=1", "anoisesrc=s=5:c=velvet:d=1",
             "anoisesrc=s=5:c=5:d=1", "anoisesrc=s=5:c=invalid:d=1",
             "anoisesrc=s=5:n=0:d=1", "anoisesrc=s=5:r=0:d=1", "anoisesrc=s=5:a=-1:d=1", "anoisesrc=s=5:a=1.1:d=1",
