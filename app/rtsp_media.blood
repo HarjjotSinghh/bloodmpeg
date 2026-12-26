@@ -1,8 +1,14 @@
 namespace app
 
+@derive(Copy)
+priv struct rtsp_Cut {
+    limit: u64
+    by_dts: bool
+}
+
 // Spool packets, not decoded media. FLV gives the copy engine a seekable
 // index. Keep the original clocks separately so milliseconds lose no samples.
-priv fn rtsp_config(t: rtsp.Track, first: [u8]) -> Vec<u8> fails { Problem, flv.Error } {
+priv fn rtsp_config(mut t: rtsp.Track, first: [u8], cut: rtsp_Cut) -> Vec<u8> fails { Problem, flv.Error } {
     if t.hevc {
         // Read the settings and the first random access picture together,
         // as for an Annex B input. Keep the original RTP frame for output.
@@ -15,7 +21,9 @@ priv fn rtsp_config(t: rtsp.Track, first: [u8]) -> Vec<u8> fails { Problem, flv.
         return flv.config_tag(.Hevc, d.config)?
     }
     if t.video {
-        let config = ts_in_config([t.sps.clone()], [t.pps.clone()], ts_in_sps(t.sps)?)?
+        let info = ts_in_sps(t.sps)?
+        if cut.by_dts { t.reorder = info.reorder }
+        let config = ts_in_config([t.sps.clone()], [t.pps.clone()], info)?
         return flv.config_tag(.Avc, config)?
     }
     let (rate, channels) = flv_aac(t.config)?
@@ -23,28 +31,27 @@ priv fn rtsp_config(t: rtsp.Track, first: [u8]) -> Vec<u8> fails { Problem, flv.
     flv.config_tag(.Aac, t.config)?
 }
 
-priv fn rtsp_store(mut t: rtsp.Track, data: [u8], fd: std.os.Fd, mut total: u64)
+priv fn rtsp_store(mut t: rtsp.Track, data: [u8], fd: std.os.Fd, mut total: u64, cut: rtsp_Cut)
     needs { std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
     let frames = t.packet(data)?
     for f in frames {
         if t.times.len() >= 4000000 { fail rtsp_bad("too many frames") }
-        if t.times.is_empty() { std.sys.Fs.write_all(fd, rtsp_config(t, f.data)?)? }
+        if t.times.is_empty() { std.sys.Fs.write_all(fd, rtsp_config(mut t, f.data, cut)?)? }
         let ticks = (f.ticks * 90000 + t.rate / 2) / t.rate
+        if cut.by_dts && t.video && !t.hevc && t.reorder == 0 && !t.times.is_empty() && ticks < t.times[t.times.len() - 1] {
+            fail rtsp_bad("reordered H.264 needs an SPS reorder depth for a timed copy")
+        }
         let ms = (ticks + 45) / 90
         let tag = if t.video { flv.picture_tag(if t.hevc { .Hevc } else { .Avc }, f.key, ms, 0, f.data)? }
             else { flv.sound_packet_tag(.Aac, t.rate, t.channels, ms, f.data)? }
         total += tag.len()
         if total > NET_MAX_INPUT { fail rtsp_bad("stream exceeds 16 GiB") }
         std.sys.Fs.write_all(fd, tag)?
-        t.times.push(ticks)
+        t.record(ticks, cut.limit)
     }
 }
 
-priv fn rtsp_enough(t: rtsp.Track, limit: u64) -> bool {
-    t.ended || (limit != 0 && !t.times.is_empty() && t.times[t.times.len() - 1] >= limit && t.complete())
-}
-
-priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, limit: u64)
+priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, cut: rtsp_Cut)
     needs { netio.Native, std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -59,7 +66,7 @@ priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, 
         let done = true
         let deadline = beat
         for i in 0..desc.tracks.len() {
-            if rtsp_enough(desc.tracks[i], limit) { continue }
+            if desc.tracks[i].enough(cut.limit) { continue }
             done = false
             let expires = last[if link.udp { i } else { 0 }] + link.wait
             if now >= expires { fail rtsp_bad("media timed out") }
@@ -89,7 +96,7 @@ priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, 
         let found = false
         for t in mut desc.tracks {
             if t.channel == item.channel {
-                rtsp_store(mut t, item.body, fd, mut total)?
+                rtsp_store(mut t, item.body, fd, mut total, cut)?
                 last[if link.udp { t.channel / 2 } else { 0 }] = netio.clock_ms()
                 found = true
             } else if t.channel + 1 == item.channel {
@@ -105,7 +112,7 @@ priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, 
     }
 }
 
-priv fn rtsp_capture(url: str, path: str, wait: u64, limit: u64, udp: bool) -> rtsp.Description
+priv fn rtsp_capture(url: str, path: str, wait: u64, cut: rtsp_Cut, udp: bool) -> rtsp.Description
     needs { netio.Native, std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
     let target = rtsp.target(url)?
     let address = try { netio.parse(target.tcp)? } catch { e => fail net_problem(e) }
@@ -113,17 +120,17 @@ priv fn rtsp_capture(url: str, path: str, wait: u64, limit: u64, udp: bool) -> r
     let socket = try { netio.open(address, false, wait)? } catch { e => fail net_problem(e) }
     let link = rtsp_Link { socket, wait, udp, room: Vec.zeroed_u8(65536), reader: rtsp.Reader.new(), aggregate: url.clone() }
     defer rtsp_close(link)
-    let desc = rtsp_transfer(mut link, target, path, limit)?
+    let desc = rtsp_transfer(mut link, target, path, cut)?
     errdefer carry_remove(path)
     rtsp_finish(mut link)?
     desc
 }
 
-priv fn rtsp_transfer(mut link: rtsp_Link, target: rtsp.Target, path: str, limit: u64) -> rtsp.Description
+priv fn rtsp_transfer(mut link: rtsp_Link, target: rtsp.Target, path: str, cut: rtsp_Cut) -> rtsp.Description
     needs { netio.Native, std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
     errdefer rtsp_abort(link)
     let desc = rtsp_start(mut link, target)?
-    rtsp_record(mut link, mut desc, path, limit)?
+    rtsp_record(mut link, mut desc, path, cut)?
     desc
 }
 
@@ -142,4 +149,18 @@ priv fn rtsp_index(desc: rtsp.Description, path: str) -> CarryInput needs { std.
         }
     }
     input
+}
+
+/// FFmpeg ends a stream copy by decode time. Derive DTS on the complete
+/// prefix before cutting, and keep the reference pictures with later PTS.
+/// The writer must not apply a second presentation-time cut.
+priv fn rtsp_decode_cut(mut input: CarryInput, mut job: CarryJob, limit: u64) fails { Problem } {
+    for t in mut input.tracks {
+        if t.sort == 1 {
+            carry_decode(mut t)?
+            t.timed = true
+        }
+        t.units = [u for u in t.units if u.dts < limit.to_i64()]
+    }
+    job.o.duration_ns = 0
 }
