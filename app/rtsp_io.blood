@@ -4,6 +4,9 @@ namespace app
 // arrive in the same read, including while a keep-alive is outstanding.
 priv struct rtsp_Link {
     socket: netio.Socket
+    udp: bool
+    pairs: Vec<netio.DatagramPair> = []
+    turn: u64 = 0
     wait: u64
     reader: rtsp.Reader
     room: Vec<u8>
@@ -20,7 +23,7 @@ priv fn rtsp_bad(reason: str) -> Problem { Problem { message: "RTSP: $reason" } 
 
 priv fn rtsp_send(mut link: rtsp_Link, method: str, url: str, channel: u64) needs { netio.Native } fails { Problem, rtsp.Error } {
     link.seq += 1
-    let wire = rtsp.request(method, url, link.seq, link.session, channel)?
+    let wire = rtsp.transport_request(method, url, link.seq, link.session, channel, link.udp)?
     try { link.socket.write(wire, link.wait)? } catch { e => fail net_problem(e) }
 }
 
@@ -28,7 +31,10 @@ priv fn rtsp_send(mut link: rtsp_Link, method: str, url: str, channel: u64) need
 /// message boundary is an end of stream only during playback.
 priv fn rtsp_next(mut link: rtsp_Link, end: u64) -> Option<rtsp.Item> needs { netio.Native } fails { Problem, rtsp.Error } {
     while true {
-        if link.reader.next()? is .Some(item) { return .Some(move item) }
+        if link.reader.next()? is .Some(item) {
+            if link.udp && item.channel != rtsp.RESPONSE { fail rtsp_bad("unexpected interleaved packet in UDP session") }
+            return .Some(move item)
+        }
         let now = netio.clock_ms()
         if now >= end { return .None }
         let got = try { link.socket.read(mut link.room, end - now)? } catch { e => fail net_problem(e) }
@@ -63,7 +69,13 @@ priv fn rtsp_start(mut link: rtsp_Link, target: rtsp.Target) -> rtsp.Description
     link.aggregate = rtsp.resolve(target, base, desc.control)?
     for i in 0..desc.tracks.len() {
         let url = rtsp.resolve(target, base, desc.tracks[i].control)?
-        let setup = rtsp_ask(mut link, "SETUP", url, i * 2)?
+        let channel = i * 2
+        if link.udp {
+            let pair = try { link.socket.datagrams()? } catch { e => fail net_problem(e) }
+            channel = pair.port
+            link.pairs.push(move pair)
+        }
+        let setup = rtsp_ask(mut link, "SETUP", url, channel)?
         let session = setup.field("session")
         if session.is_empty() { fail rtsp_bad("missing Session") }
         let id = session.split(";")[0].trim().clone()
@@ -74,6 +86,18 @@ priv fn rtsp_start(mut link: rtsp_Link, target: rtsp.Target) -> rtsp.Description
             let seconds = std.num.parse_u64(timeout) ?? 0
             if seconds == 0 || seconds > 86400 { fail rtsp_bad("bad session timeout") }
             link.interval = std.num.min(link.interval, seconds * 500)
+        }
+        if link.udp {
+            let port = rtsp.server_port(setup.field("transport"), channel)?
+            try { link.pairs[i].connect(link.socket, port)? } catch { e => fail net_problem(e) }
+            // connect() filters future datagrams, but a socket can still have
+            // packets queued from before its source was established.
+            if rtsp_datagram(link.pairs[i].even, mut link.room, 0)?.is_some() ||
+                rtsp_datagram(link.pairs[i].odd, mut link.room, 1)?.is_some() {
+                fail rtsp_bad("unexpected UDP data before PLAY")
+            }
+            desc.tracks[i].channel = i * 2
+            continue
         }
         let n = rtsp.channels(setup.field("transport"))?
         for j in 0..i {
