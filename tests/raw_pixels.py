@@ -1,4 +1,5 @@
 """Raw pictures and image pipes, compared to the local FFmpeg oracle."""
+import hashlib
 import math
 import os
 import platform
@@ -531,6 +532,15 @@ def capture_average(w, h, planar):
     return out
 
 
+# FFmpeg 9.1 x86-64 output for all three frames of each YVYU fixture.
+# The Blood scaler implements this kernel on every CPU.
+YVYU_420 = {
+    (18, 18): "54c6cdc534611d411b631274c9a8786f098b173deee89c6a8461d0dd32064001",
+    (96, 64): "dfac309b8eb2421bfdb6aa5bf2415f4a0a84869dcce753d04465cbf6b97fe30e",
+    (640, 360): "7ab3393d3d2b8fdc4f8acfeb8115d812a89e88ccf02cadc8ae81808dff89f486",
+}
+
+
 def capture_video():
     raw = ["-pix_fmt", "yuv420p", "-f", "rawvideo"]
     for w, h, rate in [(18, 18, 25), (96, 64, 30), (640, 360, 30)]:
@@ -556,10 +566,16 @@ def capture_video():
                 compare(expected, averaged, ("422 row averages", label))
                 compare(scalar, expected, ("422 scalar oracle", label))
             check(len(expected) == 3*size, ("camera frame count", label))
-            compare(run(bmpeg, *args, "pipe:0", *raw, "pipe:1", data=data), expected, ("420 pipe", label))
+            frames420 = run(bmpeg, *args, "pipe:0", *raw, "pipe:1", data=data)
+            if src == "yvyu422":
+                check(hashlib.sha256(frames420).hexdigest() == YVYU_420[w, h], ("420 exact x86 scaler", label))
+                compare(frames420, scalar, ("420 scalar rounding", label), 1)
+                compare_scale(frames420, expected, ("420 native scaler", label), 60)
+            else:
+                compare(frames420, expected, ("420 pipe", label))
             Path("camera.422").write_bytes(data)
             run(bmpeg, "-y", *args, "camera.422", "-frames:v", "2", *raw, "camera.420")
-            compare(Path("camera.420").read_bytes(), expected[:2*size], ("420 file", label))
+            compare(Path("camera.420").read_bytes(), frames420[:2*size], ("420 file", label))
             for source, frames in [("pipe:0", 2), ("camera.422", 3)]:
                 limit = ["-frames:v", str(frames)] if frames == 2 else []
                 path = "camera-lossless.mp4"
@@ -569,7 +585,7 @@ def capture_video():
                 info = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                            "stream=codec_name,width,height,pix_fmt", "-of", "csv=p=0", path)
                 check(info.strip() == f"h264,{w},{h},yuv420p".encode(), (label, info))
-                compare(ff("-i", path, *raw, "-"), expected[:frames*size], ("camera MP4", label, source))
+                compare(ff("-i", path, *raw, "-"), frames420[:frames*size], ("camera MP4", label, source))
 
 
 def image_outputs():
