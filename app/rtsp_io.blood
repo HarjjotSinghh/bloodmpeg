@@ -1,0 +1,109 @@
+namespace app
+
+// One RTSP session, one TCP socket. Control replies and interleaved RTP may
+// arrive in the same read, including while a keep-alive is outstanding.
+priv struct rtsp_Link {
+    socket: netio.Socket
+    wait: u64
+    reader: rtsp.Reader
+    room: Vec<u8>
+    seq: u64 = 0
+    session: str = ""
+    aggregate: str
+    heartbeat: str = "OPTIONS"
+    interval: u64 = 30000
+    pending: bool = false
+    closed: bool = false
+}
+
+priv fn rtsp_bad(reason: str) -> Problem { Problem { message: "RTSP: $reason" } }
+
+priv fn rtsp_send(mut link: rtsp_Link, method: str, url: str, channel: u64) needs { netio.Native } fails { Problem, rtsp.Error } {
+    link.seq += 1
+    let wire = rtsp.request(method, url, link.seq, link.session, channel)?
+    try { link.socket.write(wire, link.wait)? } catch { e => fail net_problem(e) }
+}
+
+/// Read until the next complete item or a deadline. A clean close at a
+/// message boundary is an end of stream only during playback.
+priv fn rtsp_next(mut link: rtsp_Link, end: u64) -> Option<rtsp.Item> needs { netio.Native } fails { Problem, rtsp.Error } {
+    while true {
+        if link.reader.next()? is .Some(item) { return .Some(move item) }
+        let now = netio.clock_ms()
+        if now >= end { return .None }
+        let got = try { link.socket.read(mut link.room, end - now)? } catch { e => fail net_problem(e) }
+        match got {
+            .Late => { return .None }
+            .End => {
+                link.closed = true
+                if link.reader.partial() { fail rtsp_bad("truncated interleaved stream") }
+                return .None
+            }
+            .Bytes(n) => { link.reader.feed(link.room[0..n])? }
+        }
+    }
+    .None
+}
+
+priv fn rtsp_ask(mut link: rtsp_Link, method: str, url: str, channel: u64) -> rtsp.Item
+    needs { netio.Native } fails { Problem, rtsp.Error } {
+    rtsp_send(mut link, method, url, channel)?
+    let .Some(item) = rtsp_next(mut link, netio.clock_ms() + link.wait)? else { fail rtsp_bad("$method timed out or closed") }
+    item.expect(link.seq)?
+    item
+}
+
+priv fn rtsp_start(mut link: rtsp_Link, target: rtsp.Target) -> rtsp.Description
+    needs { netio.Native } fails { Problem, rtsp.Error } {
+    let options = rtsp_ask(mut link, "OPTIONS", target.url, 0)?
+    if options.field("public").contains("GET_PARAMETER") { link.heartbeat = "GET_PARAMETER" }
+    let reply = rtsp_ask(mut link, "DESCRIBE", target.url, 0)?
+    let base = rtsp.resolve(target, target.url, reply.field("content-base"))?
+    let desc = rtsp.describe(reply.body)?
+    link.aggregate = rtsp.resolve(target, base, desc.control)?
+    for i in 0..desc.tracks.len() {
+        let url = rtsp.resolve(target, base, desc.tracks[i].control)?
+        let setup = rtsp_ask(mut link, "SETUP", url, i * 2)?
+        let session = setup.field("session")
+        if session.is_empty() { fail rtsp_bad("missing Session") }
+        let id = session.split(";")[0].trim().clone()
+        if id.is_empty() || (!link.session.is_empty() && link.session != id) { fail rtsp_bad("invalid Session") }
+        link.session = id
+        let timeout = rtsp.parameter(session, "timeout")
+        if !timeout.is_empty() {
+            let seconds = std.num.parse_u64(timeout) ?? 0
+            if seconds == 0 || seconds > 86400 { fail rtsp_bad("bad session timeout") }
+            link.interval = std.num.min(link.interval, seconds * 500)
+        }
+        let n = rtsp.channels(setup.field("transport"))?
+        for j in 0..i {
+            let other = desc.tracks[j].channel
+            if n + 1 >= other && other + 1 >= n { fail rtsp_bad("overlapping channel pairs") }
+        }
+        desc.tracks[i].channel = n
+    }
+    let url = link.aggregate.clone()
+    let _ = rtsp_ask(mut link, "PLAY", url, 0)?
+    desc
+}
+
+/// On a failed transfer, preserve the original diagnostic if the peer is gone.
+priv fn rtsp_abort(link: rtsp_Link) needs { netio.Native } {
+    if link.session.is_empty() { return }
+    let wire = try { rtsp.request("TEARDOWN", link.aggregate, link.seq + 1, link.session, 0)? }
+        catch { rtsp.Error { .. } => return }
+    try { link.socket.write(wire, 250)? } catch { netio.Error { .. } => return }
+}
+
+priv fn rtsp_finish(mut link: rtsp_Link) needs { netio.Native } fails { Problem, rtsp.Error } {
+    if link.closed { return }
+    let url = link.aggregate.clone()
+    rtsp_send(mut link, "TEARDOWN", url, 0)?
+    let end = netio.clock_ms() + std.num.min(link.wait, 2000)
+    while netio.clock_ms() < end {
+        let .Some(item) = rtsp_next(mut link, end)? else { return }
+        if item.channel != rtsp.RESPONSE { continue }
+        if link.pending { item.expect(link.seq - 1)?; link.pending = false }
+        else { item.expect(link.seq)?; return }
+    }
+}
