@@ -71,7 +71,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MJPEG decoding and encoding | partial | `mjpeg.py` | In AVI, MOV and MKV, with progressive pictures, written in full range. Films made from it get limited range, where FFmpeg keeps full range. 4:2:2 and 4:4:4 chroma stays in Y4M and is averaged to 4:2:0 for encoders |
 | MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0 and 4:2:2 with D pictures, in elementary, program and transport streams and MKV. No scalable streams. AC-3 in program streams is refused. A 720p clip decodes about 10% faster than with FFmpeg |
 | MPEG-4 Part 2 decoding | partial | `mpeg4.py` | Xvid and DivX in AVI, MP4 and MKV, with global motion, data partitions and short headers. A 720p clip decodes about 20% faster than with FFmpeg |
-| ProRes decoding | partial | `prores.py` | All 422 profiles and 4444 with alpha, 8-bit 4:2:0 for encoders or full depth in Y4M |
+| ProRes decoding | partial | `prores.py` | All 422 profiles and 4444 with alpha. Full depth in Y4M, plus 8-bit 4:2:2 and 4:4:4 from whole unfiltered ProRes 422 tracks. Filters use 8-bit 4:2:0 |
 | MPEG-1, MPEG-2 and MPEG-4 Part 2 encoding | partial | `mpeg2_encode.py`, `mpeg4_encode.py` | 8-bit 4:2:0 with B pictures, `-q:v`, `-b:v` and `-maxrate`. Progressive only, no quarter samples. Smaller files than FFmpeg at equal PSNR, but about 3 times slower |
 | ProRes encoding | partial | `prores_encode.py` | 422 Proxy, LT, Standard and HQ in MOV. No 4444. 10-bit only from ProRes or HEVC Main 10 without filters |
 
