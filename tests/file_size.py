@@ -46,6 +46,21 @@ def compare(ext, cap, *opts):
 
 def tiny_progress(ext, *opts):
     global cases
+    # FFmpeg reports the decode end of a submitted packet, even when none
+    # reached the file. Its mux thread can stop the producer at different
+    # packets on identical runs. Derive the exact clocks from ffprobe.
+    ends = {}
+    for kind in ("v", "a"):
+        if ("-an" if kind == "a" else "-vn") in opts:
+            continue
+        data = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", kind,
+                                        "-read_intervals", "%+#8", "-show_entries", "packet=dts_time,duration_time",
+                                        "-of", "json", "in.mp4"], timeout=10)
+        ends[kind] = [round((float(p["dts_time"]) + float(p["duration_time"])) * 1_000_000)
+                      for p in json.loads(data)["packets"]]
+    expected = max(0, *(values[0] for values in ends.values()))
+    if "-vn" in opts and ends["a"][0] == 0:
+        expected = ends["a"][1]
     reports = []
     for exe, stem in (("ffmpeg", "ref"), (binary, "out")):
         path = f"{stem}.{ext}"
@@ -54,8 +69,17 @@ def tiny_progress(ext, *opts):
         status = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         assert status["progress"] == "end" and not packets(path), (args, status)
         assert int(status["total_size"]) == Path(path).stat().st_size, (args, status)
-        reports.append({k: v for k, v in status.items()
-                        if k in ("frame", "out_time", "out_time_us", "out_time_ms") or k.endswith("_q")})
+        us = int(status["out_time_us"])
+        assert status["out_time_ms"] == str(us), (args, status)
+        sign = "-" if us < 0 else ""
+        assert status["out_time"] == f"{sign}00:00:00.{abs(us):06d}", (args, status)
+        if exe == binary:
+            assert us == expected, (args, status, ends)
+        else:
+            assert any(us in values for values in ends.values()), (args, status, ends)
+        if us == 0:
+            assert status["bitrate"] == "N/A", (args, status)
+        reports.append({k: v for k, v in status.items() if k == "frame" or k.endswith("_q")})
     assert reports[0] == reports[1], (opts, reports)
     cases += 1
 
@@ -70,7 +94,7 @@ failures = []
 source(0)
 for ext in ("mp4", "mov"):
     audio_first = ["-map", "0:a:0", "-map", "0:v:0"]
-    for selection in ([], ["-vn"], audio_first):
+    for selection in ([], ["-vn"], ["-an"], audio_first):
         tiny_progress(ext, *selection)
     for cap, opts in [("100Ki", audio_first), ("100Ki", ["-map", "0:v:0", "-map", "0:a:0"]),
                       ("1", []), ("48", []), ("49", []), ("32k", []), ("256Ki", []), ("262145", []), ("262193", []),
@@ -91,6 +115,8 @@ for opts in (["-c:v", "libx264", "-fs", "32k", "encode.mp4"],
 
 source(2)
 for ext in ("mp4", "mov"):
+    for selection in ([], ["-vn"], ["-an"], audio_first):
+        tiny_progress(ext, *selection)
     try:
         compare(ext, "100Ki")
     except (AssertionError, subprocess.CalledProcessError) as error:
