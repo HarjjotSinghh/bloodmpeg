@@ -22,12 +22,14 @@ binary = Path(sys.argv[1]).resolve()
 report_only = "--report" in sys.argv
 WIDTH, HEIGHT, FRAMES, RATE = 320, 180, 36, 25
 FACTORS = (17, 23, 29, 35)
+# B pictures between anchors in the measured streams.
+BFRAMES = os.environ.get("BF", "2")
 PRESETS = ("ultrafast", "veryfast", "medium")
 # bmpeg's mean rate difference from x264 at equal PSNR, in percent, may not exceed these. They
 # sit a little above what the encoder measures, so only a real regression crosses them.
-FLOORS = {"ultrafast": 3.0, "veryfast": 48.0, "medium": 70.0}
+FLOORS = {"ultrafast": -8.0, "veryfast": 39.0, "medium": 60.0}
 # The same for SSIM. SSIM is taken as -10 log10(1 - ssim) so that it spreads like PSNR.
-SSIM_FLOORS = {"ultrafast": 3.0, "veryfast": 48.0, "medium": 70.0}
+SSIM_FLOORS = {"ultrafast": -8.0, "veryfast": 39.0, "medium": 60.0}
 
 
 def run(*args, timeout=300, env=None):
@@ -104,24 +106,30 @@ def make_clips(folder):
 # --- measuring ---------------------------------------------------------------------------------
 
 def quality(stream, source):
-    """PSNR (dB) and SSIM of an H.264 elementary stream against its source, decoded strictly."""
+    """PSNR (dB) and SSIM of an H.264 elementary stream against its source, decoded strictly. The
+    stream is decoded to a file first, so that the pictures a stream with B pictures puts out in
+    display order pair with the source by position and not by timestamps guessed from the stream."""
+    decoded = Path(f"{stream}.yuv")
+    run("ffmpeg", "-nostdin", "-hide_banner", "-err_detect", "explode", "-xerror", "-y",
+        "-framerate", str(RATE), "-i", stream, "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", decoded)
     scores = {}
     for name in ("psnr", "ssim"):
-        result = run("ffmpeg", "-nostdin", "-hide_banner", "-err_detect", "explode", "-xerror",
-                     "-framerate", str(RATE), "-i", stream, "-i", source,
+        result = run("ffmpeg", "-nostdin", "-hide_banner", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                     "-video_size", f"{WIDTH}x{HEIGHT}", "-framerate", str(RATE), "-i", decoded, "-i", source,
                      "-lavfi", f"[0:v][1:v]{name}", "-f", "null", "-")
         text = result.stderr.decode()
         if name == "psnr":
             scores[name] = float(re.search(r"average:([\d.]+|inf)", text).group(1))
         else:
             scores[name] = float(re.search(r"All:([\d.]+)", text).group(1))
+    decoded.unlink()
     return scores
 
 
 def encode_bmpeg(source, factor, stream, *extra):
     Path(stream).unlink(missing_ok=True)
     start = time.perf_counter()
-    bmpeg("-i", source, "-crf", factor, *extra, "-f", "h264", stream)
+    bmpeg("-i", source, "-crf", factor, "-bframes", BFRAMES, *extra, "-f", "h264", stream)
     return time.perf_counter() - start
 
 
@@ -260,7 +268,8 @@ def check_decoding(folder, clips, *extra, label="crf"):
 def check_refusals(folder, clips):
     source = clips["motion"]
     for args in (("-crf", "52"), ("-crf", "23", "-qp", "20"), ("-crf", "23", "-b:v", "1M"),
-                 ("-crf", "x")):
+                 ("-crf", "x"), ("-crf", "23", "-bframes", "4"), ("-crf", "23", "-bframes", "1", "-b:v", "1M"),
+                 ("-bframes", "1", "-qp", "0"), ("-crf", "23", "-bframes", "1", "-f", "mpegts")):
         result = subprocess.run([binary, "-i", source, *args, folder / "refused.mp4"],
                                 capture_output=True, env={**os.environ, "PATH": "/nonexistent"})
         assert result.returncode != 0 and b"bmpeg:" in result.stderr, (args, result.stderr)
@@ -273,6 +282,8 @@ def main():
         clips = make_clips(folder)
         check_refusals(folder, clips)
         check_decoding(folder, clips, "-crf", "23")
+        for between in ("1", "3"):
+            check_decoding(folder, clips, "-crf", "23", "-bframes", between, label=f"crf-b{between}")
         table, seconds = measure(folder, clips)
         show(table, seconds)
         if not report_only:

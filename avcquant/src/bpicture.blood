@@ -1,0 +1,292 @@
+namespace avcquant
+
+// B pictures: not used for reference, spatial direct prediction, and one 16x16 partition per
+// macroblock that is not direct. List 0 holds the earlier of the two anchor pictures and list 1 the
+// later one, so a picture needs no reference list changes.
+
+/// B_Direct_16x16, B_L0_16x16, B_L1_16x16 and B_Bi_16x16: the first four macroblock types of Table 7-14.
+const B_DIRECT: u64 = 0
+const B_LIST0: u64 = 1
+const B_LIST1: u64 = 2
+const B_BOTH: u64 = 3
+
+/// The motion of a block that uses no list, which is also what an intra block has.
+fn unused_pair() -> interpred.Pair {
+    let v = interpred.Vector { idx: -1, poc: 0, x: 0, y: 0 }
+    interpred.Pair { a: v, b: v }
+}
+
+priv fn same_pair(a: interpred.Pair, b: interpred.Pair) -> bool {
+    a.a.idx == b.a.idx && a.a.x == b.a.x && a.a.y == b.a.y
+        && a.b.idx == b.b.idx && a.b.x == b.b.x && a.b.y == b.b.y
+}
+
+/// One list's compensation of a rectangle, with the error type of this package.
+priv fn compensate_from(mut pixels: [u8], reference: [u8], width: u64, height: u64,
+                        x: u64, y: u64, w: u64, h: u64, v: interpred.Vector) fails { Error } {
+    try { interpred.compensate_rect(mut pixels, reference, width, height, x, y, w, h, v)? }
+    catch { interpred.Error { reason } => fail Error { reason } }
+}
+
+/// Writes the motion of the picture last coded among the references into `column`, which is what
+/// direct prediction compares against.
+priv fn Picture.make_column(mut p: Picture) {
+    let cols4 = p.cols * 4
+    let none = unused_pair()
+    for i in 0..p.cols * p.rows * 16 {
+        let m = p.motion[(i / cols4 / 4) * p.cols + i % cols4 / 4]
+        p.column[i] = if m.inter {
+            interpred.Pair { a: interpred.Vector { idx: 0, poc: p.poc1, x: m.x, y: m.y }, b: none.b }
+        } else { none }
+    }
+}
+
+/// Fills the motion of a macroblock that is direct predicted.
+priv fn Picture.derive_direct(mut p: Picture, mx: u64, my: u64) fails { Error } {
+    try { interpred.direct(mut p.grid, p.cols * 4, mx * 4, my * 4, 15, true, p.poc, [p.poc0], [p.poc1], p.column)? }
+    catch { interpred.Error { reason } => fail Error { reason } }
+}
+
+priv fn Picture.fill_cells(mut p: Picture, x4: u64, y4: u64, pair: interpred.Pair) {
+    for i in 0..16 { p.grid[(y4 + i / 4) * p.cols * 4 + x4 + i % 4] = pair }
+}
+
+/// Predicts a rectangle into `cur` from the motion `v`: from the earlier picture for list 0, the
+/// later for list 1, and the rounded mean of both for a pair (8.4.2.3).
+priv fn Picture.predict_rect(mut p: Picture, x: u64, y: u64, w: u64, h: u64, v: interpred.Pair) fails { Error } {
+    let width = p.cols * 16
+    let height = p.rows * 16
+    if v.a.idx >= 0 && v.b.idx >= 0 {
+        compensate_from(mut p.cur, p.older, width, height, x, y, w, h, v.a)?
+        compensate_from(mut p.scratch, p.reference, width, height, x, y, w, h, v.b)?
+        p.average(x, y, w, h)
+    } else if v.a.idx >= 0 {
+        compensate_from(mut p.cur, p.older, width, height, x, y, w, h, v.a)?
+    } else {
+        compensate_from(mut p.cur, p.reference, width, height, x, y, w, h, v.b)?
+    }
+}
+
+priv fn Picture.average(mut p: Picture, x: u64, y: u64, w: u64, h: u64) {
+    let area = p.cols * p.rows * 256
+    for c in 0..3 {
+        let div: u64 = if c == 0 { 1 } else { 2 }
+        let stride = p.cols * 16 / div
+        let base = plane_start(area, c)
+        for row in 0..h / div {
+            let at = base + (y / div + row) * stride + x / div
+            for col in 0..w / div {
+                p.cur[at + col] = ((p.cur[at + col].to_u32() + p.scratch[at + col].to_u32() + 1) >> 1).to_u8()
+            }
+        }
+    }
+}
+
+/// Predicts a macroblock from the motion in `grid`, which has one vector pair for each 8x8 block
+/// of a direct macroblock.
+priv fn Picture.predict_cells(mut p: Picture, x: u64, y: u64, x4: u64, y4: u64) fails { Error } {
+    let cols4 = p.cols * 4
+    let first = p.grid[y4 * cols4 + x4]
+    let uniform = true
+    for q in 1..4 {
+        if !same_pair(first, p.grid[(y4 + q / 2 * 2) * cols4 + x4 + q % 2 * 2]) { uniform = false }
+    }
+    if uniform { p.predict_rect(x, y, 16, 16, first)?; return }
+    for q in 0..4 {
+        let pair = p.grid[(y4 + q / 2 * 2) * cols4 + x4 + q % 2 * 2]
+        p.predict_rect(x + q % 2 * 8, y + q / 2 * 8, 8, 8, pair)?
+    }
+}
+
+/// The motion of a 16x16 macroblock type.
+priv fn Picture.pair_for(p: Picture, mode: u64, m0: Motion, m1: Motion) -> interpred.Pair {
+    let none = unused_pair()
+    let a = if mode == B_LIST0 || mode == B_BOTH {
+        interpred.Vector { idx: 0, poc: p.poc0, x: m0.x, y: m0.y }
+    } else { none.a }
+    let b = if mode == B_LIST1 || mode == B_BOTH {
+        interpred.Vector { idx: 0, poc: p.poc1, x: m1.x, y: m1.y }
+    } else { none.b }
+    interpred.Pair { a, b }
+}
+
+/// Saves what deblocking needs after a B macroblock.
+priv fn Picture.brecord(mut p: Picture, mx: u64, my: u64, intra: bool) {
+    p.settle_counts(mx, my, intra)
+    for i in 0..16 {
+        let at = (my * 4 + i / 4) * p.cols * 4 + mx * 4 + i % 4
+        let g = p.grid[at]
+        p.info[at] = deblock.Info {
+            intra, nonzero: p.counts[0][at] != 0, qp: p.qp, mvx: g.a.x, mvy: g.a.y
+            ref0: if g.a.idx >= 0 { 0 } else { -1 }, ref1: if g.b.idx >= 0 { 1 } else { -1 }
+            mvx1: g.b.x, mvy1: g.b.y
+        }
+    }
+}
+
+/// Searches one list for the macroblock. `direct` is the vector direct prediction found.
+priv fn Picture.list_search(p: Picture, s: Search, mx: u64, my: u64, second: bool, direct: interpred.Vector) -> (Motion, i64) {
+    let starts: Vec<Motion> = [s.pred, Motion { inter: true, x: 0, y: 0 }]
+    if direct.idx >= 0 { starts.push(Motion { inter: true, x: direct.x, y: direct.y }) }
+    let cols4 = p.cols * 4
+    let at = my * 4 * cols4 + mx * 4
+    let near: Vec<interpred.Pair> = []
+    if mx > 0 { near.push(p.grid[at - 1]) }
+    if my > 0 { near.push(p.grid[at - cols4]) }
+    if my > 0 && mx + 1 < p.cols { near.push(p.grid[at - cols4 + 4]) }
+    for c in near {
+        let v = if second { c.b } else { c.a }
+        if v.idx >= 0 { starts.push(Motion { inter: true, x: v.x, y: v.y }) }
+    }
+    if second { s.run(p.later, starts) } else { s.run(p.search, starts) }
+}
+
+/// The cost of predicting from both lists, without the vector bits.
+priv fn Picture.both_cost(p: Picture, s: Search, m0: Motion, m1: Motion) -> i64 {
+    let a: [u8; 256] = [0; 256]
+    let c: [u8; 256] = [0; 256]
+    p.search.fetch(mut a, s.x + m0.x, s.y + m0.y)
+    p.later.fetch(mut c, s.x + m1.x, s.y + m1.y)
+    for i in 0..256 { a[i] = ((a[i].to_u32() + c[i].to_u32() + 1) >> 1).to_u8() }
+    let sum: i64 = 0
+    for i in 0..4 { sum += satd(s.block, i * 64, 16, a, i * 64, 16, 16) }
+    sum
+}
+
+priv fn Picture.bmacroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64) fails { Error } {
+    let x = mx * 16
+    let y = my * 16
+    let w = p.cols * 16
+    let cols4 = p.cols * 4
+    let x4 = mx * 4
+    let y4 = my * 4
+    let at = y4 * cols4 + x4
+    let start = b.pos
+    let skipped = p.skipped
+    let before = p.prev
+    p.clipped = false
+    p.set_qp(std.num.clamp(p.base + p.offsets[my * p.cols + mx], 0, 51))
+    p.forget_modes(mx, my)
+
+    // Direct prediction first: a macroblock it predicts well costs one skip count.
+    p.derive_direct(mx, my)?
+    let direct = p.grid[at]
+    p.predict_cells(x, y, x4, y4)?
+    let limit = p.distance(source, y * w + x, w, 16) + p.lambda
+    if p.inter_residual(source, x, y)? == 0 {
+        p.skipped += 1
+        // Without a residual the macroblock keeps the QP before it.
+        p.set_qp(p.prev)
+        p.brecord(mx, my, false)
+        return
+    }
+
+    // The vector predictors of both lists, from the neighbours alone.
+    p.grid[at] = interpred.Pair {
+        a: interpred.Vector { idx: 0, poc: p.poc0, x: 0, y: 0 }
+        b: interpred.Vector { idx: 0, poc: p.poc1, x: 0, y: 0 }
+    }
+    try { interpred.derive(mut p.grid, cols4, x4, y4, 4, 4, false)? }
+    catch { interpred.Error { reason } => fail Error { reason } }
+    let guessed = p.grid[at]
+    let pred0 = Motion { inter: true, x: guessed.a.x, y: guessed.a.y }
+    let pred1 = Motion { inter: true, x: guessed.b.x, y: guessed.b.y }
+    let s0 = p.searcher(source, mx, my, pred0)
+    let s1 = p.searcher(source, mx, my, pred1)
+    let (m0, c0) = p.list_search(s0, mx, my, false, direct.a)
+    let (m1, c1) = p.list_search(s1, mx, my, true, direct.b)
+    let cboth = p.both_cost(s0, m0, m1)
+        + p.lambda * (vector_bits(m0, pred0) + vector_bits(m1, pred1) + 5)
+
+    let mode = B_DIRECT
+    if c0 + 3 * p.lambda < limit { mode = B_LIST0; limit = c0 + 3 * p.lambda }
+    if c1 + 3 * p.lambda < limit { mode = B_LIST1; limit = c1 + 3 * p.lambda }
+    if cboth < limit { mode = B_BOTH; limit = cboth }
+
+    let kind = Kind.Inter
+    let large: u64 = 2
+    if limit > 256 + 32 * p.lambda {
+        let (k, l, cost) = p.try_intra(source, mx, my, kind, limit, 9)?
+        kind = k
+        large = l
+        limit = cost
+    }
+
+    let pattern: u64 = 0
+    let chroma_mode: u64 = 0
+    if kind == .Inter {
+        if mode == B_DIRECT {
+            p.derive_direct(mx, my)?
+            p.predict_cells(x, y, x4, y4)?
+        } else {
+            let pair = p.pair_for(mode, m0, m1)
+            p.fill_cells(x4, y4, pair)
+            p.predict_rect(x, y, 16, 16, pair)?
+        }
+        pattern = p.inter_residual(source, x, y)?
+        if mode == B_DIRECT && pattern == 0 {
+            p.skipped += 1
+            p.set_qp(p.prev)
+            p.brecord(mx, my, false)
+            return
+        }
+    } else {
+        p.fill_cells(x4, y4, unused_pair())
+        let (pt, cm) = p.intra_residual(source, mx, my, kind, large)?
+        pattern = pt
+        chroma_mode = cm
+    }
+
+    b.ue(p.skipped)
+    p.skipped = 0
+    if kind == .Inter {
+        b.ue(mode)
+        if mode == B_LIST0 || mode == B_BOTH {
+            b.se(m0.x - pred0.x)
+            b.se(m0.y - pred0.y)
+        }
+        if mode == B_LIST1 || mode == B_BOTH {
+            b.se(m1.x - pred1.x)
+            b.se(m1.y - pred1.y)
+        }
+    } else { p.write_intra(mut b, mx, my, 23, kind, large, pattern, chroma_mode) }
+    p.body(mut b, mx, my, kind, pattern)?
+
+    if p.clipped || b.pos - start > MAX_MB_BITS {
+        b.rewind(start)
+        p.prev = before
+        b.ue(skipped)
+        b.ue(23 + 25)
+        p.pcm(mut b, source, mx, my)
+        p.fill_cells(x4, y4, unused_pair())
+        return
+    }
+    p.brecord(mx, my, kind != .Inter)
+}
+
+/// Writes the macroblocks of a B picture between the two pictures `older` and `reference`, whose
+/// order counts are `poc0` and `poc1`. Pictures that are not references are not coded twice.
+fn Picture.code_b(mut p: Picture, mut b: Bits, source: [u8], qp: i64, poc: i64, poc0: i64, poc1: i64) fails { Error } {
+    p.set_qp(qp)
+    p.base = qp
+    p.prev = qp
+    p.skipped = 0
+    p.poc = poc
+    p.poc0 = poc0
+    p.poc1 = poc1
+    p.make_column()
+    if !p.later_valid {
+        p.later = planes(p.reference[0..p.cols * p.rows * 256], p.cols * 16, p.rows * 16)
+        p.later_valid = true
+    }
+    for my in 0..p.rows {
+        for mx in 0..p.cols { p.bmacroblock(mut b, source, mx, my)? }
+    }
+    if p.skipped > 0 { b.ue(p.skipped) }
+}
+
+/// Deblocks a coded B picture. Nothing refers to it, so it replaces no reference.
+fn Picture.complete_b(mut p: Picture) fails { Error } {
+    try { deblock.filter(mut p.cur, p.cols * 16, p.rows * 16, p.info, 0, 0, 0)? }
+    catch { deblock.Error { reason } => fail Error { reason } }
+}
