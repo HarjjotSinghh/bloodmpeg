@@ -19,7 +19,7 @@ def ff(*args):
 def packets(path):
     data = subprocess.check_output(["ffprobe", "-v", "error", "-show_packets", "-show_data_hash",
                                     "sha256", "-of", "json", path], timeout=30)
-    return [(p["codec_type"], p["pts_time"], p["dts_time"], int(p["size"]), p["data_hash"])
+    return [(p["codec_type"], p["pts_time"], p["dts_time"], int(p["size"]), p["data_hash"], p["stream_index"])
             for p in json.loads(data).get("packets", [])]
 
 
@@ -44,6 +44,22 @@ def compare(ext, cap, *opts):
     cases += 1
 
 
+def tiny_progress(ext, *opts):
+    global cases
+    reports = []
+    for exe, stem in (("ffmpeg", "ref"), (binary, "out")):
+        path = f"{stem}.{ext}"
+        args = [exe, "-y", "-progress", "-", "-i", "in.mp4", *opts, "-c", "copy", "-fs", "1", path]
+        result = subprocess.run(args, check=True, capture_output=True, text=True, timeout=30)
+        status = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        assert status["progress"] == "end" and not packets(path), (args, status)
+        assert int(status["total_size"]) == Path(path).stat().st_size, (args, status)
+        reports.append({k: v for k, v in status.items()
+                        if k in ("frame", "out_time", "out_time_us", "out_time_ms") or k.endswith("_q")})
+    assert reports[0] == reports[1], (opts, reports)
+    cases += 1
+
+
 def source(bframes):
     ff("-f", "lavfi", "-i", "testsrc2=size=480x320:rate=25:duration=5",
        "-f", "lavfi", "-i", "sine=duration=5", "-c:v", "libx264", "-preset", "ultrafast",
@@ -53,7 +69,11 @@ def source(bframes):
 failures = []
 source(0)
 for ext in ("mp4", "mov"):
-    for cap, opts in [("1", []), ("48", []), ("49", []), ("32k", []), ("256Ki", []), ("262145", []), ("262193", []),
+    audio_first = ["-map", "0:a:0", "-map", "0:v:0"]
+    for selection in ([], ["-vn"], audio_first):
+        tiny_progress(ext, *selection)
+    for cap, opts in [("100Ki", audio_first), ("100Ki", ["-map", "0:v:0", "-map", "0:a:0"]),
+                      ("1", []), ("48", []), ("49", []), ("32k", []), ("256Ki", []), ("262145", []), ("262193", []),
                       ("300000", []), ("0.5M", []), ("32k", ["-an"]), ("32k", ["-vn"]),
                       ("2M", [])]:
         try:
