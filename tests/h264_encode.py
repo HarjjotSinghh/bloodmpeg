@@ -119,6 +119,7 @@ def quality(stream, source):
 
 
 def encode_bmpeg(source, factor, stream, *extra):
+    Path(stream).unlink(missing_ok=True)
     start = time.perf_counter()
     bmpeg("-i", source, "-crf", factor, *extra, "-f", "h264", stream)
     return time.perf_counter() - start
