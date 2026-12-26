@@ -40,7 +40,7 @@ bmpeg -i clip.mp4 -ss 2.5 -t 5 -vn speech.wav
 bmpeg -i large.mp4 -c copy another.mp4
 ```
 
-`--probe` prints JSON for local H.264 MP4 and MOV, AAC M4A or ADTS, FFV1 MKV, WAV, FLAC and Y4M files. Use seconds or a clock time for `-ss` and `-t`. The first sets the start, the second sets the duration. H.264 decoding starts at the nearest usable preceding IDR frame. Other decoders may have to process the whole prefix. Copied cuts to MP4 can start anywhere: the file keeps the pictures from the previous keyframe and an edit list hides them, as FFmpeg does. `bmpeg` cannot read such a file back yet. Copied cuts to other formats start at a keyframe. AAC edits use delay and padding. Raw ADTS cannot carry those edits.
+`--probe` prints JSON for local H.264 MP4 and MOV, AAC M4A or ADTS, FFV1 MKV, WAV, FLAC and Y4M files. Use seconds or a clock time for `-ss` and `-t`. The first sets the start, the second sets the duration. H.264 decoding starts at the nearest usable preceding IDR frame. Other decoders may have to process the whole prefix. Copied cuts to MP4 can start anywhere: the file keeps the pictures from the previous keyframe and an edit list hides them, as FFmpeg does. Reading such a file leaves them out again. Copied cuts to other formats start at a keyframe. AAC edits use delay and padding. Raw ADTS cannot carry those edits.
 
 For regular local H.264 MP4 inputs above 256 MiB, the CLI indexes up to one million video packets and reads them on demand. It accepts a movie index and individual pictures up to 64 MiB each. Audio still has to fit in 256 MiB. Use `-c copy` for a regular MP4 copy, with `-ss`, `-t` and `-metadata` if needed. This reads video twice and writes the output incrementally. Audio-only conversion between WAV, FLAC, M4A, ADTS and MP4 reads and writes in chunks when it needs no filter, tag, mix or resampling.
 
@@ -77,7 +77,7 @@ bmpeg -i show.mkv -map 0 -c copy same-tracks.mkv
 bmpeg -i show.mkv -map 0:s:0 captions.srt
 ```
 
-MOV and fragmented MP4 are read into memory, up to 256 MiB. MPEG-TS files can have any size. MOV carries AAC or integer PCM audio and no tags. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. `-map 0` keeps every track, chapter and tag from MKV to MKV. Text subtitles in MKV also go to SRT, WebVTT or ASS files.
+MP4, fragmented MP4, MOV and MPEG-TS files can have any size. From a URL, fragmented MP4 is limited to 256 MiB. MOV carries AAC or PCM audio, with tags, covers, chapters and rotation. MP4 also takes copied MP3, Opus, FLAC and AC-3 tracks, and `-map 0` keeps every track. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. `-map 0` keeps every track, chapter and tag from MKV to MKV. Text subtitles in MKV also go to SRT, WebVTT or ASS files.
 
 ### Use AVI, Motion JPEG and older video
 
@@ -125,7 +125,7 @@ bmpeg -i talk.webm -c:a copy original.opus
 bmpeg -i talk.webm -vn decoded.wav
 ```
 
-- AC-3, E-AC-3, Ogg Vorbis and Apple Lossless inputs are decoded without a library, up to 256 MiB each. `-c:a alac` writes Apple Lossless to M4A. These tracks can be converted but not copied.
+- AC-3, E-AC-3, Ogg Vorbis and Apple Lossless inputs are decoded without a library, up to 256 MiB each. `-c:a alac` writes Apple Lossless to M4A. AC-3, E-AC-3 and Apple Lossless can be copied into MP4 and, except E-AC-3, into M4A. Vorbis can be converted but not copied.
 - MP3 uses mpg123 and LAME. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass`, `areverse`, `adelay`, `atrim`, `asetpts`, `aresample`, `pan`, `equalizer`, `bass`, `treble` and `silencedetect`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo, also to mix 5.1 down.
 - VP9 uses libvpx. AV1 decoding uses dav1d. Encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
 - WebM combines constant-rate VP9 or AV1 with one mono or stereo Opus track. Packet copy preserves the audio pre-skip and end trim. Use `-an` to drop audio when converting to video-only IVF. Laced tracks, timestamp gaps and multiple audio tracks are unsupported. For AAC in MP4 or FFV1 MKV, specify `-c:a opus` to include audio.
