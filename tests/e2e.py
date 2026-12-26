@@ -862,6 +862,10 @@ def made_tags():
     suite("made_tags.py")
 
 
+def raw_sound():
+    suite("raw_sound.py")
+
+
 def ffprobe_output():
     suite("ffprobe_output.py")
 
@@ -966,6 +970,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sound_copies()
     stream_choice()
     made_tags()
+    raw_sound()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()
