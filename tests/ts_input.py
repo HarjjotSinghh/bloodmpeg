@@ -243,6 +243,39 @@ def test_damage_and_lost_sync(tmp):
     assert len(packets(tmp / "short.mp4")[0]) > 50
 
 
+X265 = "-c:v libx265 -preset ultrafast"
+
+
+def hevc_fixture(tmp, name, params, seconds=3):
+    return fixture(tmp, name, *X265.split(), "-x265-params", params + ":log-level=error", *AAC.split(),
+                   "-f", "mpegts", seconds=seconds)
+
+
+def test_hevc_copy_to_mp4(tmp):
+    ts = hevc_fixture(tmp, "h.ts", "bframes=2:keyint=25")
+    ours, theirs = tmp / "h_ours.mp4", tmp / "h_ref.mp4"
+    bmpeg("-i", str(ts), "-c", "copy", str(ours))
+    ffmpeg("-i", str(ts), "-c", "copy", str(theirs))
+    a, b = packets(ours), packets(theirs)
+    # Video is exact. Sound goes through the shared MP4 writer, which rounds its times to
+    # milliseconds, so only its sizes, count and decoded samples are compared.
+    assert a[0] == b[0], diff({0: a[0]}, {0: b[0]})
+    assert [p[3] for p in a[1]] == [p[3] for p in b[1]]
+    assert stream_info(ours) == stream_info(theirs)
+    assert pcm(ours) == pcm(theirs)
+
+
+def test_hevc_decode_of_intra_pictures(tmp):
+    ts = hevc_fixture(tmp, "i.ts", "keyint=1:bframes=0")
+    bmpeg("-i", str(ts), "-c:v", "ffv1", "-an", str(tmp / "i.mkv"))
+    assert pixels(tmp / "i.mkv") == pixels(ts)
+
+
+def test_hevc_cut_is_refused(tmp):
+    ts = hevc_fixture(tmp, "c.ts", "bframes=2:keyint=25")
+    bmpeg("-i", str(ts), "-ss", "1", "-c", "copy", str(tmp / "c.mp4"), reject=True)
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
