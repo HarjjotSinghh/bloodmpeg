@@ -30,7 +30,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Ogg video input | partial | `ogv.py` | Theora in `.ogv` files, 4:2:0 with even sizes, with Vorbis sound. Up to 256 MiB. No copy and no output |
 | PNG, JPEG, BMP, PPM, PGM and PAM, single and numbered | partial | `images.py` | Any size, 16 bits and transparency between lossless pictures. Video and JPEG need even sizes from 16 to 4096. JPEG is within 0.75 dB of FFmpeg |
 | TIFF input | partial | `images.py` | Raw, PackBits, LZW and Deflate. No fax, JPEG, CMYK or float files |
-| WebP input | done | `webp.py`, `images.py` | Lossless, lossy and animated, with transparency |
+| WebP input | done | `webp.py`, `images.py`, `vp8_decode.py` | Lossless, lossy and animated, with transparency. Lossy stills use x86 FFmpeg rounding for RGB on every CPU |
 | WebP output | partial | `webp.py` | Lossless, lossy and animated. Lossy files are smaller than libwebp's but can be up to 2.8 dB lower on smooth gradients. No `-cr_threshold`, `-cr_size` or `-noise` |
 | GIF input and output | partial | `gif_input.py`, `images.py` | `-ss` and `-t` apply before `fps` filters |
 
@@ -126,7 +126,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | mpdecimate, decimate | partial | `measure_filters.py` | Inputs that end. No `ppsrc` |
 | showwaves, showwavespic | partial | `measure_filters.py` | Mono and stereo, even sizes up to 4096 |
 | minterpolate | done | `rate_filters.py` | Inputs that end |
-| palettegen and paletteuse | done | `palette_gif.py` | Every `stats_mode`, `dither` and `diff_mode`. Same picture as FFmpeg, close to it after `scale` |
+| palettegen and paletteuse | done | `palette_gif.py` | Every `stats_mode`, `dither` and `diff_mode`. Exact for matching RGB samples, close after `scale`. Different RGB rounding or ties between equal colours at different opacity levels can change the palette on macOS |
 | hue, gblur, unsharp | done | `timing_filters.py` | Exact on yuv420p |
 | drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py`, `graph_text.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Clips, blur, rotation, karaoke and drawings in ASS work. `Effect` and nested `\t` do not |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |
