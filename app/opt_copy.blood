@@ -1,0 +1,138 @@
+namespace app
+
+// Container changes apply to the selected tracks, after cutting on the input clocks.
+struct opt_Copy {
+    flag: str = ""
+    avoid: str = ""
+    delay: u64 = 0
+    tag: str = ""
+    scale: u64 = 0
+    aspect: str = ""
+    timecode: str = ""
+    rotate: bool = false
+    audio: str = ""
+    video: str = ""
+}
+
+fn opt_copy_arg(mut c: opt_Copy, key: str, value: str, front: bool) -> bool fails { Problem } {
+    if key == "-avoid_negative_ts" && same_among(["auto", "disabled", "make_zero", "make_non_negative", "1"], value) {
+        c.avoid = value.clone()
+    } else if key == "-itsoffset" && front && !value.starts_with("-") {
+        c.delay = time_ns(value)?
+        if c.delay > LONGEST_NS { fail Problem { message: "-itsoffset is too large" } }
+    } else if key == "-tag:v" && same_among(["avc1", "hvc1", "hev1"], value) { c.tag = value.clone() }
+    else if key == "-aspect" { c.aspect = value.clone() }
+    else if key == "-timecode" { c.timecode = value.clone() }
+    else if key == "-video_track_timescale" {
+        c.scale = number(value)?
+        if c.scale == 0 || c.scale > 1000000 { fail Problem { message: "unsupported -video_track_timescale" } }
+    } else if key == "-display_rotation" && front && value == "90" { c.rotate = true }
+    else if key == "-disposition:a:0" && same_among(["default", "forced", "0"], value) { c.audio = value.clone() }
+    else if key == "-disposition:v:0" && same_among(["default", "forced", "0"], value) { c.video = value.clone() }
+    else { return false }
+    c.flag = key.clone()
+    true
+}
+
+priv fn opt_scale(mut t: mp4read.TrackInfo, mut p: mp4write.CopyPick, scale: u64) fails { Problem } {
+    let at: u64 = 0
+    let before: u64 = 0
+    for i in 0..t.deltas.len() {
+        if !t.shifts.is_empty() {
+            t.shifts[i] = ffp_scaled_time(at.to_i64() + t.shifts[i], scale, t.scale) - before.to_i64()
+        }
+        at += t.deltas[i]
+        let after = ffp_scaled(at, scale, t.scale)
+        if after <= before || after - before > 0xFFFFFFFF { fail Problem { message: "-video_track_timescale cannot represent frame durations" } }
+        t.deltas[i] = after - before
+        before = after
+    }
+    p.wait = ffp_scaled(p.wait, scale, t.scale)
+    p.start = ffp_scaled(p.start, scale, t.scale)
+    p.length = ffp_scaled(p.length, scale, t.scale)
+    t.scale = scale
+}
+
+priv fn opt_video(c: opt_Copy, mut t: mp4read.TrackInfo, mut p: mp4write.CopyPick) fails { Problem } {
+    if !c.tag.is_empty() {
+        let old = std.text.from_utf8_slice(t.kind) ?? ""
+        let valid = if c.tag == "avc1" { old == "avc1" || old == "avc3" } else { old == "hev1" || old == "hvc1" }
+        if !valid { fail Problem { message: "-tag:v does not match the video codec" } }
+        t.kind = std.slice.to_vec(std.bytes.of_str(c.tag))
+    }
+    if !c.aspect.is_empty() {
+        let parts = c.aspect.split(":")
+        if parts.len() != 2 { fail Problem { message: "expected -aspect W:H" } }
+        let x = std.num.parse_u64(parts[0]) ?? 0
+        let y = std.num.parse_u64(parts[1]) ?? 0
+        try { mp4write.opt_aspect(mut t, x, y)? } catch { mp4write.Error { reason } => fail Problem { message: reason } }
+    }
+    if c.rotate {
+        t.matrix = Vec.filled<u8>(36, 0)
+        t.matrix[4] = 255
+        t.matrix[5] = 255
+        t.matrix[13] = 1
+        t.matrix[32] = 64
+    }
+    if c.scale > 0 && c.scale != t.scale { opt_scale(mut t, mut p, c.scale)? }
+}
+
+fn opt_tracks(c: opt_Copy, mut files: Vec<mp4read.TrackFile>, mut picks: Vec<mp4write.CopyPick>) fails { Problem } {
+    if c.flag.is_empty() { return }
+    let offset: u64 = 0
+    if c.avoid == "make_zero" || c.avoid == "make_non_negative" || c.avoid == "1" {
+        for p in picks {
+            if p.start > p.wait { offset = std.num.max(offset, copy_time(p.start - p.wait, files[p.file].tracks[p.track].scale)) }
+        }
+    }
+    let video = false
+    let audio = false
+    for p in mut picks {
+        let f = p.file
+        let n = p.track
+        let scale = files[f].tracks[n].scale
+        let shift = copy_ticks(offset, scale)
+        let earlier = std.num.min(shift, p.start)
+        p.start -= earlier
+        p.length += earlier
+        p.wait += shift - earlier + copy_ticks(c.delay, scale)
+        let disposition = ""
+        if files[f].tracks[n].pictures() {
+            if !video { disposition = c.video.clone() }
+            video = true
+            opt_video(c, mut files[f].tracks[n], mut p)?
+        } else if files[f].tracks[n].sound {
+            if !audio { disposition = c.audio.clone() }
+            audio = true
+        }
+        if !disposition.is_empty() {
+            files[f].tracks[n].enabled = disposition == "default"
+            files[f].tracks[n].forced = disposition == "forced"
+        }
+    }
+    if !video && (!c.aspect.is_empty() || !c.timecode.is_empty() || !c.video.is_empty() || c.rotate || !c.tag.is_empty() || c.scale > 0) {
+        fail Problem { message: "no video for -aspect, -timecode, -tag:v, -display_rotation, -disposition:v:0 or -video_track_timescale" }
+    }
+    if !audio && !c.audio.is_empty() { fail Problem { message: "no audio for -disposition:a:0" } }
+}
+
+fn opt_timecode(text: str, mut files: Vec<mp4read.TrackFile>, mut picks: Vec<mp4write.CopyPick>)
+    fails { Problem, mp4write.Error, mp4read.Error } {
+    let parts = text.split(":")
+    if parts.len() != 4 { fail Problem { message: "expected -timecode HH:MM:SS:FF" } }
+    let nums: Vec<u64> = []
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? 256
+        if n > 255 { fail Problem { message: "invalid -timecode" } }
+        nums.push(n)
+    }
+    if nums[1] >= 60 || nums[2] >= 60 { fail Problem { message: "invalid -timecode" } }
+    for p in picks {
+        let t = files[p.file].tracks[p.track]
+        if !t.pictures() { continue }
+        let made = mp4write.opt_clock_track(t, p, nums[0] * 3600 + nums[1] * 60 + nums[2], nums[3])?
+        files.push(move made)
+        picks.push(mp4write.copy_pick(files, files.len() - 1, 0)?)
+        return
+    }
+}

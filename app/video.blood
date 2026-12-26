@@ -9,6 +9,8 @@ priv enum Encoder {
 }
 
 linear struct Sink {
+    input_rate: Option<TimingRate> = .None
+    forced: Option<opt_Schedule> = .None
     graph: Option<Graph>
     raw: bool
     rawv_layout: str
@@ -52,8 +54,9 @@ linear struct Sink {
     end: CliEnd = CliEnd {}
 }
 
-fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Audio>) -> Sink
+fn sink(o: Options, src: Geometry, nominal_ns: u64, move audio: Option<mp4read.Audio>) -> Sink
     needs { std.tasks.Tasks, vtenc.Native, std.sys.Fs, std.sys.Stdio } fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error } {
+    let frame_ns = if o.input_rate is .Some(rate) { timing_slot_ns(rate, 1).to_u64() } else { nominal_ns }
     let retime = text_load(film_timing(o.input, o.spec, src, frame_ns)?, o.host)?
     if retime.is_some() && !o.graph.is_empty() { fail Problem { message: "fps, setpts, trim, fade and text filters work only in -vf" } }
     let pipeline = if retime is .Some(r) { Plan { filters: Vec.new<Filter>(), dst: r.dst } } else { film_plan(o.input, o.spec, src)? }
@@ -82,6 +85,7 @@ fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Aud
         let qp = o.qp ?? 23
         if o.crf is .Some(crf) {
             let e = avcquant.Encoder.with_crf(g.w, g.h, crf)?
+            e.opt_bounds(o.qmin ?? 0, o.qmax ?? 51)
             e.set_colour(colour.quantized())?
             e.set_rate(out_ns)?
             if o.aq is .Some(aq) { e.set_aq(aq)? }
@@ -99,6 +103,7 @@ fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Aud
         } else {
             let e = if o.vb == 0 { avcquant.Encoder.new(g.w, g.h, qp)? }
                 else { avcquant.Encoder.with_bitrate(g.w, g.h, o.vb, out_ns)? }
+            e.opt_bounds(o.qmin ?? 0, o.qmax ?? 51)
             e.set_colour(colour.quantized())?
             if o.vb == 0 { e.set_rate(out_ns)? }
             if gop > 0 { e.set_gop(gop)? }
@@ -111,6 +116,10 @@ fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Aud
         }
     }
     let hevcw = hevcw_open(o.hevcw, o.rate, g, out_ns, colour)?
+    if hevcw.encoder.take() is .Some(e) {
+        e.opt_bounds(o.qmin ?? 0, o.qmax ?? 51)
+        hevcw.encoder = .Some(move e)
+    }
     hevcw.made = o.made.clone()
     let hardware: Option<vtenc.Encoder> = if o.video == "h264_videotoolbox" {
         let rate = if o.vb == 0 { 4000000u64 } else { o.vb }
@@ -119,7 +128,7 @@ fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Aud
     let stop = if o.duration_ns > 0 { o.start_ns + o.duration_ns } else { 0 }
     let end = cli_end(o, audio)
     if o.rawv_rate.num != 0 { end.frames = 0 }
-    Sink { end, graph: move graph, raw: o.raw_output() || o.format == "rawvideo",
+    Sink { input_rate: o.input_rate, forced: o.forced.clone(), end, graph: move graph, raw: o.raw_output() || o.format == "rawvideo",
            rawv_rate: o.rawv_rate, rawv_layout: o.rawv_layout.clone(), rawv_headerless: o.format == "rawvideo", rawv_site: if film_named(o.input) { SITE_LEFT } else { SITE_CENTRE },
            direct: raw_file(o), nowhere: o.format == "y4m" && null_here(o.output), start: o.start_ns, stop, pipeline, src: source, frame_ns: out_ns, hardware: move hardware, encoder: move encoder, audio: move audio,
            stream: Stream.new(o), live: o.live(), retime: move retime, bframes: if o.depth > 0 { std.num.max(o.bframes, 1) } else { o.bframes }, images: image_out(o, colour), old: old_jpeg(o, colour.full), turn: turn.table, venc: move venc, hevcw, rate: o.rate.clone() }
@@ -132,7 +141,7 @@ fn Sink.close(move s: Sink) needs { std.sys.Fs, std.tasks.Tasks, vtenc.Native } 
     direct.close()
 }
 
-fn Sink.encode(mut s: Sink, filtered: [u8]) -> Vec<u8>
+fn Sink.encode(mut s: Sink, filtered: [u8], stamp: u64) -> Vec<u8>
     needs { std.tasks.Tasks, vtenc.Native } fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error } {
     if s.hardware.take() is .Some(e) {
         errdefer vtenc.Encoder.close(move e)
@@ -157,6 +166,7 @@ fn Sink.encode(mut s: Sink, filtered: [u8]) -> Vec<u8>
             move data
         },
         .Quantized(e) => {
+            if opt_next(mut s.forced, stamp, s.frame_ns)? { e.opt_force() }
             let data = e.encode_tasks(filtered)?
             s.encoder = .Some(.Quantized(move e))
             move data
@@ -176,6 +186,7 @@ priv fn Sink.encode_ahead(mut s: Sink, filtered: [u8], stamp: u64)
     let .Some(enc) = s.encoder.take() else { fail Problem { message: "missing encoder" } }
     match move enc {
         .Quantized(e) => {
+            if opt_next(mut s.forced, stamp, s.frame_ns)? { e.opt_force() }
             if s.config.is_empty() { s.config = e.configuration() }
             let out = try { e.push_tasks(filtered, stamp.to_i64())? } catch { avcquant.Error { reason } => fail Problem { message: reason } }
             s.keep(out)?
@@ -201,9 +212,14 @@ priv fn Sink.keep(mut s: Sink, out: [avcquant.Coded]) needs { std.sys.Fs, std.sy
     }
 }
 
-fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64, duration: u64)
+fn Sink.push(mut s: Sink, move pixels: Vec<u8>, pts: u64, length: u64)
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, vtenc.Native }
     fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, std.sys.IoError } {
+    let (time, duration) = (pts, length)
+    if s.input_rate is .Some(rate) {
+        time = timing_slot_ns(rate, s.written.to_i64()).to_u64()
+        duration = timing_slot_ns(rate, s.written.to_i64() + 1).to_u64() - time
+    }
     if time < s.start || (s.stop != 0 && time >= s.stop) { return }
     let stamp = time - s.start
     let span = if s.stop != 0 { std.num.min(duration, s.stop - time) } else { duration }
@@ -273,7 +289,15 @@ priv fn Sink.emit(mut s: Sink, move pixels: Vec<u8>, stamp: u64, span: u64)
     s.count_frame()
     if s.old.on { s.old.push(filtered, s.pipeline.dst, stamp)?; return }
     if s.venc.on { s.venc.push(filtered, stamp)?; return }
-    if s.hevcw.on { s.hevcw.push(filtered, stamp)?; return }
+    if s.hevcw.on {
+        if opt_next(mut s.forced, stamp, s.frame_ns)? {
+            let .Some(e) = s.hevcw.encoder.take() else { fail Problem { message: "HEVC encoder is closed" } }
+            e.opt_force()
+            s.hevcw.encoder = .Some(move e)
+        }
+        s.hevcw.push(filtered, stamp)?
+        return
+    }
     if s.raw {
         if s.nowhere { return }
         if s.raw_bytes.is_empty() && s.direct.size == 0 {
@@ -303,7 +327,7 @@ priv fn Sink.emit(mut s: Sink, move pixels: Vec<u8>, stamp: u64, span: u64)
         s.encode_ahead(filtered, stamp)?
         return
     }
-    let packet = s.encode(filtered)?
+    let packet = s.encode(filtered, stamp)?
     if s.live {
         s.stream.push(s.pipeline.dst, s.config, move packet, s.audio, stamp, stamp, span)?
         return
