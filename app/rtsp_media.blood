@@ -56,10 +56,10 @@ priv fn rtsp_store(mut t: rtsp.Track, frames: [rtsp.Frame], fd: std.os.Fd, mut t
 
 // Only in-order media advances the inactivity deadline. Duplicate
 // datagrams or a busy second track cannot keep a stalled track alive.
-priv fn rtsp_drain(mut t: rtsp.Track, now: u64, finish: bool, fd: std.os.Fd, mut total: u64, cut: rtsp_Cut) -> bool
+priv fn rtsp_drain(mut t: rtsp.Track, now_us: u64, finish: bool, fd: std.os.Fd, mut total: u64, cut: rtsp_Cut) -> bool
     needs { std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
     let advanced = false
-    while t.receive(now, finish)? is .Some(frames) {
+    while t.receive_us(now_us, finish)? is .Some(frames) {
         rtsp_store(mut t, frames, fd, mut total, cut)?
         advanced = true
     }
@@ -68,6 +68,7 @@ priv fn rtsp_drain(mut t: rtsp.Track, now: u64, finish: bool, fd: std.os.Fd, mut
 
 priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, cut: rtsp_Cut)
     needs { netio.Native, std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
+    let udp = link.mode == .Udp
     let fd = std.sys.Fs.open(path, .CreateNew)?
     defer std.sys.Fs.close_quiet(move fd)
     errdefer carry_remove(path)
@@ -79,17 +80,24 @@ priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, 
     let beat = start + link.interval
     while true {
         let now = netio.clock_ms()
-        if link.udp {
+        let deadline = beat
+        if udp {
+            let stamp = std.perf.now_ns() / 1000
             for t in mut desc.tracks {
-                if rtsp_drain(mut t, now, false, fd, mut total, cut)? { last[t.channel / 2] = now }
+                if rtsp_drain(mut t, stamp, false, fd, mut total, cut)? { last[t.channel / 2] = now }
+                if t.reorder_wait_us(stamp) is .Some(us) {
+                    // Only the socket poll uses whole milliseconds. Round up
+                    // a positive remainder and never extend an earlier deadline.
+                    let ms = (us + 999) / 1000
+                    if ms < deadline - std.num.min(now, deadline) { deadline = now + ms }
+                }
             }
         }
         let done = true
-        let deadline = beat
         for i in 0..desc.tracks.len() {
             if desc.tracks[i].enough(cut.limit) { continue }
             done = false
-            let expires = last[if link.udp { i } else { 0 }] + link.wait
+            let expires = last[if udp { i } else { 0 }] + link.wait
             if now >= expires { fail rtsp_bad("media timed out") }
             deadline = std.num.min(deadline, expires)
         }
@@ -103,7 +111,7 @@ priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, 
             beat = now + link.interval
             continue
         }
-        let next = if link.udp { rtsp_udp_next(mut link, deadline)? } else { rtsp_next(mut link, deadline)? }
+        let next = if udp { rtsp_udp_next(mut link, deadline)? } else { rtsp_next(mut link, deadline)? }
         let .Some(item) = next else {
             if link.closed { break }
             continue
@@ -117,8 +125,12 @@ priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, 
         let found = false
         for t in mut desc.tracks {
             if t.channel == item.channel {
-                if link.udp {
-                    t.queue(item.body, netio.clock_ms())?
+                if udp {
+                    // A poll can cross the deadline. Expire the old gap or
+                    // finish startup before admitting a late repair.
+                    let stamp = std.perf.now_ns() / 1000
+                    if rtsp_drain(mut t, stamp, false, fd, mut total, cut)? { last[t.channel / 2] = netio.clock_ms() }
+                    t.queue_us(item.body, stamp)?
                 } else {
                     let frames = t.packet(item.body)?
                     rtsp_store(mut t, frames, fd, mut total, cut)?
@@ -126,9 +138,9 @@ priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, 
                 }
                 found = true
             } else if t.channel + 1 == item.channel {
-                if link.udp {
+                if udp {
                     if t.bye(item.body)? {
-                        let _ = rtsp_drain(mut t, netio.clock_ms(), true, fd, mut total, cut)?
+                        let _ = rtsp_drain(mut t, std.perf.now_ns() / 1000, true, fd, mut total, cut)?
                         t.ended = true
                     }
                 } else {
@@ -140,20 +152,22 @@ priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, 
         if !found { fail rtsp_bad("unknown interleaved channel") }
     }
     for t in mut desc.tracks {
-        if link.udp { let _ = rtsp_drain(mut t, netio.clock_ms(), true, fd, mut total, cut)? }
+        if udp { let _ = rtsp_drain(mut t, std.perf.now_ns() / 1000, true, fd, mut total, cut)? }
         if !t.complete() { fail rtsp_bad("truncated RTP frame") }
         if t.times.is_empty() { fail rtsp_bad("no RTP frames for SDP track") }
     }
 }
 
-priv fn rtsp_capture(url: str, path: str, wait: u64, cut: rtsp_Cut, udp: bool,
-    allowed: rtsp.MediaTypes, move agent: rtsp.UserAgent) -> rtsp.Description
+priv fn rtsp_capture(url: str, path: str, wait: u64, cut: rtsp_Cut, mode: rtsp.Transport,
+    allowed: rtsp.MediaTypes, reorder_size: Option<rtsp.ReorderSize>, max_delay: Option<rtsp.MaxDelay>,
+    move agent: rtsp.UserAgent) -> rtsp.Description
     needs { netio.Native, std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
     let target = rtsp.target(url)?
     let address = try { netio.parse(target.tcp)? } catch { e => fail net_problem(e) }
     if address.host.is_empty() { fail rtsp_bad("empty host") }
     let socket = try { netio.open(address, false, wait)? } catch { e => fail net_problem(e) }
-    let link = rtsp_Link { socket, wait, udp, allowed, agent, room: Vec.zeroed_u8(65536), reader: rtsp.Reader.new(), aggregate: url.clone() }
+    let link = rtsp_Link { socket, wait, mode, allowed, reorder_size, max_delay, agent,
+        room: Vec.zeroed_u8(65536), reader: rtsp.Reader.new(), aggregate: url.clone() }
     defer rtsp_close(link)
     let desc = rtsp_transfer(mut link, target, path, cut)?
     errdefer carry_remove(path)
