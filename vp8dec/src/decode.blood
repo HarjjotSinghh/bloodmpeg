@@ -1,0 +1,401 @@
+namespace vp8dec
+
+/// The largest side and the largest area of a frame, so that a few damaged bytes cannot ask for
+/// gigabytes. The format itself ends at 16383 pixels a side.
+const MAX_AREA: u64 = 8192 * 8192
+
+/// A decoded picture: 4:2:0 planes one after the other without gaps. Chroma sides are rounded up.
+pub struct Image { pub width: u64, pub height: u64, pub data: Vec<u8> }
+
+/// The three planes of a picture, each a whole number of macroblocks.
+struct Frame { luma: Plane, u: Plane, v: Plane }
+
+priv fn plane(w: u64, h: u64) -> Plane { Plane { w, h, data: Vec.filled<u8>(w * h, 0) } }
+
+priv fn frame(wide: u64, high: u64) -> Frame { Frame { luma: plane(wide * 16, high * 16), u: plane(wide * 8, high * 8), v: plane(wide * 8, high * 8) } }
+
+/// The mark of a reference that is not there yet.
+priv const NONE: u64 = 4
+
+/// A decoder for one stream.
+pub struct Decoder {
+    width: u64 = 0
+    height: u64 = 0
+    /// The size in macroblocks.
+    wide: u64 = 0
+    high: u64 = 0
+    /// Room for the three references and the frame in work. A place is filled when it is first used.
+    frames: Vec<Frame>
+    /// Which frame is the last, the golden and the alternate one, at 1, 2 and 3.
+    refs: Vec<u64>
+    turned: Vec<bool>
+    probs: Probs
+    segments: Segments
+    smooth: Smooth
+    /// The segment of each macroblock in the frame before.
+    map: Vec<u8>
+    scratch: Scratch
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        frames: [frame(0, 0) for _ in 0u64..4], refs: [NONE, NONE, NONE, NONE], turned: [false, false, false, false]
+        probs: Probs.fresh(), segments: Segments.none(), smooth: Smooth.none(), map: [], scratch: Scratch.new()
+    }
+}
+
+/// Whether a stream can begin with this packet.
+pub fn starts(packet: [u8]) -> bool { packet.len() >= 10 && packet[0] & 1 == 0 && packet[3] == 0x9D && packet[4] == 0x01 && packet[5] == 0x2A }
+
+/// Whether the packet holds a frame that is shown.
+pub fn shows(packet: [u8]) -> bool { packet.len() >= 3 && packet[0] & 16 != 0 }
+
+/// The width and height that a key frame states, or none for other packets.
+pub fn size_of(packet: [u8]) -> Option<(u64, u64)> {
+    if !starts(packet) { return .None }
+    .Some((packet[6].to_u64() | (packet[7].to_u64() & 63) << 8, packet[8].to_u64() | (packet[9].to_u64() & 63) << 8))
+}
+
+/// The coefficients of a macroblock, and for each column and for the left side which of the blocks next
+/// to it had some: four of luma, two of each chroma plane and the luma means.
+struct Coefs { tops: Vec<u64>, sides: Vec<u64>, means: Vec<i32>, values: Vec<i32>, counts: Vec<u64> }
+
+priv const NEAR: u64 = 9
+
+/// What is needed for one frame only.
+struct Pass {
+    key: bool
+    simple: bool
+    whole_chroma: bool
+    head: Bool
+    parts: Vec<Bool>
+    steps: Vec<Steps>
+    modes: Modes
+    macros: Vec<Macro>
+    coefs: Coefs
+    split: Parts
+}
+
+/// What a frame does with the references once it is decoded.
+@derive(Copy)
+struct Updates { golden: u64, alternate: u64, last: bool, keep: bool }
+
+/// Decodes one packet. Returns nothing for an empty packet and for a frame that is not shown.
+pub fn Decoder.packet(mut d: Decoder, data: [u8]) -> Option<Image> fails { Error } {
+    if data.is_empty() { return .None }
+    let tag = tag_of(data)?
+    if tag.key { d.restart(tag)? } else { refuse(d.refs[1] == NONE, "a VP8 stream has to begin with a key frame")? }
+    let head = Bool.open(data[tag.start..tag.start + tag.size])
+    // The colour space and whether the encoder promises to need no clamping; neither changes the picture.
+    if tag.key { let _ = head.literal(2) }
+    d.segments.read(mut head)
+    d.smooth.read(mut head)
+    let count = 1u64 << head.literal(2)
+    let parts = read_parts(data[tag.start + tag.size..data.len()], count)?
+    let steps = read_steps(mut head, d.segments)
+    let todo = d.read_updates(mut head, tag.key)
+    let saved: Option<Probs> = if todo.keep { .None } else { .Some(d.probs.clone()) }
+    if !tag.key { todo.last = head.literal(1) == 1 }
+    d.probs.read_tokens(mut head)
+    let modes = d.read_modes(mut head, tag.key)
+    let p = Pass {
+        key: tag.key, simple: tag.profile != 0, whole_chroma: tag.profile == 3, head: move head, parts: move parts, steps: move steps, modes: move modes
+        macros: Vec.filled<Macro>((d.wide + 1) * (d.high + 1), Macro {}), coefs: Coefs.new(d.wide)
+        split: Parts { modes: Vec.filled<u64>(16, DC), moves: Vec.filled<Motion>(16, STILL) }
+    }
+    let slot = d.free_slot()
+    let f = std.mem.replace(mut d.frames[slot], frame(0, 0))
+    if f.luma.data.is_empty() { f = frame(d.wide, d.high) }
+    for y in 0..d.high { d.row(mut p, mut f, y)? }
+    smooth_frame(mut f, d.smooth, d.segments, p.macros, d.wide, d.high, tag.key)
+    let out: Option<Image> = if tag.shown { .Some(cropped(f, d.width, d.height)) } else { .None }
+    d.frames[slot] = move f
+    d.update(todo, slot)
+    if saved is .Some(old) { d.probs = move old }
+    out
+}
+
+// A key frame sets everything back; a new size also needs new pictures.
+priv fn Decoder.restart(mut d: Decoder, t: Tag) fails { Error } {
+    refuse(t.width * t.height > MAX_AREA, "the VP8 frame is too large")?
+    if d.width != t.width || d.height != t.height {
+        d.width = t.width
+        d.height = t.height
+        d.wide = (t.width + 15) / 16
+        d.high = (t.height + 15) / 16
+        d.frames = [frame(0, 0) for _ in 0u64..4]
+        d.refs = [NONE, NONE, NONE, NONE]
+        d.map = Vec.filled<u8>(d.wide * d.high, 0)
+    }
+    d.probs = Probs.fresh()
+    d.segments = Segments.none()
+    d.smooth = Smooth.none()
+}
+
+// Which references the frame replaces. The numbers are places in `Decoder.refs` as they are now, and
+// 0 stands for the frame itself.
+priv fn Decoder.read_updates(mut d: Decoder, mut b: Bool, key: bool) -> Updates {
+    let u = Updates { golden: 0, alternate: 0, last: true, keep: true }
+    if !key {
+        let golden = b.literal(1) == 1
+        let alternate = b.literal(1) == 1
+        if !golden { u.golden = source(b.literal(2), 2, 3) }
+        if !alternate { u.alternate = source(b.literal(2), 3, 2) }
+        d.turned[2] = b.literal(1) == 1
+        d.turned[3] = b.literal(1) == 1
+    }
+    u.keep = b.literal(1) == 1
+    u
+}
+
+// 0 keeps the reference `own`, 1 copies the last picture and 2 the `other` one.
+priv fn source(code: u64, own: u64, other: u64) -> u64 { if code == 1 { 1 } else if code == 2 { other } else { own } }
+
+priv fn Decoder.read_modes(mut d: Decoder, mut b: Bool, key: bool) -> Modes {
+    let m = Modes {
+        wide: d.wide, high: d.high, key, turned: d.turned.clone(), bare: .None
+        above: Vec.filled<u64>(d.wide * 4, DC), left: Vec.filled<u64>(4, DC)
+        above_moves: Vec.filled<Motion>(d.wide * 4, STILL), left_moves: Vec.filled<Motion>(4, STILL)
+    }
+    if b.literal(1) == 1 { m.bare = .Some(b.literal(8)) }
+    if !key {
+        m.inter = b.literal(8)
+        m.last = b.literal(8)
+        m.golden = b.literal(8)
+        d.probs.read_inter(mut b)
+    }
+    m
+}
+
+// A place in `frames` that no reference uses.
+priv fn Decoder.free_slot(d: Decoder) -> u64 {
+    for i in 0u64..3 { if d.refs[1] != i && d.refs[2] != i && d.refs[3] != i { return i } }
+    3
+}
+
+priv fn Decoder.update(mut d: Decoder, u: Updates, slot: u64) {
+    let golden = if u.golden == 0 { slot } else { d.refs[u.golden] }
+    let alternate = if u.alternate == 0 { slot } else { d.refs[u.alternate] }
+    if u.last { d.refs[1] = slot }
+    d.refs[2] = golden
+    d.refs[3] = alternate
+}
+
+// The visible part of a frame.
+priv fn cropped(f: Frame, w: u64, h: u64) -> Image {
+    let half = (w + 1) / 2
+    let low = (h + 1) / 2
+    let out = Vec.with_capacity<u8>(w * h + 2 * half * low)
+    for y in 0..h { out.push_bytes(f.luma.data[y * f.luma.w..y * f.luma.w + w]) }
+    for y in 0..low { out.push_bytes(f.u.data[y * f.u.w..y * f.u.w + half]) }
+    for y in 0..low { out.push_bytes(f.v.data[y * f.v.w..y * f.v.w + half]) }
+    Image { width: w, height: h, data: out }
+}
+
+// Decodes a row of macroblocks, without the loop filter.
+priv fn Decoder.row(mut d: Decoder, mut p: Pass, mut f: Frame, y: u64) fails { Error } {
+    let line = d.wide + 1
+    let part = y & (p.parts.len() - 1)
+    p.modes.start_row()
+    std.slice.fill(mut p.coefs.sides[0..NEAR], 0)
+    for x in 0..d.wide {
+        let own = (y + 1) * line + x + 1
+        let mb = Macro {}
+        d.read_segment(mut p.head, mut mb, y * d.wide + x)
+        if p.modes.bare is .Some(prob) { mb.bare = p.head.flag(prob) }
+        if !p.key && p.head.flag(p.modes.inter) {
+            let near = [p.macros[own - line], p.macros[own - 1], p.macros[own - line - 1]]
+            p.modes.inter(mut p.head, d.probs, x, y, near, mut mb, mut p.split)
+        } else {
+            p.modes.intra(mut p.head, d.probs, x, mut mb, mut p.split)
+        }
+        let means = mb.luma != FINE && mb.luma != SPLIT
+        if mb.bare {
+            p.coefs.pass(x, means)
+        } else {
+            mb.bare = !p.coefs.read(mut p.parts[part], d.probs.tokens, p.steps[mb.segment], x, means)
+        }
+        p.macros[own] = mb
+        if mb.from == 0 {
+            intra_macro(mut f, mut p.coefs, p.split, mb, x, y, d.wide)
+        } else {
+            let from = d.refs[mb.from]
+            inter_macro(d.frames[from], mut f, mut d.scratch, p, mb, x, y)
+            p.coefs.add_luma(mut f.luma, x, y)
+        }
+        p.coefs.add_chroma(mut f, x, y)
+    }
+    refuse(p.head.overrun() || p.parts[part].overrun(), "truncated VP8 frame")?
+}
+
+// The segment of a macroblock, from this frame or from the one before.
+priv fn Decoder.read_segment(mut d: Decoder, mut b: Bool, mut mb: Macro, at: u64) {
+    if d.segments.mapped {
+        let high = b.read(d.segments.probs[0].to_u64())
+        mb.segment = high * 2 + b.read(d.segments.probs[1 + high].to_u64())
+        d.map[at] = mb.segment.to_u8()
+    } else if d.segments.on {
+        mb.segment = d.map[at].to_u64()
+    } else {
+        d.map[at] = 0
+    }
+}
+
+fn Coefs.new(wide: u64) -> Coefs {
+    Coefs {
+        tops: Vec.filled<u64>(wide * NEAR, 0), sides: Vec.filled<u64>(NEAR, 0)
+        means: Vec.filled<i32>(16, 0), values: Vec.filled<i32>(384, 0), counts: Vec.filled<u64>(24, 0)
+    }
+}
+
+// Notes a macroblock without coefficients. One without a block of means leaves the note about those.
+fn Coefs.pass(mut c: Coefs, x: u64, means: bool) {
+    let n = if means { NEAR } else { NEAR - 1 }
+    std.slice.fill(mut c.tops[x * NEAR..x * NEAR + n], 0)
+    std.slice.fill(mut c.sides[0..n], 0)
+}
+
+/// Reads all coefficients of a macroblock. Returns whether there were any.
+fn Coefs.read(mut c: Coefs, mut b: Bool, probs: [u8], s: Steps, x: u64, means: bool) -> bool {
+    let top = x * NEAR
+    let some = false
+    let first: u64 = 0
+    let luma = probs[WHOLE * KIND..WHOLE * KIND + KIND]
+    if means {
+        let n = read_block(mut b, probs[MEANS * KIND..MEANS * KIND + KIND], 0, c.tops[top + 8] + c.sides[8], s.mean_dc, s.mean_ac, mut c.means)
+        c.note(top + 8, 8, n)
+        if n > 0 {
+            some = true
+            spread_means(c.means, mut c.values)
+            std.slice.fill(mut c.means[0..16], 0)
+        }
+        first = 1
+        luma = probs[REST * KIND..REST * KIND + KIND]
+    }
+    for i in 0u64..24 {
+        // Luma has four blocks a side, the chroma planes have two each.
+        let up = if i < 16 { i & 3 } else { 4 + ((i - 16) >> 2) * 2 + (i & 1) }
+        let side = if i < 16 { i >> 2 } else { 4 + ((i - 16) >> 2) * 2 + ((i >> 1) & 1) }
+        let near = c.tops[top + up] + c.sides[side]
+        let n = if i < 16 {
+            read_block(mut b, luma, first, near, s.dc, s.ac, mut c.values[i * 16..i * 16 + 16])
+        } else {
+            read_block(mut b, probs[CHROMA * KIND..CHROMA * KIND + KIND], 0, near, s.chroma_dc, s.chroma_ac, mut c.values[i * 16..i * 16 + 16])
+        }
+        c.note(top + up, side, n)
+        if n > 0 { some = true }
+        c.counts[i] = if n == 0 && c.values[i * 16] != 0 { 1 } else { n }
+    }
+    some
+}
+
+priv fn Coefs.note(mut c: Coefs, top: u64, side: u64, n: u64) {
+    let v: u64 = if n > 0 { 1 } else { 0 }
+    c.tops[top] = v
+    c.sides[side] = v
+}
+
+// Adds block `i` to the pixels at `at`.
+@inline
+priv fn Coefs.add(mut c: Coefs, mut p: Plane, i: u64, at: u64) {
+    if c.counts[i] == 0 { return }
+    if c.counts[i] == 1 { add_flat(mut c.values[i * 16..i * 16 + 16], mut p.data, at, p.w) }
+    else { add_block(mut c.values[i * 16..i * 16 + 16], mut p.data, at, p.w) }
+    c.counts[i] = 0
+}
+
+fn Coefs.add_luma(mut c: Coefs, mut p: Plane, x: u64, y: u64) {
+    let at = y * 16 * p.w + x * 16
+    for i in 0u64..16 { c.add(mut p, i, at + (i >> 2) * 4 * p.w + (i & 3) * 4) }
+}
+
+fn Coefs.add_chroma(mut c: Coefs, mut f: Frame, x: u64, y: u64) {
+    let w = f.u.w
+    let at = y * 8 * w + x * 8
+    for i in 0u64..4 {
+        let to = at + (i >> 1) * 4 * w + (i & 1) * 4
+        c.add(mut f.u, 16 + i, to)
+        c.add(mut f.v, 20 + i, to)
+    }
+}
+
+// Predicts an intra macroblock and adds its luma.
+priv fn intra_macro(mut f: Frame, mut c: Coefs, parts: Parts, mb: Macro, x: u64, y: u64, wide: u64) {
+    let w = f.luma.w
+    let at = y * 16 * w + x * 16
+    if mb.luma == FINE {
+        let right = above_right(f.luma, at, x, y, wide)
+        for i in 0u64..16 {
+            let bx = i & 3
+            let by = i >> 2
+            let to = at + by * 4 * w + bx * 4
+            let up = y > 0 || by > 0
+            let next = if bx == 3 { right } else if up { four(f.luma.data, to + 4 - w) } else { [127u8, 127, 127, 127] }
+            let edge = fine_edge(f.luma.data, to, w, up, x > 0 || bx > 0, next)
+            predict_fine(mut f.luma.data, to, w, parts.modes[i], edge)
+            c.add(mut f.luma, i, to)
+        }
+    } else {
+        predict_square(mut f.luma.data, at, w, 16, mb.luma, y > 0, x > 0)
+        c.add_luma(mut f.luma, x, y)
+    }
+    let half = f.u.w
+    let to = y * 8 * half + x * 8
+    predict_square(mut f.u.data, to, half, 8, mb.chroma, y > 0, x > 0)
+    predict_square(mut f.v.data, to, half, 8, mb.chroma, y > 0, x > 0)
+}
+
+priv fn four(p: [u8], at: u64) -> [u8; 4] { [p[at], p[at + 1], p[at + 2], p[at + 3]] }
+
+// The four pixels above and to the right of a macroblock. All four rows of 4x4 blocks use them for
+// their last block. The last macroblock of a row repeats the pixel before them.
+priv fn above_right(p: Plane, at: u64, x: u64, y: u64, wide: u64) -> [u8; 4] {
+    if y == 0 { return [127, 127, 127, 127] }
+    if x + 1 < wide { return four(p.data, at + 16 - p.w) }
+    let v = p.data[at + 15 - p.w]
+    [v, v, v, v]
+}
+
+// Predicts all planes of an inter macroblock.
+priv fn inter_macro(from: Frame, mut f: Frame, mut s: Scratch, p: Pass, mb: Macro, x: u64, y: u64) {
+    if mb.luma != SPLIT { inter_part(from, mut f, mut s, p, mb.motion, x * 16, y * 16, 16, 16); return }
+    let m = p.split
+    if m.shape == 0 {
+        for k in 0u64..2 { inter_part(from, mut f, mut s, p, m.moves[k * 8], x * 16, y * 16 + k * 8, 16, 8) }
+    } else if m.shape == 1 {
+        for k in 0u64..2 { inter_part(from, mut f, mut s, p, m.moves[k * 2], x * 16 + k * 8, y * 16, 8, 16) }
+    } else if m.shape == 2 {
+        for k in 0u64..4 { inter_part(from, mut f, mut s, p, m.moves[(k >> 1) * 8 + (k & 1) * 2], x * 16 + (k & 1) * 8, y * 16 + (k >> 1) * 8, 8, 8) }
+    } else {
+        for i in 0u64..16 { luma_part(from, mut f, mut s, p, m.moves[i], x * 16 + (i & 3) * 4, y * 16 + (i >> 2) * 4, 4, 4) }
+        for k in 0u64..4 {
+            let i = (k >> 1) * 8 + (k & 1) * 2
+            let v = Motion {
+                x: mean4(m.moves[i].x + m.moves[i + 1].x + m.moves[i + 4].x + m.moves[i + 5].x)
+                y: mean4(m.moves[i].y + m.moves[i + 1].y + m.moves[i + 4].y + m.moves[i + 5].y)
+            }
+            chroma_part(from, mut f, mut s, p, v, x * 8 + (k & 1) * 4, y * 8 + (k >> 1) * 4, 4, 4)
+        }
+    }
+}
+
+// A fourth of a sum, rounded to the nearest number and halves away from zero.
+priv fn mean4(sum: i64) -> i64 { (sum + 2 - (if sum < 0 { 1 } else { 0 })) >> 2 }
+
+priv fn inter_part(from: Frame, mut f: Frame, mut s: Scratch, p: Pass, v: Motion, x: u64, y: u64, w: u64, h: u64) {
+    luma_part(from, mut f, mut s, p, v, x, y, w, h)
+    chroma_part(from, mut f, mut s, p, v, x / 2, y / 2, w / 2, h / 2)
+}
+
+priv fn luma_part(from: Frame, mut f: Frame, mut s: Scratch, p: Pass, v: Motion, x: u64, y: u64, w: u64, h: u64) {
+    let t = Target { w, h, at: y * f.luma.w + x, x: x.to_i64() + (v.x >> 2), y: y.to_i64() + (v.y >> 2), fx: ((v.x & 3) * 2).to_u64(), fy: ((v.y & 3) * 2).to_u64() }
+    s.predict(from.luma, mut f.luma, t, p.simple)
+}
+
+priv fn chroma_part(from: Frame, mut f: Frame, mut s: Scratch, p: Pass, v: Motion, x: u64, y: u64, w: u64, h: u64) {
+    let a = if p.whole_chroma { v.x & -8 } else { v.x }
+    let b = if p.whole_chroma { v.y & -8 } else { v.y }
+    let t = Target { w, h, at: y * f.u.w + x, x: x.to_i64() + (a >> 3), y: y.to_i64() + (b >> 3), fx: (a & 7).to_u64(), fy: (b & 7).to_u64() }
+    s.predict(from.u, mut f.u, t, p.simple)
+    s.predict(from.v, mut f.v, t, p.simple)
+}
