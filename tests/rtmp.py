@@ -2,12 +2,14 @@
 import contextlib
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
+from urllib.parse import urlsplit
 
 from flv import packets, same_packets, tags
 
@@ -191,10 +193,46 @@ def repeated(folder):
     same_decoded(got, src, True, 2)
 
 
+def relay_cut(sender, receiver):
+    # The receiver stops at -t. Keep the publisher connected until its
+    # trailer is written, even if the receiver has already closed its end.
+    # Do not forward EOF to the receiver. It must stop on the time limit.
+    while True:
+        ready, _, _ = select.select([receiver, sender], [], [], 5)
+        assert ready, "RTMP cut stalled"
+        if receiver in ready:
+            try:
+                data = receiver.recv(65536)
+            except ConnectionResetError:
+                break
+            if not data:
+                break
+            sender.sendall(data)
+        if sender in ready:
+            data = sender.recv(65536)
+            if not data:
+                return
+            try:
+                receiver.sendall(data)
+            except (BrokenPipeError, ConnectionResetError):
+                break
+    while sender.recv(65536):
+        pass
+
+
 def bounded(folder):
     src, got = source(folder), folder / "cut.mp4"
-    with listener([*FF, "-i", src, "-c", "copy", "-f", "flv"], []) as url:
-        run([*BM, "-i", url, "-t", "1", "-c", "copy", got])
+    with listener([*FF, "-i", src, "-c", "copy", "-f", "flv"], []) as url, socket.socket() as proxy:
+        proxy.bind((HOST, 0))
+        proxy.listen(1)
+        proxy.settimeout(5)
+        local = f"rtmp://{HOST}:{proxy.getsockname()[1]}/app/key"
+        with process([*BM, "-i", local, "-t", "1", "-c", "copy", got]) as client:
+            with proxy.accept()[0] as receiver, socket.create_connection((HOST, urlsplit(url).port), 5) as sender:
+                receiver.settimeout(5)
+                relay_cut(sender, receiver)
+                _, err = client.communicate(timeout=5)
+                assert client.returncode == 0, (client.returncode, err)
     assert 24 <= len(packets(got)) <= 28
     assert decode(got, True)[:160 * 96 * 3 // 2] == decode(src, True)[:160 * 96 * 3 // 2]
 
