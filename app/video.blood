@@ -24,6 +24,9 @@ linear struct Sink {
     stream: Stream
     live: bool
     frame_ns: u64
+    /// B pictures between anchors, which make the encoder hold pictures back.
+    bframes: u64 = 0
+    last_time: u64 = 0
     packets: Vec<Vec<u8>> = []
     times: Vec<u64> = []
     used: u64 = 0
@@ -50,12 +53,23 @@ fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Aud
         encoder = .Some(.Ffv1(ffv1.Encoder.new(size, ffv1.EncoderOptions {})?))
     } else if o.video == "h264" {
         let qp = o.qp ?? 23
-        if qp == 0 {
+        if o.crf is .Some(crf) {
+            let e = avcquant.Encoder.with_crf(g.w, g.h, crf)?
+            if o.aq is .Some(aq) { e.set_aq(aq)? }
+            if gop > 0 { e.set_gop(gop)? }
+            if o.bframes > 0 { e.set_bframes(o.bframes)? }
+            if o.cabac { e.set_cabac(true)? }
+            e.set_effort(o.effort)?
+            encoder = .Some(.Quantized(move e))
+        } else if qp == 0 {
             encoder = .Some(.Lossless(avcenc.Encoder.new(g.w, g.h)?))
         } else {
             let e = if o.vb == 0 { avcquant.Encoder.new(g.w, g.h, qp)? }
                 else { avcquant.Encoder.with_bitrate(g.w, g.h, o.vb, frame_ns)? }
             if gop > 0 { e.set_gop(gop)? }
+            if o.bframes > 0 { e.set_bframes(o.bframes)? }
+            if o.cabac { e.set_cabac(true)? }
+            e.set_effort(o.effort)?
             encoder = .Some(.Quantized(move e))
         }
     }
@@ -65,7 +79,7 @@ fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Aud
     } else { .None }
     let stop = if o.duration_ns > 0 { o.start_ns + o.duration_ns } else { 0 }
     Sink { graph: move graph, raw: o.raw_output(), start: o.start_ns, stop, pipeline, src, frame_ns, hardware: move hardware, encoder: move encoder, audio: move audio,
-           stream: Stream.new(o), live: o.live() }
+           stream: Stream.new(o), live: o.live(), bframes: o.bframes }
 }
 
 fn Sink.close(move s: Sink) needs { std.sys.Fs, vtenc.Native } {
@@ -111,6 +125,38 @@ fn Sink.encode(mut s: Sink, filtered: [u8]) -> Vec<u8>
     }
 }
 
+/// Gives a picture to a native encoder with B pictures and keeps the packets it returns, which
+/// come out in decoding order, each with the time of its own picture.
+priv fn Sink.encode_ahead(mut s: Sink, filtered: [u8], stamp: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let .Some(enc) = s.encoder.take() else { fail Problem { message: "missing encoder" } }
+    match move enc {
+        .Quantized(e) => {
+            if s.config.is_empty() { s.config = e.configuration() }
+            let out = try { e.push(filtered, stamp.to_i64())? } catch { avcquant.Error { reason } => fail Problem { message: reason } }
+            s.keep(out)?
+            s.encoder = .Some(.Quantized(move e))
+        },
+        _ => fail Problem { message: "-bframes requires the native H.264 encoder" }
+    }
+}
+
+/// Stores packets that an encoder returned.
+priv fn Sink.keep(mut s: Sink, out: [avcquant.Coded]) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    for i in 0..out.len() {
+        if s.live {
+            let t = std.num.max(out[i].time.to_u64(), s.last_time)
+            s.last_time = t
+            s.stream.push(s.pipeline.dst, s.config, out[i].data.clone(), s.audio, t, t, s.frame_ns)?
+            continue
+        }
+        s.used += out[i].data.len()
+        if s.used > LIMIT { fail Problem { message: "encoded packets exceed 256 MiB" } }
+        s.packets.push(out[i].data.clone())
+        s.times.push((out[i].time.to_u64() + 500000) / 1000000)
+    }
+}
+
 fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64, duration: u64)
     needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
     fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, std.sys.IoError } {
@@ -133,6 +179,10 @@ fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64, duration: u64)
         }
         s.raw_bytes.push_bytes(std.bytes.of_str(Y4M_MARK))
         s.raw_bytes.push_bytes(filtered)
+        return
+    }
+    if s.bframes > 0 {
+        s.encode_ahead(filtered, stamp)?
         return
     }
     let packet = s.encode(filtered)?
@@ -158,6 +208,16 @@ fn Sink.finish(mut s: Sink) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Stdio } fails { Problem, mp4write.Error, std.sys.IoError } {
     if s.written == 0 { fail Problem { message: "no video frames in range" } }
     if s.raw { return std.mem.replace(mut s.raw_bytes, []) }
+    if s.bframes > 0 {
+        let .Some(enc) = s.encoder.take() else { fail Problem { message: "missing encoder" } }
+        match move enc {
+            .Quantized(e) => {
+                let out = try { e.finish()? } catch { avcquant.Error { reason } => fail Problem { message: reason } }
+                s.keep(out)?
+            },
+            _ => fail Problem { message: "-bframes requires the native H.264 encoder" }
+        }
+    }
     if s.live { s.stream.finish(s.audio)?; return [] }
     if s.times.is_empty() { fail Problem { message: "no video frames" } }
     packet_budget(s.used, s.audio)?
