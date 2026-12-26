@@ -140,6 +140,19 @@ for q in ("2", "8"):
     ff(*args, "ref.mp3")
     run(*args, "out.mp3")
     assert b"Xing" in Path("out.mp3").read_bytes()[:2048]
+    # Quality belongs to the audio encoder even when a separate job copies video.
+    maps = ["-map", "0:v:0", "-map", "0:a:0"] if q == "8" else []
+    mux = ["-i", "eng.mp4", *maps, "-c:v", "copy", "-c:a", "libmp3lame", "-q:a", q]
+    ff(*mux, "ref-vbr.mkv")
+    run(*mux, "out-vbr.mkv")
+    def hashes(path, kind):
+        data = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", kind,
+                                        "-show_packets", "-show_data_hash", "md5",
+                                        "-show_entries", "packet=data_hash", "-of", "json", path], timeout=10)
+        return [p["data_hash"] for p in json.loads(data)["packets"]]
+    assert hashes("out-vbr.mkv", "v") == hashes("ref-vbr.mkv", "v") != []
+    assert hashes("out-vbr.mkv", "a") == hashes("out.mp3", "a") != []
+    assert streams_of("out-vbr.mkv")[1]["codec_name"] == streams_of("ref-vbr.mkv")[1]["codec_name"] == "mp3"
     def samples(path):
         return len(subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"]))
     assert samples("ref.mp3") == samples("out.mp3")
