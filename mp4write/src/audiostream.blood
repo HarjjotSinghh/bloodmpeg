@@ -13,6 +13,8 @@ pub linear struct M4aSink {
     priv fd: std.os.Fd
     /// The track without packets. Its times say how many packets there will be.
     priv info: mp4read.Audio
+    /// An ADTS core with implicit spectral band replication.
+    priv sbr: bool
     /// The box with the tags, or nothing.
     priv udta: Vec<u8>
     /// Bytes reserved in front of the packets.
@@ -24,7 +26,7 @@ pub linear struct M4aSink {
 }
 
 /// Like `audio_track`, for packets that are known by their sizes.
-priv fn sink_track(a: mp4read.Audio, sizes: [u64]) -> Track fails { Error } {
+priv fn sink_track(a: mp4read.Audio, sizes: [u64], sbr: bool) -> Track fails { Error } {
     check_audio_config(a)?
     let n = sizes.len()
     check(n > 0, "no audio packets")?
@@ -38,9 +40,21 @@ priv fn sink_track(a: mp4read.Audio, sizes: [u64]) -> Track fails { Error } {
     let from = convert(a.delay_ns, NS, a.rate, false)
     check(from < end, "nothing left of the audio")?
     let deltas = [if i + 1 < n { ticks[i + 1] - ticks[i] } else { end - ticks[i] } for i in 0..n]
+    // Recover times and plan chunks in core samples. Implicit SBR doubles the clock and the
+    // samples per packet together, leaving the bitrate and the AudioSpecificConfig unchanged.
+    let scale = if sbr { 2 * a.rate } else { a.rate }
+    if sbr {
+        check(scale <= 96000, "bad HE-AAC sample rate")?
+        for i in 0..n {
+            check(deltas[i] <= MAX_32 / 2, "gap in the audio is too long")?
+            deltas[i] = deltas[i] * 2
+        }
+        from *= 2
+        end *= 2
+    }
     Track {
         id: 1,
-        scale: a.rate,
+        scale,
         deltas,
         sizes: sizes.to_vec(),
         shifts: [],
@@ -51,22 +65,22 @@ priv fn sink_track(a: mp4read.Audio, sizes: [u64]) -> Track fails { Error } {
         all_keys: true,
         width: 0,
         height: 0,
-        entry: sink_entry(a, sizes),
+        entry: sink_entry(a, sizes, scale, if sbr && a.channels == 1 { 2 } else { a.channels }),
         chunks: plan_chunks(ticks, 0, 0, a.rate),
     }
 }
 
 /// Like `audio_entry`.
-priv fn sink_entry(a: mp4read.Audio, sizes: [u64]) -> Vec<u8> {
+priv fn sink_entry(a: mp4read.Audio, sizes: [u64], rate: u64, channels: u64) -> Vec<u8> {
     let o: Vec<u8> = []
     let entry = open(mut o, "mp4a")
     put(mut o, 0, 6)
     put(mut o, 1, 2)
     put(mut o, 0, 8)
-    put(mut o, a.channels, 2)
+    put(mut o, channels, 2)
     put(mut o, 16, 2)
     put(mut o, 0, 4)
-    put(mut o, if a.rate < 65536 { a.rate << 16 } else { 0 }, 4)
+    put(mut o, if rate < 65536 { rate << 16 } else { 0 }, 4)
     let esds = open_full(mut o, "esds", 0, 0)
     let size = a.config.len()
     put_descriptor(mut o, 3, 3 + 5 + 13 + 5 + size + 5 + 1)
@@ -96,9 +110,17 @@ priv fn sink_entry(a: mp4read.Audio, sizes: [u64]) -> Vec<u8> {
     o
 }
 
+/// Copies ADTS packets with implicit SBR into an audio file. The caller checks the first
+/// packet for replication, which ADTS does not signal in the header.
+pub fn audio_only_sbr(a: mp4read.Audio) -> Vec<u8> fails { Error } {
+    let sizes = [p.len() for p in a.packets]
+    let tracks: Vec<Track> = [sink_track(a, sizes, true)?]
+    write_file(move tracks, a.packets, [])?
+}
+
 /// Everything in front of the packets, for packets of these sizes.
-priv fn sink_head(a: mp4read.Audio, sizes: [u64], udta: [u8]) -> Vec<u8> fails { Error } {
-    let tracks: Vec<Track> = [sink_track(a, sizes)?]
+priv fn sink_head(a: mp4read.Audio, sizes: [u64], udta: [u8], sbr: bool) -> Vec<u8> fails { Error } {
+    let tracks: Vec<Track> = [sink_track(a, sizes, sbr)?]
     let plan = lay_out(mut tracks)
     check(plan.size <= MAX_32, "file is too large")?
     let head = tagged_head(tracks, plan.size, MAX_32, udta)?
@@ -114,11 +136,17 @@ pub fn M4aSink.start(move fd: std.os.Fd, info: mp4read.Audio) -> M4aSink needs {
 
 /// Like `start`, for a file whose `moov` box ends with the box `udta`.
 pub fn M4aSink.start_tagged(move fd: std.os.Fd, info: mp4read.Audio, move udta: Vec<u8>) -> M4aSink needs { std.sys.Fs } fails { Error } {
+    M4aSink.start_copy(move fd, info, move udta, false)?
+}
+
+/// Like `start_tagged`, with `sbr` for ADTS packets whose first packet signals replication.
+pub fn M4aSink.start_copy(move fd: std.os.Fd, info: mp4read.Audio, move udta: Vec<u8>, sbr: bool) -> M4aSink
+    needs { std.sys.Fs } fails { Error } {
     errdefer std.sys.Fs.close_quiet(move fd)
     let guess: Vec<u64> = []
     for _ in 0..info.times_ms.len() { guess.push(1) }
-    let head = sink_head(info, guess, udta)?
-    M4aSink { fd: move fd, info: info.clone(), udta: move udta, head: head.len(), sizes: [], pending: std.bytes.Bytes.new(), written: 0 }
+    let head = sink_head(info, guess, udta, sbr)?
+    M4aSink { fd: move fd, info: info.clone(), sbr, udta: move udta, head: head.len(), sizes: [], pending: std.bytes.Bytes.new(), written: 0 }
 }
 
 /// Takes the next packet.
@@ -148,7 +176,7 @@ pub fn M4aSink.finish(move k: M4aSink) -> u64 needs { std.sys.Fs } fails { Error
 priv fn sink_seal(mut k: M4aSink) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     check(k.sizes.len() == k.info.times_ms.len(), "need one time for each audio packet")?
     if k.pending.len() > 0 { sink_flush(mut k)? }
-    let head = sink_head(k.info, k.sizes, k.udta)?
+    let head = sink_head(k.info, k.sizes, k.udta, k.sbr)?
     check(head.len() == k.head, "audio head changed size")?
     let _ = std.sys.Fs.write_at(k.fd, 0, head.view_of())?
     k.head + k.written
