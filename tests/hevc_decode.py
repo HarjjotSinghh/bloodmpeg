@@ -4,7 +4,7 @@ Usage: python3 tests/hevc_decode.py /absolute/path/to/bmpeg [filter ...]
 
 FFmpeg and libx265 make the fixtures and the reference pictures. The converter runs without FFmpeg
 on its PATH. A filter keeps the cases whose name contains it. Set HEVC_SPEED=1 to time the decoder
-next to FFmpeg's.
+next to FFmpeg's. HEVC_SEED=n picks the noise that fills the pictures (default 7).
 """
 import os
 import subprocess
@@ -16,6 +16,7 @@ from pathlib import Path
 binary = Path(sys.argv[1]).resolve()
 only = sys.argv[2:]
 work = Path(tempfile.mkdtemp(prefix="hevc_decode_"))
+SEED = int(os.environ.get("HEVC_SEED", "7"))
 failures = []
 counts = {"pass": 0, "fail": 0}
 
@@ -28,7 +29,7 @@ def ffmpeg(*args):
 def make(name, size, frames, x265, source="testsrc2", noise=12, extra=()):
     """Encodes an all-intra fixture and returns its path."""
     path = work / f"{name}.hevc"
-    filters = f"noise=alls={noise}:allf=t" if noise else "null"
+    filters = f"noise=alls={noise}:allf=t:all_seed={SEED}" if noise else "null"
     result = ffmpeg("-f", "lavfi", "-i", f"{source}=size={size}:rate=25", "-frames:v", str(frames),
                     "-vf", filters, "-pix_fmt", "yuv420p", "-c:v", "libx265", *extra,
                     "-x265-params", f"keyint=1:pools=none:log-level=error:{x265}", "-f", "hevc", str(path))
@@ -133,8 +134,10 @@ def matrix():
     check("lossless", "64x64", 2, "lossless=1")
     check("wpp", "200x120", 2, "wpp=1:ctu=16:qp=26")
     check("wpp_ctu32", "200x120", 2, "wpp=1:ctu=32:qp=26")
-    check("slices", "200x120", 2, "slices=3:ctu=16:qp=26")
-    check("slices_wpp", "200x120", 2, "slices=3:wpp=1:ctu=16:qp=26")
+    # x265 only writes several slices with wavefronts and worker threads.
+    check("slices_ctu32", "200x120", 2, "slices=3:wpp=1:ctu=32:qp=26:pools=2")
+    check("slices_ctu16", "200x120", 2, "slices=3:wpp=1:ctu=16:qp=26:pools=2")
+    check("slices_ctu64", "200x136", 2, "slices=2:wpp=1:ctu=64:qp=26:pools=2")
     check("odd_crop", "202x118", 2, "qp=26:ctu=32")
     check("gradient", "160x96", 2, "qp=18", source="gradients", noise=0)
     check("smooth_big_qp", "160x96", 2, "qp=45", source="gradients", noise=0)
@@ -172,8 +175,11 @@ def damaged():
                     "-f", "hevc", str(inter))
     assert result.returncode == 0, result.stderr
     rejects("refuse_inter", inter.read_bytes(), "not supported")
-    for i, cut in enumerate([len(good) // 4, len(good) // 2, len(good) - 7, len(good) - 1]):
+    for i, cut in enumerate([len(good) // 4, len(good) // 2]):
         rejects(f"damaged_cut{i}", good[:cut])
+    # A cut of a few bytes may fall in padding the decoder never needs, so it may decode or fail.
+    for i, cut in enumerate([len(good) - 7, len(good) - 1]):
+        sample(f"damaged_cut{i + 2}", good[:cut])
     # Corrupt the slice data at several places: each must end in an error or in different pictures,
     # never a panic or an endless loop.
     for i, at in enumerate([len(good) // 3, len(good) // 2, len(good) * 2 // 3]):
