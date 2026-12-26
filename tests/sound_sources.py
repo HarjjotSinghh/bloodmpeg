@@ -6,6 +6,7 @@ WAV samples must be equal to FFmpeg's, and so must the number of channels and th
 with AAC are compared with a tolerance, because the two encoders differ.
 """
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -28,6 +29,22 @@ TONES = [
 ]
 
 
+SOURCE_LAYOUTS = (
+    ("mono", "FC", "1c", "4", "0x4"),
+    ("stereo", "FL+FR", "2c", "3", "0x3"),
+    ("5.1", "FL+FR+FC+LFE+BL+BR", "6c", "63", "0x3f"),
+)
+
+for name, speakers, count, mask, hex_mask in SOURCE_LAYOUTS:
+    TONES.extend([
+        (f"quiet_layout_{name}_named", f"anullsrc=cl={name}:r=8000:d=1ms"),
+        (f"quiet_layout_{name}_speakers", f"anullsrc=cl={speakers}:r=8000:d=1ms"),
+        (f"quiet_layout_{name}_count", f"anullsrc=cl={count}:r=8000:d=1ms"),
+        (f"quiet_layout_{name}_decimal", f"anullsrc=channel_layout={mask}:r=8000:d=1ms"),
+        (f"quiet_layout_{name}_hex", f"anullsrc={hex_mask}:8000:17:1ms"),
+    ])
+
+
 AEVAL = [
     ("eval_zero", "aevalsrc=0:d=1:s=48000"),
     ("eval_sine", "aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1"),
@@ -37,10 +54,23 @@ AEVAL = [
     ("eval_index", "aevalsrc=sin(2*PI*880*n/s):n=13:s=32000:d=0.07"),
     ("eval_clock", "aevalsrc=exprs=n/4096|-t:sample_rate=8000:duration=0.33333:channel_layout=stereo"),
     ("eval_layout", "aevalsrc=0|0.125|-0.25|0.5|0.25|-0.5:c=5.1:d=0.05"),
+    ("eval_surround_order", "aevalsrc=(n+1)/16|-(n+2)/16|(n+3)/16|-(n+4)/16|(n+5)/16|-(n+6)/16:c=0x3f:s=8000:n=3:d=1ms"),
+    ("eval_stereo_order", "aevalsrc=(n+1)/16|-(n+2)/16:c=3:s=8000:n=3:d=1ms"),
     ("eval_ties", "aevalsrc=(n-2.5)/32768:s=1000:d=6ms"),
     ("eval_clip", "aevalsrc=2|-2:s=8000:c=stereo:d=0.01"),
     ("eval_condition", "aevalsrc='if(lt(t,0.01),0.125,-0.125)':d=0.02:c=mono"),
 ]
+
+
+for name, speakers, count, mask, hex_mask in SOURCE_LAYOUTS:
+    # Eight samples in frames of three, so the last frame is partial.
+    for kind, layout_name in (("named", name), ("speakers", speakers), ("count", count), ("decimal", mask), ("hex", hex_mask)):
+        AEVAL.append((f"eval_layout_{name}_{kind}", f"aevalsrc=(n-4)/8:s=8000:n=3:d=1ms:channel_layout={layout_name}"))
+
+
+for count in range(2, 6):
+    exprs = "|".join(f"(n+{i})/16" for i in range(count))
+    AEVAL.append((f"eval_partial_{count}", f"aevalsrc={exprs}:c=5.1:s=8000:n=3:d=1ms"))
 
 
 NOISE = [
@@ -73,9 +103,12 @@ for color, alias in (("blue", 3), ("violet", 4)):
     ])
 
 
-def layout(path):
+def layout(path, speakers=False):
+    fields = "stream=codec_name,sample_rate,channels"
+    if speakers:
+        fields += ",channel_layout"
     text = base.command("ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
-                        "stream=codec_name,sample_rate,channels", "-of", "json", path)
+                        fields, "-of", "json", path)
     return json.loads(text)["streams"]
 
 
@@ -97,7 +130,10 @@ def exact(label, args, extra=()):
     ref, out = f"ref_{label}.wav", f"out_{label}.wav"
     base.ffmpeg(*args, *extra, "-c:a", "pcm_s16le", ref)
     base.convert(*args, *extra, out)
-    assert layout(out) == layout(ref), (label, layout(out), layout(ref))
+    # Equal samples and channel counts cannot distinguish 5.1 back from 5.1 side.
+    speakers = any(arg.startswith(("anullsrc=", "aevalsrc=")) for arg in args)
+    actual, expected = layout(out, speakers), layout(ref, speakers)
+    assert actual == expected, (label, actual, expected)
     ours, theirs = samples(out), samples(ref)
     assert theirs, (label, "FFmpeg wrote no sound")
     assert len(ours) == len(theirs), (label, "bytes", len(ours), len(theirs))
@@ -190,12 +226,32 @@ def graph():
     ])
 
 
+def reject_eval_count(label, layout_name, count):
+    exprs = "|".join(f"{i}/8" for i in range(count))
+    args = lavfi(f"aevalsrc={exprs}:c={layout_name}:s=8000:d=1ms")
+    ref = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args, "-f", "s16le", "-"],
+                         capture_output=True, timeout=10)
+    assert ref.returncode > 0 and ref.stderr and not ref.stdout, (label, "FFmpeg expected to refuse", ref.returncode, ref.stderr)
+    base.refuse(*args, "bad.wav", output="bad.wav", text="expression")
+    tidy(label)
+
+
+def eval_counts():
+    every("mismatched aevalsrc expression counts", reject_eval_count, [
+        (f"eval_count_{layout_name}_{count}", layout_name, count)
+        for layout_name, counts in (("mono", (2,)), ("stereo", (3,)), ("5.1", (7,)))
+        for count in counts
+    ])
+
+
 def refusals():
     bad = ["sine=f=-1:d=1", "sine=f=x:d=1", "sine=r=0:d=1", "sine=bogus=1:d=1", "sine=b=-1:d=1", "sine=d=x", "sine=d=9999999",
            "anullsrc=cl=nosuch:d=1", "anullsrc=r=0:d=1", "sine=d=1,nosuch", "sine=d=1[a];[a]anull"]
+    bad += [f"anullsrc=cl={mask}:d=1ms" for mask in ("1", "2", "6", "0x1", "0x2", "0x6", "0x60f", "5.1(side)", "3c", "")]
     bad += ["aevalsrc", "aevalsrc=nosuch:d=0.1", "aevalsrc=sin(:d=1", "aevalsrc=0|0:c=mono:d=1",
             "aevalsrc=0:s=0:d=1", "aevalsrc=0:n=0:d=1", "aevalsrc=0:d=bogus", "aevalsrc=0:fake=1:d=1",
             "aevalsrc=0/0:d=1", "aevalsrc='while(1,0)':d=1", "aevalsrc=0:d=1000000"]
+    bad += [f"aevalsrc=0:c={mask}:d=1ms" for mask in ("1", "2", "6", "3c", "0x60f", "5.1(side)", "0x3g")]
     bad += ["anoisesrc=d=1", "anoisesrc=s=-1:d=1", "anoisesrc=s=4294967296:d=1", "anoisesrc=s=5:c=velvet:d=1",
             "anoisesrc=s=5:c=5:d=1", "anoisesrc=s=5:c=invalid:d=1",
             "anoisesrc=s=5:n=0:d=1", "anoisesrc=s=5:r=0:d=1", "anoisesrc=s=5:a=-1:d=1", "anoisesrc=s=5:a=1.1:d=1",
@@ -220,4 +276,4 @@ def refusals():
 
 
 if __name__ == "__main__":
-    graphs.main((inputs, films, graph, refusals))
+    graphs.main((inputs, films, graph, eval_counts, refusals))
