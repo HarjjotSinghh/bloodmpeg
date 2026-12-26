@@ -394,6 +394,68 @@ def camera_p010():
                           part.stdout == expected[:complete*size], ("short camera frame", label, length))
 
 
+def capture_fixture(w, h, padding=None):
+    # Build planes independently. Each chroma pair belongs to two horizontal
+    # pixels on the same row, including the last odd pixel. Give unused luma
+    # a recognizable value when checking that packed copies preserve it.
+    streams = {name: bytearray() for name in ("yuyv422", "uyvy422", "yuv422p")}
+    pairs = (w+1)//2
+    for frame in range(3):
+        y = bytes((19*i + 23*frame + 1) % 256 for i in range(w*h))
+        u = bytes((73*i + 31*frame + 2) % 256 for i in range(pairs*h))
+        v = bytes(255-x for x in u)
+        streams["yuv422p"].extend(y + u + v)
+        for row in range(h):
+            for col in range(pairs):
+                i, j = row*w + 2*col, row*pairs + col
+                second = y[i+1] if 2*col+1 < w else (y[i] if padding is None else padding)
+                streams["yuyv422"].extend((y[i], u[j], second, v[j]))
+                streams["uyvy422"].extend((u[j], y[i], v[j], second))
+    return streams
+
+
+def capture_422():
+    raw = ["-f", "rawvideo"]
+    for w, h in [(640, 360), (16, 13), (17, 13), (3, 2), (1, 1)]:
+        streams = capture_fixture(w, h, padding=0xA5)
+        repacked = capture_fixture(w, h) if w % 2 else streams
+        for src, data in streams.items():
+            front = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", src, "-i"]
+            Path("capture.in").write_bytes(data)
+            compare(run(bmpeg, *front, "-", *raw, "-", data=data), data, ("implicit 422", w, h, src))
+            for dst in streams:
+                # Passthrough retains padding. Layout conversion duplicates
+                # the last visible Y in the spare slot of every odd row.
+                expected = data if src == dst else repacked[dst]
+                label = (w, h, src, dst)
+                back = ["-pix_fmt", dst, *raw]
+                ref = raw_reference(w, h, src, dst, data)
+                compare(ref, expected, ("FFmpeg 422", label))
+                got = run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data)
+                compare(got, expected, ("pipe 422", label))
+                run(bmpeg, "-y", *front, "capture.in", *back, "capture.out")
+                compare(Path("capture.out").read_bytes(), expected, ("file 422", label))
+                size = h * (w + 2*((w+1)//2) if dst == "yuv422p" else 4*((w+1)//2))
+                check(len(got) == 3*size, ("422 dimensions and count", label))
+                compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
+                        expected[:size], ("422 first frame", label))
+            if src != "yuv422p":
+                for length in (len(data)//3-1, len(data)-1):
+                    args = [*front, "-", "-pix_fmt", src, *raw, "-"]
+                    part = subprocess.run([bmpeg, *args], input=data[:length], capture_output=True, timeout=45)
+                    oracle = subprocess.run(["ffmpeg", "-v", "error", *args], input=data[:length],
+                                            capture_output=True, timeout=45)
+                    check((part.returncode, bool(part.stderr), part.stdout) ==
+                          (oracle.returncode, bool(oracle.stderr), oracle.stdout), ("422 short", w, h, src, length))
+    for src in ("yuyv422", "uyvy422"):
+        args = [*raw, "-s", "16x16", "-pix_fmt", src, "-i", "-"]
+        data = capture_fixture(16, 16)[src]
+        for opts in (["-vf", "hflip"], ["-pix_fmt", "yuv420p"], ["-pix_fmt", "rgb24"]):
+            run(bmpeg, *args, *opts, *raw, "-", data=data, bad=True)
+        run(bmpeg, *args, "-c:v", "libx264", "capture.mp4", data=data, bad=True)
+        run(bmpeg, "-i", "film.mp4", "-pix_fmt", src, *raw, "-", bad=True)
+
+
 def image_outputs():
     for codec in ("mjpeg", "png", "bmp"):
         args = ["-i", "film.mp4", "-frames:v", "3", "-c:v", codec, "-f", "image2pipe"]
@@ -581,6 +643,7 @@ with tempfile.TemporaryDirectory() as folder:
     p010()
     nv_camera()
     camera_p010()
+    capture_422()
     image_outputs()
     image_inputs()
     bmp_inputs()
