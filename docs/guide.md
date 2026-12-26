@@ -42,9 +42,9 @@ bmpeg -i large.mp4 -c copy another.mp4
 
 `--probe` prints JSON for local H.264 MP4, AAC M4A or ADTS, FFV1 MKV, WAV, FLAC and Y4M files. Use seconds or a clock time for `-ss` and `-t`. The first sets the start, the second sets the duration. H.264 decoding starts at the nearest usable preceding IDR frame. Other decoders may have to process the whole prefix. Re-encode for arbitrary video boundaries. Compressed video copy needs an independently decodable start and a contiguous run of packets. AAC edits use delay and padding. Raw ADTS cannot carry those edits.
 
-For regular local H.264 MP4 inputs above 256 MiB, the CLI indexes up to one million video packets and reads them on demand. It accepts a movie index and individual pictures up to 64 MiB each. Audio still has to fit in 256 MiB. Use `-c copy` for a regular MP4 copy without cuts or metadata changes. This reads video twice and writes the output incrementally. To trim a large input, re-encode a short section. Audio-only extraction still uses the buffered input path.
+For regular local H.264 MP4 inputs above 256 MiB, the CLI indexes up to one million video packets and reads them on demand. It accepts a movie index and individual pictures up to 64 MiB each. Audio still has to fit in 256 MiB. Use `-c copy` for a regular MP4 copy, with `-ss`, `-t` and `-metadata` if needed. This reads video twice and writes the output incrementally. A copied cut has to start at a keyframe. Audio-only conversion between WAV, FLAC, M4A, ADTS and MP4 reads and writes in chunks when it needs no filter, tag, mix or resampling.
 
-For local FFV1 MKV, `--probe`, stream copy and short cuts can read past 256 MiB. Stream copy reads the packets twice and writes one cluster at a time. Each header can take up to 16 MiB, each video packet up to 256 MiB and all AAC packets together up to 256 MiB. The index holds up to one million frames. Use all-intra FFV1 for cuts.
+For local FFV1 MKV, `--probe`, stream copy and short cuts can read past 256 MiB. Stream copy reads the packets twice and writes one cluster at a time. Each header can take up to 16 MiB, each video packet up to 256 MiB and all AAC packets together up to 256 MiB. The index holds up to one million frames. Use all-intra FFV1 for cuts, which also work with `-c copy`.
 
 ```sh
 bmpeg --probe archive.mkv
@@ -78,7 +78,7 @@ bmpeg -i talk.webm -vn decoded.wav
 - MP3 uses mpg123 and LAME. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass` and `areverse`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo.
 - VP9 uses libvpx. AV1 decoding uses dav1d. Encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
 - WebM combines constant-rate VP9 or AV1 with one mono or stereo Opus track. Packet copy preserves the audio pre-skip and end trim. Use `-an` to drop audio when converting to video-only IVF. Laced tracks, timestamp gaps and multiple audio tracks are unsupported. For AAC in MP4 or FFV1 MKV, specify `-c:a opus` to include audio.
-- HEVC Main encoding and decoding use Apple VideoToolbox. The encoder can use Apple's software fallback. Output is raw Annex B with no container timestamps. Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
+- HEVC can be copied into MP4 from an MP4 or a raw stream on every platform, including Main 10. On Linux, a Blood decoder handles intra pictures only and refuses P and B pictures. On macOS, HEVC Main encoding and decoding use Apple VideoToolbox. The encoder can use Apple's software fallback. Output is raw Annex B with no container timestamps. Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
 - Keep clips short when encoding HEVC, AV1 or VP9. These paths buffer up to 256 MiB of Y4M frames before encoding.
 
 ### Mix audio
@@ -103,11 +103,18 @@ bmpeg -i https://example.org/show.m3u8 -c copy show.ts
 bmpeg -i https://example.org/live.m3u8 -t 30 -c copy capture.ts
 ```
 
-Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and expects a 200 response without redirects. The filename must end in the format extension. Downloads are buffered up to 256 MiB. HLS accepts live or finished media playlists with unencrypted TS segments in the same directory. Each segment can be up to 64 MiB. Master playlists, low-latency parts and discontinuities are unsupported.
+Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and expects a 200 response without redirects. The filename must end in the format extension. Downloads are buffered up to 256 MiB. HLS accepts live or finished playlists with TS segments on the same origin. Each segment can be up to 64 MiB. A master playlist selects the variant with the largest picture. Discontinuities, AES-128 keys and byte ranges work. Separate audio renditions, SAMPLE-AES, fragmented MP4 segments and low-latency parts are refused. A local `.m3u8` path works too.
 
 Live capture starts with the last three listed segments and writes each segment as it arrives. Use `-f mpegts -` to pipe it. With `-t` capture stops after the segment that reaches the requested duration. Otherwise it follows updates until the playlist ends. A missing sequence number or stalled stream stops capture with an error and leaves complete segments on disk.
 
 Captions convert between standalone SRT and WebVTT files. Tags such as `title`, `artist`, `album` and `comment` are written to regular MP4 or M4A output. Set the tags you want to keep explicitly. Video graphs can split one input, filter the branches and combine them with `hstack`, `vstack` or `overlay`. Use one output and map it as `[out]`.
+
+```sh
+bmpeg -i main.mp4 -i logo.mp4 -filter_complex "[0:v][1:v]overlay=10:10" marked.mp4
+bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]" -map "[v]" -map "[a]" joined.mp4
+```
+
+Graphs with 2 to 16 MP4 inputs support `overlay`, `hstack`, `vstack` and `concat`, with `shortest` and `eof_action`. Overlay offsets must be even. Joined clips need the same picture size, sample rate and channel count. Cuts, `-vf`, `-af` and `amix` cannot be combined with these graphs yet.
 
 ### Encode and remux
 
