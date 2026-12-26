@@ -1,0 +1,221 @@
+namespace app
+
+// Colour information of a film: which matrix, primaries and transfer its samples are for, and
+// whether they use the whole byte. It is read from the input, follows the filters, and goes into the
+// encoded film or into the conversion to a picture.
+
+/// How much of a file without an index is read to find its colours.
+priv const COLOUR_HEAD: u64 = 8 * 1024 * 1024
+
+/// The parts of swscale's conversion from YUV to RGB, one table for each term.
+struct ColourTables {
+    y: Vec<i64>
+    rv: Vec<i64>
+    bu: Vec<i64>
+    gu: Vec<i64>
+    gv: Vec<i64>
+}
+
+/// The weights of a matrix in 16.16 fixed point: red from V, blue from U, green from U and from V.
+/// They are swscale's, for limited range. A matrix without its own weights counts as BT.601.
+priv fn colour_weights(matrix: u8) -> (i64, i64, i64, i64) {
+    match matrix {
+        1 => (117489, 138438, 13975, 34925),
+        4 => (104448, 132798, 24759, 53109),
+        7 => (117579, 136230, 16907, 35559),
+        9 => (110013, 140363, 12277, 42626),
+        10 => (110013, 140363, 12277, 42626),
+        _ => (104597, 132201, 25675, 53279),
+    }
+}
+
+/// swscale keeps its factors in 13 bits after the point.
+priv fn colour_round(c: i64) -> i64 { ((c * 8192 + 32768) >> 16) * 8 }
+
+/// One chroma term for all 256 values.
+priv fn colour_term(weight: i64) -> Vec<i64> {
+    let k = colour_round(weight)
+    Vec.from_fn<i64>(256, { i => ((i.to_i64() - 128) * k) >> 16 })
+}
+
+fn colour_tables(c: VencColour) -> ColourTables {
+    let (rv, bu, gu, gv) = colour_weights(c.matrix)
+    let scale: i64 = 76309
+    let black: i64 = 16
+    if c.full {
+        scale = 65536
+        black = 0
+        rv = rv * 224 / 255
+        bu = bu * 224 / 255
+        gu = gu * 224 / 255
+        gv = gv * 224 / 255
+    }
+    let k = colour_round(scale)
+    ColourTables { y: Vec.from_fn<i64>(256, { i => ((i.to_i64() - black) * k) >> 16 }),
+        rv: colour_term(rv), bu: colour_term(bu), gu: colour_term(-gu), gv: colour_term(-gv) }
+}
+
+/// swscale's yuv420p to rgb24 conversion without scaling, bit for bit: each term is rounded on its
+/// own and the chroma of a 2x2 block is shared. `w` and `h` are even.
+fn colour_rgb(frame: [u8], w: u64, h: u64, c: VencColour) -> Vec<u8> {
+    let t = colour_tables(c)
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    let half = w / 2
+    let u_base = w * h
+    let v_base = u_base + half * (h / 2)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let at = (y / 2) * half + x / 2
+            let u = frame[u_base + at].to_u64()
+            let v = frame[v_base + at].to_u64()
+            let l = t.y[frame[y * w + x].to_u64()]
+            rgb.push(image_clip(l + t.rv[v]))
+            rgb.push(image_clip(l + t.gu[u] + t.gv[v]))
+            rgb.push(image_clip(l + t.bu[u]))
+        }
+    }
+    rgb
+}
+
+/// The full-range gray of a frame. As in FFmpeg, gray is the luma of BT.601, so a film with another
+/// matrix goes through RGB.
+fn colour_gray(frame: [u8], w: u64, h: u64, c: VencColour) -> Pic {
+    if colour_weights(c.matrix) != colour_weights(2) {
+        let p = Pic { w, h, chans: 3, deep: false, data: colour_rgb(frame, w, h, c) }
+        return Pic { w, h, chans: 1, deep: false, data: pic_gray(p) }
+    }
+    if c.full { return Pic { w, h, chans: 1, deep: false, data: frame[0..w * h].to_vec() } }
+    pic_luma(frame, w, h)
+}
+
+/// The names of the filters in `spec`, a chain or a graph, each with its options.
+priv fn colour_steps(spec: str) -> Vec<(str, str)> fails { Problem } {
+    let out: Vec<(str, str)> = []
+    for chain in split_top(spec, 59)? {
+        for item in split_top(chain, 44)? {
+            let at: u64 = 0
+            while at < item.len() && (item.byte(at) == 32 || item.byte(at) == 10 || item.byte(at) == 91) {
+                if item.byte(at) == 91 { while at < item.len() && item.byte(at) != 93 { at += 1 } }
+                if at < item.len() { at += 1 }
+            }
+            let end = at
+            while end < item.len() && item.byte(end) != 61 && item.byte(end) != 91 { end += 1 }
+            let stop = end
+            while stop < item.len() && item.byte(stop) != 91 { stop += 1 }
+            let text: str = if end < stop { unescape(item[end + 1..stop].clone()) } else { "" }
+            out.push((item[at..end].trim(), text))
+        }
+    }
+    out
+}
+
+/// The colours of the pictures after the filters of `spec`, whose input has the colours `c`. As in
+/// FFmpeg, side-by-side filters and `zoompan` forget the primaries and the transfer. A filter text
+/// that cannot be read changes nothing here, the filters themselves report it.
+fn colour_filtered(spec: str, c: VencColour) -> VencColour {
+    if spec.is_empty() { return c }
+    let steps = try { colour_steps(spec)? } catch { Problem { .. } => return c }
+    let out = c
+    for step in steps {
+        let name = step.0
+        if name == "scale" {
+            let full = try { scale_after(step.1, out.full)? } catch { Problem { .. } => return c }
+            out.full = full
+        } else if name == "gray" || (name == "format" && step.1.contains("gray")) {
+            out.matrix = 2
+        } else if graph_among(["hstack", "vstack", "xstack", "zoompan"], name) {
+            out.primaries = 2
+            out.transfer = 2
+        }
+    }
+    out
+}
+
+/// Whether the decoder hands over the samples of this codec as they are stored. JPEG pictures become
+/// limited range on the way in, and RGB pictures become BT.601.
+priv fn colour_kept(codec: str) -> bool {
+    !graph_among(["mjpeg", "png", "gif", "bmp", "webp", "ppm", "pgm", "pbm", "pam"], codec)
+}
+
+/// The start of a file, up to `COLOUR_HEAD` bytes.
+priv fn colour_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    while head.len() < COLOUR_HEAD {
+        if std.sys.Fs.read_some_max(fd, mut head, COLOUR_HEAD - head.len())? == 0 { break }
+    }
+    head.into_vec()
+}
+
+/// The first picture of an IVF file as a file of its own, because the head may cut a later one.
+priv fn colour_ivf(head: [u8]) -> Vec<u8> {
+    if head.len() < 44 { return head.to_vec() }
+    let end = 44 + std.bytes.load_u32_le(head, 32).to_u64()
+    head[0..std.num.min(end, head.len())].to_vec()
+}
+
+/// Opens `path` as ffprobe would, but reads only the head of a file that has no index.
+priv fn colour_probe(path: str) -> FfpFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let info = std.sys.Fs.stat(path)?
+    if !(info.kind is .File) { fail Problem { message: "not a plain file" } }
+    let open = probe_opening(path)?.into_vec()
+    if ffp_be(open, 0, 4) == 0x1A45DFA3 || ffp_boxes(open) { return ffp_open(path, info.len)? }
+    if ffp_named(open, 0, "DKIF") { return ffp_ivf_file(colour_ivf(colour_head(path)?))? }
+    if open.len() >= 4 && (ffp_be(open, 0, 3) == 1 || ffp_be(open, 0, 4) == 1) {
+        let head = colour_head(path)?
+        return ffp_raw_file(head, ffp_raw_hevc(head))?
+    }
+    if open.len() < 5 || (open[0] != 0x47 && open[4] != 0x47) { fail Problem { message: "no colours in this kind of file" } }
+    ffp_ts(colour_head(path)?)?
+}
+
+/// The colours that the film at `path` says it has. A file that cannot be read this way, or whose
+/// samples are converted when they are decoded, has unknown ones in limited range.
+fn colour_of(path: str) -> VencColour needs { std.sys.Fs } {
+    if path.is_empty() || path == "-" || netinput.is_url(path) { return VencColour {} }
+    let file = try { colour_probe(path)? } catch {
+        Problem { .. } => return VencColour {},
+        std.sys.IoError { .. } => return VencColour {}
+    }
+    for s in file.streams {
+        if s.kind != "video" { continue }
+        if !colour_kept(s.codec) { return VencColour {} }
+        let c = VencColour {
+            primaries: venc_code(s.primaries, ffp_primaries),
+            transfer: venc_code(s.transfer, ffp_transfer),
+            matrix: venc_code(s.space, ffp_space),
+            full: s.range == "pc"
+        }
+        // The samples are YUV here, so they cannot be the RGB that matrix 0 stands for.
+        if c.matrix == 0 { c.matrix = 2; c.full = false }
+        return c
+    }
+    VencColour {}
+}
+
+/// The colours of the pictures that the output of `o` gets.
+fn colour_out(o: Options) -> VencColour needs { std.sys.Fs } {
+    if o.raw_output() || o.format == "y4m" || null_here(o.output) { return VencColour {} }
+    let c = VencColour {}
+    if o.colour is .Some(known) { c = known } else if !o.image_input() && !o.raw_input() { c = colour_of(o.input) }
+    colour_filtered(o.graph, colour_filtered(o.spec, c))
+}
+
+/// The colours that all the films among `inputs` share. Still pictures and generated sources do not
+/// count. Films that differ are mixed as they are, so their result has unknown colours.
+fn colour_shared(inputs: [GraphInput]) -> VencColour needs { std.sys.Fs } {
+    let found: Option<VencColour> = .None
+    for k in 0..inputs.len() {
+        if inputs[k].films.is_empty() { continue }
+        let c = colour_of(inputs[k].path)
+        if found is .Some(known) {
+            if !known.same(c) { return VencColour {} }
+        } else { found = .Some(c) }
+    }
+    found ?? VencColour {}
+}
+
+fn VencColour.same(a: VencColour, b: VencColour) -> bool {
+    a.primaries == b.primaries && a.transfer == b.transfer && a.matrix == b.matrix && a.full == b.full
+}
