@@ -37,6 +37,27 @@ def make(name, size, frames, x265, source="testsrc2", noise=12, extra=()):
     return path
 
 
+def scaling_file(name, shift):
+    """A scaling list file in x265's text format. Some lists repeat, which the stream codes by reference."""
+    path = work / f"{name}.txt"
+    lines = []
+    for size, count in [("4X4", 16), ("8X8", 64), ("16X16", 64), ("32X32", 64)]:
+        kinds = ["INTRA_LUMA", "INTRA_CHROMAU", "INTRA_CHROMAV", "INTER_LUMA", "INTER_CHROMAU", "INTER_CHROMAV"]
+        for i, kind in enumerate(kinds):
+            if size == "32X32" and i % 3:
+                continue
+            tag, part = kind.split("_")
+            # Chroma V repeats chroma U, so the stream refers back to it.
+            seed = i - 1 if part == "CHROMAV" else i
+            lines.append(f"{tag}{size}_{part}")
+            lines.append(",".join(str(8 + (seed * 13 + k * 3 + shift) % 90) for k in range(count)))
+            if size in ("16X16", "32X32"):
+                lines.append(f"{tag}{size}_{part}_DC")
+                lines.append(str(10 + (seed * 7 + shift) % 80))
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
 def reference(path):
     result = ffmpeg("-i", str(path), "-map", "0:v:0", "-fps_mode", "passthrough",
                     "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
@@ -131,6 +152,8 @@ def matrix():
     check("cu_qp_delta", "96x64", 2, "aq-mode=1:crf=24")
     check("strong_intra_off", "96x64", 2, "no-strong-intra-smoothing=1:qp=28")
     check("scaling_default", "96x64", 2, "scaling-list=default:qp=24")
+    check("scaling_custom", "96x64", 2, f"scaling-list={scaling_file('lists_a', 5)}:qp=24")
+    check("scaling_custom_ctu16", "72x72", 2, f"scaling-list={scaling_file('lists_b', 31)}:ctu=16:qp=30")
     check("lossless", "64x64", 2, "lossless=1")
     check("wpp", "200x120", 2, "wpp=1:ctu=16:qp=26")
     check("wpp_ctu32", "200x120", 2, "wpp=1:ctu=32:qp=26")
