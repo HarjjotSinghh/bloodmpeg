@@ -1,0 +1,382 @@
+namespace app
+
+// Sound of MP4 and MOV tracks for the jobs that decode it, or that write it to a file of its own kind.
+// `mp4read` hands out the packets. This file makes them into the bytes of a file that the audio code
+// reads, so that every codec and every edit list ends in the same place. A track goes through memory,
+// up to 256 MiB.
+
+const SOUND_RATE_OPUS: u64 = 48000
+/// Samples by which every Layer III decoder runs late, which the edit list counts and LAME's tag does not.
+const SOUND_MP3_LATE: u64 = 529
+/// The most samples that LAME's tag holds in either of its two numbers.
+const SOUND_MP3_MOST: u64 = 4095
+
+/// Whether sample entry or configuration names of a track are this text.
+priv fn sound_named(kind: [u8], name: str) -> bool { std.bytes.eq(kind, std.bytes.of_str(name)) }
+
+/// What is in a track of sound: "aac", "mp3", "opus", "flac", "ac3", "eac3", "pcm", or "" for others.
+fn sound_codec(t: mp4read.TrackInfo) -> str {
+    if t.pcm.is_some() { return "pcm" }
+    if sound_named(t.kind, "Opus") { return "opus" }
+    if sound_named(t.kind, "fLaC") { return "flac" }
+    if sound_named(t.kind, "ac-3") { return "ac3" }
+    if sound_named(t.kind, "ec-3") { return "eac3" }
+    if sound_named(t.kind, "alac") { return "alac" }
+    if sound_named(t.kind, ".mp3") { return "mp3" }
+    if !sound_named(t.kind, "mp4a") { return "" }
+    let object = t.object_type()
+    if object == 0x40 { "aac" } else if object == 0x69 || object == 0x6B { "mp3" } else { "" }
+}
+
+/// A failure of a call that reads a track, in the words of the app.
+priv fn sound_bad(at: u64, reason: str) -> Problem {
+    Problem { message: if at == 0 { "audio input: $reason" } else { "audio input byte $at: $reason" } }
+}
+
+/// The packets of a track and how much of the first and the last ones does not play, in samples of
+/// `rate`. Whole packets after the end are left out. A last packet whose time in the table is shorter
+/// than its sound, which is how Opus ends, counts as whole in `sound_opus`.
+priv struct SoundPackets { packets: Vec<Vec<u8>>, skip: u64, padding: u64, total: u64 }
+
+priv fn sound_packets(source: mp4read.TrackFile, n: u64) -> SoundPackets needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = source.tracks[n]
+    if t.spans.is_empty() { fail Problem { message: "empty audio track" } }
+    let total: u64 = 0
+    let size: u64 = 0
+    for i in 0..t.spans.len() { total += t.deltas[i]; size += t.spans[i].size }
+    if size > LIMIT { fail Problem { message: "audio track exceeds 256 MiB" } }
+    let end = if t.length == 0 { total } else { std.num.min(total, t.start + t.length) }
+    if end <= t.start { fail Problem { message: "the edit list leaves no audio" } }
+    let packets: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for i in 0..t.spans.len() {
+        if at >= end { break }
+        packets.push(try { source.sample(n, i)? } catch {
+            mp4read.Error { at, reason } => fail sound_bad(at, reason),
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        })
+        at += t.deltas[i]
+    }
+    SoundPackets { packets, skip: t.start, padding: at - end, total: at }
+}
+
+priv fn sound_joined(packets: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in packets { out.push_bytes(p) }
+    out
+}
+
+/// The OpusHead packet for the configuration in a `dOps` box, whose numbers are big-endian.
+fn sound_opus_head(d: [u8], skip: u64) -> Vec<u8> fails { Problem } {
+    if d.len() < 11 || d[0] != 0 || d[1] == 0 { fail Problem { message: "invalid Opus configuration" } }
+    let out: Vec<u8> = []
+    out.push_bytes(b"OpusHead")
+    out.push(1)
+    out.push(d[1])
+    out.push_u16_le(skip.to_u16())
+    for i in 0..4 { out.push(d[7 - i]) }
+    out.push(d[9])
+    out.push(d[8])
+    out.push(d[10])
+    if d[10] != 0 {
+        let count = d[1].to_u64()
+        if d.len() != 13 + count { fail Problem { message: "invalid Opus configuration" } }
+        out.push_bytes(d[11..])
+    }
+    out
+}
+
+/// The Ogg Opus file of a track. The header has 16 bits for the samples to drop, so whole packets go
+/// from the front when the edit hides more, all but the 80 ms that the decoder needs to settle.
+priv fn sound_opus(t: mp4read.TrackInfo, move s: SoundPackets) -> Vec<u8> fails { Problem } {
+    if t.scale != SOUND_RATE_OPUS { fail Problem { message: "Opus audio needs a clock of 48000 Hz" } }
+    let skip = s.skip
+    // Without an edit list the header says how much to drop.
+    if skip == 0 && t.length == 0 && t.setup.len() >= 4 { skip = t.setup[2].to_u64() << 8 | t.setup[3].to_u64() }
+    let first: u64 = 0
+    while first + 1 < s.packets.len() && skip >= t.deltas[first] + 3840 {
+        skip -= t.deltas[first]
+        first += 1
+    }
+    if skip > 0xFFFF { fail Problem { message: "the edit list hides too much of an Opus packet" } }
+    let head = sound_opus_head(t.setup, skip)?
+    let packets = Vec.with_capacity<Vec<u8>>(s.packets.len() - first)
+    for i in first..s.packets.len() { packets.push(s.packets[i].clone()) }
+    // The file may give the last packet less time than it holds sound for.
+    let last = s.packets.len() - 1
+    let cut = if last > 0 && t.deltas[last - 1] > t.deltas[last] { t.deltas[last - 1] - t.deltas[last] } else { 0 }
+    try { opus.remux(opus.Packets { head, packets, samples: [], skip, padding: s.padding + cut })? }
+    catch { opus.Error { reason } => fail Problem { message: "Opus: $reason" } }
+}
+
+/// The FLAC file of a track: "fLaC", the metadata blocks of the `dfLa` box, then the frames.
+priv fn sound_flac(t: mp4read.TrackInfo, s: SoundPackets) -> Vec<u8> fails { Problem } {
+    let d = t.setup
+    if d.len() < 4 + 4 + 34 || d[4] & 0x7F != 0 { fail Problem { message: "FLAC track without STREAMINFO" } }
+    let last: u64 = 4
+    let at: u64 = 4
+    while at < d.len() {
+        if d.len() - at < 4 { fail Problem { message: "damaged FLAC metadata" } }
+        let size = d[at + 1].to_u64() << 16 | d[at + 2].to_u64() << 8 | d[at + 3].to_u64()
+        if size > d.len() - at - 4 { fail Problem { message: "damaged FLAC metadata" } }
+        last = at
+        at += 4 + size
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(b"fLaC")
+    at = 4
+    while at < d.len() {
+        let size = d[at + 1].to_u64() << 16 | d[at + 2].to_u64() << 8 | d[at + 3].to_u64()
+        out.push(if at == last { d[at] | 0x80 } else { d[at] & 0x7F })
+        out.push_bytes(d[at + 1..at + 4 + size])
+        at += 4 + size
+    }
+    out.append_copy(sound_joined(s.packets))
+    out
+}
+
+/// The MP3 file of a track. What the edit list hides goes into the tag of the encoder LAME, as far as
+/// that has room.
+priv fn sound_mp3(s: SoundPackets) -> Vec<u8> fails { Problem } {
+    let body = sound_joined(s.packets)
+    if s.skip == 0 && s.padding == 0 { return body }
+    let most = SOUND_MP3_MOST + SOUND_MP3_LATE
+    let padding = std.num.min(s.padding, SOUND_MP3_MOST - SOUND_MP3_LATE)
+    let out = mkv_mp3_info(s.packets[0], body, s.packets.len(), std.num.min(s.skip, most), padding)?
+    out.append_copy(body)
+    out
+}
+
+/// A track of sound, unchanged, as the bytes of a file of its own kind and the name of such a file.
+/// AAC comes as M4A, as ADTS has no place for the delay.
+fn sound_raw(source: mp4read.TrackFile, n: u64) -> MkvTrackFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = source.tracks[n]
+    let codec = sound_codec(t)
+    if codec == "aac" {
+        let track = sound_aac(source, n)?
+        return MkvTrackFile { data: try { mp4write.audio_only(track)? }
+            catch { mp4write.Error { reason } => fail Problem { message: "M4A: $reason" } }, name: "track.m4a" }
+    }
+    if codec == "pcm" { return MkvTrackFile { data: sound_plain(source, n)?, name: "track.wav" } }
+    if codec == "opus" { return MkvTrackFile { data: sound_opus(t, sound_packets(source, n)?)?, name: "track.opus" } }
+    if codec == "flac" { return MkvTrackFile { data: sound_flac(t, sound_packets(source, n)?)?, name: "track.flac" } }
+    if codec == "mp3" { return MkvTrackFile { data: sound_mp3(sound_packets(source, n)?)?, name: "track.mp3" } }
+    if codec == "ac3" { return MkvTrackFile { data: sound_joined(sound_packets(source, n)?.packets), name: "track.ac3" } }
+    fail Problem { message: "unsupported audio codec in MP4 or MOV" }
+}
+
+fn sound_aac(source: mp4read.TrackFile, n: u64) -> mp4read.Audio needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    try { source.audio(n)? } catch {
+        mp4read.Error { at, reason } => fail sound_bad(at, reason),
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+priv fn sound_plain(source: mp4read.TrackFile, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let pcm = try { source.pcm(n)? } catch {
+        mp4read.Error { at, reason } => fail sound_bad(at, reason),
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    copy_wav(move pcm)?
+}
+
+/// The part of a track that plays, decoded to a WAV file. AC-3 is mixed to the channels of `-ac` here,
+/// as its frames say how.
+fn sound_decoded(source: mp4read.TrackFile, n: u64, o: Options) -> Vec<u8>
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    let t = source.tracks[n]
+    let codec = sound_codec(t)
+    if codec == "pcm" { return sound_plain(source, n)? }
+    if codec == "aac" { return track_to_wav(sound_aac(source, n)?, Options {})? }
+    let s = sound_packets(source, n)?
+    if codec == "ac3" || codec == "eac3" || codec == "alac" { return sound_whole(t, codec, s, o)? }
+    if codec == "opus" { return audio_wav("track.opus", sound_opus(t, move s)?)? }
+    let (skip, play) = (s.skip, s.total - s.skip - s.padding)
+    if codec == "mp3" { return sound_window(audio_wav("track.mp3", sound_joined(s.packets))?, t.scale, 0, skip, play)? }
+    if codec != "flac" { fail Problem { message: "unsupported audio codec in MP4 or MOV" } }
+    sound_window(edited_wav(sound_flac(t, s)?, "track.flac", Options {})?, t.scale, 0, skip, play)?
+}
+
+/// AC-3, E-AC-3 or Apple Lossless packets as a WAV file, by the decoders for whole files.
+priv fn sound_whole(t: mp4read.TrackInfo, codec: str, s: SoundPackets, o: Options) -> Vec<u8> fails { Problem } {
+    let places: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for p in s.packets { places.push((at, p.len())); at += p.len() }
+    let track = CodecMp4 {
+        kind: codec.clone(), config: t.setup.clone(), packets: places, clock: t.scale, each: t.deltas[0], total: s.total
+        start: s.skip, end: s.total - s.padding
+    }
+    let data = sound_joined(s.packets)
+    let wide = if codec == "alac" { codec_alac(data, track)? } else { codec_ac3_track(data, track, o)? }
+    try { sound.wide_to_wav(wide)? } catch { e => fail Problem { message: "decoded audio: $e" } }
+}
+
+/// `wait` silent samples and then `play` samples of a WAV file from the sample `skip` on, or what there
+/// is of them. The three count at the rate `scale`, which has to be the one of the file unless all are zero.
+fn sound_window(wav: [u8], scale: u64, wait: u64, skip: u64, play: u64) -> Vec<u8> fails { Problem } {
+    let wide = try { sound.wide_from_wav(wav)? } catch { e => fail Problem { message: "decoded audio: $e" } }
+    let rate = wide.rate
+    if rate != scale { fail Problem { message: "audio clock is not its sample rate" } }
+    let size: u64 = if wide.coding is .Int16 { 2 } else if wide.coding is .Int24 { 3 } else { 4 }
+    let frame = size * wide.channels
+    let count = wide.bytes.len() / frame
+    if skip >= count { fail Problem { message: "the edit list leaves no audio" } }
+    let kept = std.num.min(play, count - skip)
+    if wait > LIMIT / frame || (wait + kept) * frame > LIMIT - 1024 { fail Problem { message: "decoded audio exceeds 256 MiB" } }
+    let bytes = Vec.zeroed_u8(wait * frame)
+    bytes.push_bytes(wide.bytes[skip * frame..(skip + kept) * frame])
+    wide.bytes = bytes
+    try { sound.wide_to_wav(wide)? } catch { e => fail Problem { message: "decoded audio: $e" } }
+}
+
+/// A WAV file with silence of `wait_ns` in front.
+fn sound_late(move wav: Vec<u8>, wait_ns: u64) -> Vec<u8> fails { Problem } {
+    if wait_ns == 0 { return wav }
+    let wide = try { sound.wide_from_wav(wav)? } catch { e => fail Problem { message: "decoded audio: $e" } }
+    let rate = wide.rate
+    sound_window(wav, rate, copy_ticks(wait_ns, rate), 0, std.u64.MAX)?
+}
+
+/// The options for a track that starts `wait_ns` after the input, with the cut counted from its own
+/// start, and how long it still waits after the cut. None when the job ends before the track starts.
+fn sound_cut(o: Options, wait_ns: u64) -> Option<(Options, u64)> {
+    let left = if wait_ns > o.start_ns { wait_ns - o.start_ns } else { 0 }
+    if o.duration_ns != 0 && o.duration_ns <= left { return .None }
+    let start_ns = if o.start_ns > wait_ns { o.start_ns - wait_ns } else { 0 }
+    .Some((Options { start_ns, duration_ns: if o.duration_ns == 0 { 0 } else { o.duration_ns - left }, ..o.clone() }, left))
+}
+
+/// The sound of track `n` for a new movie, cut and encoded as the options say. AAC packets are kept
+/// unless the options change the sound, or it starts late and the container cannot say so.
+fn sound_track(o: Options, source: mp4read.TrackFile, n: u64, wait_ns: u64) -> Option<mp4read.Audio>
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    let .Some((job, left)) = sound_cut(o, wait_ns) else { return .None }
+    let kept = sound_codec(source.tracks[n]) == "aac" && job.audio != "aac" && !job.edits_pcm()
+    if kept && (left == 0 || job.format == "mp4") {
+        let track = transcode_audio(sound_aac(source, n)?, job)?
+        track.wait_ns = left
+        return .Some(move track)
+    }
+    if job.audio == "copy" {
+        fail Problem { message: if kept { "audio that starts late cannot be copied to this output, encode it with -c:a aac" }
+            else { "only AAC audio is copied when the video is encoded, use -c:a aac" } }
+    }
+    if job.format == "mp4" && !job.edits_pcm() {
+        let track = compressed_track(sound_decoded(source, n, job)?, "decoded.wav", job)?
+        track.wait_ns = left
+        return .Some(move track)
+    }
+    // Filters see the times of the input, and other containers have no place for a late start, so silence
+    // comes first. It is cut with the sound, and the cut counts from the start of the input here.
+    .Some(compressed_track(sound_late(sound_decoded(source, n, o)?, wait_ns)?, "decoded.wav", o)?)
+}
+
+/// Whether the audio code reads this track by itself: it is the only one, in AAC-LC or 16-bit PCM, and
+/// no edit takes whole packets away or delays it.
+fn sound_simple(source: mp4read.TrackFile, n: u64) -> bool {
+    let t = source.tracks[n]
+    let sounds: u64 = 0
+    for other in source.tracks { if other.sound { sounds += 1 } }
+    if sounds != 1 || t.wait != 0 || t.spans.is_empty() { return false }
+    let total: u64 = 0
+    for d in t.deltas { total += d }
+    if t.pcm is .Some(form) {
+        let whole = t.start == 0 && (t.length == 0 || t.length >= total)
+        return whole && source.quicktime && form.bytes == 2 && form.signed && t.channels <= 2
+    }
+    let last = total - t.deltas[t.deltas.len() - 1]
+    sound_codec(t) == "aac" && (t.length == 0 || t.start + t.length > last) && t.start < 3072
+}
+
+/// How long after the first thing in the file track `n` starts, in nanoseconds.
+fn sound_wait(source: mp4read.TrackFile, n: u64, base_ns: u64) -> u64 fails { Problem } {
+    let from = reader_begin(source, n)?
+    if from > base_ns { from - base_ns } else { 0 }
+}
+
+/// Whether the sound of this MP4 or MOV can go to a file of its own kind. AC-3 can only be written that way.
+fn sound_copies(o: Options) -> bool fails { Problem } {
+    let ours = o.audio == "copy" && (mov_family(o.input) || o.input.ends_with(".m4a")) && !netinput.is_url(o.input)
+    if o.format == "ac3" && !ours { fail Problem { message: "AC-3 output needs an MP4 or MOV input and -c:a copy" } }
+    ours
+}
+
+/// Whether `sound_job` has to do this job, because its input is an MP4 or MOV whose sound the older code
+/// does not read: other codecs than AAC-LC and 16-bit PCM, several tracks, or edits.
+fn sound_job_takes(o: Options) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !o.audio_only || !o.mix.is_empty() || !o.extra.is_empty() { return false }
+    if !mov_family(o.input) && !o.input.ends_with(".m4a") || netinput.is_url(o.input) { return false }
+    let .Some(source) = reader_open(o.input)? else { return false }
+    let any = false
+    for t in source.tracks { if t.sound { any = true } }
+    if !any { return false }
+    let picks = copy_sound(o, source)?
+    if picks.len() != 1 || o.audio == "copy" && !sound_holds_aac(o.format) { return true }
+    // The older code reads large files too, but no MOV and no fragments.
+    let older = o.input.ends_with(".mp4") || o.input.ends_with(".m4a")
+    let large = std.sys.Fs.stat(o.input)?.len > LIMIT
+    // `codec_wav` decodes the AC-3 codecs and Apple Lossless.
+    if !large && o.audio != "copy" && codec_mp4_named(o.input)? { return false }
+    if large && (!older || mov_has_fragments(o.input)?) { return true }
+    // Pictures that come late take the sound with them in the older code.
+    for i in 0..source.tracks.len() {
+        if !source.tracks[i].sound && !source.tracks[i].spans.is_empty() && reader_begin(source, i)? != 0 { return true }
+    }
+    !sound_simple(source, picks[0]) || sound_wait(source, picks[0], reader_base(source)?)? != 0
+}
+
+/// Writes one track of sound of an MP4 or MOV to a file of sound. A track that starts late starts at
+/// once there, as in FFmpeg, except in M4A, where silence comes first.
+fn sound_job(o: Options) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
+    let .Some(source) = reader_open(o.input)? else { fail Problem { message: "invalid MP4 file" } }
+    let picks = copy_sound(o, source)?
+    if picks.len() != 1 { fail Problem { message: "one audio stream goes to this output, pick it with -map 0:a:N" } }
+    let n = picks[0]
+    let base = reader_base(source)?
+    let wait_ns = sound_wait(source, n, base)?
+    // FFmpeg leaves no gap for a stretched first packet, but a cut goes by the times of the packets.
+    if o.start_ns <= wait_ns { wait_ns = reader_said(source, n)? - base }
+    let .Some((job, left)) = sound_cut(o, wait_ns) else { fail Problem { message: "no audio in the requested range" } }
+    if job.audio == "copy" {
+        let file = sound_raw(source, n)?
+        if sound_same_kind(file.name, job.format) {
+            if job.edits_pcm() || o.trim() { fail Problem { message: "-af, -ac, -ar, -ss and -t require audio encoding, not copy" } }
+            return file.data
+        }
+        if file.name != "track.m4a" || !sound_holds_aac(job.format) { fail Problem { message: "audio copy needs an output of the track's own kind" } }
+        job.input = file.name.clone()
+        return export_audio(file.data, mut job)?
+    }
+    if job.format == "ac3" { fail Problem { message: "AC-3 output needs an AC-3 track and -c:a copy" } }
+    let whole = job.format == "m4a" || job.format == "mp4"
+    if sound_codec(source.tracks[n]) == "aac" && (left == 0 || !whole) {
+        let file = sound_raw(source, n)?
+        job.input = file.name.clone()
+        return sound_export(file.data, mut job)?
+    }
+    let wav = sound_decoded(source, n, job)?
+    if whole {
+        job = o.clone()
+        wav = sound_late(move wav, wait_ns)?
+    }
+    job.input = "track.wav"
+    sound_export(wav, mut job)?
+}
+
+/// Prints what filters like silencedetect found, then writes the file of sound.
+priv fn sound_export(data: [u8], mut job: Options) -> Vec<u8>
+    needs { std.sys.Stdio, opus.Native, mp3.Native } fails { Problem } {
+    for line in audio_notes(data, job)? { std.sys.Stdio.eprintln(line) }
+    export_audio(data, mut job)?
+}
+
+/// Whether an output of sound holds AAC packets as they are.
+priv fn sound_holds_aac(format: str) -> bool { format == "m4a" || format == "adts" || format == "mp4" }
+
+/// Whether a file of sound is of the kind that the output has.
+priv fn sound_same_kind(name: str, format: str) -> bool {
+    name == "track.opus" && (format == "opus" || format == "ogg") || name == "track.mp3" && format == "mp3" ||
+        name == "track.flac" && format == "flac" || name == "track.ac3" && format == "ac3" ||
+        name == "track.wav" && format == "wav"
+}
