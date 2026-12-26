@@ -77,6 +77,10 @@ def guard():
         p = call(BINARY, *flags, *args, f"[select=v]guard.mp4|[onfail=ignore:select=a]{file}")
         assert p.returncode == 1 and not Path("guard.mp4").exists(), (file, p.stderr)
         assert src.read_bytes() == old and Path("exists.mp4").read_bytes() == b"keep"
+    for extra in ("[f=null]-", "[f=segment]seg%03d.ts"):
+        p = call(BINARY, "-y", *args, f"guard.mp4|./guard.mp4|{extra}")
+        assert p.returncode == 1 and b"twice" in p.stderr, (extra, p.stderr)
+        assert not Path("guard.mp4").exists() and not list(Path(".").glob("seg*.ts"))
 
 
 def cases():

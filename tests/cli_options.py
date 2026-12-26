@@ -270,6 +270,17 @@ assert picture_hashes("m.mkv") == picture_hashes("av.mp4")
 assert abs(sound("m.wav") - sound("m_ref.wav")) < 0.001
 assert len(video("m.mp4")) == 10 and size("m.mp4") == "80,48"
 refuse("-i", "av.mp4", "n.mkv", "-vn", "n.mkv", output="n.mkv", say=b"twice")
+# Several outputs are written sequentially. Check aliases before creating the first file.
+os.symlink(".", "alias-dir", target_is_directory=True)
+for other in ("./new.mp4", "alias-dir/new.mp4", "dir.mp4/../new.mp4"):
+    refuse("-y", "-i", "av.mp4", "-c", "copy", "-fs", "32k", "new.mp4", "-c", "copy", other,
+           output="new.mp4", say=b"twice")
+    refuse("-y", "-progress", other, "-i", "av.mp4", "-c", "copy", "new.mp4",
+           output="new.mp4", say=b"-progress")
+Path("keep-a.mp4").write_bytes(b"unchanged")
+os.link("keep-a.mp4", "keep-b.mp4")
+refuse("-y", "-i", "av.mp4", "-c", "copy", "keep-a.mp4", "-c", "copy", "keep-b.mp4", say=b"twice")
+assert Path("keep-a.mp4").read_bytes() == b"unchanged"
 refuse("-i", "av.mp4", "n.mkv", "-crf", "99", "n.mp4", output="n.mkv")
 refuse("-i", "av.mp4", "n.mkv", keep, output="n.mkv", say=b"exists")
 refuse("-i", "-", "n.mkv", "-vn", "n.wav", output="n.mkv", say=b"standard input")
