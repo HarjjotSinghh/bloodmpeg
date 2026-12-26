@@ -1,0 +1,73 @@
+namespace app
+
+// Independently muxed TS files can reset their 90 kHz clock and continuity
+// counters. The TS reader rejects a backwards clock. Keep PES payloads intact
+// and move the second clock only when the first video DTS goes backwards.
+struct JoinClock {
+    last: Option<u64> = .None
+    step: u64 = 3600
+    counts: Vec<u8> = []
+}
+
+priv fn join_pes(data: [u8], packet: u64) -> u64 {
+    if data[packet] != 71 || data[packet + 1] & 64 == 0 || data[packet + 3] & 16 == 0 { return 0 }
+    let at = packet + 4
+    if data[packet + 3] & 32 != 0 { at += 1 + data[at].to_u64() }
+    if at + 19 > packet + 188 || data[at] != 0 || data[at + 1] != 0 || data[at + 2] != 1 { return 0 }
+    if data[at + 7] & 128 == 0 || data[at + 8] < 5 { return 0 }
+    at
+}
+
+priv fn join_pts(data: [u8], at: u64) -> u64 {
+    ((data[at] >> 1) & 7).to_u64() << 30 | data[at + 1].to_u64() << 22 | (data[at + 2] >> 1).to_u64() << 15
+        | data[at + 3].to_u64() << 7 | (data[at + 4] >> 1).to_u64()
+}
+
+priv fn join_shift(mut d: Vec<u8>, at: u64, offset: u64) {
+    let t = join_pts(d, at) + offset
+    d[at] = d[at] & 241 | ((t >> 29) & 14).to_u8()
+    d[at + 1] = ((t >> 22) & 255).to_u8()
+    d[at + 2] = ((t >> 14) & 254).to_u8() | 1
+    d[at + 3] = ((t >> 7) & 255).to_u8()
+    d[at + 4] = ((t << 1) & 254).to_u8() | 1
+}
+
+fn join_transport(path: str, size: u64, out: std.os.Fd, mut clock: JoinClock) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let pos: u64 = 0
+    let offset: u64 = 0
+    let seen = false
+    if clock.counts.is_empty() { clock.counts = std.Vec.filled(8192, 16u8) }
+    while pos < size {
+        let n = std.num.min(188 * 4096, size - pos)
+        let data = join_read(fd, pos, n)?
+        for i in 0..n / 188 {
+            let at = join_pes(data, i * 188)
+            if at == 0 || data[at + 3] & 240 != 224 { continue }
+            let dts = join_pts(data, at + if data[at + 7] & 64 != 0 { 14 } else { 9 })
+            if clock.last is .Some(last) {
+                if !seen && dts <= last { offset = last + clock.step - dts }
+                if dts + offset > last && dts + offset - last < 90000 { clock.step = dts + offset - last }
+            }
+            seen = true
+            clock.last = .Some(dts + offset)
+        }
+        for i in 0..n / 188 {
+            let p = i * 188
+            if data[p] != 71 || data[p + 3] & 16 == 0 { continue }
+            let pid = (data[p + 1] & 31).to_u64() * 256 + data[p + 2].to_u64()
+            if offset > 0 {
+                if clock.counts[pid] < 16 { data[p + 3] = data[p + 3] & 240 | ((clock.counts[pid] + 1) & 15) }
+                let at = join_pes(data, p)
+                if at > 0 {
+                    join_shift(mut data, at + 9, offset)
+                    if data[at + 7] & 64 != 0 { join_shift(mut data, at + 14, offset) }
+                }
+            }
+            clock.counts[pid] = data[p + 3] & 15
+        }
+        std.sys.Fs.write_all(out, data)?
+        pos += n
+    }
+}
