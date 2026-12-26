@@ -410,6 +410,131 @@ def image_outputs():
           and Path("mjpeg.stream").read_bytes().startswith(one), "one JPEG")
 
 
+def bmp_fixture(w, h, index):
+    # Alternating orientations, nonzero row padding, and a BM inside the payload.
+    rgb = bytearray((i * 37 + index * 61) % 256 for i in range(w * h * 3))
+    rgb[0:3] = b"XMB"
+    stride = (w * 3 + 3) & ~3
+    top = index % 2
+    rows = bytearray()
+    for y in range(h) if top else reversed(range(h)):
+        row = rgb[y*w*3:(y+1)*w*3]
+        rows.extend(bytes(v for i in range(0, len(row), 3) for v in row[i:i+3][::-1]))
+        rows.extend(bytes([173]) * (stride - w * 3))
+    header = struct.pack("<2sIHHIIiiHHIIiiII", b"BM", 54 + len(rows), 0, 0, 54,
+                         40, w, -h if top else h, 1, 24, 0, len(rows), 0, 0, 0, 0)
+    return header + rows, bytes(rgb)
+
+
+def bmp_inputs():
+    front = ["-f", "image2pipe"]
+    named = ["-c:v", "bmp"]
+    raw = ["-pix_fmt", "rgb24", "-f", "rawvideo"]
+    # 258x90 crosses the reader's 64 KiB boundary. The smaller frames share a read.
+    for w, h in [(18, 16), (17, 13), (258, 90)]:
+        frames, rgb = zip(*(bmp_fixture(w, h, i) for i in range(3)))
+        data = b"".join(frames)
+        Path("pictures.bin").write_bytes(data)
+        ref = ff(*front, *named, "-i", "-", *raw, "-", data=data)
+        compare(ref, b"".join(rgb), ("BMP fixture", w, h))
+        for decoder in ([], named):
+            args = [*front, *decoder, "-framerate", "10", "-i"]
+            compare(run(bmpeg, *args, "pipe:0", *raw, "pipe:1", data=data), ref, ("BMP stdin", w, decoder))
+            run(bmpeg, "-y", *args, "pictures.bin", *raw, "pictures.rgb")
+            compare(Path("pictures.rgb").read_bytes(), ref, ("BMP file", w, decoder))
+            compare(run(bmpeg, *args, "-", "-frames:v", "1", *raw, "-", data=data),
+                    rgb[0], ("first BMP", w, decoder))
+
+    # Compare each decoded plane in a lossless video. Solid primaries avoid
+    # differences from chroma resampling. RGB conversion can round by one code.
+    colours = [bytes(c) * (18 * 16) for c in [(255, 0, 0), (0, 255, 0), (0, 0, 255)]]
+    seq = ff("-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "18x16", "-i", "-",
+             "-c:v", "bmp", *front, "-", data=b"".join(colours))
+    args = [*front, *named, "-framerate", "10", "-i", "-"]
+    yuv = ["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
+    expected = ff(*args, *yuv, data=seq)
+    run(bmpeg, *args, "-c:v", "libx264", "-qp", "0", "bmp-film.mp4", data=seq)
+    count("bmp-film.mp4", 3, "10/1")
+    dims = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+               "stream=width,height", "-of", "csv=p=0", "bmp-film.mp4")
+    check(dims.strip() == b"18,16", dims)
+    compare(ff("-i", "bmp-film.mp4", *yuv), expected, "decoded BMP YUV planes", 1)
+
+    first = bmp_fixture(18, 16, 0)[0]
+    changed = bmp_fixture(20, 16, 1)[0]
+    invalid = [b"", first[:1], first[:17], first[:-1], first + first[:12], first + changed]
+    for offset, value in [(2, 0), (2, 0xffffffff), (10, 20), (14, 19), (18, 0xffffffff), (30, 5)]:
+        broken = bytearray(first)
+        struct.pack_into("<I", broken, offset, value)
+        invalid.append(broken)
+    for data in invalid:
+        run(bmpeg, *args, *raw, "bad-bmp.rgb", data=data, bad=True)
+        check(not Path("bad-bmp.rgb").exists(), "failed BMP left output")
+    for codec in ("png", "mjpeg", "tiff"):
+        run(bmpeg, *front, "-c:v", codec, "-i", "-", *raw, "-", data=first, bad=True)
+    run(bmpeg, *args, *raw, "-", data=Path("png.stream").read_bytes(), bad=True)
+
+
+def pnm_fixture(codec, w, h):
+    magic, step = (b"P6", 3) if codec == "ppm" else (b"P5", 1)
+    frames, planes = [], []
+    for i, first in enumerate((b"#", b"\n", b" ")):
+        header = magic + b"\n# first comment\n" + str(w).encode() + b"\t# columns\n" + str(h).encode() + b"\n255\n"
+        body = bytearray((j * 73 + i) % 256 for j in range(w*h*step))
+        marker = first + b"P6\n1 1\n255\n!"
+        body[:len(marker)] = marker
+        frames.append(header + body)
+        planes.append(body)
+    return b"".join(frames), b"".join(planes)
+
+
+def pnm_pipes():
+    pipe = ["-f", "image2pipe"]
+    for codec, name, step in [("ppm", "rgb24", 3), ("pgm", "gray", 1)]:
+        named = ["-c:v", codec]
+        raw = ["-pix_fmt", name, "-f", "rawvideo"]
+        decode = [*pipe, *named, "-i", "-"]
+        for w, h in [(17, 13), (258, 257)]:
+            data, planes = pnm_fixture(codec, w, h)
+            frame = w*h*step
+            expected = ff(*decode, *raw, "-", data=data)
+            compare(expected, planes, ("PNM three frames", codec, w))
+            for decoder in ([], named):
+                args = [*pipe, *decoder, "-i", "-"]
+                compare(run(bmpeg, *args, *raw, "-", data=data), expected, ("PNM input", codec, w, decoder))
+                compare(run(bmpeg, *args, "-frames:v", "1", "-f", "rawvideo", "-", data=data),
+                        planes[:frame], ("PNM implicit", codec, w, decoder))
+            source = ["-f", "rawvideo", "-pix_fmt", name, "-s", f"{w}x{h}", "-i", "-"]
+            for args, samples in [(source, planes), (decode, data)]:
+                encoded = run(bmpeg, *args, *named, *pipe, "pipe:1", data=samples)
+                compare(ff(*decode, *raw, "-", data=encoded), expected, ("PNM output", codec, w, args))
+            Path("pnm.in").write_bytes(data)
+            run(bmpeg, "-y", *pipe, "-i", "pnm.in", *named, *pipe, "pnm.out")
+            compare(ff(*decode, *raw, "-", data=Path("pnm.out").read_bytes()), expected, ("PNM file", codec, w))
+
+        magic = b"P6" if codec == "ppm" else b"P5"
+        for maxval, samples in [(15, bytes([0, 1, 7, 15])), (65535, bytes.fromhex("000001018080ffff"))]:
+            header = magic + f"\n2 2\n{maxval}\n".encode()
+            data = (header + samples * step) * 3
+            expected = ff(*decode, "-f", "rawvideo", "-", data=data)
+            compare(run(bmpeg, *decode, "-f", "rawvideo", "-", data=data), expected,
+                    ("PNM native sample depth", codec, maxval))
+        # Both paths start from decoded YUV. As in outputs(), conversion to
+        # RGB can differ by four codes with different swscale implementations.
+        # Full-range gray only rounds the expanded luma, allowing one code.
+        args = ["-i", "film.mp4", "-frames:v", "3", *named, *pipe, "-"]
+        actual = ff(*decode, *raw, "-", data=run(bmpeg, *args))
+        check(len(actual) == 3*96*64*step, ("PNM count", codec))
+        compare(actual, ff(*decode, *raw, "-", data=ff(*args)), ("PNM film", codec), 4 if step == 3 else 1)
+        data, _ = pnm_fixture(codec, 17, 13)
+        other = "pgm" if codec == "ppm" else "ppm"
+        for bad in (data[:9], data[:-1], data + b"P", data + pnm_fixture(codec, 18, 13)[0],
+                    pnm_fixture(other, 17, 13)[0], data.replace(b"255\n", b"0\n", 1),
+                    data.replace(b"255\n", b"65536\n", 1)):
+            run(bmpeg, *decode, *raw, "bad-pnm.bin", data=bad, bad=True)
+            check(not Path("bad-pnm.bin").exists(), "failed PNM left output")
+
+
 def image_inputs():
     for codec in ("mjpeg", "png"):
         data = ff("-i", "film.mp4", "-frames:v", "4", "-c:v", codec, "-f", "image2pipe", "-")
@@ -458,6 +583,8 @@ with tempfile.TemporaryDirectory() as folder:
     camera_p010()
     image_outputs()
     image_inputs()
+    bmp_inputs()
+    pnm_pipes()
     graph()
     wide()
 print(f"{cases} cases passed")
