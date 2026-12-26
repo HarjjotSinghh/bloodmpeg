@@ -1,0 +1,385 @@
+namespace app
+
+// MP4 output for transport stream input. The shared muxer keeps picture times to the millisecond.
+// This one keeps the stamps of the stream on their 90 kHz clock, as FFmpeg's does: the video track
+// counts ticks of 1/90000 second, the audio track counts samples, and edit lists carry the delay of
+// reordered pictures and the offset between the two tracks.
+
+/// The movie clock and the video clock.
+const TS_IN_SCALE: u64 = 90000
+/// The most a 32-bit size or offset can hold. Larger files are refused.
+const TS_IN_MP4_LIMIT: u64 = 0x7FFFFFFF
+/// Samples are grouped into chunks of up to this many ticks.
+const TS_IN_CHUNK: u64 = 45000
+
+/// One track's tables, before they are written.
+priv struct TsInTrack {
+    id: u64
+    scale: u64
+    /// Decode duration of each sample.
+    deltas: Vec<u64>
+    sizes: Vec<u64>
+    /// Presentation minus decode time of each sample. Empty means all are zero.
+    shifts: Vec<u64>
+    /// Numbers of the key samples, counted from 1. Empty means that every sample is one.
+    keys: Vec<u64>
+    all_keys: bool
+    /// Ticks of the movie clock with nothing shown, then the first media tick and the length shown.
+    wait: u64
+    from: u64
+    length: u64
+    width: u64
+    height: u64
+    entry: Vec<u8>
+    /// Offset in the file and sample count of each chunk.
+    at: Vec<u64>
+    counts: Vec<u64>
+}
+
+/// A big-endian number of `size` bytes.
+priv fn ts_in_num(mut o: Vec<u8>, value: u64, size: u64) {
+    // Fields wider than eight bytes are all zero here.
+    if size > 8 { for _ in 0..size { o.push(0) }; return }
+    for i in 0..size { o.push(((value >> ((size - 1 - i) * 8)) & 255).to_u8()) }
+}
+
+priv fn ts_in_begin(mut o: Vec<u8>, kind: str) -> u64 {
+    let at = o.len()
+    o.push_u32_be(0)
+    o.push_bytes(std.bytes.of_str(kind))
+    at
+}
+
+priv fn ts_in_begin_full(mut o: Vec<u8>, kind: str, flags: u64) -> u64 {
+    let at = ts_in_begin(mut o, kind)
+    ts_in_num(mut o, flags, 4)
+    at
+}
+
+priv fn ts_in_end(mut o: Vec<u8>, at: u64) {
+    o.put_u32_be(at, (o.len() - at).to_u32())
+}
+
+/// `ticks` of one clock on another, rounded to the nearest tick.
+priv fn ts_in_rescale(ticks: u64, from: u64, to: u64, up: bool) -> u64 {
+    ticks / from * to + (ticks % from * to + if up { from - 1 } else { from / 2 }) / from
+}
+
+/// Runs of equal values, each as a count and the value.
+priv fn ts_in_runlist(mut o: Vec<u8>, kind: str, values: [u64]) {
+    let box = ts_in_begin_full(mut o, kind, 0)
+    let count_at = o.len()
+    ts_in_num(mut o, 0, 4)
+    let runs: u64 = 0
+    let i: u64 = 0
+    while i < values.len() {
+        let end = i + 1
+        while end < values.len() && values[end] == values[i] { end += 1 }
+        ts_in_num(mut o, end - i, 4)
+        ts_in_num(mut o, values[i], 4)
+        runs += 1
+        i = end
+    }
+    o.put_u32_be(count_at, runs.to_u32())
+    ts_in_end(mut o, box)
+}
+
+priv fn ts_in_video_entry(width: u64, height: u64, config: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let entry = ts_in_begin(mut o, "avc1")
+    ts_in_num(mut o, 0, 6)
+    ts_in_num(mut o, 1, 2)
+    ts_in_num(mut o, 0, 16)
+    ts_in_num(mut o, width, 2)
+    ts_in_num(mut o, height, 2)
+    ts_in_num(mut o, 0x480000, 4)
+    ts_in_num(mut o, 0x480000, 4)
+    ts_in_num(mut o, 0, 4)
+    ts_in_num(mut o, 1, 2)
+    ts_in_num(mut o, 0, 32)
+    ts_in_num(mut o, 24, 2)
+    ts_in_num(mut o, 0xFFFF, 2)
+    let record = ts_in_begin(mut o, "avcC")
+    o.push_bytes(config)
+    ts_in_end(mut o, record)
+    ts_in_end(mut o, entry)
+    o
+}
+
+/// Header of an MPEG-4 descriptor, with its size spread over four bytes of seven bits.
+priv fn ts_in_descr(mut o: Vec<u8>, kind: u64, size: u64) {
+    ts_in_num(mut o, kind, 1)
+    for shift in [21u64, 14, 7] { ts_in_num(mut o, (size >> shift) & 127 | 128, 1) }
+    ts_in_num(mut o, size & 127, 1)
+}
+
+priv fn ts_in_audio_entry(a: mp4read.Audio) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let entry = ts_in_begin(mut o, "mp4a")
+    ts_in_num(mut o, 0, 6)
+    ts_in_num(mut o, 1, 2)
+    ts_in_num(mut o, 0, 8)
+    ts_in_num(mut o, a.channels, 2)
+    ts_in_num(mut o, 16, 2)
+    ts_in_num(mut o, 0, 4)
+    ts_in_num(mut o, if a.rate < 65536 { a.rate << 16 } else { 0 }, 4)
+    let esds = ts_in_begin_full(mut o, "esds", 0)
+    let size = a.config.len()
+    ts_in_descr(mut o, 3, 3 + 5 + 13 + 5 + size + 5 + 1)
+    ts_in_num(mut o, 0, 3)
+    ts_in_descr(mut o, 4, 13 + 5 + size)
+    // MPEG-4 audio, an audio stream, no buffer size.
+    ts_in_num(mut o, 0x40, 1)
+    ts_in_num(mut o, 0x15, 1)
+    ts_in_num(mut o, 0, 3)
+    let total: u64 = 0
+    for p in a.packets { total += p.len() }
+    let rate = total * 8 * a.rate / (a.packets.len() * 1024)
+    ts_in_num(mut o, std.num.min(rate * 2, 0x7FFFFFFF), 4)
+    ts_in_num(mut o, std.num.min(rate, 0x7FFFFFFF), 4)
+    ts_in_descr(mut o, 5, size)
+    o.push_bytes(a.config)
+    ts_in_descr(mut o, 6, 1)
+    ts_in_num(mut o, 2, 1)
+    ts_in_end(mut o, esds)
+    ts_in_end(mut o, entry)
+    o
+}
+
+priv fn ts_in_identity(mut o: Vec<u8>) {
+    for v in [0x10000u64, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { ts_in_num(mut o, v, 4) }
+}
+
+/// How long a track takes up the movie clock.
+priv fn ts_in_shown(t: TsInTrack) -> u64 { t.wait + t.length }
+
+priv fn ts_in_write_track(mut o: Vec<u8>, t: TsInTrack) {
+    let video = t.width > 0
+    let trak = ts_in_begin(mut o, "trak")
+    let tkhd = ts_in_begin_full(mut o, "tkhd", 3)
+    ts_in_num(mut o, 0, 8)
+    ts_in_num(mut o, t.id, 4)
+    ts_in_num(mut o, 0, 4)
+    ts_in_num(mut o, ts_in_shown(t), 4)
+    ts_in_num(mut o, 0, 8)
+    ts_in_num(mut o, 0, 4)
+    ts_in_num(mut o, if video { 0 } else { 0x100 }, 2)
+    ts_in_num(mut o, 0, 2)
+    ts_in_identity(mut o)
+    ts_in_num(mut o, t.width << 16, 4)
+    ts_in_num(mut o, t.height << 16, 4)
+    ts_in_end(mut o, tkhd)
+
+    let edts = ts_in_begin(mut o, "edts")
+    let elst = ts_in_begin_full(mut o, "elst", 0)
+    ts_in_num(mut o, if t.wait > 0 { 2 } else { 1 }, 4)
+    if t.wait > 0 {
+        ts_in_num(mut o, t.wait, 4)
+        ts_in_num(mut o, 0xFFFFFFFF, 4)
+        ts_in_num(mut o, 0x10000, 4)
+    }
+    ts_in_num(mut o, t.length, 4)
+    ts_in_num(mut o, t.from, 4)
+    ts_in_num(mut o, 0x10000, 4)
+    ts_in_end(mut o, elst)
+    ts_in_end(mut o, edts)
+
+    let mdia = ts_in_begin(mut o, "mdia")
+    let total: u64 = 0
+    for d in t.deltas { total += d }
+    let mdhd = ts_in_begin_full(mut o, "mdhd", 0)
+    ts_in_num(mut o, 0, 8)
+    ts_in_num(mut o, t.scale, 4)
+    ts_in_num(mut o, total, 4)
+    ts_in_num(mut o, 0x55C4, 2)
+    ts_in_num(mut o, 0, 2)
+    ts_in_end(mut o, mdhd)
+    let hdlr = ts_in_begin_full(mut o, "hdlr", 0)
+    ts_in_num(mut o, 0, 4)
+    o.push_bytes(std.bytes.of_str(if video { "vide" } else { "soun" }))
+    ts_in_num(mut o, 0, 12)
+    o.push_bytes(std.bytes.of_str(if video { "video" } else { "audio" }))
+    ts_in_num(mut o, 0, 1)
+    ts_in_end(mut o, hdlr)
+
+    let minf = ts_in_begin(mut o, "minf")
+    let head = ts_in_begin_full(mut o, if video { "vmhd" } else { "smhd" }, if video { 1 } else { 0 })
+    ts_in_num(mut o, 0, if video { 8 } else { 4 })
+    ts_in_end(mut o, head)
+    let dinf = ts_in_begin(mut o, "dinf")
+    let dref = ts_in_begin_full(mut o, "dref", 0)
+    ts_in_num(mut o, 1, 4)
+    let url = ts_in_begin_full(mut o, "url ", 1)
+    ts_in_end(mut o, url)
+    ts_in_end(mut o, dref)
+    ts_in_end(mut o, dinf)
+
+    let stbl = ts_in_begin(mut o, "stbl")
+    let stsd = ts_in_begin_full(mut o, "stsd", 0)
+    ts_in_num(mut o, 1, 4)
+    o.push_bytes(t.entry)
+    ts_in_end(mut o, stsd)
+    ts_in_runlist(mut o, "stts", t.deltas)
+    if !t.all_keys {
+        let stss = ts_in_begin_full(mut o, "stss", 0)
+        ts_in_num(mut o, t.keys.len(), 4)
+        for k in t.keys { ts_in_num(mut o, k, 4) }
+        ts_in_end(mut o, stss)
+    }
+    if !t.shifts.is_empty() { ts_in_runlist(mut o, "ctts", t.shifts) }
+    let stsc = ts_in_begin_full(mut o, "stsc", 0)
+    let count_at = o.len()
+    ts_in_num(mut o, 0, 4)
+    let runs: u64 = 0
+    for i in 0..t.counts.len() {
+        if i > 0 && t.counts[i] == t.counts[i - 1] { continue }
+        ts_in_num(mut o, i + 1, 4)
+        ts_in_num(mut o, t.counts[i], 4)
+        ts_in_num(mut o, 1, 4)
+        runs += 1
+    }
+    o.put_u32_be(count_at, runs.to_u32())
+    ts_in_end(mut o, stsc)
+    let stsz = ts_in_begin_full(mut o, "stsz", 0)
+    ts_in_num(mut o, 0, 4)
+    ts_in_num(mut o, t.sizes.len(), 4)
+    for size in t.sizes { ts_in_num(mut o, size, 4) }
+    ts_in_end(mut o, stsz)
+    let stco = ts_in_begin_full(mut o, "stco", 0)
+    ts_in_num(mut o, t.at.len(), 4)
+    for at in t.at { ts_in_num(mut o, at, 4) }
+    ts_in_end(mut o, stco)
+    ts_in_end(mut o, stbl)
+    ts_in_end(mut o, minf)
+    ts_in_end(mut o, mdia)
+    ts_in_end(mut o, trak)
+}
+
+/// The video track's tables from the stamps of the pictures. `origin` is the time of the file's start.
+priv fn ts_in_video_track(m: TsInMedia) -> TsInTrack fails { Problem } {
+    let n = m.movie.packets.len()
+    let first = m.dts[0]
+    let deltas: Vec<u64> = []
+    let shifts: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let keys: Vec<u64> = []
+    let low = m.pts[0]
+    for i in 0..n {
+        if i + 1 < n {
+            ts_in_need(m.dts[i + 1] > m.dts[i], "H.264 decode stamps do not increase")?
+            deltas.push(m.dts[i + 1] - m.dts[i])
+        }
+        shifts.push(m.pts[i] - m.dts[i])
+        sizes.push(m.movie.packets[i].len())
+        low = std.num.min(low, m.pts[i])
+        if ts_in_is_idr(m.movie.packets[i]) { keys.push(i + 1) }
+    }
+    // The last picture lasts as long as the one before it, or one nominal frame.
+    let last = if n > 1 { deltas[n - 2] } else { ts_in_rescale(m.movie.frame_ns, 1000000000, TS_IN_SCALE, false) }
+    deltas.push(last)
+    let length: u64 = 0
+    for d in deltas { length += d }
+    let all = keys.len() == n
+    TsInTrack { id: 1, scale: TS_IN_SCALE, deltas, sizes, shifts, keys, all_keys: all,
+        wait: low - m.origin, from: low - first, length, width: m.movie.width, height: m.movie.height,
+        entry: ts_in_video_entry(m.movie.width, m.movie.height, m.movie.config), at: [], counts: [] }
+}
+
+/// Whether a length-prefixed access unit holds an IDR picture.
+priv fn ts_in_is_idr(packet: [u8]) -> bool {
+    let p: u64 = 0
+    while p + 5 <= packet.len() {
+        let size = packet[p].to_u64() << 24 | packet[p + 1].to_u64() << 16 | packet[p + 2].to_u64() << 8 | packet[p + 3].to_u64()
+        if packet[p + 4] & 31 == 5 { return true }
+        p += 4 + size
+    }
+    false
+}
+
+priv fn ts_in_audio_track(m: TsInMedia, a: mp4read.Audio) -> TsInTrack {
+    let deltas: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    // Each packet lasts until the next one starts, on the sample clock, so that the jitter of the
+    // 90 kHz stamps shows up as 1023 or 1025 samples as it does in FFmpeg. The last lasts 1024.
+    let n = a.packets.len()
+    let at: Vec<u64> = []
+    for i in 0..n {
+        at.push(ts_in_rescale(m.sound[i] - m.origin, TS_IN_SCALE, a.rate, false))
+        sizes.push(a.packets[i].len())
+    }
+    for i in 0..n {
+        if i + 1 < n && at[i + 1] > at[i] { deltas.push(at[i + 1] - at[i]) } else { deltas.push(1024) }
+    }
+    // Rounded up, so that the edit never cuts the last sample short.
+    let total: u64 = 0
+    for d in deltas { total += d }
+    let length = ts_in_rescale(total, a.rate, TS_IN_SCALE, true)
+    TsInTrack { id: 2, scale: a.rate, deltas, sizes, shifts: [], keys: [], all_keys: true,
+        wait: m.sound[0] - m.origin, from: 0, length, width: 0, height: 0,
+        entry: ts_in_audio_entry(a), at: [], counts: [] }
+}
+
+/// Writes the pictures and sound as an MP4 file. Time stamps are kept to the tick of the stream.
+fn ts_in_mux(m: TsInMedia, audio: Option<mp4read.Audio>) -> Vec<u8> fails { Problem } {
+    let video = ts_in_video_track(m)?
+    let tracks: Vec<TsInTrack> = [video]
+    let sound: Vec<Vec<u8>> = []
+    if audio is .Some(a) {
+        ts_in_need(a.packets.len() == m.sound.len(), "audio frames do not match their stamps")?
+        tracks.push(ts_in_audio_track(m, a))
+        sound = a.packets.clone()
+    }
+    let o: Vec<u8> = []
+    let ftyp = ts_in_begin(mut o, "ftyp")
+    o.push_bytes(std.bytes.of_str("isom"))
+    ts_in_num(mut o, 512, 4)
+    o.push_bytes(std.bytes.of_str("isomiso2avc1mp41"))
+    ts_in_end(mut o, ftyp)
+    let mdat = ts_in_begin(mut o, "mdat")
+    // Samples go in turns, by the time at which each is decoded, in chunks of half a second.
+    let next: Vec<u64> = [0, 0]
+    let begun: Vec<u64> = [0, 0]
+    let open_track: Option<u64> = .None
+    let open_count: u64 = 0
+    loop {
+        let vt = if next[0] < m.dts.len() { m.dts[next[0]] } else { 0 }
+        let at = if sound.is_empty() || next[1] >= sound.len() { 0 } else { m.sound[next[1]] }
+        let pick: u64 = if next[0] >= m.dts.len() && (sound.is_empty() || next[1] >= sound.len()) { 2 }
+            else if next[0] >= m.dts.len() { 1 } else if sound.is_empty() || next[1] >= sound.len() { 0 }
+            else if at < vt { 1 } else { 0 }
+        if pick == 2 { break }
+        let t = pick
+        let time = if t == 0 { vt } else { at }
+        let same = if open_track is .Some(c) { c == t && time - begun[t] < TS_IN_CHUNK } else { false }
+        if !same {
+            if open_track is .Some(c) { tracks[c].counts.push(open_count) }
+            tracks[t].at.push(o.len())
+            begun[t] = time
+            open_track = .Some(t)
+            open_count = 0
+        }
+        if t == 0 { o.push_bytes(m.movie.packets[next[0]]) } else { o.push_bytes(sound[next[1]]) }
+        next[t] += 1
+        open_count += 1
+        ts_in_need(o.len() <= TS_IN_MP4_LIMIT, "MP4 output over 2 GiB is not supported for transport streams")?
+    }
+    if open_track is .Some(c) { tracks[c].counts.push(open_count) }
+    ts_in_end(mut o, mdat)
+    let moov = ts_in_begin(mut o, "moov")
+    let duration: u64 = 0
+    for t in tracks { duration = std.num.max(duration, ts_in_shown(t)) }
+    let mvhd = ts_in_begin_full(mut o, "mvhd", 0)
+    ts_in_num(mut o, 0, 8)
+    ts_in_num(mut o, TS_IN_SCALE, 4)
+    ts_in_num(mut o, duration, 4)
+    ts_in_num(mut o, 0x10000, 4)
+    ts_in_num(mut o, 0x100, 2)
+    ts_in_num(mut o, 0, 10)
+    ts_in_identity(mut o)
+    ts_in_num(mut o, 0, 24)
+    ts_in_num(mut o, tracks.len() + 1, 4)
+    ts_in_end(mut o, mvhd)
+    for t in tracks { ts_in_write_track(mut o, t) }
+    ts_in_end(mut o, moov)
+    o
+}

@@ -1,0 +1,655 @@
+namespace app
+
+// MPEG-TS and M2TS as an input: H.264 in 0x1B streams and AAC-LC with ADTS in 0x0F streams.
+//
+// The demuxer works on bytes in memory and gives an `mp4read.Movie`, so that copy, cuts, decoding
+// and filters take the same road as for an MP4 file. Names start with `ts_in_` or `TsIn`.
+//
+// Limits: one picture per PES packet (an access unit delimiter inside a packet that already has a
+// picture is refused), one program, no scrambling, PSI tables that fit their own packets or span
+// several of them in order. Packets with the error flag and packets that follow a gap in the
+// continuity counter are dropped together with the PES packet they belong to, and a lost sync byte
+// is searched again, so damage costs the pictures it touches and nothing else.
+
+/// Bytes in a transport packet. M2TS files put 4 bytes of time in front of each one.
+priv const TS_IN_PACKET: u64 = 188
+priv const TS_IN_CLOCK: u64 = 8589934592
+/// The most bytes the program tables are searched in.
+priv const TS_IN_TABLE_SCAN: u64 = 16 * 1024 * 1024
+priv const TS_IN_MAX_UNITS: u64 = 1000000
+/// A PES packet may be as large as a whole picture.
+priv const TS_IN_MAX_PES: u64 = 64 * 1024 * 1024
+
+priv fn ts_in_need(ok: bool, message: str) -> () fails { Problem } {
+    if !ok { fail Problem { message: message.clone() } }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Framing
+
+/// Finds the packet size (188, or 192 for M2TS), how many bytes come before the sync byte in a
+/// packet, and where the first packet starts. Three sync bytes in a row make a stream.
+priv fn ts_in_layout(data: [u8]) -> (u64, u64, u64) fails { Problem } {
+    for size in [188u64, 192u64] {
+        let head = size - TS_IN_PACKET
+        let most = std.num.min(size, data.len())
+        for off in 0..most {
+            if ts_in_synced(data, off + head, size) { return (size, head, off) }
+        }
+    }
+    fail Problem { message: "not an MPEG-TS file: no packet sync found" }
+}
+
+/// Whether `at` holds a sync byte and the next two packets also do (or the data ends there).
+priv fn ts_in_synced(data: [u8], at: u64, size: u64) -> bool {
+    if at >= data.len() || data[at] != 0x47 { return false }
+    let found: u64 = 1
+    for k in 1..3 {
+        let next = at + k * size
+        if next >= data.len() { break }
+        if data[next] != 0x47 { return false }
+        found += 1
+    }
+    // A single sync byte is no proof, unless the file is only one packet long.
+    found >= 3 || data.len() <= at + size
+}
+
+/// Walks the packets of a file in memory, searching for the sync byte again when it is lost.
+struct TsInCursor {
+    size: u64
+    head: u64
+    pos: u64
+    /// Bytes skipped to find the sync byte again, and the number of packets given so far.
+    skipped: u64
+    count: u64
+}
+
+priv fn TsInCursor.new(data: [u8]) -> TsInCursor fails { Problem } {
+    let (size, head, start) = ts_in_layout(data)?
+    TsInCursor { size, head, pos: start, skipped: 0, count: 0 }
+}
+
+/// The offset of the next packet's 188 bytes, or None at the end.
+priv fn TsInCursor.next(mut c: TsInCursor, data: [u8]) -> Option<u64> {
+    while c.pos + c.size <= data.len() {
+        if data[c.pos + c.head] == 0x47 {
+            let at = c.pos + c.head
+            c.pos += c.size
+            c.count += 1
+            return .Some(at)
+        }
+        let p = c.pos + 1
+        while p + c.size <= data.len() && !ts_in_synced(data, p + c.head, c.size) { p += 1 }
+        c.skipped += p - c.pos
+        c.pos = p
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Program tables
+
+/// What the program tables say.
+struct TsInTables {
+    /// Program number and PID of its map, in the order of the association table.
+    programs: Vec<u64>
+    /// Program number, stream type and PID of every stream seen in a map.
+    streams: Vec<u64>
+    /// Maps already read, by program number.
+    done: Set<u64>
+    /// Sections being collected, by PID.
+    open: Map<u64, Vec<u8>>
+    associated: bool
+}
+
+priv fn ts_in_pid(d: [u8]) -> u64 { (d[1] & 31).to_u64() * 256 + d[2].to_u64() }
+
+/// Where the payload starts in a packet, 188 when there is none.
+priv fn ts_in_payload(d: [u8]) -> u64 {
+    let control = (d[3] >> 4) & 3
+    if control == 1 { return 4 }
+    if control == 3 { return std.num.min(5 + d[4].to_u64(), TS_IN_PACKET) }
+    TS_IN_PACKET
+}
+
+priv fn ts_in_crc(table: [u8]) -> u64 {
+    let crc: u64 = 0xFFFFFFFF
+    for b in table {
+        crc ^= b.to_u64() << 24
+        for _ in 0..8 { crc = if crc >> 31 == 1 { ((crc << 1) ^ 0x104C11DB7) & 0xFFFFFFFF } else { crc << 1 } }
+    }
+    crc
+}
+
+/// Collects the sections of one PID. Answers a whole section, with its CRC checked, once it is there.
+priv fn ts_in_section(mut t: TsInTables, pid: u64, d: [u8]) -> Vec<u8> {
+    let at = ts_in_payload(d)
+    if at >= TS_IN_PACKET { return [] }
+    let body = d[at..TS_IN_PACKET]
+    let buf: Vec<u8> = t.open.lookup(pid) ?? []
+    if d[1] & 0x40 != 0 {
+        let skip = body[0].to_u64() + 1
+        if skip >= body.len() { return [] }
+        buf = std.slice.to_vec(body[skip..body.len()])
+    } else if buf.is_empty() {
+        return []
+    } else { buf.push_bytes(body) }
+    if buf.len() < 3 { t.open.insert(pid, buf); return [] }
+    let size = (buf[1] & 15).to_u64() * 256 + buf[2].to_u64() + 3
+    if size > 1024 { t.open.insert(pid, []); return [] }
+    if buf.len() < size { t.open.insert(pid, buf); return [] }
+    buf.truncate(size)
+    t.open.insert(pid, [])
+    if ts_in_crc(buf) != 0 || buf.len() < 12 { return [] }
+    buf
+}
+
+priv fn ts_in_read_association(mut t: TsInTables, s: [u8]) {
+    if s[0] != 0 || s[5] & 1 == 0 { return }
+    let at: u64 = 8
+    let programs: Vec<u64> = []
+    while at + 4 <= s.len() - 4 {
+        let number = s[at].to_u64() * 256 + s[at + 1].to_u64()
+        let pid = (s[at + 2] & 31).to_u64() * 256 + s[at + 3].to_u64()
+        if number != 0 { programs.push(number); programs.push(pid) }
+        at += 4
+    }
+    if !programs.is_empty() { t.programs = programs; t.associated = true }
+}
+
+priv fn ts_in_read_map(mut t: TsInTables, s: [u8]) {
+    if s[0] != 2 || s[5] & 1 == 0 { return }
+    let number = s[3].to_u64() * 256 + s[4].to_u64()
+    if t.done.contains(number) { return }
+    let at = 12 + (s[10] & 15).to_u64() * 256 + s[11].to_u64()
+    let found: Vec<u64> = []
+    while at + 5 <= s.len() - 4 {
+        let pid = (s[at + 1] & 31).to_u64() * 256 + s[at + 2].to_u64()
+        found.push(number)
+        found.push(s[at].to_u64())
+        found.push(pid)
+        at += 5 + (s[at + 3] & 15).to_u64() * 256 + s[at + 4].to_u64()
+    }
+    if at != s.len() - 4 { return }
+    for v in found { t.streams.push(v) }
+    let _ = t.done.insert(number)
+}
+
+/// Reads the association table and the maps it names, from the start of the file.
+priv fn ts_in_tables(data: [u8]) -> TsInTables fails { Problem } {
+    let t = TsInTables { programs: [], streams: [], done: Set.new(), open: Map.new(), associated: false }
+    let limit = TS_IN_TABLE_SCAN / TS_IN_PACKET
+    let c = TsInCursor.new(data)?
+    while c.next(data) is .Some(at) {
+        if c.count > limit { break }
+        let d = data[at..at + TS_IN_PACKET]
+        if d[1] & 0x80 != 0 { continue }
+        let pid = ts_in_pid(d)
+        let is_map = false
+        for i in 0..t.programs.len() / 2 { if t.programs[i * 2 + 1] == pid { is_map = true } }
+        if pid == 0 {
+            let s = ts_in_section(mut t, pid, d)
+            if !s.is_empty() { ts_in_read_association(mut t, s) }
+        } else if is_map {
+            let s = ts_in_section(mut t, pid, d)
+            if !s.is_empty() { ts_in_read_map(mut t, s) }
+        }
+        if t.associated && t.done.len() == t.programs.len() / 2 { break }
+    }
+    ts_in_need(t.associated, "MPEG-TS has no program association table")?
+    t
+}
+
+/// The streams to read: video PID and type, audio PID or 0.
+struct TsInChoice { video: u64, kind: u64, audio: u64 }
+
+/// Picks the first program (in table order) that has H.264 video, and the first AAC stream in it.
+priv fn ts_in_choose(t: TsInTables) -> TsInChoice fails { Problem } {
+    for i in 0..t.programs.len() / 2 {
+        let number = t.programs[i * 2]
+        let video: u64 = 0
+        let kind: u64 = 0
+        let audio: u64 = 0
+        for k in 0..t.streams.len() / 3 {
+            if t.streams[k * 3] != number { continue }
+            let type_ = t.streams[k * 3 + 1]
+            let pid = t.streams[k * 3 + 2]
+            if video == 0 && (type_ == 0x1B || type_ == 0x24) { video = pid; kind = type_ }
+            if audio == 0 && type_ == 0x0F { audio = pid }
+        }
+        if video != 0 { return TsInChoice { video, kind, audio } }
+    }
+    fail Problem { message: "MPEG-TS has no H.264 or HEVC video stream" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PES packets
+
+/// A PES packet of the chosen video or audio stream.
+struct TsInUnit {
+    pts: Option<u64>
+    dts: Option<u64>
+    data: Vec<u8>
+}
+
+/// The elementary streams in the order the packets arrive.
+struct TsIn {
+    video: Vec<TsInUnit>
+    audio: Vec<TsInUnit>
+    /// The PES packet being collected, per stream, and whether it was hit by damage.
+    video_open: Vec<u8>
+    audio_open: Vec<u8>
+    video_bad: bool
+    audio_bad: bool
+    video_cc: u64
+    audio_cc: u64
+    dropped: u64
+}
+
+priv fn ts_in_stamp(d: [u8], at: u64) -> u64 {
+    ((d[at] >> 1) & 7).to_u64() << 30 | d[at + 1].to_u64() << 22 | (d[at + 2] >> 1).to_u64() << 15
+        | d[at + 3].to_u64() << 7 | (d[at + 4] >> 1).to_u64()
+}
+
+/// Splits a collected PES packet into its times and payload. None for a packet that is not one.
+priv fn ts_in_unit(p: [u8]) -> Option<TsInUnit> {
+    if p.len() < 9 || p[0] != 0 || p[1] != 0 || p[2] != 1 { return .None }
+    let id = p[3]
+    // Padding and private streams with no header fields.
+    if id == 0xBE || id == 0xBF { return .None }
+    let flags = p[7] >> 6
+    let head = p[8].to_u64()
+    if p.len() < 9 + head { return .None }
+    let pts: Option<u64> = .None
+    let dts: Option<u64> = .None
+    if flags >= 2 {
+        if head < 5 { return .None }
+        pts = .Some(ts_in_stamp(p, 9))
+        if flags == 3 {
+            if head < 10 { return .None }
+            dts = .Some(ts_in_stamp(p, 14))
+        }
+    }
+    let end = p.len()
+    let declared = p[4].to_u64() * 256 + p[5].to_u64()
+    if declared != 0 && declared + 6 < end { end = declared + 6 }
+    if end < 9 + head { return .None }
+    .Some(TsInUnit { pts, dts, data: std.slice.to_vec(p[9 + head..end]) })
+}
+
+priv fn ts_in_close(mut s: TsIn, audio: bool) {
+    let open = if audio { std.mem.replace(mut s.audio_open, []) } else { std.mem.replace(mut s.video_open, []) }
+    let bad = if audio { s.audio_bad } else { s.video_bad }
+    if audio { s.audio_bad = false } else { s.video_bad = false }
+    if open.is_empty() { return }
+    if bad { s.dropped += 1; return }
+    if ts_in_unit(open) is .Some(u) {
+        if audio { s.audio.push(u) } else { s.video.push(u) }
+    } else { s.dropped += 1 }
+}
+
+/// Feeds one packet of the chosen video or audio PID.
+priv fn ts_in_feed(mut s: TsIn, d: [u8], audio: bool) fails { Problem } {
+    ts_in_need(d[3] >> 6 == 0, "encrypted MPEG-TS is not supported")?
+    let count = (d[3] & 15).to_u64()
+    let control = (d[3] >> 4) & 3
+    let last = if audio { s.audio_cc } else { s.video_cc }
+    let starts = d[1] & 0x40 != 0
+    if control & 1 == 0 { return }
+    // A repeated packet with the same count is a duplicate. Anything else but the next count is a gap.
+    if last < 16 && count == last { return }
+    let gap = last < 16 && count != (last + 1) % 16
+    if audio { s.audio_cc = count } else { s.video_cc = count }
+    if gap {
+        if audio { s.audio_bad = true } else { s.video_bad = true }
+    }
+    let at = ts_in_payload(d)
+    if at >= TS_IN_PACKET { return }
+    if starts { ts_in_close(mut s, audio) }
+    let open = if audio { s.audio_open.len() } else { s.video_open.len() }
+    // Data that comes before the first start of a PES packet belongs to one that was lost.
+    if open == 0 && !starts { return }
+    ts_in_need(open + TS_IN_PACKET <= TS_IN_MAX_PES, "MPEG-TS PES packet is too large")?
+    if audio { s.audio_open.push_bytes(d[at..TS_IN_PACKET]) } else { s.video_open.push_bytes(d[at..TS_IN_PACKET]) }
+}
+
+/// Collects the PES packets of the chosen streams. A gap in the counter spoils the packet that
+/// follows it, and its next start ends the damage.
+priv fn ts_in_demux(data: [u8], pick: TsInChoice) -> TsIn fails { Problem } {
+    let s = TsIn {
+        video: [], audio: [], video_open: [], audio_open: [], video_bad: false, audio_bad: false,
+        video_cc: 16, audio_cc: 16, dropped: 0
+    }
+    let c = TsInCursor.new(data)?
+    while c.next(data) is .Some(at) {
+        let d = data[at..at + TS_IN_PACKET]
+        let pid = ts_in_pid(d)
+        if d[1] & 0x80 != 0 {
+            // The error flag: whatever this packet carried is gone.
+            if pid == pick.video { s.video_bad = true; s.video_cc = 16 }
+            if pid == pick.audio && pick.audio != 0 { s.audio_bad = true; s.audio_cc = 16 }
+            continue
+        }
+        if pid == pick.video { ts_in_feed(mut s, d, false)? }
+        else if pid == pick.audio && pick.audio != 0 { ts_in_feed(mut s, d, true)? }
+        ts_in_need(s.video.len() <= TS_IN_MAX_UNITS, "MPEG-TS has too many pictures")?
+    }
+    ts_in_close(mut s, false)
+    ts_in_close(mut s, true)
+    s.dropped += c.skipped / TS_IN_PACKET
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// H.264 headers
+
+priv struct TsInBits { data: Vec<u8>, pos: u64 }
+
+priv fn TsInBits.take(mut r: TsInBits, n: u64) -> u64 fails { Problem } {
+    ts_in_need(n <= r.data.len() * 8 - r.pos, "truncated H.264 header")?
+    let v: u64 = 0
+    for i in 0..n {
+        let at = r.pos + i
+        v = (v << 1) | ((r.data[at / 8].to_u64() >> (7 - at % 8)) & 1)
+    }
+    r.pos += n
+    v
+}
+
+priv fn TsInBits.ue(mut r: TsInBits) -> u64 fails { Problem } {
+    let zeros: u64 = 0
+    while r.take(1)? == 0 {
+        zeros += 1
+        ts_in_need(zeros <= 31, "bad Exp-Golomb number in an H.264 header")?
+    }
+    (1u64 << zeros) - 1 + r.take(zeros)?
+}
+
+priv fn TsInBits.se(mut r: TsInBits) -> i64 fails { Problem } {
+    let k = r.ue()?.to_i64()
+    if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) }
+}
+
+/// The payload of a NAL unit without its header byte and without emulation prevention bytes.
+priv fn ts_in_rbsp(nal: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(nal.len())
+    let zeros: u64 = 0
+    for i in 1..nal.len() {
+        let b = nal[i]
+        if zeros >= 2 && b == 3 { zeros = 0; continue }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+/// What the sequence parameter set says that the container needs.
+struct TsInSps { width: u64, height: u64, chroma: u64, luma_depth: u64, chroma_depth: u64 }
+
+priv fn ts_in_skip_scaling(mut r: TsInBits, count: u64) fails { Problem } {
+    for i in 0..count {
+        if r.take(1)? == 1 {
+            let size: u64 = if i < 6 { 16 } else { 64 }
+            let last: i64 = 8
+            let next: i64 = 8
+            for _ in 0..size {
+                if next != 0 {
+                    next = (last + r.se()? + 256) % 256
+                }
+                if next != 0 { last = next }
+            }
+        }
+    }
+}
+
+priv fn ts_in_sps(nal: [u8]) -> TsInSps fails { Problem } {
+    ts_in_need(nal.len() >= 5, "truncated H.264 SPS")?
+    let r = TsInBits { data: ts_in_rbsp(nal), pos: 0 }
+    let profile = r.take(8)?
+    let _ = r.take(16)?
+    let _ = r.ue()?
+    let chroma: u64 = 1
+    let luma_depth: u64 = 8
+    let chroma_depth: u64 = 8
+    if profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83
+        || profile == 86 || profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134 || profile == 135 {
+        chroma = r.ue()?
+        ts_in_need(chroma <= 3, "bad H.264 chroma format")?
+        if chroma == 3 { let _ = r.take(1)? }
+        luma_depth = r.ue()? + 8
+        chroma_depth = r.ue()? + 8
+        let _ = r.take(1)?
+        if r.take(1)? == 1 { ts_in_skip_scaling(mut r, if chroma != 3 { 8 } else { 12 })? }
+    }
+    let _ = r.ue()?
+    let poc = r.ue()?
+    if poc == 0 { let _ = r.ue()? } else if poc == 1 {
+        let _ = r.take(1)?
+        let _ = r.se()?
+        let _ = r.se()?
+        let cycle = r.ue()?
+        ts_in_need(cycle <= 255, "bad H.264 SPS")?
+        for _ in 0..cycle { let _ = r.se()? }
+    }
+    let _ = r.ue()?
+    let _ = r.take(1)?
+    let mbs_w = r.ue()? + 1
+    let mbs_h = r.ue()? + 1
+    let only_frames = r.take(1)?
+    if only_frames == 0 { let _ = r.take(1)? }
+    let _ = r.take(1)?
+    ts_in_need(mbs_w <= 1055 && mbs_h <= 1055, "H.264 picture is too large")?
+    let width = mbs_w * 16
+    let height = (2 - only_frames) * mbs_h * 16
+    if r.take(1)? == 1 {
+        let left = r.ue()?
+        let right = r.ue()?
+        let top = r.ue()?
+        let bottom = r.ue()?
+        let unit_x: u64 = if chroma == 1 || chroma == 2 { 2 } else { 1 }
+        let unit_y: u64 = (if chroma == 1 { 2 } else { 1 }) * (2 - only_frames)
+        ts_in_need((left + right) * unit_x < width && (top + bottom) * unit_y < height, "bad H.264 cropping")?
+        width -= (left + right) * unit_x
+        height -= (top + bottom) * unit_y
+    }
+    TsInSps { width, height, chroma, luma_depth, chroma_depth }
+}
+
+/// The NAL units of an Annex B access unit, as start and end offsets in pairs.
+priv fn ts_in_nals(d: [u8]) -> Vec<u64> {
+    let marks: Vec<u64> = []
+    let i: u64 = 0
+    while i + 3 <= d.len() {
+        if d[i + 2] > 1 { i += 3 }
+        else if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 { marks.push(i + 3); i += 3 }
+        else { i += 1 }
+    }
+    let out: Vec<u64> = []
+    for k in 0..marks.len() {
+        let end = if k + 1 < marks.len() { marks[k + 1] - 3 } else { d.len() }
+        // Zero bytes before the next start code belong to it, not to this NAL unit.
+        while end > marks[k] && d[end - 1] == 0 { end -= 1 }
+        if end > marks[k] { out.push(marks[k]); out.push(end) }
+    }
+    out
+}
+
+/// An access unit with every NAL unit behind a four byte length, and whether it has an IDR picture.
+priv fn ts_in_avcc_unit(d: [u8]) -> (Vec<u8>, bool) fails { Problem } {
+    let marks = ts_in_nals(d)
+    ts_in_need(!marks.is_empty(), "H.264 picture has no NAL units")?
+    let out: Vec<u8> = Vec.with_capacity(d.len() + marks.len() * 2)
+    let idr = false
+    let delimiters: u64 = 0
+    for k in 0..marks.len() / 2 {
+        let nal = d[marks[k * 2]..marks[k * 2 + 1]]
+        ts_in_need(nal[0] & 0x80 == 0, "damaged H.264 NAL unit")?
+        let kind = nal[0] & 31
+        if kind == 9 { delimiters += 1 }
+        ts_in_need(delimiters <= 1, "several H.264 pictures in one PES packet are not supported")?
+        if kind == 5 { idr = true }
+        out.push_u32_be(nal.len().to_u32())
+        out.push_bytes(nal)
+    }
+    (out, idr)
+}
+
+/// Builds the avcC record from the first parameter sets in the stream.
+priv fn ts_in_config(sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>>, info: TsInSps) -> Vec<u8> {
+    let out: Vec<u8> = [1, sps[0][1], sps[0][2], sps[0][3], 0xFF, 0xE0 | sps.len().to_u8()]
+    for s in sps { out.push_u16_be(s.len().to_u16()); out.push_bytes(s) }
+    out.push(pps.len().to_u8())
+    for p in pps { out.push_u16_be(p.len().to_u16()); out.push_bytes(p) }
+    let high = sps[0][1]
+    if high == 100 || high == 110 || high == 122 || high == 244 || high == 44 {
+        out.push(0xFC | info.chroma.to_u8())
+        out.push(0xF8 | (info.luma_depth - 8).to_u8())
+        out.push(0xF8 | (info.chroma_depth - 8).to_u8())
+        out.push(0)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Movie
+
+/// The time of a 33-bit stamp after the ones before it, kept in a 64-bit count that does not wrap.
+priv fn ts_in_unwrap(last: Option<u64>, raw: u64) -> u64 {
+    if last is .Some(l) {
+        let step = (raw + TS_IN_CLOCK - l % TS_IN_CLOCK) % TS_IN_CLOCK
+        if step < TS_IN_CLOCK / 2 { return l + step }
+        let back = TS_IN_CLOCK - step
+        // The clock may start at a stamp that goes below zero in the first moments.
+        return if back <= l { l - back } else { l + step }
+    }
+    raw + TS_IN_CLOCK
+}
+
+/// A movie with the exact stamps of the transport stream, on its 90 kHz clock without wraparound.
+struct TsInMedia {
+    movie: mp4read.Movie
+    /// Presentation and decode stamps of each picture, in decode order.
+    pts: Vec<u64>
+    dts: Vec<u64>
+    /// Stamp of each sound frame, rounded to the clock.
+    sound: Vec<u64>
+    /// The earliest picture presentation or first sound: the time the file starts at.
+    origin: u64
+}
+
+/// Reads the H.264 and AAC streams of a transport stream into a movie. Times are milliseconds from
+/// the first picture or sound, whichever is earlier.
+fn ts_in_movie(data: [u8]) -> mp4read.Movie fails { Problem } {
+    ts_in_media(data)?.movie
+}
+
+/// Like `ts_in_movie`, and also gives the exact stamps.
+fn ts_in_media(data: [u8]) -> TsInMedia fails { Problem } {
+    let tables = ts_in_tables(data)?
+    let pick = ts_in_choose(tables)?
+    ts_in_need(pick.kind == 0x1B, "HEVC in MPEG-TS is not supported yet")?
+    let s = ts_in_demux(data, pick)?
+    ts_in_need(!s.video.is_empty(), "MPEG-TS has no complete H.264 picture")?
+
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    let packets: Vec<Vec<u8>> = []
+    let stamps: Vec<u64> = []
+    let decodes: Vec<u64> = []
+    let last: Option<u64> = .None
+    let seen_idr = false
+    for u in s.video {
+        let (packet, idr) = ts_in_avcc_unit(u.data)?
+        // Parameter sets before the first key frame make the decoder configuration.
+        if sps.is_empty() || pps.is_empty() || !seen_idr {
+            let marks = ts_in_nals(u.data)
+            for k in 0..marks.len() / 2 {
+                let nal = u.data[marks[k * 2]..marks[k * 2 + 1]]
+                let kind = nal[0] & 31
+                if kind == 7 && sps.is_empty() { sps.push(std.slice.to_vec(nal)) }
+                if kind == 8 && pps.is_empty() { pps.push(std.slice.to_vec(nal)) }
+            }
+        }
+        // A picture before the first key frame cannot be decoded.
+        if idr { seen_idr = true }
+        if !seen_idr { continue }
+        let pts = u.pts ?? 0
+        ts_in_need(u.pts.is_some(), "H.264 picture without a time stamp")?
+        let t = ts_in_unwrap(last, pts)
+        last = .Some(t)
+        let d = if u.dts is .Some(raw) { ts_in_unwrap(.Some(t), raw) } else { t }
+        ts_in_need(d <= t, "H.264 picture decoded after it is shown")?
+        packets.push(packet)
+        stamps.push(t)
+        decodes.push(d)
+    }
+    ts_in_need(!packets.is_empty() && !sps.is_empty() && !pps.is_empty(), "MPEG-TS has no H.264 key frame with parameter sets")?
+    let info = ts_in_sps(sps[0])?
+    let config = ts_in_config(sps, pps, info)
+
+    // Sound: each PES packet holds whole ADTS frames, the first of them at the packet's time.
+    let frames: Vec<Vec<u8>> = []
+    let starts: Vec<u64> = []
+    let nth: Vec<u64> = []
+    let config_a: Vec<u8> = []
+    let rate: u64 = 0
+    let channels: u64 = 0
+    let al: Option<u64> = .Some(stamps[0])
+    for u in s.audio {
+        let part = try { mp4read.read_adts(u.data)? } catch { mp4read.Error { .. } => continue }
+        if u.pts is .None { continue }
+        if config_a.is_empty() {
+            config_a = part.config.clone()
+            rate = part.rate
+            channels = part.channels
+        } else if part.config != config_a { continue }
+        let t = ts_in_unwrap(al, u.pts ?? 0)
+        al = .Some(t)
+        for j in 0..part.packets.len() {
+            frames.push(part.packets[j].clone())
+            starts.push(t)
+            nth.push(j)
+        }
+    }
+    let sound: Vec<u64> = []
+    for i in 0..frames.len() { sound.push(starts[i] + (nth[i] * 1024 * 90000 + rate / 2) / rate) }
+    let origin = stamps[0]
+    for t in stamps { origin = std.num.min(origin, t) }
+    if !starts.is_empty() { origin = std.num.min(origin, starts[0]) }
+    let movie = ts_in_finish(info, move config, move packets, stamps, move frames, starts, nth, move config_a, rate, channels)?
+    TsInMedia { movie, pts: stamps, dts: decodes, sound, origin }
+}
+
+/// Gives the movie its times in milliseconds from the earliest picture or sound.
+priv fn ts_in_finish(info: TsInSps, move config: Vec<u8>, move packets: Vec<Vec<u8>>, stamps: Vec<u64>,
+    move frames: Vec<Vec<u8>>, starts: Vec<u64>, nth: Vec<u64>, move config_a: Vec<u8>, rate: u64, channels: u64) -> mp4read.Movie fails { Problem } {
+    let origin = stamps[0]
+    for t in stamps { origin = std.num.min(origin, t) }
+    if !starts.is_empty() { origin = std.num.min(origin, starts[0]) }
+    let times: Vec<u64> = []
+    for t in stamps { times.push(((t - origin) * 1000 + 45000) / 90000) }
+    // The nominal frame time is the most common step between presentation times.
+    let sorted = stamps.clone()
+    sorted.sort_u64()
+    let best: u64 = 0
+    let best_count: u64 = 0
+    let counts: Map<u64, u64> = Map.new()
+    for i in 1..sorted.len() {
+        let step = sorted[i] - sorted[i - 1]
+        if step == 0 { continue }
+        let n = (counts.lookup(step) ?? 0) + 1
+        counts.insert(step, n)
+        if n > best_count || (n == best_count && step < best) { best = step; best_count = n }
+    }
+    let frame_ns = if best == 0 { 40000000 } else { best * 100000 / 9 }
+    let audio: Option<mp4read.Audio> = .None
+    if !frames.is_empty() {
+        let atimes: Vec<u64> = []
+        for i in 0..frames.len() {
+            let num = (starts[i] - origin) * 1000 * rate + nth[i] * 1024 * 90000 * 1000 + 45000 * rate
+            atimes.push(num / (90000 * rate))
+        }
+        audio = .Some(mp4read.Audio { config: config_a, rate, channels, packets: frames, times_ms: atimes, delay_ns: 0, padding_ns: 0 })
+    }
+    mp4read.Movie { width: info.width, height: info.height, config, packets, times_ms: times, frame_ns, audio }
+}
