@@ -92,7 +92,13 @@ def refusals(binary, folder):
             reject(stream + fixture("pam", 7 - channels, 16, 16)[0], layout)
         for opts in (("-vf", "hflip"), ("-vf", f"format={layout}"), ("-s", "8x8"), ("-r", "30")):
             reject(stream, layout, *opts)
-    reject(png16(), "rgb48be")
+    # PNG and PPM decode individually, but cannot share a single image pipe.
+    rgb = png16()
+    assert run(binary, *PIPE, "-i", "-", "-pix_fmt", "rgb48be", *RAW, "-", data=rgb) == bytes(range(12)) * 2
+    ppm = fixture("ppm", 3, 2, 2)[0]
+    reject(ppm + rgb, "rgb48be")
+    reject(rgb + ppm, "rgb48be")
+    reject(rgb, "rgba64be")
     reject(b"P5\n2 2\n65535\n" + bytes(8), "rgb48be")
 
 
