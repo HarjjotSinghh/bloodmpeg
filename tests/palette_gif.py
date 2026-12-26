@@ -4,6 +4,7 @@ Usage: python3 tests/palette_gif.py out/bmpeg [CHECK]
 Needs ffmpeg. FFmpeg makes the clips and, from the same clips, the palettes and pictures to compare with.
 """
 import math
+import sys
 
 import old_tools as t
 
@@ -133,12 +134,30 @@ def check_loops(work):
 
 def check_transparent(work):
     """Pixels below the alpha limit use the transparent entry."""
+    # The original 188 RGBA entries share only 15 RGB colours. Also give each
+    # column its own red value so differing opacities never tie in RGB space.
+    transparent(work, "r(X,Y)", tied=True)
+    transparent(work, "bitand(r(X,Y),192)+X", tied=False)
+
+
+def transparent(work, red, tied):
     src, sheet, got, want = work / "a.png", work / "sheet.png", work / "got.gif", work / "want.gif"
-    t.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x48,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='X*4'", "-frames:v", "1", src)
+    expr = f"testsrc2=size=64x48,format=rgba,geq=r='{red}':g='g(X,Y)':b='b(X,Y)':a='X*4'"
+    t.ffmpeg("-f", "lavfi", "-i", expr, "-frames:v", "1", src)
     for name in ["palettegen", "palettegen=max_colors=8"]:
         t.ffmpeg("-i", src, "-vf", name, "-frames:v", "1", want.with_suffix(".png"))
         t.bmpeg("-y", "-i", src, "-vf", name, "-update", "1", sheet)
-        assert sheets(sheet) == sheets(want.with_suffix(".png")), name
+        if tied and name == "palettegen=max_colors=8":
+            # Equal RGB entries have unequal weights. Their sort order can
+            # change the median cut on macOS. Keep every byte of the Linux
+            # FFmpeg 9.1 reference, including padding and the transparent slot.
+            colors = bytes.fromhex("003230ff 2839cbff 33092cff 3f3f00ff 91ff8eff 9a4000ff fd737bff")
+            expected = colors + colors[-4:] * 248 + bytes.fromhex("00ff0000")
+            assert rgba(sheet) == expected, name
+            if sys.platform != "darwin":
+                assert rgba(want.with_suffix(".png")) == expected, name
+        else:
+            assert sheets(sheet) == sheets(want.with_suffix(".png")), (name, red)
         for limit in [0, 128, 255]:
             graph = f"paletteuse=alpha_threshold={limit}"
             t.ffmpeg("-i", src, "-i", sheet, "-filter_complex", graph, want)
