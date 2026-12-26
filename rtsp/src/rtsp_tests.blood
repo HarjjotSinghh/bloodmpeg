@@ -1,0 +1,127 @@
+namespace rtsp
+
+test "a split response followed by an interleaved packet" {
+    let d = Reader.new()
+    let wire = std.bytes.of_str("RTSP/1.0 200 OK\r\nCSeq: 2\r\ncontent-length: 3\r\n\r\nsdp")
+    for i in 0..wire.len() - 1 {
+        d.feed(wire[i..i + 1])?
+        assert d.next()?.is_none()
+    }
+    d.feed([112, 36, 4, 0, 3, 0, 1, 2])?
+    let .Some(reply) = d.next()? else { fail Error { reason: "missing reply" } }
+    reply.expect(2)?
+    assert reply.body == [115, 100, 112]
+    let .Some(packet) = d.next()? else { fail Error { reason: "missing RTP" } }
+    assert packet.channel == 4 && packet.body == [0, 1, 2] && !d.partial()
+}
+
+priv fn packet(seq: u64, stamp: u64, marker: bool, body: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [128, if marker { 224 } else { 96 }]
+    b.push_u16_be((seq & 65535).to_u16())
+    b.push_u32_be(stamp.to_u32())
+    b.push_u32_be(5)
+    b.push_bytes(body)
+    b
+}
+
+priv fn sample() -> Track fails { Error } {
+    let sdp = "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z0IAHw==,aMA=\r\n"
+    let desc = describe(std.bytes.of_str(sdp))?
+    desc.tracks.pop() ?? fail Error { reason: "no track" }
+}
+
+test "STAP-A, fragmented IDR and a single slice across both RTP wraps" {
+    let t = sample()?
+    assert t.sps == [103, 66, 0, 31] && t.pps == [104, 192]
+    assert t.packet(packet(65534, 0xfffffff0, false, [24, 0, 2, 6, 1, 0, 2, 9, 240]))?.is_empty()
+    assert t.packet(packet(65535, 0xfffffff0, false, [124, 133, 1, 2]))?.is_empty()
+    let frames = t.packet(packet(0, 0xfffffff0, true, [124, 69, 3]))?
+    assert frames.len() == 1 && frames[0].key && frames[0].ticks == 0
+    assert frames[0].data == [0, 0, 0, 2, 6, 1, 0, 0, 0, 2, 9, 240, 0, 0, 0, 4, 101, 1, 2, 3]
+    let next = t.packet(packet(1, 4, true, [65, 2]))?
+    assert next[0].ticks == 20 && !next[0].key
+}
+
+test "multiple AAC access units share a packet" {
+    let d = describe(std.bytes.of_str("m=audio 0 RTP/AVP 96\na=rtpmap:96 MPEG4-GENERIC/48000/2\na=fmtp:96 mode=AAC-hbr; config=1190; SizeLength=13; IndexLength=3; IndexDeltaLength=3"))?
+    let frames = d.tracks[0].packet(packet(2, 100, true, [0, 32, 0, 16, 0, 8, 1, 2, 3]))?
+    assert frames.len() == 2 && frames[0].data == [1, 2] && frames[1].data == [3] && frames[1].ticks == 1024
+}
+
+test "truncated payloads and wrong sequence numbers" {
+    for bad in [[24u8, 0, 9].to_vec(), [28u8, 65, 1].to_vec(), [28u8, 129, 1].to_vec(), [0u8].to_vec()] {
+        let t = sample()?
+        assert try { let _ = t.packet(packet(4, 0, true, bad))?; false } catch { Error { .. } => true }
+    }
+    let t = sample()?
+    let _ = t.packet(packet(4, 0, false, [28, 129, 1]))?
+    assert try { let _ = t.packet(packet(6, 0, true, [28, 65, 1]))?; false } catch { Error { reason } => reason.contains("sequence") }
+}
+
+test "same authority control URLs and consecutive channel pairs" {
+    let t = target("rtsp://127.0.0.1/movie")?
+    assert t.tcp == "tcp://127.0.0.1:554"
+    assert resolve(t, t.url, "track1")? == "rtsp://127.0.0.1/movie/track1"
+    assert try { let _ = resolve(t, t.url, "track\r\nInjected")?; false } catch { Error { .. } => true }
+    assert channels("RTP/AVP/TCP;unicast;interleaved=6-7")? == 6
+    assert try { let _ = channels("RTP/AVP/TCP;interleaved=5-4")?; false } catch { Error { .. } => true }
+}
+
+priv fn h265() -> Track fails { Error } {
+    let sdp = "m=video 0 RTP/AVP 96\na=rtpmap:96 H265/90000\na=fmtp:96 sprop-vps=QAEB; sprop-sps=QgEC; sprop-pps=RAED"
+    let desc = describe(std.bytes.of_str(sdp))?
+    desc.tracks.pop() ?? fail Error { reason: "no HEVC track" }
+}
+
+test "HEVC parameter sets, aggregation, fragmented IDR and single NAL" {
+    let t = h265()?
+    assert t.hevc && t.vps == [64, 1, 1] && t.sps == [66, 1, 2] && t.pps == [68, 1, 3]
+    assert t.packet(packet(0, 42, false, [96, 1, 0, 3, 70, 1, 80, 0, 3, 78, 1, 9]))?.is_empty()
+    assert t.packet(packet(1, 42, false, [98, 1, 147, 1, 2]))?.is_empty()
+    let frames = t.packet(packet(2, 42, true, [98, 1, 83, 3]))?
+    assert frames.len() == 1 && frames[0].key && frames[0].ticks == 0
+    assert frames[0].data == [0, 0, 0, 3, 70, 1, 80, 0, 0, 0, 3, 78, 1, 9, 0, 0, 0, 5, 38, 1, 1, 2, 3]
+    let next = t.packet(packet(3, 3642, true, [2, 1, 128]))?
+    assert !next[0].key && next[0].ticks == 3600 && next[0].data == [0, 0, 0, 3, 2, 1, 128]
+}
+
+test "HEVC refuses unsupported DONL and malformed aggregation or fragmentation" {
+    let donl = "m=video 0 RTP/AVP 96\na=rtpmap:96 H265/90000\na=fmtp:96 sprop-max-don-diff=1"
+    assert try { let _ = describe(std.bytes.of_str(donl))?; false } catch { Error { .. } => true }
+    for bad in [[96u8, 1, 0, 3, 2, 1, 128].to_vec(), [96u8, 1, 0, 9, 2].to_vec(),
+                [98u8, 1, 147].to_vec(), [98u8, 1, 177, 1].to_vec(), [100u8, 1, 2].to_vec(),
+                [64u8, 1, 10].to_vec(), [2u8, 0, 128].to_vec(), [2u8].to_vec()] {
+        let t = h265()?
+        assert try { let _ = t.packet(packet(0, 42, false, bad))?; false } catch { Error { .. } => true }
+    }
+    for bad in [[98u8, 2, 83, 3].to_vec(), [98u8, 1, 147, 3].to_vec(), [2u8, 1, 128].to_vec()] {
+        let t = h265()?
+        let _ = t.packet(packet(0, 42, false, [98, 1, 147, 1]))?
+        assert try { let _ = t.packet(packet(1, 42, true, bad))?; false } catch { Error { .. } => true }
+    }
+}
+
+test "HEVC finds missing SDP settings in a packet before the first picture" {
+    let sdp = "m=video 0 RTP/AVP 96\na=rtpmap:96 H265/90000"
+    let d = describe(std.bytes.of_str(sdp))?
+    let t = d.tracks.pop() ?? fail Error { reason: "no HEVC track" }
+    let sets: Vec<u8> = [96, 1, 0, 3, 64, 1, 1, 0, 3, 66, 1, 2, 0, 3, 68, 1, 3]
+    assert t.packet(packet(0, 0, true, sets))?.is_empty() && t.complete()
+    assert t.vps == [64, 1, 1] && t.sps == [66, 1, 2] && t.pps == [68, 1, 3]
+    let frames = t.packet(packet(1, 100, true, [42, 1, 128]))?
+    assert frames.len() == 1 && frames[0].key && frames[0].data == [0, 0, 0, 3, 42, 1, 128]
+}
+
+test "RTSP UDP negotiates unicast ports and refuses transport changes" {
+    let wire = transport_request("SETUP", "rtsp://127.0.0.1/track", 3, "", 26002, true)?
+    let text = std.text.from_utf8(wire)?
+    assert text.contains("Transport: RTP/AVP/UDP;unicast;client_port=26002-26003\r\n")
+    assert server_port("RTP/AVP;unicast;client_port=26002-26003;server_port=8000-8001", 26002)? == 8000
+    assert server_port("RTP/AVP/UDP;unicast;server_port=9000-9001", 26002)? == 9000
+    for bad in ["RTP/AVP/TCP;unicast;server_port=1-2", "RTP/AVP;multicast;server_port=2-3",
+                "RTP/AVP;unicast;server_port=0-1", "RTP/AVP;unicast;server_port=32768-32770",
+                "RTP/AVP;unicast;client_port=8000-8001;server_port=2-3", "RTP/AVP;unicast",
+                "RTP/AVP;unicast;interleaved=0-1;server_port=2-3", "RTP/AVP;unicast;server_port=65535-65536"] {
+        assert try { let _ = server_port(bad, 26002)?; false } catch { Error { .. } => true }
+    }
+}

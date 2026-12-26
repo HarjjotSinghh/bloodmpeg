@@ -1,0 +1,204 @@
+namespace rtsp
+
+// RTSP 1.0 control and interleaved binary frames share one byte stream.
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+fn check(ok: bool, reason: str) fails { Error } {
+    if !ok { fail Error { reason: reason.clone() } }
+}
+
+fn lower(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    for v in mut b { if v >= 65 && v <= 90 { v += 32 } }
+    std.text.from_utf8(b) ?? ""
+}
+
+fn numeric(s: str, max: u64) -> u64 fails { Error } {
+    let n = std.num.parse_u64(s) ?? fail Error { reason: "expected decimal value" }
+    check(n <= max, "number out of range")?
+    n
+}
+
+fn safe(s: str) fails { Error } {
+    check(!s.is_empty() && s.len() <= 4096, "missing or oversized RTSP value")?
+    for i in 0..s.len() { check(s.byte(i) > 32 && s.byte(i) < 127, "invalid RTSP value")? }
+}
+
+pub struct Target { pub tcp: str, pub root: str, pub url: str }
+
+pub fn target(url: str) -> Target fails { Error } {
+    safe(url)?
+    check(url.starts_with("rtsp://"), "expected rtsp://host/path")?
+    let rest = url[7..url.len()].clone()
+    let first = rest.find("/") ?? rest.len()
+    let host = rest[0..first].clone()
+    check(!host.contains("@"), "RTSP authentication is unavailable")?
+    check(!host.is_empty() && !host.contains("?"), "invalid RTSP host")?
+    let port = if !host.contains(":") || host.ends_with("]") { ":554" } else { "" }
+    Target { tcp: "tcp://$host$port", root: "rtsp://$host", url: url.clone() }
+}
+
+/// Resolve only within this connection. Never send to a host named by a response.
+pub fn resolve(t: Target, base: str, control: str) -> str fails { Error } {
+    if control == "*" || control.is_empty() { return base.clone() }
+    safe(control)?
+    if control.starts_with("rtsp://") {
+        check(control == t.root || control.starts_with("${t.root}/"), "different RTSP authority")?
+        return control.clone()
+    }
+    check(!control.contains("://"), "unsupported control URL")?
+    if control.starts_with("/") { return "${t.root}$control" }
+    if base.ends_with("/") { "$base$control" } else { "$base/$control" }
+}
+
+pub fn request(method: str, url: str, seq: u64, session: str, channel: u64) -> Vec<u8> fails { Error } {
+    transport_request(method, url, seq, session, channel, false)?
+}
+
+pub fn transport_request(method: str, url: str, seq: u64, session: str, channel: u64, udp: bool) -> Vec<u8> fails { Error } {
+    safe(url)?
+    safe(method)?
+    let extra = ""
+    if method == "DESCRIBE" { extra = "Accept: application/sdp\r\n" }
+    if method == "SETUP" && udp {
+        check(channel > 0 && channel < 65535 && channel % 2 == 0, "invalid UDP port")?
+        extra = "Transport: RTP/AVP/UDP;unicast;client_port=$channel-${channel + 1}\r\n"
+    } else if method == "SETUP" {
+        check(channel < 255, "invalid channel")?
+        extra = "Transport: RTP/AVP/TCP;unicast;interleaved=$channel-${channel + 1}\r\n"
+    }
+    if !session.is_empty() { safe(session)?; extra = "${extra}Session: $session\r\n" }
+    std.bytes.of_str("$method $url RTSP/1.0\r\nCSeq: $seq\r\nUser-Agent: bmpeg\r\n$extra\r\n")
+}
+
+pub const RESPONSE: u64 = 256
+pub struct Item {
+    pub channel: u64
+    pub head: str = ""
+    pub body: Vec<u8>
+}
+
+pub fn Item.field(item: Item, key: str) -> str {
+    for line in item.head.split("\r\n") {
+        let i = line.find(":") ?? line.len()
+        if i == line.len() { continue }
+        if lower(line[0..i]) == key { return line[i + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+pub fn Item.expect(item: Item, seq: u64) fails { Error } {
+    check(item.channel == RESPONSE && item.head.starts_with("RTSP/1.0 "), "expected RTSP response")?
+    check(item.field("cseq") == "$seq", "wrong RTSP CSeq")?
+    let first = item.head.split("\r\n")[0].clone()
+    let parts = first.split(" ")
+    check(parts.len() >= 2, "bad RTSP status")?
+    check(parts[1] == "200", "RTSP status ${parts[1]}")?
+}
+
+pub struct Reader {
+    data: Vec<u8>
+    at: u64
+    scan: u64
+}
+
+pub fn Reader.new() -> Reader { Reader { data: [], at: 0, scan: 0 } }
+pub fn Reader.partial(r: Reader) -> bool { r.at != r.data.len() }
+
+pub fn Reader.feed(mut r: Reader, data: [u8]) fails { Error } {
+    if r.at != 0 {
+        r.data = r.data[r.at..r.data.len()].to_vec()
+        r.scan -= r.at
+        r.at = 0
+    }
+    check(r.data.len() + data.len() <= 160 * 1024, "RTSP read limit exceeded")?
+    r.data.push_bytes(data)
+}
+
+pub fn Reader.next(mut r: Reader) -> Option<Item> fails { Error } {
+    let at = r.at
+    if r.data.len() - at < 4 { return .None }
+    let channel = RESPONSE
+    let start = at + 4
+    let head = ""
+    let size: u64 = 0
+    if r.data[at] == 36 {
+        channel = r.data[at + 1].to_u64()
+        size = r.data[at + 2].to_u64() * 256 + r.data[at + 3].to_u64()
+        check(size > 0, "empty interleaved packet")?
+    } else {
+        while true {
+            check(r.scan - at < 16384, "RTSP header too long")?
+            if r.scan + 4 > r.data.len() { return .None }
+            if r.data[r.scan] == 13 && r.data[r.scan + 1] == 10 && r.data[r.scan + 2] == 13 && r.data[r.scan + 3] == 10 { break }
+            r.scan += 1
+        }
+        head = std.text.from_utf8_slice(r.data[at..r.scan]) ?? fail Error { reason: "invalid RTSP text" }
+        start = r.scan + 4
+        let found = false
+        for line in head.split("\r\n") {
+            let i = line.find(":") ?? line.len()
+        if i == line.len() { continue }
+            if lower(line[0..i]) != "content-length" { continue }
+            check(!found, "duplicate Content-Length")?
+            found = true
+            size = std.num.parse_u64(line[i + 1..line.len()].trim()) ?? fail Error { reason: "invalid Content-Length" }
+            check(size <= 65536, "RTSP body too long")?
+        }
+    }
+    if r.data.len() < start + size { return .None }
+    r.at = start + size
+    r.scan = r.at
+    .Some(Item { channel, head, body: r.data[start..r.at].to_vec() })
+}
+
+pub fn parameter(text: str, key: str) -> str {
+    for part in text.split(";") {
+        let i = part.find("=") ?? part.len()
+        if i == part.len() { continue }
+        if lower(part[0..i].trim()) == key { return part[i + 1..part.len()].trim().clone() }
+    }
+    ""
+}
+
+pub fn channels(transport: str) -> u64 fails { Error } {
+    check(lower(transport).starts_with("rtp/avp/tcp;"), "expected RTP over TCP")?
+    let pair = parameter(transport, "interleaved").split("-")
+    check(pair.len() == 2, "missing channel pair")?
+    let n = numeric(pair[0], 254)?
+    check(numeric(pair[1], 255)? == n + 1, "invalid interleaved channels")?
+    n
+}
+
+/// Accept a single unicast transport. The app pins the source address
+/// to the control peer, even if the server advertises another address.
+pub fn server_port(transport: str, local: u64) -> u64 fails { Error } {
+    let value = lower(transport)
+    check(value.starts_with("rtp/avp;") || value.starts_with("rtp/avp/udp;"), "expected RTP over UDP")?
+    check(!value.contains(","), "expected one UDP transport")?
+    let unicast = false
+    let ports = ""
+    let client = false
+    for raw in value.split(";") {
+        let part = raw.trim()
+        if part == "unicast" { unicast = true }
+        let eq = part.find("=") ?? part.len()
+        let key = part[0..eq].trim()
+        check(key != "multicast" && key != "interleaved" && key != "rtcp-mux", "unsupported UDP transport")?
+        if key == "client_port" {
+            check(!client && eq < part.len() && part[eq + 1..part.len()].trim() == "$local-${local + 1}", "wrong UDP client ports")?
+            client = true
+        }
+        if key == "server_port" {
+            check(ports.is_empty() && eq < part.len(), "invalid UDP server ports")?
+            ports = part[eq + 1..part.len()].trim().clone()
+        }
+    }
+    check(unicast, "expected UDP unicast")?
+    let pair = ports.split("-")
+    check(pair.len() == 2, "missing UDP server ports")?
+    let port = numeric(pair[0], 65534)?
+    check(port > 0 && numeric(pair[1], 65535)? == port + 1, "invalid UDP server ports")?
+    port
+}
