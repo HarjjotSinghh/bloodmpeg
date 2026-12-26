@@ -63,9 +63,14 @@ def fixture(ext, codec, video="libx264", sound=TONE):
     return file
 
 
-def probe(path):
+def inspect_media(path):
     data = json.loads(run("ffprobe", "-v", "warning", "-of", "json", "-show_streams", "-show_packets",
                           "-show_data_hash", "md5", path, clean=True))
+    return data
+
+
+def probe(path):
+    data = inspect_media(path)
     tracks = data["streams"]
     audio = next(s for s in tracks if s["codec_type"] == "audio")
     picture = [(p["data_hash"], p.get("pts_time"), p.get("dts_time")) for p in data["packets"] if p["codec_type"] == "video"]
@@ -148,8 +153,72 @@ def cases():
     yield "two.mkv", "mp4", ["-map", "0:v", "-map", "0:a:1", "-c:v", "copy", "-c:a", "aac"], False
 
 
-def main():
+def mapped_tracks(path):
+    data = inspect_media(path)
+    streams = []
+    for stream in data["streams"]:
+        packets = []
+        if stream["codec_type"] == "video":
+            packets = [(p["data_hash"], p.get("pts_time"), p.get("dts_time")) for p in data["packets"]
+                       if p["stream_index"] == stream["index"]]
+            assert packets
+        streams.append((stream["codec_name"], packets))
+    return streams
+
+
+def map_cases():
+    ff("-f", "lavfi", "-i", "sine=frequency=997:sample_rate=44100:d=0.96",
+       "-c:a", "aac", "-metadata:s:a", "language=fra", "french.m4a")
+    for src in ("mp4", "mkv"):
+        source = "pictures." + src
+        ff("-f", "lavfi", "-i", "testsrc2=s=96x64:r=25:d=0.96",
+           "-f", "lavfi", "-i", "color=blue:s=96x64:r=25:d=0.96",
+           "-f", "lavfi", "-i", TONE, "-map", "0:v", "-map", "1:v", "-map", "2:a",
+           "-c:v", "libx264", "-preset", "ultrafast", "-bf", "2", "-g", "12", "-c:a", "alac", "-metadata:s:a", "language=deu", source)
+        first, second, _ = mapped_tracks(source)
+        assert first[1][0][0] != second[1][0][0]
+        for out in ("mp4", "mkv"):
+            for codec in ("libmp3lame", "aac"):
+                for maps in (["-map", "0:v"], ["-map", "0:v:1"], ["-map", "0:v:1", "-map", "0:a:0"]):
+                    yield source, out, [*maps, "-c:v", "copy", "-c:a", codec]
+                for video in ("0:v:0", "0:v"):
+                    yield source, out, ["-i", "french.m4a", "-map", video, "-map", "1:a", "-c:v", "copy", "-c:a", codec]
+
+
+def check_maps():
     passed = failed = 0
+    for file, out, args in map_cases():
+        a, b = "ours." + out, "reference." + out
+        ff("-i", file, *args, b)
+        expected = mapped_tracks(b)
+        try:
+            bm("-y", "-i", file, *args, a)
+            got = mapped_tracks(a)
+            assert [c for c, _ in got] == [c for c, _ in expected], ([c for c, _ in got], [c for c, _ in expected])
+            if "1:a" in args:
+                for path in (b, a):
+                    track = next(s for s in inspect_media(path)["streams"] if s["codec_type"] == "audio")
+                    assert (track.get("tags", {}).get("language"), track["sample_rate"]) == ("fra", "44100"), (path, track.get("tags"), track["sample_rate"])
+            for n, ((_, packets), (_, reference)) in enumerate(zip(got, expected)):
+                assert len(packets) == len(reference), (n, len(packets), len(reference))
+                for i, (p, q) in enumerate(zip(packets, reference)):
+                    assert p == q, (n, i, p, q)
+            passed += 1
+        except Exception as e:
+            print("FAIL", file, out, args, e, flush=True)
+            failed += 1
+    for src in ("mp4", "mkv"):
+        for out in ("mp4", "mkv"):
+            path = "missing." + out
+            bm("-i", "pictures." + src, "-map", "0:v:2", "-map", "0:a:0",
+               "-c:v", "copy", "-c:a", "libmp3lame", path, refuse=True)
+            assert not Path(path).exists()
+            passed += 1
+    return passed, failed
+
+
+def main():
+    passed, failed = check_maps()
     for file, out, args, exact in cases():
         try:
             compare(file, out, args, exact)
