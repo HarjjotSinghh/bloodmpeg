@@ -1,7 +1,9 @@
 """Run python3 -B tests/rtsp_prefer_tcp.py /absolute/path/to/bmpeg."""
 from contextlib import ExitStack
 from pathlib import Path
+import errno
 import re
+import sys
 import select
 import socket
 import tempfile
@@ -12,6 +14,10 @@ from rtsp_media_types import compare, describe, invalid, offer, reference
 from rtsp_user_agent import AGENT
 
 PREFER = ["-rtsp_flags", "prefer_tcp"]
+FILTER = ["-rtsp_flags", "filter_src"]
+FILTER_FIRST = ["-rtsp_flags", "filter_src+prefer_tcp"]
+PREFER_FIRST = ["-rtsp_flags", "prefer_tcp+filter_src"]
+DIRECT = ["-rtsp_transport", "udp"]
 BOTH = ["-rtsp_transport", "udp+tcp"]
 REVERSED = ["-rtsp_transport", "tcp+udp"]
 
@@ -62,7 +68,7 @@ def check_released(ports):
             probe.bind((HOST, port))
 
 
-def serve(sock, url, sdp, mux, attempts, ports, wrong_seq, error):
+def serve(sock, url, sdp, mux, attempts, ports, wrong_seq, error, *, early_channel=None, probe=None):
     with ExitStack() as stack, sock.makefile("rb") as reader:
         seq = 0
         active = set()
@@ -101,6 +107,10 @@ def serve(sock, url, sdp, mux, attempts, ports, wrong_seq, error):
                 ports.extend((even, odd))
                 if status == 200:
                     selected = udp_setup(stack, value, peers, track)
+                    if early_channel is not None:
+                        # Send before SETUP's reply, while the client port is
+                        # already bound but the sender is not yet pinned.
+                        peers[early_channel ^ 1][0].sendto(b"early", (HOST, peers[early_channel][1]))
             if isinstance(status, bytes):
                 # Raw first SETUP reply for malformed or mixed-case headers.
                 assert seq == 3
@@ -111,9 +121,11 @@ def serve(sock, url, sdp, mux, attempts, ports, wrong_seq, error):
                 continue
             active.add(channel)
             reply(sock, req, session + f"Transport: {selected}\r\n")
-        if attempts[-1][2] == 200:
+        if attempts[-1][2] == 200 and early_channel is None:
             req = receive("PLAY", base)
             reply(sock, req, session)
+            if probe:
+                probe(peers)
             wire = bytearray()
             for stamp, channel, data in mux:
                 if stamp >= 1.4 or channel not in active:
@@ -132,7 +144,7 @@ def serve(sock, url, sdp, mux, attempts, ports, wrong_seq, error):
         assert not reader.read(1), "extra request after final response"
 
 
-def exchange(out, sdp, mux, options, attempts, error=b"", *, wrong_seq=False):
+def exchange(out, sdp, mux, options, attempts, error=b"", *, wrong_seq=False, early_channel=None, probe=None):
     ports = []
     with listener() as server:
         url = f"rtsp://{HOST}:{server.getsockname()[1]}/movie"
@@ -141,7 +153,8 @@ def exchange(out, sdp, mux, options, attempts, error=b"", *, wrong_seq=False):
         with process(args) as client:
             with server.accept()[0] as sock:
                 sock.settimeout(6)
-                serve(sock, url, sdp, mux, attempts, ports, wrong_seq, error)
+                serve(sock, url, sdp, mux, attempts, ports, wrong_seq, error,
+                      early_channel=early_channel, probe=probe)
             _, err = client.communicate(timeout=6)
             assert client.returncode == int(bool(error)) and error in err, (options, attempts, err)
         assert not select.select([server], [], [], 0)[0], "retried on a new control connection"
@@ -176,6 +189,117 @@ def response_checks(folder, sdp, mux, ref):
         yield f"{mode} retries a single mixed-case CSeq"
 
 
+def foreign_packets(peers, channel, data):
+    """Vary just one part of the negotiated endpoint at a time."""
+    peer, port = peers[channel]
+    host, source = peer.getsockname()
+    other_port = peers[channel ^ 1][0]
+    assert host == HOST and other_port.getsockname() == (HOST, source ^ 1)
+    other_port.sendto(data, (HOST, port))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other_ip:
+        try:
+            other_ip.bind(("127.0.0.2", source))
+        except OSError as exc:
+            # Darwin may only have 127.0.0.1 configured on lo0. The
+            # separate wrong-port packet still exercises both channels.
+            if sys.platform != "darwin" or exc.errno != errno.EADDRNOTAVAIL:
+                raise
+            print("Second loopback address unavailable, tested wrong port only", flush=True)
+            return
+        other_ip.sendto(data, (HOST, port))
+
+
+def filter_reference(out, sdp, mux):
+    """A different first AAC payload from either wrong endpoint must not win."""
+    with listener() as server:
+        url = f"rtsp://{HOST}:{server.getsockname()[1]}/movie/"
+        args = [*FF, "-analyzeduration", "100000", "-probesize", "4096", *DIRECT, *FILTER,
+                "-allowed_media_types", "audio", "-timeout", "3000000", "-i", url, "-t", "1", "-c", "copy", out]
+        with process(args) as client, server.accept()[0] as sock, sock.makefile("rb") as reader, ExitStack() as stack:
+            sock.settimeout(6)
+            req = request(reader, "OPTIONS", url)
+            reply(sock, req, "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n")
+            req = request(reader, "DESCRIBE", url)
+            assert req["accept"] == "application/sdp"
+            reply(sock, req, f"Content-Type: application/sdp\r\nContent-Base: {url}\r\n", sdp)
+            req = request(reader, "SETUP", url + "track1")
+            peers = {}
+            selected = udp_setup(stack, req["transport"], peers, 1)
+            session = "Session: source;timeout=30\r\n"
+            reply(sock, req, session + f"Transport: {selected}\r\n")
+            req = request(reader, "PLAY", url)
+            assert req["session"] == "source"
+            reply(sock, req, session)
+            audio = [p for _, c, p in mux if c == 6]
+            first = audio[0]
+            foreign_packets(peers, 6, first[:-1] + bytes([first[-1] ^ 1]))
+            peer, port = peers[6]
+            for packet in audio:
+                peer.sendto(packet, (HOST, port))
+            _, err = client.communicate(timeout=8)
+            assert client.returncode == 0, (args, err)
+
+
+def source_checks(folder, sdp, mux, ref, audio_ref):
+    out = folder / "ffmpeg-filter.mp4"
+    filter_reference(out, sdp, mux)
+    compare(out, audio_ref, [1])
+    yield "FFmpeg filter_src AAC packet and decode comparison"
+
+    tcp = [(0, "tcp", 200), (1, "tcp", 200)]
+    udp = [(0, "udp", 200), (1, "udp", 200)]
+    fallback = [(0, "tcp", 461), *udp]
+
+    def contaminate(peers):
+        for channel in (4, 6):
+            first = next(p for _, c, p in mux if c == channel)
+            foreign_packets(peers, channel, first[:-1] + bytes([first[-1] ^ 1]))
+
+    for name, options, attempts in [
+        ("default", FILTER, tcp),
+        ("udp", DIRECT + FILTER, udp),
+        ("dual", FILTER + BOTH, udp),
+        ("fallback", FILTER_FIRST + BOTH, fallback),
+        ("reversed", REVERSED + PREFER_FIRST, fallback),
+        ("restricted", PREFER_FIRST + DIRECT, udp),
+    ]:
+        out = folder / f"filter-{name}.mp4"
+        exchange(out, sdp, mux, options, attempts, probe=contaminate if attempts != tcp else None)
+        compare(out, ref, [0, 1])
+        yield f"filter_src {name}"
+
+    out = folder / "rejected.mp4"
+    audio = ["-allowed_media_types", "audio"]
+    for channel, sentinel, reason in [
+        (6, b"\x80\x61" + bytes(10), b"missing RTP payload"),
+        (7, b"\x80\xc8\x00\x01", b"bad RTCP length"),
+    ]:
+        # No valid media burst can hide queued RTCP here. If either foreign
+        # datagram gets through, its short header gives a different error.
+        def probe(peers):
+            foreign_packets(peers, channel, b"\x00")
+            peer, port = peers[channel]
+            peer.sendto(sentinel, (HOST, port))
+
+        for options, attempts in [(DIRECT + FILTER, [udp[1]]),
+                                  (FILTER_FIRST, [(1, "tcp", 461), udp[1]])]:
+            exchange(out, sdp, [], options + audio, attempts, reason, probe=probe)
+            yield f"filter_src channel {channel} accepts only the selected peer {options}"
+
+        exchange(out, sdp, [], DIRECT + FILTER + audio, [udp[1]],
+                 b"unexpected UDP data before PLAY", early_channel=channel)
+        yield f"filter_src rejects pre-SETUP data on channel {channel}"
+
+    for value in ("filter_src+", "+filter_src", "filter_src++prefer_tcp", "filter_src+filter_src",
+                  "prefer_tcp+prefer_tcp", "filter_src+listen", "filter_src,prefer_tcp", "FILTER_SRC"):
+        invalid(out, ["-rtsp_flags", value], [], b"-rtsp_flags")
+        yield f"invalid flags {value!r}"
+    invalid(out, FILTER + PREFER, [], b"repeated -rtsp_flags")
+    yield "filter_src followed by repeated flags"
+    invalid(out, [], FILTER, b"place -rtsp_flags before -i")
+    yield "late filter_src"
+
+
 def checks(folder):
     src = fixture(folder)
     sdp, mux = streams(src)
@@ -183,6 +307,10 @@ def checks(folder):
     reference(src, ref, [0, 1])
     for options, expected in [
         (PREFER, ["tcp", "udp"]),
+        (FILTER + DIRECT, ["udp"]),
+        (FILTER + BOTH, ["udp", "tcp"]),
+        (FILTER_FIRST + BOTH, ["tcp", "udp"]),
+        (REVERSED + PREFER_FIRST, ["tcp", "udp"]),
         (BOTH + PREFER, ["tcp", "udp"]),
         (PREFER + REVERSED, ["tcp", "udp"]),
         (BOTH, ["udp", "tcp"]),
@@ -277,6 +405,7 @@ def checks(folder):
     invalid(out, [], PREFER, b"place -rtsp_flags before -i")
     yield "late flags"
     yield from response_checks(folder, sdp, mux, ref)
+    yield from source_checks(folder, sdp, mux, ref, audio_ref)
 
 
 if __name__ == "__main__":
