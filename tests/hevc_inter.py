@@ -171,7 +171,7 @@ def open_gop_start():
 
 def to_mp4(path, name):
     out = work / f"{name}.mp4"
-    result = ffmpeg("-i", str(path), "-c:v", "copy", "-f", "mp4", str(out))
+    result = ffmpeg("-i", str(path), "-c:v", "copy", "-use_editlist", "0", "-f", "mp4", str(out))
     assert result.returncode == 0, result.stderr
     return out
 
@@ -184,6 +184,8 @@ def matrix():
     # Sizes: multiples of 8 and not, smaller and larger than a coding tree block.
     for ctu in [16, 32, 64]:
         for size in ["64x64", "72x40", "200x120", "202x118", "136x72"]:
+            if ctu == 64 and size == "72x40":
+                size = "72x72"  # x265 wants at least one coding tree block
             check(f"size_ctu{ctu}_{size}", size, 8, f"ctu={ctu}:qp=28:min-cu-size=8")
     # GOP structures.
     check("p_only", "96x64", 12, "bframes=0:qp=28:keyint=250")
@@ -240,7 +242,7 @@ def matrix():
     check("slices_ctu64", "200x136", 8, "slices=2:wpp=1:ctu=64:qp=28:pools=2")
     # Content: smooth, fast and still.
     check("fast_motion", "96x64", 10, "qp=28:merange=64", source="mandelbrot", noise=0)
-    check("still", "96x64", 10, "qp=28", source="color=c=gray", noise=0)
+    check("still", "96x64", 10, "qp=28", source="color", noise=0)
     check("noisy", "96x64", 10, "qp=24", noise=30)
     check("gradient", "160x96", 8, "qp=22", source="gradients", noise=0)
     check("odd_crop", "202x118", 10, "qp=28:ctu=32")
