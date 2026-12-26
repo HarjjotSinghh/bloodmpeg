@@ -1,0 +1,280 @@
+namespace app
+
+// Opus, MP3 and FLAC tracks of Matroska files, and the choice of audio tracks by `-map`.
+//
+// A track leaves Matroska as the bytes of a plain file of its own kind (Ogg Opus, MP3 frames,
+// FLAC), which the audio code that exists reads as it reads any such file. No packet is decoded or
+// changed on the way. AAC goes the same way through `mkv_audio_m4a` in `mkv_codecs.blood`.
+//
+// Limits: the whole track goes through memory (256 MiB); Opus tracks must be continuous, as
+// `-c copy` does not mark gaps; FLAC needs the STREAMINFO block in CodecPrivate, as Matroska says.
+
+const MKV_OPUS: str = "A_OPUS"
+const MKV_MP3: str = "A_MPEG/L3"
+const MKV_FLAC: str = "A_FLAC"
+/// `-map 0:a` with no number, which is every audio track.
+const MKV_ALL_AUDIO: u64 = 0xFFFFFFFF
+/// Opus counts samples at this rate, whatever the rate of the sound.
+const MKV_OPUS_RATE: u64 = 48000
+
+/// A track made into the bytes of a file that the audio code can read, and the name to read it by.
+struct MkvTrackFile { data: Vec<u8>, name: str }
+
+/// The number a `-map` value asks for when it names audio of input 0: `0:a` is every audio track
+/// (`MKV_ALL_AUDIO`) and `0:a:N` is track N, counting from 0. None for any other value.
+fn mkv_map_audio(value: str) -> Option<u64> {
+    if value == "0:a" { return .Some(MKV_ALL_AUDIO) }
+    if !value.starts_with("0:a:") || value.len() == 4 || value.len() > 9 { return .None }
+    let n: u64 = 0
+    for i in 4..value.len() {
+        let c = value.byte(i)
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    .Some(n)
+}
+
+/// Whether `-map` asks for nothing but the first audio stream, which every input has always taken.
+fn mkv_map_plain(o: Options) -> bool {
+    let m = o.audio_map
+    m.is_empty() || (m.len() == 1 && (m[0] == 0 || m[0] == MKV_ALL_AUDIO))
+}
+
+/// Refuses `-map 0:a:N` lists that only Matroska copy and audio extraction can follow.
+fn mkv_map_check(o: Options) -> () fails { Problem } {
+    let m = o.audio_map
+    if mkv_map_plain(o) { return }
+    if !o.input.ends_with(".mkv") || netinput.is_url(o.input) {
+        fail Problem { message: "-map 0:a:N and several audio maps need a Matroska input" }
+    }
+    for i in 0..m.len() {
+        if m[i] == MKV_ALL_AUDIO && m.len() > 1 { fail Problem { message: "-map 0:a covers every audio stream" } }
+        for j in 0..i {
+            if m[j] == m[i] { fail Problem { message: "audio stream 0:a:${m[i]} is mapped twice" } }
+        }
+    }
+}
+
+/// Positions in `Mkv.tracks` of the audio tracks the job takes, in the order they are written.
+/// Without `-map`, FFmpeg picks the one with the most channels, the first of equals.
+fn mkv_pick(m: mkvread.Mkv, o: Options) -> Vec<u64> fails { Problem } {
+    let picks: Vec<u64> = []
+    if o.no_audio { return picks }
+    if o.audio_map.is_empty() {
+        let best: Option<u64> = .None
+        let channels: u64 = 0
+        for i in 0..m.tracks.len() {
+            if m.tracks[i].kind == 2 && m.tracks[i].channels > channels { best = .Some(i); channels = m.tracks[i].channels }
+        }
+        if best is .Some(i) { picks.push(i) }
+        return picks
+    }
+    for n in o.audio_map {
+        if n == MKV_ALL_AUDIO {
+            for i in 0..m.tracks.len() {
+                if m.tracks[i].kind == 2 { picks.push(i) }
+            }
+        } else {
+            let .Some(i) = mkv_nth(m, 2, n) else { fail Problem { message: "no audio stream 0:a:$n" } }
+            picks.push(i)
+        }
+    }
+    picks
+}
+
+/// The audio track for an output that holds one, such as MP4. None when there is no sound to take.
+fn mkv_pick_one(m: mkvread.Mkv, o: Options) -> Option<u64> fails { Problem } {
+    let picks = mkv_pick(m, o)?
+    if picks.len() > 1 { fail Problem { message: "this output holds one audio stream, pick it with -map 0:a:N" } }
+    if picks.is_empty() { .None } else { .Some(picks[0]) }
+}
+
+/// Every packet of track `t`.
+priv fn mkv_all_packets(m: mkvread.Mkv, t: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    try { m.packets(t)? } catch {
+        mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+/// The Ogg Opus file of Opus track `t`. CodecPrivate is the OpusHead packet, and what the last
+/// packet loses at the end is its discard padding.
+priv fn mkv_opus_file(m: mkvread.Mkv, t: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let track = m.tracks[t]
+    let head = track.private.clone()
+    if head.len() < 19 || head[0..8] != b"OpusHead" { fail Problem { message: "invalid Opus configuration" } }
+    let n = track.frames.len()
+    if n == 0 { fail Problem { message: "empty audio track" } }
+    for i in 0..n - 1 {
+        if track.frames[i].discard_ns != 0 { fail Problem { message: "audio padding before the last packet" } }
+    }
+    let skip = head[10].to_u64() + head[11].to_u64() * 256
+    let padding = (track.frames[n - 1].discard_ns * MKV_OPUS_RATE + 500000000) / 1000000000
+    let packets = mkv_all_packets(m, t)?
+    try { opus.remux(opus.Packets { head, packets, samples: [], skip, padding })? }
+    catch { opus.Error { reason } => fail Problem { message: "Opus: $reason" } }
+}
+
+/// The FLAC file of track `t`: "fLaC", the metadata blocks of CodecPrivate with the last-block flag
+/// on the final one, then every frame.
+priv fn mkv_flac_file(m: mkvread.Mkv, t: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let track = m.tracks[t]
+    let p = track.private
+    let at: u64 = if p.len() >= 4 && p[0..4] == b"fLaC" { 4 } else { 0 }
+    if p.len() < at + 4 + 34 || p[at] & 0x7F != 0 { fail Problem { message: "FLAC track without STREAMINFO" } }
+    let out: Vec<u8> = []
+    out.push_bytes(b"fLaC")
+    let last_header: u64 = 0
+    let end = at
+    while end < p.len() {
+        if p.len() - end < 4 { fail Problem { message: "damaged FLAC metadata" } }
+        let size = p[end + 1].to_u64() * 65536 + p[end + 2].to_u64() * 256 + p[end + 3].to_u64()
+        if size > p.len() - end - 4 { fail Problem { message: "damaged FLAC metadata" } }
+        last_header = end
+        end += 4 + size
+    }
+    let i = at
+    while i < p.len() {
+        let size = p[i + 1].to_u64() * 65536 + p[i + 2].to_u64() * 256 + p[i + 3].to_u64()
+        out.push(if i == last_header { p[i] | 0x80 } else { p[i] & 0x7F })
+        out.push_bytes(p[i + 1..i + 4 + size])
+        i += 4 + size
+    }
+    for packet in mkv_all_packets(m, t)? { out.push_bytes(packet) }
+    out
+}
+
+// kbit/s by bitrate index: MPEG-1 has its own table, MPEG-2 and 2.5 share the other.
+const MKV_KBPS_1: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+const MKV_KBPS_2: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+/// Samples by which every Layer III decoder runs late; the Info tag's delay leaves them out.
+const MKV_MP3_DECODER_DELAY: u64 = 529
+
+/// CRC-16 with the reflected polynomial 0x8005, as in LAME's tag.
+priv fn mkv_crc16(d: [u8]) -> u64 {
+    let crc: u64 = 0
+    for b in d {
+        crc = crc ^ b.to_u64()
+        for _ in 0..8 { crc = if crc & 1 != 0 { crc >> 1 ^ 0xA001 } else { crc >> 1 } }
+    }
+    crc
+}
+
+priv fn mkv_put(mut d: Vec<u8>, at: u64, value: u64, bytes: u64) {
+    for i in 0..bytes { d[at + i] = (value >> (8 * (bytes - 1 - i)) & 255).to_u8() }
+}
+
+/// A silent first frame with an Info tag and LAME's extension, so that a player of the MP3 file
+/// drops the encoder delay and padding that Matroska keeps in the track. `first` is the first
+/// frame and `body` all of them one after the other, `frames` how many there are, `delay` and
+/// `padding` samples per channel as Matroska counts them (decoder delay included, as FFmpeg does).
+/// Layer III only.
+priv fn mkv_mp3_info(first: [u8], body: [u8], frames: u64, delay: u64, padding: u64) -> Vec<u8> fails { Problem } {
+    if first.len() < 4 || first[0] != 0xFF || first[1] & 0xE0 != 0xE0 || first[1] >> 1 & 3 != 1 {
+        fail Problem { message: "the MP3 track does not start with a Layer III frame" }
+    }
+    let version = first[1] >> 3 & 3
+    let rate_index = (first[2] >> 2 & 3).to_u64()
+    if version == 1 || rate_index == 3 { fail Problem { message: "the MP3 track has an invalid frame header" } }
+    let mpeg1 = version == 3
+    let mono = first[3] >> 6 == 3
+    let rate = (if mpeg1 { [44100u64, 48000, 32000] } else if version == 2 { [22050u64, 24000, 16000] }
+        else { [11025u64, 12000, 8000] })[rate_index]
+    let samples: u64 = if mpeg1 { 1152 } else { 576 }
+    let side = if mpeg1 { if mono { 17u64 } else { 32 } } else if mono { 9 } else { 17 }
+    let tag = 4 + side
+    let lame = tag + 8 + 4 + 4 + 100
+    let index = (first[2] >> 4).to_u64()
+    if index == 0 || index == 15 { fail Problem { message: "the MP3 track has an invalid bitrate" } }
+    let size: u64 = 0
+    let kbps: u64 = 0
+    loop {
+        if index == 15 { fail Problem { message: "no MP3 frame has room for an Info tag" } }
+        kbps = if mpeg1 { MKV_KBPS_1[index] } else { MKV_KBPS_2[index] }
+        size = samples / 8 * kbps * 1000 / rate
+        if size >= lame + 36 { break }
+        index += 1
+    }
+    let tag_delay = if delay > MKV_MP3_DECODER_DELAY { delay - MKV_MP3_DECODER_DELAY } else { 0 }
+    let tag_padding = padding + MKV_MP3_DECODER_DELAY
+    if tag_delay > 4095 || tag_padding > 4095 { fail Problem { message: "the MP3 delay or padding is too large" } }
+    let d = Vec.zeroed_u8(size)
+    d[0] = 0xFF
+    // No checksum and no padding byte.
+    d[1] = first[1] | 1
+    d[2] = (index << 4).to_u8() | first[2] & 0x0C
+    d[3] = first[3]
+    mkv_put(mut d, tag, 0x496E666F, 4)
+    mkv_put(mut d, tag + 4, 7, 4)
+    mkv_put(mut d, tag + 8, frames, 4)
+    mkv_put(mut d, tag + 12, size + body.len(), 4)
+    for i in 0..100 { d[tag + 16 + i] = (i * 256 / 100).to_u8() }
+    mkv_put(mut d, lame, 0x4C414D45, 4)
+    // Tag revision 0, constant bitrate.
+    d[lame + 9] = 1
+    d[lame + 20] = std.num.min(kbps, 255).to_u8()
+    mkv_put(mut d, lame + 21, tag_delay << 12 | tag_padding, 3)
+    mkv_put(mut d, lame + 28, size + body.len(), 4)
+    mkv_put(mut d, lame + 32, mkv_crc16(body), 2)
+    mkv_put(mut d, lame + 34, mkv_crc16(d[0..lame + 34]), 2)
+    move d
+}
+
+/// The MP3 file of track `t`: an Info frame with the track's delay and padding, then its frames
+/// one after the other.
+priv fn mkv_mp3_file(m: mkvread.Mkv, t: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let track = m.tracks[t]
+    let packets = mkv_all_packets(m, t)?
+    if packets.is_empty() { fail Problem { message: "empty audio track" } }
+    let body: Vec<u8> = []
+    for packet in packets { body.push_bytes(packet) }
+    let n = track.frames.len()
+    let rate = track.rate
+    let delay = (track.delay_ns * rate + 500000000) / 1000000000
+    let padding = (track.frames[n - 1].discard_ns * rate + 500000000) / 1000000000
+    let out = mkv_mp3_info(packets[0], body, packets.len(), delay, padding)?
+    out.append_copy(body)
+    move out
+}
+
+/// Whether the input is a local Matroska file.
+fn mkv_audio_in(o: Options) -> bool { o.input.ends_with(".mkv") && !netinput.is_url(o.input) }
+
+/// Whether an audio-only job reads its sound from a Matroska file that is not FFV1, which
+/// `mkv_audio_file` serves. `-vn` and the audio output formats take this road.
+fn mkv_audio_job(o: Options) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !o.mix.is_empty() || !o.input.ends_with(".mkv") || netinput.is_url(o.input) { return false }
+    !mkv_legacy(o.input)?
+}
+
+/// The one audio track the job takes from Matroska file `o.input`, as the bytes of a file of its
+/// own kind. Callers go on with `name` as the input, so the code that reads those files runs
+/// unchanged.
+fn mkv_audio_file(o: Options) -> MkvTrackFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let m = mkv_open(o.input)?
+    let picks = mkv_pick(m, o)?
+    if picks.is_empty() { fail Problem { message: "no audio track" } }
+    if picks.len() > 1 { fail Problem { message: "one audio stream goes to this output, pick it with -map 0:a:N" } }
+    let t = picks[0]
+    let codec = m.tracks[t].codec.clone()
+    if codec == MKV_OPUS { return MkvTrackFile { data: mkv_opus_file(m, t)?, name: "track.opus" } }
+    if codec == MKV_FLAC { return MkvTrackFile { data: mkv_flac_file(m, t)?, name: "track.flac" } }
+    if codec == MKV_MP3 { return MkvTrackFile { data: mkv_mp3_file(m, t)?, name: "track.mp3" } }
+    try { MkvTrackFile { data: mp4write.audio_only(mkv_audio(m, t)?)?, name: "track.m4a" } }
+    catch {
+        mp4write.Error { reason } => fail Problem { message: "M4A: $reason" },
+        Problem { message } => fail Problem { message },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+/// The track unchanged, when `-c:a copy` asks for it and the output file is of its kind: Ogg Opus
+/// for `.opus` and `.ogg`, MP3, FLAC. None for anything else, which the audio code converts.
+fn mkv_audio_direct(o: Options, file: MkvTrackFile) -> Option<Vec<u8>> fails { Problem } {
+    if o.audio != "copy" || file.name == "track.m4a" { return .None }
+    let same = (file.name == "track.opus" && (o.format == "opus" || o.format == "ogg")) ||
+        (file.name == "track.mp3" && o.format == "mp3") || (file.name == "track.flac" && o.format == "flac")
+    if !same { fail Problem { message: "audio copy needs an output of the track's own kind" } }
+    if o.edits_pcm() || o.trim() { fail Problem { message: "-af, -ac, -ar, -ss and -t require audio encoding, not copy" } }
+    .Some(file.data.clone())
+}
