@@ -896,6 +896,7 @@ def sound_copies():
 
 def joins():
     suite("joins.py")
+    suite("slideshows.py")
 
 
 def sound_tags():
