@@ -75,6 +75,19 @@ for dest in ("-", "pipe:1", "pipe:2", "status.txt"):
         assert status[key]
 run("-progress", "a.y4m", *args, "bad.mp4", refusal="-progress")
 
+# FFmpeg reports a stream quality only for video. Audio-only jobs still
+# report elapsed media time and the actual size of the output file.
+ff("-f", "lavfi", "-i", "sine=r=48000:d=1", "tone.wav")
+for suffix in ("wav", "flac", "m4a", "mp3", "opus"):
+    args = ["-i", "tone.wav"]
+    ff("-progress", f"oracle-{suffix}.txt", *args, f"ref.{suffix}")
+    oracle = report(Path(f"oracle-{suffix}.txt").read_bytes())
+    status = report(run("-progress", "-", *args, f"out.{suffix}").stdout)
+    assert int(status["total_size"]) == Path(f"out.{suffix}").stat().st_size
+    for key in ("frame", "fps", "out_time_us", "out_time_ms", "out_time", "progress"):
+        assert status.get(key) == oracle.get(key), (suffix, key, status, oracle)
+    assert not any(key.endswith("_q") for key in status), (suffix, status)
+
 ff("-i", "a.y4m", "-c:v", "libx264", "-g", "5", "-sc_threshold", "0", "keys.mp4")
 # Numbered PNG output accepts VFR without a selection filter too. Check the
 # order and content of every picture against FFmpeg's decoded source planes.
