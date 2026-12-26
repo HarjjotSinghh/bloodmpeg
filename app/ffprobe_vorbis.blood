@@ -1,0 +1,124 @@
+namespace app
+
+// One logical Vorbis stream. Keep the three headers, then only the mode byte
+// of each audio packet. Vorbis has at most 64 modes after its packet-type bit.
+priv struct FfpVorbis {
+    heads: Vec<Vec<u8>> = []
+    modes: Vec<Vec<u8>> = []
+    sound: FfpStream
+    first_count: u64 = 0
+    first_end: u64 = 0
+    end: u64 = 0
+}
+
+/// A single audio page gives only the final granule. FFmpeg places the
+/// overlap before zero but counts its samples when computing the discard.
+/// With more pages the first granule already accounts for the overlap.
+fn ffp_vorbis_times(mut s: FfpStream, times: [u64], count: u64, first: u64, end: u64) fails { Problem } {
+    let total: u64 = 0
+    for i in 0..count { total += times[i] }
+    let overlap = if count == times.len() { times[0].to_i64() } else { 0i64 }
+    let now = if count == times.len() { 0i64 - overlap } else { first.to_i64() - total.to_i64() }
+    let start = std.num.max(0i64, now)
+    if end <= start.to_u64() { fail Problem { message: "Ogg: invalid Vorbis length" } }
+    s.start = .Some(start)
+    s.length = .Some(end - start.to_u64())
+    for i in 0..times.len() {
+        s.packets[i].pts = .Some(now)
+        s.packets[i].dts = .Some(now)
+        s.packets[i].duration = times[i]
+        now += times[i].to_i64()
+    }
+    let k = times.len() - 1
+    // Packet duration describes the whole block. ffprobe carries the
+    // discard in side data, even when it exceeds the final block.
+    let trim = now + overlap - end.to_i64()
+    if trim > 0 { s.packets[k].drop = trim.to_u64() }
+}
+
+/// Check the vendor and comment lengths before reading tags. Bound the number
+/// of lookups in the ordered tag list even for a hostile comment header.
+priv fn ffp_vorbis_comments(d: [u8], mut tags: Vec<FfpField>) fails { Problem } {
+    let bad = Problem { message: "Ogg: damaged Vorbis comments" }
+    if d.len() < 16 || !std.bytes.eq(d[0..7], b"\x03vorbis") { fail bad }
+    let at = 11 + ffp_le32(d, 7)
+    if at + 4 >= d.len() { fail bad }
+    let count = ffp_le32(d, at)
+    if count > 4096 { fail Problem { message: "Ogg: too many Vorbis comments" } }
+    at += 4
+    for _ in 0..count {
+        if at + 4 > d.len() { fail bad }
+        at += 4 + ffp_le32(d, at)
+    }
+    if at >= d.len() || d[at] & 1 == 0 { fail bad }
+    ffp_comments(d[7..at], mut tags)
+}
+
+fn ffp_vorbis(data: [u8]) -> FfpFile fails { Problem } {
+    let bad = Problem { message: "Ogg: damaged page" }
+    let v = FfpVorbis { sound: ffp_stream("audio", "vorbis") }
+    let table = enc_ogg_table()
+    let serial = ffp_le32(data, 14)
+    let sequence = ffp_le32(data, 18)
+    let at: u64 = 0
+    let open: Vec<u8> = []
+    let begun: u64 = 0
+    let done = false
+    while at < data.len() {
+        if done || at + 27 > data.len() || !ffp_named(data, at, "OggS") || data[at + 4] != 0 { fail bad }
+        let flags = data[at + 5]
+        if flags > 7 || (flags & 2 != 0) != (at == 0) || (flags & 1 != 0) != !open.is_empty() { fail bad }
+        if ffp_le32(data, at + 14) != serial { fail Problem { message: "Ogg: expected one Vorbis stream" } }
+        if ffp_le32(data, at + 18) != sequence { fail bad }
+        sequence = (sequence + 1) & 0xFFFFFFFF
+        done = flags & 4 != 0
+        let body = at + 27 + data[at + 26].to_u64()
+        if body > data.len() { fail bad }
+        let end = body
+        for size in data[at + 27..body] { end += size.to_u64() }
+        if end > data.len() { fail bad }
+        let page = data[at..end].to_vec()
+        for j in 22..26 { page[j] = 0 }
+        if enc_ogg_sum(table, page).to_u64() != ffp_le32(data, at + 22) { fail bad }
+        let before = v.modes.len()
+        let pos = body
+        for lace in data[at + 27..body] {
+            let next = pos + lace.to_u64()
+            if open.is_empty() { begun = at }
+            if open.len() + lace.to_u64() > 16 * 1024 * 1024 { fail Problem { message: "Ogg: oversized Vorbis packet" } }
+            open.push_bytes(data[pos..next])
+            pos = next
+            if lace == 255 { continue }
+            if v.heads.len() < 3 { v.heads.push(std.mem.take(mut open)); continue }
+            if open.is_empty() || v.modes.len() >= 1000000 { fail Problem { message: "Ogg: empty or too many Vorbis packets" } }
+            v.sound.packet(FfpPacket { size: open.len(), at: .Some(begun) })?
+            v.modes.push(open[0..1].to_vec())
+            open.clear()
+        }
+        if v.modes.len() > before {
+            let granule = ffp_le32(data, at + 6) | (ffp_le32(data, at + 10) << 32)
+            if granule < v.end || granule >= 0x1000_0000_0000 { fail bad }
+            if v.first_count == 0 { v.first_count = v.modes.len(); v.first_end = granule }
+            v.end = granule
+        }
+        at = end
+    }
+    if !done || !open.is_empty() || v.modes.is_empty() { fail Problem { message: "Ogg: incomplete Vorbis stream" } }
+    let (info, times) = try {
+        (vorbis.read_info(v.heads[0])?, vorbis.pcopy_durations(v.heads[0], v.heads[2], v.modes)?)
+    } catch { vorbis.Error { reason } => fail Problem { message: "Vorbis: $reason" } }
+    ffp_vorbis_comments(v.heads[1], mut v.sound.tags)?
+    let nominal = ffp_le32(v.heads[0], 20)
+    if nominal < 0x80000000 { v.sound.bit_rate = nominal }
+    v.sound.mime = "vorbis"
+    v.sound.sample = "fltp"
+    v.sound.rate = info.rate
+    v.sound.channels = info.channels
+    v.sound.layout = ffp_layout("vorbis", info.channels)
+    v.sound.tick = ProbeRatio { num: 1, den: info.rate }
+    // Xiph lacing plus an empty comment list with the original vendor.
+    let vendor = ffp_le32(v.heads[1], 7)
+    v.sound.extradata = v.heads[0].len() + v.heads[2].len() + 19 + vendor + (16 + vendor) / 255
+    ffp_vorbis_times(mut v.sound, times, v.first_count, v.first_end, v.end)?
+    ffp_sound_file("ogg", "Ogg", 100, v.sound, [])
+}
