@@ -750,6 +750,7 @@ def net_streams():
     suite("rtsp_media_types.py")
     suite("rtsp_user_agent.py")
     suite("rtsp_prefer_tcp.py")
+    suite("rtsp_control_urls.py")
     suite("rtsp_reorder_size.py")
     suite("rtsp_max_delay.py")
 
@@ -954,6 +955,8 @@ def raw_pixels():
     suite("raw_wide_pnm_out.py")
     suite("raw_wide_roundtrip.py")
     suite("raw_pnm_wide.py")
+    suite("raw_png16.py")
+    suite("raw_png16_out.py")
 
 
 def segments():
