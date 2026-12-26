@@ -49,9 +49,10 @@ def streams(path):
     return json.loads(data)["streams"]
 
 
-def pixels(path, filters="null"):
+def pixels(path, filters="null", frames=None):
+    limit = ["-frames:v", str(frames)] if frames else []
     return hashlib.sha256(ffmpeg("-i", str(path), "-map", "0:v:0", "-vf", filters, "-fps_mode",
-                                 "passthrough", "-f", "rawvideo", "-")).hexdigest()
+                                 "passthrough", *limit, "-f", "rawvideo", "-")).hexdigest()
 
 
 def samples(path, index=0):
@@ -67,13 +68,32 @@ def close_pcm(ours, theirs, label, tolerance=3):
     assert worst <= tolerance, (label, worst)
 
 
-def same_packets(a, b, selector, label, tolerance=0):
+def same_packets(a, b, selector, label, tolerance=0, until=None):
     """Same packets in the same order. `tolerance` is the largest time difference in milliseconds:
-    MP4 keeps sample-exact audio times while Matroska and bmpeg round to the millisecond."""
+    MP4 keeps sample-exact audio times while Matroska and bmpeg round to the millisecond. With
+    `until`, packets shown from that millisecond on are left out of both: FFmpeg's copy keeps the
+    frames that were decoded before the end of a cut, bmpeg keeps only those shown before it."""
     x, y = packets(a, selector), packets(b, selector)
+    if until is not None:
+        x, y = [p for p in x if p[0] < until], [p for p in y if p[0] < until]
     assert len(x) == len(y), (label, len(x), len(y))
     bad = [(i, p, q) for i, (p, q) in enumerate(zip(x, y))
            if abs(p[0] - q[0]) > tolerance or p[1:] != q[1:]]
+    assert not bad, (label, bad[:4])
+
+
+def inside_packets(ref, out, selector, label, tolerance=1):
+    """The packets of `out` are a run of the packets of `ref`, at the same distances from each other.
+    FFmpeg's copy keeps the audio frames around the cut (priming, and frames that end past it); bmpeg
+    keeps those that start inside it."""
+    x, y = packets(ref, selector), packets(out, selector)
+    assert y, label
+    at = next((i for i, p in enumerate(x) if p[1:] == y[0][1:]), None)
+    assert at is not None and len(x) - at >= len(y), (label, at, len(x), len(y))
+    assert at <= 5, (label, "starts late", at)
+    assert len(x) - at - len(y) <= 5, (label, "ends early", len(x), at, len(y))
+    bad = [(i, p, q) for i, (p, q) in enumerate(zip(x[at:], y))
+           if abs((p[0] - x[at][0]) - (q[0] - y[0][0])) > tolerance or p[1:] != q[1:]]
     assert not bad, (label, bad[:4])
 
 
@@ -368,6 +388,116 @@ def hevc():
     print("PASS HEVC: MP4 to Matroska, Matroska to MP4 and Matroska to Matroska copy, with and without B-frames")
 
 
+def payload(path, selector):
+    """Size and hash of every packet, in order, with no times: Ogg, MP3 and FLAC files time their
+    packets by their own rules."""
+    return [p[1:3] for p in packets(path, selector)]
+
+
+# Audio codecs: the encoder, its output rate and file extension.
+SOUNDS = (("opus", ["-c:a", "libopus", "-b:a", "64k", "-ar", "48000"], "opus", 3),
+          ("mp3", ["-c:a", "libmp3lame", "-b:a", "96k", "-ar", "44100"], "mp3", 3),
+          ("flac", ["-c:a", "flac", "-ar", "44100"], "flac", 0))
+
+
+def audio_codecs():
+    for name, encoder, extension, tolerance in SOUNDS:
+        fixture = f"{name}.mkv"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25", "-f", "lavfi",
+               "-i", "sine=frequency=440:sample_rate=48000", "-t", "2", "-c:v", "libx264", "-bf", "2",
+               "-g", "25", *encoder, fixture)
+        # Matroska to Matroska copy: every packet, its time and the track configuration survive.
+        convert("-i", fixture, "-c", "copy", f"{name}-copy.mkv")
+        for sel in ("v:0", "a:0"):
+            same_packets(fixture, f"{name}-copy.mkv", sel, f"{name} mkv copy {sel}")
+        same_config(fixture, f"{name}-copy.mkv", f"{name} mkv copy config")
+        assert samples(f"{name}-copy.mkv") == samples(fixture), name
+        convert("-i", fixture, "-c", "copy", "-an", f"{name}-mute.mkv")
+        assert [s["codec_name"] for s in streams(f"{name}-mute.mkv")] == ["h264"], name
+        # The track copied out as a file of its own.
+        ffmpeg("-i", fixture, "-vn", "-c:a", "copy", f"{name}-ref.{extension}")
+        convert("-i", fixture, "-vn", "-c:a", "copy", f"{name}-out.{extension}")
+        assert payload(f"{name}-ref.{extension}", "a:0") == payload(f"{name}-out.{extension}", "a:0"), name
+        # FFmpeg's own Ogg file starts a millisecond late and plays 48 samples more than the track.
+        assert samples(f"{name}-out.{extension}") == samples(fixture), name
+        # Decoded to PCM, and to the codecs bmpeg can encode.
+        ffmpeg("-i", fixture, "-vn", "-f", "s16le", f"{name}-ref.pcm")
+        convert("-i", fixture, "-vn", f"{name}.wav")
+        close_pcm(Path(f"{name}.wav").read_bytes()[44:], Path(f"{name}-ref.pcm").read_bytes(), f"{name} wav", tolerance)
+        convert("-i", fixture, "-vn", "-c:a", "flac", f"{name}-flac.flac")
+        assert len(command("ffprobe", "-v", "error", "-show_entries", "stream=sample_rate", "-of", "csv=p=0",
+                           f"{name}-flac.flac")) > 0, name
+        # Copies that cannot be copies are refused: PCM is not the track, and MP4 holds AAC here.
+        convert("-i", fixture, "-vn", "-c:a", "copy", "wrong.wav", reject=True)
+        convert("-i", fixture, "-c", "copy", f"{name}.mp4", reject=True)
+        convert("-i", fixture, "-vn", "-c:a", "copy", "wrong.m4a", reject=True)
+    print("PASS Opus, MP3 and FLAC in Matroska: copy, extraction and decoding")
+
+
+def several():
+    """Two audio tracks in one file, picked by -map, and the default pick of FFmpeg."""
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25", "-f", "lavfi",
+           "-i", "sine=frequency=440:sample_rate=48000", "-f", "lavfi",
+           "-i", "sine=frequency=880:sample_rate=44100", "-f", "lavfi",
+           "-i", "sine=frequency=1320:sample_rate=48000", "-t", "2", "-map", "0:v", "-map", "1:a",
+           "-map", "2:a", "-map", "3:a", "-c:v", "libx264", "-g", "25", "-c:a:0", "libopus", "-b:a:0", "64k",
+           "-c:a:1", "libmp3lame", "-b:a:1", "96k", "-c:a:2", "flac", "-ar", "48000", "-ac:a:0", "2",
+           "-ac:a:1", "2", "-ac:a:2", "1", "multi.mkv")
+    for maps in ((), ("-map", "0:v", "-map", "0:a:1", "-map", "0:a:0"),
+                 ("-map", "0:v", "-map", "0:a:2"), ("-map", "0:v", "-map", "0:a"),
+                 ("-map", "0:v", "-map", "0:a:2", "-map", "0:a:1", "-map", "0:a:0"),
+                 ("-map", "0:v", "-map", "0:a:1")):
+        label = " ".join(maps) or "default"
+        ffmpeg("-i", "multi.mkv", *maps, "-c", "copy", "multi-ref.mkv")
+        convert("-i", "multi.mkv", *maps, "-c", "copy", "multi-out.mkv")
+        wanted = streams("multi-ref.mkv")
+        assert streams("multi-out.mkv") == wanted, (label, wanted)
+        for index in range(len(wanted)):
+            same_packets("multi-ref.mkv", "multi-out.mkv", str(index), f"{label} stream {index}")
+        for name in ("multi-ref.mkv", "multi-out.mkv"):
+            Path(name).unlink()
+    # One track extracted by number.
+    for index, extension in ((0, "opus"), (1, "mp3"), (2, "flac")):
+        ffmpeg("-i", "multi.mkv", "-map", f"0:a:{index}", "-c:a", "copy", f"pick-ref.{extension}")
+        convert("-i", "multi.mkv", "-map", f"0:a:{index}", "-c:a", "copy", f"pick.{extension}")
+        assert payload(f"pick-ref.{extension}", "a:0") == payload(f"pick.{extension}", "a:0"), index
+        assert samples(f"pick.{extension}", 0) == samples("multi.mkv", index), index
+    ffmpeg("-i", "multi.mkv", "-map", "0:a:2", "-f", "s16le", "pick.pcm")
+    convert("-i", "multi.mkv", "-map", "0:a:2", "pick.wav")
+    assert Path("pick.wav").read_bytes()[44:] == Path("pick.pcm").read_bytes()
+    # Streams that do not exist, the same stream twice, and several streams where one fits.
+    convert("-i", "multi.mkv", "-map", "0:v", "-map", "0:a:3", "-c", "copy", "no.mkv", reject=True)
+    convert("-i", "multi.mkv", "-map", "0:v", "-map", "0:a:1", "-map", "0:a:1", "-c", "copy", "twice.mkv", reject=True)
+    convert("-i", "multi.mkv", "-map", "0:v", "-map", "0:a:0", "-map", "0:a:1", "-c", "copy", "no.mp4", reject=True)
+    convert("-i", "multi.mkv", "-map", "0:a", "-map", "0:a:1", "-c", "copy", "no.mkv", reject=True)
+    print("PASS several audio tracks picked by -map")
+
+
+def cuts():
+    """Copy cuts at keyframes, Matroska to Matroska and Matroska to MP4, against FFmpeg."""
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25", "-f", "lavfi",
+           "-i", "sine=frequency=440:sample_rate=44100", "-t", "5", "-c:v", "libx264", "-bf", "2",
+           "-g", "25", "-c:a", "aac", "-b:a", "64k", "cut.mkv")
+    # FFmpeg cuts Matroska input badly with -t (it keeps a second too much), so it cuts the same file as MP4.
+    ffmpeg("-i", "cut.mkv", "-c", "copy", "cut.mp4")
+    for index, (start, length) in enumerate((("1", "2"), ("2", None), (None, "2"), ("1", "1"), ("3", "1.5"))):
+        window = [*(["-ss", start] if start else []), *(["-t", length] if length else [])]
+        ref = f"cut-ref{index}.mp4"
+        ffmpeg(*(["-ss", start] if start else []), "-i", "cut.mp4", *(["-t", length] if length else []),
+               "-c", "copy", ref)
+        for extension in ("mkv", "mp4"):
+            out = f"cut-out{index}.{extension}"
+            convert("-i", "cut.mkv", *window, "-c", "copy", out)
+            until = round(float(length) * 1000) if length else None
+            same_packets(ref, out, "v:0", f"cut {window} to {extension} video", tolerance=1, until=until)
+            inside_packets(ref, out, "a:0", f"cut {window} to {extension} audio")
+            shown = len(packets(out, "v:0"))
+            assert pixels(out) == pixels(ref, frames=shown), (window, extension)
+    # A cut that does not start at a keyframe is refused, as it is for MP4.
+    convert("-i", "cut.mkv", "-ss", "0.5", "-t", "1", "-c", "copy", "cut-bad.mkv", reject=True)
+    print("PASS copy cuts of H.264 Matroska")
+
+
 def refusals():
     """Files that must be refused with a message, and no output file left behind."""
     data = Path("fixture.mkv").read_bytes()
@@ -393,6 +523,9 @@ def main():
         layouts()
         decode()
         hevc()
+        audio_codecs()
+        several()
+        cuts()
         refusals()
 
 
