@@ -224,11 +224,14 @@ A list of files joins them without a graph. With `-c copy` nothing is encoded ag
 ```sh
 printf "file 'one.mp4'\nfile 'two.mp4'\n" > list.txt
 bmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
+printf "file first.png\nduration 2\nfile last.png\nduration 2\nfile last.png\n" > slides.txt
+bmpeg -f concat -i slides.txt -r 25 -c:v libx264 slideshow.mp4
+bmpeg -i 'concat:first.ts|second.ts' -c copy joined.ts
 bmpeg -stream_loop 2 -i loop.mp4 -c copy three-times.mp4
 bmpeg -i film.mp4 -stream_loop -1 -i music.mp3 -map 0:v -map 1:a -c:v copy -shortest scored.mp4
 ```
 
-Names in the list are relative to the list. Without `-safe 0` they may hold only letters, digits, `_`, `-`, `.` and `/`. The files need the same picture size, codec and codec settings. `duration` sets how long a file lasts. `inpoint`, `outpoint`, pictures and URLs are refused. bmpeg writes the joined tracks to a temporary file next to the output and removes it afterwards. Sound that is not copied is decoded file by file, so nothing is heard where two files meet. `-stream_loop -1` needs `-t` or `-shortest`.
+Names in the list are relative to the list. Without `-safe 0` they may hold only letters, digits, `_`, `-`, `.` and `/`. The files need the same picture size, codec and codec settings. `duration` sets how long a file lasts. For MP4 and MOV, put `inpoint 1.5` and `outpoint 4` after a file name to choose a time range. A copy can start at an earlier keyframe. For a slideshow, use PNG or JPEG files of the same size and pixel format, specify a duration after each picture, and repeat the last file to hold it for its full duration. URLs are refused. bmpeg writes the joined tracks to a temporary file next to the output and removes it afterwards. Sound that is not copied is decoded file by file, so nothing is heard where two files meet. `-stream_loop -1` needs `-t` or `-shortest`.
 
 Cut a film or a recording into numbered pieces:
 
@@ -236,6 +239,8 @@ Cut a film or a recording into numbered pieces:
 bmpeg -i film.mp4 -c copy -map 0 -f segment -segment_time 10 -reset_timestamps 1 part%03d.mp4
 bmpeg -i talk.mp3 -c copy -f segment -segment_time 60 -segment_list parts.csv talk%03d.mp3
 ```
+
+Use `-segment_wrap 5` to reuse five filenames and `-segment_list_size 5` to keep only the last five entries in the final list. Zero disables either limit. The prefix in `-segment_list_entry_prefix clips/` changes the listed names only. Existing files still require `-y` on the first pass.
 
 A piece starts at the first key picture at or after each multiple of `-segment_time`, or at the times in `-segment_times 5,12.5`. Without `-c copy` the film is encoded once into a temporary file next to the output and then cut.
 
