@@ -858,6 +858,10 @@ def stream_choice():
     suite("stream_choice.py")
 
 
+def raw_sound():
+    suite("raw_sound.py")
+
+
 def ffprobe_output():
     suite("ffprobe_output.py")
 
@@ -961,6 +965,7 @@ with tempfile.TemporaryDirectory() as tmp:
     joins()
     sound_copies()
     stream_choice()
+    raw_sound()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()
