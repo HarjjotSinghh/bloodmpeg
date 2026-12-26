@@ -27,6 +27,21 @@ pub struct Info {
 
 pub struct Error { pub reason: str }
 
+/// How one macroblock is filtered, from the header of the slice that holds it.
+@derive(Copy)
+pub struct Rule {
+    /// FilterOffsetA and FilterOffsetB, already doubled.
+    pub alpha: i64
+    pub beta: i64
+    /// False for disable_deblocking_filter_idc 1: no edge of the macroblock is filtered.
+    pub filter: bool
+    /// False for idc 2: the left and top edges are not filtered where the neighbour is in another
+    /// slice.
+    pub across: bool
+    /// Identifies the slice. Neighbours with the same value are in the same slice.
+    pub slice: u64
+}
+
 /// Filter limits for one edge segment. `tc0` is unused at strength 4.
 @derive(Copy)
 struct Limits { alpha: i64, beta: i64, tc0: i64 }
@@ -62,8 +77,10 @@ const CHROMA_QP: [u8; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37,
 /// Far beyond any legal vector, and small enough that differences cannot overflow.
 const MAX_MV: i64 = 1 << 30
 
+@inline
 fn clip(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
 
+@inline
 fn abs(x: i64) -> i64 { if x < 0 { -x } else { x } }
 
 fn chroma_qp(qp: i64, offset: i64) -> i64 {
@@ -165,7 +182,8 @@ fn sample(mut px: [u8], q: u64, d: u64, bs: i64, m: Limits, luma: bool) {
 
 // All planes use the same boundary strength. Visit each block pair once,
 // preserving vertical-before-horizontal order within each independent plane.
-fn macroblock(mut px: [u8], blocks: [Info], width: u64, area: u64, left: u64, top: u64, o: Offsets) {
+priv fn macroblock(mut px: [u8], blocks: [Info], width: u64, area: u64, left: u64, top: u64, o: Offsets,
+              open_left: bool, open_top: bool) {
     let cols = width / 4
     let cw = width / 2
     for horizontal in [false, true] {
@@ -174,7 +192,7 @@ fn macroblock(mut px: [u8], blocks: [Info], width: u64, area: u64, left: u64, to
         let chroma_across = if horizontal { cw } else { 1 }
         let chroma_along = if horizontal { 1 } else { cw }
         for e in 0..4u64 {
-            if e == 0 && (if horizontal { top } else { left }) == 0 { continue }
+            if e == 0 && (if horizontal { top == 0 || !open_top } else { left == 0 || !open_left }) { continue }
             for k in 0..4u64 {
                 let x = left + (if horizontal { k } else { e })
                 let y = top + (if horizontal { e } else { k })
@@ -203,7 +221,7 @@ fn macroblock(mut px: [u8], blocks: [Info], width: u64, area: u64, left: u64, to
     }
 }
 
-fn check(pixels: [u8], width: u64, height: u64, blocks: [Info], o: Offsets) fails { Error } {
+fn check(pixels: [u8], width: u64, height: u64, blocks: [Info], chroma: i64) fails { Error } {
     if width == 0 || height == 0 || width % 16 != 0 || height % 16 != 0 {
         fail Error { reason: "picture size is not a positive multiple of 16" }
     }
@@ -214,10 +232,7 @@ fn check(pixels: [u8], width: u64, height: u64, blocks: [Info], o: Offsets) fail
     if blocks.len() != width / 4 * (height / 4) {
         fail Error { reason: "block count does not match the picture size" }
     }
-    for v in [o.alpha, o.beta] {
-        if v < -12 || v > 12 || v % 2 != 0 { fail Error { reason: "filter offset is not an even number in -12..12" } }
-    }
-    if o.chroma < -12 || o.chroma > 12 { fail Error { reason: "chroma QP offset is outside -12..12" } }
+    if chroma < -12 || chroma > 12 { fail Error { reason: "chroma QP offset is outside -12..12" } }
     for b in blocks {
         if !b.intra && (b.ref0 < -1 || b.ref1 < -1) { fail Error { reason: "reference picture ID is below -1" } }
         if !b.intra && b.ref0 == -1 && b.ref1 == -1 { fail Error { reason: "inter block has no reference picture" } }
@@ -243,10 +258,42 @@ pub fn filter(
     beta: i64,
     chroma_offset: i64,
 ) fails { Error } {
-    let o = Offsets { alpha, beta, chroma: chroma_offset }
-    check(pixels, width, height, blocks, o)?
+    // A picture this large cannot match any buffer, and `filter_ex` reports that.
+    let count = if width / 16 > 1 << 20 || height / 16 > 1 << 20 { 0 } else { width / 16 * (height / 16) }
+    let rules = Vec.filled(count, Rule { alpha, beta, filter: true, across: true, slice: 0 })
+    filter_ex(mut pixels, width, height, blocks, rules, chroma_offset)?
+}
+
+/// `filter` for pictures with several slices. `rules` has one entry per macroblock in raster order.
+/// A macroblock filters its own left and top edges with its own slice's offsets, 8.7, and a
+/// macroblock whose rule has `filter` false is left alone, though a later neighbour's edge may
+/// still change its samples.
+pub fn filter_ex(
+    mut pixels: [u8],
+    width: u64,
+    height: u64,
+    blocks: [Info],
+    rules: [Rule],
+    chroma_offset: i64,
+) fails { Error } {
+    check(pixels, width, height, blocks, chroma_offset)?
+    let mbs = width / 16
+    if rules.len() != mbs * (height / 16) { fail Error { reason: "rule count does not match the picture size" } }
+    for r in rules {
+        for v in [r.alpha, r.beta] {
+            if v < -12 || v > 12 || v % 2 != 0 { fail Error { reason: "filter offset is not an even number in -12..12" } }
+        }
+    }
     let size = width * height
     for my in 0..height / 16 {
-        for mx in 0..width / 16 { macroblock(mut pixels, blocks, width, size, mx * 4, my * 4, o) }
+        for mx in 0..mbs {
+            let at = my * mbs + mx
+            let r = rules[at]
+            if !r.filter { continue }
+            let o = Offsets { alpha: r.alpha, beta: r.beta, chroma: chroma_offset }
+            let open_left = mx > 0 && (r.across || rules[at - 1].slice == r.slice)
+            let open_top = my > 0 && (r.across || rules[at - mbs].slice == r.slice)
+            macroblock(mut pixels, blocks, width, size, mx * 4, my * 4, o, open_left, open_top)
+        }
     }
 }
