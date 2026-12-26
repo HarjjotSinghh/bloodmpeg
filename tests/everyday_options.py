@@ -153,4 +153,13 @@ args = ["-r", "10", "-i", "plain.mp4", "-an", "-bf", "0"]
 ff(*args, "ref.mp4")
 run(*args, "out.mp4")
 assert [p[0] for p in packets("ref.mp4")] == [p[0] for p in packets("out.mp4")]
+
+ff("-f", "lavfi", "-i", "sine=d=1", "tone.wav")
+for spec in ("async=1", "async=1000", "first_pts=0", "async=1:first_pts=0"):
+    args = ["-i", "tone.wav", "-af", "aresample=" + spec]
+    ff(*args, "ref.wav")
+    run(*args, "out.wav")
+    def pcm(path):
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-"])
+    assert pcm("tone.wav") == pcm("ref.wav") == pcm("out.wav")
 print(f"{checks} cases passed")
