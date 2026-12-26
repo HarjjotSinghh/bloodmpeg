@@ -297,9 +297,101 @@ def p010():
             got = subprocess.run([bmpeg, *args], input=partial, capture_output=True, timeout=45)
             check((got.returncode, got.stdout, bool(got.stderr)) ==
                   (ref.returncode, ref.stdout, bool(ref.stderr)), ("short P010", label, len(partial), got.stderr))
-    for src, opts in [(semi, ["-vf", "hflip"]), (semi, ["-pix_fmt", "yuv420p"]),
-                      ("nv12", ["-pix_fmt", semi]), (ten, ["-vf", "vflip", "-pix_fmt", semi])]:
+    for src, opts in [(semi, ["-vf", "hflip"]), (semi, ["-pix_fmt", "nv21"]),
+                      ("nv21", ["-pix_fmt", semi]), (ten, ["-vf", "vflip", "-pix_fmt", semi]),
+                      ("nv12", ["-vf", "hflip", "-pix_fmt", semi]), (semi, ["-vf", "hflip", "-pix_fmt", "yuv420p"])]:
         run(bmpeg, *raw, "-pix_fmt", src, "-s", "3x3", "-i", "-", *opts, *raw, "-", data=packed, bad=True)
+
+
+def p010_references(w, h, planar):
+    # Use the independent planar ten-bit stream. FFmpeg's planar-to-planar
+    # path restarts the same 2x2 rounding pattern on every plane. Its P010
+    # reader instead offsets planar V by one column, and uses byte positions
+    # in NV12. Verify all three layouts with integer arithmetic, no tolerance.
+    cw, ch = (w + 1) // 2, (h + 1) // 2
+    y, c = w*h, cw*ch
+    size = y + 2*c
+    base = bytearray(len(planar)//2)
+    split = bytearray(len(base))
+    nv = bytearray(len(base))
+    tail = bytearray(len(base))
+    for i, (code,) in enumerate(struct.iter_unpack("<H", planar)):
+        start, pos = divmod(i, size)
+        start *= size
+        if pos < y:
+            row, x = divmod(pos, w)
+            channel, column, stride, j = 0, x, w, i
+        else:
+            channel, offset = divmod(pos-y, c)
+            row, x = divmod(offset, cw)
+            column, stride = 2*x + channel, 2*cw
+            j = start + y + 2*offset + channel
+        bias = ((1, 2), (3, 0))[row % 2]
+        base[i] = min(255, (code + bias[x % 2]) // 4)
+        split[i] = min(255, (code + bias[(x + channel) % 2]) // 4)
+        nv[j] = min(255, (code + bias[column % 2]) // 4)
+        # FFmpeg 9.1's NV12 scalar tail maps code 400 to 231 instead of
+        # 100. This exact mapping was measured for all 1024 clean codes.
+        # Never accept this loss in bmpeg, even on frames narrower than 8.
+        tail[j] = ((16*code - code//16) & 255) if column >= stride - stride%8 else nv[j]
+    compare(raw_reference(w, h, "yuv420p10le", "yuv420p", planar), base, ("planar dither", w, h))
+    return {"nv12": nv, "yuv420p": split}, tail
+
+
+def check_camera_reference(w, h, dst, packed, expected, tail):
+    ref = raw_reference(w, h, "p010le", dst, packed)
+    if dst == "nv12" and w % 8 and ref != expected:
+        compare(ref, tail, ("FFmpeg 9.1 NV12 partial group", w, h))
+    else:
+        compare(ref, expected, ("direct P010 reduction", w, h, dst))
+
+
+def camera_p010():
+    raw = ["-f", "rawvideo"]
+    for w, h in [(640, 360), (641, 361), (96, 64), (7, 8), (17, 12), (16, 13), (17, 13), (3, 3), (3, 2), (2, 3)]:
+        streams = nv_fixture(w, h)
+        planar, packed = p010_fixture(w, h)
+        expanded = bytearray(len(packed))
+        expanded[1::2] = streams["nv12"]
+        references, tail = p010_references(w, h, planar)
+        for eight in ("nv12", "yuv420p"):
+            reduced = references[eight]
+            check_camera_reference(w, h, eight, packed, reduced, tail)
+            for src, dst, data, expected in [(eight, "p010le", streams[eight], expanded),
+                                              ("p010le", eight, packed, reduced)]:
+                label = (w, h, src, dst)
+                front = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", src, "-i"]
+                back = ["-pix_fmt", dst, *raw]
+                got = run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data)
+                compare(got, expected, ("camera samples", label))
+                if dst == "p010le":
+                    ref = raw_reference(w, h, src, dst, data)
+                    if src == "yuv420p" and ref != expected:
+                        # Accept only the verified pattern of an entire zero UV
+                        # pair at each odd right edge. Never pad the reference.
+                        codes = struct.pack(f"<{len(data)}H", *(x << 2 for x in streams["yuv420p"]))
+                        check_p010_loss(w, h, codes, expected, ref)
+                    else:
+                        compare(got, ref, ("camera direct FFmpeg", label))
+                Path("camera.in").write_bytes(data)
+                run(bmpeg, "-y", *front, "camera.in", *back, "camera.out")
+                compare(Path("camera.out").read_bytes(), expected, ("camera file", label))
+                size = len(expected) // 3
+                compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
+                        expected[:size], ("camera frame", label))
+                if dst == "p010le":
+                    compare(run(bmpeg, *raw, "-s", f"{w}x{h}", "-pix_fmt", dst, "-i", "-",
+                                "-pix_fmt", src, *raw, "-", data=got), data, ("camera round trip", label))
+                else:
+                    dirty = bytearray(data)
+                    dirty[::2] = bytes(x | 63 for x in dirty[::2])
+                    compare(run(bmpeg, *front, "-", *back, "-", data=dirty), expected, ("padding", label))
+                for length in (len(data) // 3 - 1, len(data) - 1):
+                    part = subprocess.run([bmpeg, *front, "-", *back, "-"], input=data[:length],
+                                          capture_output=True, timeout=45)
+                    complete = length // (len(data) // 3)
+                    check(part.returncode == (0 if complete else 69) and part.stderr and
+                          part.stdout == expected[:complete*size], ("short camera frame", label, length))
 
 
 def image_outputs():
@@ -363,6 +455,7 @@ with tempfile.TemporaryDirectory() as folder:
     ten_bit()
     p010()
     nv_camera()
+    camera_p010()
     image_outputs()
     image_inputs()
     graph()
