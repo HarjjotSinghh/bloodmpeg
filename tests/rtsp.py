@@ -1,5 +1,7 @@
 """RTSP input over loopback. Run python3 -B tests/rtsp.py /absolute/path/to/bmpeg."""
+from contextlib import ExitStack
 from pathlib import Path
+import re
 import socket
 import struct
 import sys
@@ -83,8 +85,66 @@ def framed(channel, data):
     return struct.pack(">BBH", 36, channel, len(data)) + data
 
 
+def datagrams(stack):
+    """Reserve an even/odd server pair without releasing either port."""
+    for _ in range(32):
+        with ExitStack() as attempt:
+            pair = [attempt.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) for _ in range(2)]
+            for peer in pair:
+                peer.settimeout(2)
+            pair[0].bind((HOST, 0))
+            port = pair[0].getsockname()[1]
+            try:
+                pair[1].bind((HOST, port ^ 1))
+            except OSError:
+                continue
+            stack.enter_context(attempt.pop_all())
+            return sorted(pair, key=lambda peer: peer.getsockname()[1])
+    raise AssertionError("no adjacent UDP ports")
+
+
+def udp_setup(stack, transport, peers, i):
+    match = re.fullmatch(r"RTP/AVP(?:/UDP)?;unicast;client_port=(\d+)-(\d+)", transport)
+    assert match, transport
+    client, ctrl = map(int, match.groups())
+    assert 0 < client < 65535 and client % 2 == 0 and ctrl == client + 1
+    assert all(client != port for _, port in peers.values())
+    pair = datagrams(stack)
+    server = pair[0].getsockname()[1]
+    for j, peer in enumerate(pair):
+        peers[4 + 2*i + j] = peer, client + j
+    profile = "RTP/AVP" if i == 0 else "RTP/AVP/UDP"
+    return f"{profile};unicast;client_port={client}-{ctrl};server_port={server}-{server + 1}"
+
+
+def udp_send(peers, mux, mode):
+    def send(channel, packet):
+        peer, port = peers[channel]
+        peer.sendto(packet, (HOST, port))
+
+    if mode == "udp_absent":
+        return
+    if mode == "udp_gap":
+        pictures = [p for _, c, p in mux if c == 4]
+        send(4, pictures[0])
+        send(4, pictures[2])
+        return
+    # A datagram from the wrong source port must never reach the RTP parser.
+    peers[5][0].sendto(b"wrong sender", (HOST, peers[4][1]))
+    for stamp, channel, packet in mux:
+        if mode == "udp_no_audio" and channel == 6:
+            continue
+        if mode == "udp_end" or stamp < 1.4:
+            send(channel, packet)
+    if mode == "udp_end":
+        for c in (4, 6):
+            first = next(p for _, channel, p in mux if channel == c)
+            send(c + 1, b"\x81\xcb\0\1" + first[8:12])
+
+
 def serve(sock, url, body, mux, mode):
-    with sock.makefile("rb") as reader:
+    peers = {}
+    with ExitStack() as stack, sock.makefile("rb") as reader:
         req = request(reader, "OPTIONS", url)
         if mode == "silent":
             assert not reader.read(1)
@@ -107,15 +167,24 @@ def serve(sock, url, body, mux, mode):
         session = "Session: test123;timeout=2\r\n"
         for i in range(2):
             req = request(reader, "SETUP", f"{url}/base/track{i}")
-            assert "RTP/AVP/TCP" in req["transport"] and "interleaved=" in req["transport"]
             if i:
                 assert req["session"] == "test123"
-            pair = f"{4 + 2*i}-{5 + 2*i}"
-            reply(sock, req, session + f"Transport: RTP/AVP/TCP;unicast;interleaved={pair}\r\n")
+            if mode.startswith("udp_"):
+                transport = udp_setup(stack, req["transport"], peers, i)
+            else:
+                assert "RTP/AVP/TCP" in req["transport"] and "interleaved=" in req["transport"]
+                transport = f"RTP/AVP/TCP;unicast;interleaved={4 + 2*i}-{5 + 2*i}"
+            reply(sock, req, session + f"Transport: {transport}\r\n")
         req = request(reader, "PLAY", url + "/base/")
         assert req["session"] == "test123"
         reply(sock, req, session)
-        if mode == "channel":
+        if mode in ("keep", "udp_keep"):
+            req = request(reader, "GET_PARAMETER", url + "/base/")
+            assert req["session"] == "test123"
+            reply(sock, req, session)
+        if peers:
+            udp_send(peers, mux, mode)
+        elif mode == "channel":
             sock.sendall(framed(14, mux[0][2]))
         elif mode == "sequence":
             video = [p for _, c, p in mux if c == 4]
@@ -143,10 +212,6 @@ def serve(sock, url, body, mux, mode):
             sock.sendall(framed(4, mux[0][2])[:-3])
             sock.shutdown(socket.SHUT_WR)
         else:
-            if mode == "keep":
-                req = request(reader, "GET_PARAMETER", url + "/base/")
-                assert req["session"] == "test123"
-                reply(sock, req, session)
             wire = b"".join(framed(c, p) for t, c, p in mux if mode == "end" or t < 1.4)
             if mode == "end":
                 wire += b"".join(framed(c + 1, b"\x81\xcb\0\1" + p[8:12])
@@ -155,7 +220,7 @@ def serve(sock, url, body, mux, mode):
             sock.sendall(wire[3:])
         req = request(reader, "TEARDOWN", url + "/base/")
         assert req["session"] == "test123"
-        if mode not in ("sequence", "truncated", "channel") and not mode.startswith("fu_"):
+        if mode not in ("sequence", "truncated", "channel", "udp_gap", "udp_absent", "udp_no_audio") and not mode.startswith("fu_"):
             reply(sock, req, session)
 
 
@@ -166,8 +231,10 @@ def exchange(folder, sdp, mux, mode, error="", ext="mp4"):
         server.listen()
         server.settimeout(6)
         url = f"rtsp://{HOST}:{server.getsockname()[1]}/movie"
-        limit = [] if mode == "end" else ["-t", "1"]
-        args = [*BM, "-rtsp_transport", "tcp", "-timeout", "3000000", "-i", url, *limit, "-c", "copy", out]
+        limit = [] if mode in ("end", "udp_end") else ["-t", "1"]
+        transport = "udp" if mode.startswith("udp_") else "tcp"
+        timeout = "500000" if mode in ("udp_absent", "udp_no_audio") else "3000000"
+        args = [*BM, "-rtsp_transport", transport, "-timeout", timeout, "-i", url, *limit, "-c", "copy", out]
         with process(args) as p:
             try:
                 with server.accept()[0] as sock:
@@ -216,6 +283,11 @@ def copies(folder, codec):
             compare_copy(exchange(folder, sdp, mux, "bounded", ext=ext), ref, codec)
         yield f"{codec} + AAC to {ext}", check
 
+        def check_udp(ext=ext):
+            ref = reference.with_suffix("." + ext)
+            compare_copy(exchange(folder, sdp, mux, "udp_copy", ext=ext), ref, codec)
+        yield f"UDP {codec} + AAC to {ext}", check_udp
+
     if codec == "hevc":
         for mode, reason in [("fu_missing", "FU order"), ("fu_both", "FU order"),
                              ("fu_marker", "unfinished"), ("fu_changed", "FU header")]:
@@ -224,8 +296,8 @@ def copies(folder, codec):
 
     yield "keep", lambda: compare_copy(exchange(folder, sdp, mux, "keep"), reference)
 
-    def complete():
-        got = exchange(folder, sdp, mux, "end")
+    def complete(mode):
+        got = exchange(folder, sdp, mux, mode)
         same_packets(packets(got), packets(src), "H.264")
         assert decode(got, True) == decode(src, True)
         # The RTP muxer may keep its last partially filled audio packet.
@@ -234,7 +306,12 @@ def copies(folder, codec):
         expected = [(dts - all_audio[0][0], pts - all_audio[0][1], *rest)
                     for dts, pts, *rest in all_audio[:sent]]
         same_packets(packets(got, "a"), expected, "AAC")
-    yield "end", complete
+    yield "end", lambda: complete("end")
+    yield "UDP keep-alive", lambda: compare_copy(exchange(folder, sdp, mux, "udp_keep"), reference)
+    yield "UDP missing audio", lambda: exchange(folder, sdp, mux, "udp_no_audio", "media timed out")
+    yield "UDP RTCP BYE", lambda: complete("udp_end")
+    yield "UDP sequence gap", lambda: exchange(folder, sdp, mux, "udp_gap", "sequence gap")
+    yield "UDP silence", lambda: exchange(folder, sdp, mux, "udp_absent", "media timed out")
 
     for mode, reason in [("channel", "unknown interleaved"), ("cseq", "CSeq"), ("unauthorized", "401"),
                          ("sequence", "sequence"), ("silent", "timed out"), ("oversized", "too long"),
