@@ -18,6 +18,26 @@ def clip(work, size="96x64", seconds="0.8"):
     return out
 
 
+def palette_source(src):
+    """Give FFmpeg the same RGB samples before quantization on every CPU.
+
+    A one-level shift before palettegen can change every subsequent dither
+    choice. Keep the actual H.264 input to bmpeg and compare palettes exactly.
+    """
+    pixels = t.rgb601(t.planes(src, "yuv420p"), 96, 64)
+    native = t.planes(src, "rgb24")
+    t.check_rgb601(pixels, native)
+    if pixels == native:
+        return src
+    raw = src.with_suffix(".rgb")
+    raw.write_bytes(pixels)
+    movie = src.with_suffix(".nut")
+    t.ffmpeg("-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "96x64", "-framerate", "25",
+             "-i", raw, "-c:v", "copy", movie)
+    assert t.planes(movie, "rgb24") == pixels
+    return movie
+
+
 def rgba(path):
     return t.planes(path, "rgba")
 
@@ -42,9 +62,10 @@ def psnr(a, b):
 def check_palettes(work):
     """The palette picture is the one of FFmpeg, colour by colour."""
     src, got, want = clip(work), work / "got.png", work / "want.png"
+    ref = palette_source(src)
     for options in ["", "=max_colors=16", "=max_colors=256:reserve_transparent=0", "=stats_mode=diff", "=max_colors=2:reserve_transparent=0",
                     "=transparency_color=red:max_colors=40", "=max_colors=5:stats_mode=diff"]:
-        t.ffmpeg("-i", src, "-vf", f"palettegen{options}", "-frames:v", "1", want)
+        t.ffmpeg("-i", ref, "-vf", f"palettegen{options}", "-frames:v", "1", want)
         t.bmpeg("-y", "-i", src, "-vf", f"palettegen{options}", got)
         assert sheets(got) == sheets(want), options
 
@@ -52,11 +73,12 @@ def check_palettes(work):
 def check_dithers(work):
     """Every way to spread the error gives the pictures of FFmpeg from the same palette file."""
     src, sheet, got, want = clip(work), work / "sheet.png", work / "got.gif", work / "want.gif"
-    t.ffmpeg("-i", src, "-vf", "palettegen=max_colors=24", "-frames:v", "1", sheet)
+    ref = palette_source(src)
+    t.ffmpeg("-i", ref, "-vf", "palettegen=max_colors=24", "-frames:v", "1", sheet)
     for options in ["", "=none", "=bayer", "=bayer:bayer_scale=0", "=dither=bayer:bayer_scale=5", "=floyd_steinberg", "=sierra2", "=sierra2_4a",
                     "=heckbert", "=sierra3", "=burkes", "=atkinson", "=diff_mode=rectangle", "=dither=none:diff_mode=rectangle"]:
         graph = f"paletteuse{options}".replace("=none", "=dither=none").replace("=dither=dither", "=dither")
-        t.ffmpeg("-i", src, "-i", sheet, "-filter_complex", graph, want)
+        t.ffmpeg("-i", ref, "-i", sheet, "-filter_complex", graph, want)
         t.bmpeg("-y", "-i", src, "-i", sheet, "-filter_complex", graph, got)
         assert rgba(got) == rgba(want), graph
         assert times(got) == times(want), (graph, times(got), times(want))
@@ -65,10 +87,11 @@ def check_dithers(work):
 def check_recipe(work):
     """The usual one-line recipe, as -vf and as -filter_complex, exact as long as nothing is scaled."""
     src, got, want = clip(work), work / "got.gif", work / "want.gif"
+    ref = palette_source(src)
     for flag, graph in [("-vf", RECIPE), ("-vf", "fps=10," + RECIPE), ("-filter_complex", "[0:v]fps=10," + RECIPE),
                         ("-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:diff_mode=rectangle"),
                         ("-vf", "split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1")]:
-        t.ffmpeg("-i", src, flag, graph, want)
+        t.ffmpeg("-i", ref, flag, graph, want)
         t.bmpeg("-y", "-i", src, flag, graph, got)
         assert rgba(got) == rgba(want), graph
         assert times(got) == times(want), (graph, times(got), times(want))
@@ -126,7 +149,8 @@ def check_transparent(work):
 def check_pictures(work):
     """A picture of paletteuse can go to PNG and on through other filters."""
     src, got, want = clip(work), work / "got.png", work / "want.png"
-    t.ffmpeg("-i", src, "-vf", RECIPE, "-frames:v", "1", want)
+    ref = palette_source(src)
+    t.ffmpeg("-i", ref, "-vf", RECIPE, "-frames:v", "1", want)
     t.bmpeg("-y", "-i", src, "-vf", RECIPE, "-frames:v", "1", got)
     assert t.planes(got, "rgb24") == t.planes(want, "rgb24")
     t.bmpeg("-y", "-i", src, "-vf", RECIPE + ",hflip", work / "flip.mp4")
