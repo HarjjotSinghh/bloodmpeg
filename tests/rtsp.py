@@ -131,6 +131,33 @@ def udp_setup(stack, transport, peers, i):
     return f"{profile};unicast;client_port={client}-{ctrl};server_port={server}-{server + 1}"
 
 
+def disorder(mux, mode):
+    """Perturb both RTP sequences independently, preserving the interleave."""
+    wire = list(mux)
+    replay = {}
+    for channel in (4, 6):
+        slots = [i for i, (stamp, c, _) in enumerate(wire) if c == channel and stamp < 1.4]
+        assert len(slots) >= 8
+        if mode == "udp_wrap":
+            for seq, i in enumerate(slots, 65531):
+                stamp, c, p = wire[i]
+                wire[i] = stamp, c, p[:2] + struct.pack(">H", seq % 65536) + p[4:]
+        if mode in ("udp_swap", "udp_wrap"):
+            # Reverse the first pair and another pair crossing 65535 -> 0.
+            for a, b in [(0, 1), (4, 5)]:
+                i, j = slots[a], slots[b]
+                wire[i], wire[j] = wire[j], wire[i]
+        if mode in ("udp_duplicate", "udp_wrap"):
+            # Duplicates before delivery and after the decoder advanced.
+            replay[slots[0]] = wire[slots[0]]
+            replay[slots[4]] = wire[slots[4]]
+            replay[slots[7]] = wire[slots[1]]
+    for i, item in enumerate(wire):
+        yield item
+        if i in replay:
+            yield replay[i]
+
+
 def udp_send(peers, mux, mode):
     def send(channel, packet):
         peer, port = peers[channel]
@@ -138,11 +165,20 @@ def udp_send(peers, mux, mode):
 
     if mode == "udp_absent":
         return
-    if mode == "udp_gap":
-        pictures = [p for _, c, p in mux if c == 4]
-        send(4, pictures[0])
-        send(4, pictures[2])
+    if mode in ("udp_gap", "udp_audio_gap", "udp_gap_bye", "udp_conflict"):
+        channel = 6 if mode == "udp_audio_gap" else 4
+        data = [p for _, c, p in mux if c == channel]
+        first = data[0]
+        send(channel, first)
+        if mode == "udp_conflict":
+            send(channel, first[:-1] + bytes([first[-1] ^ 1]))
+        else:
+            send(channel, data[2])
+        if mode == "udp_gap_bye":
+            send(channel + 1, b"\x81\xcb\0\1" + first[8:12])
         return
+    if mode in ("udp_swap", "udp_duplicate", "udp_wrap"):
+        mux = disorder(mux, mode)
     # A datagram from the wrong source port must never reach the RTP parser.
     peers[5][0].sendto(b"wrong sender", (HOST, peers[4][1]))
     for stamp, channel, packet in mux:
@@ -249,7 +285,8 @@ def serve(sock, url, body, mux, mode):
             sock.sendall(wire[3:])
         req = request(reader, "TEARDOWN", url + "/base/")
         assert req["session"] == "test123"
-        errors = ("sequence", "truncated", "channel", "udp_gap", "udp_absent", "udp_no_audio", "missing_depth")
+        errors = ("sequence", "truncated", "channel", "udp_gap", "udp_absent", "udp_no_audio",
+                  "udp_audio_gap", "udp_gap_bye", "udp_conflict", "missing_depth")
         if mode not in errors and not mode.startswith("fu_"):
             reply(sock, req, session)
 
@@ -318,6 +355,15 @@ def copies(folder, codec):
             compare_copy(exchange(folder, sdp, mux, "udp_copy", ext=ext), ref, codec)
         yield f"UDP {codec} + AAC to {ext}", check_udp
 
+    for mode in ("udp_swap", "udp_duplicate", "udp_wrap"):
+        def reordered(mode=mode):
+            got = exchange(folder, sdp, mux, mode)
+            # The ordered UDP copy above must match FFmpeg. Require identical
+            # packet hashes, DTS/PTS and decoded pictures and samples here.
+            compare_copy(got, folder / "udp_copy.mp4", codec, tolerance=0)
+        yield f"{mode} {codec} + AAC", reordered
+    yield f"UDP {codec} gap at BYE", lambda: exchange(folder, sdp, mux, "udp_gap_bye", "sequence gap")
+
     if codec == "hevc":
         yield "HEVC missing reorder depth", lambda: exchange(folder, sdp, mux, "missing_depth", "VPS reorder depth")
         for mode, reason in [("fu_missing", "FU order"), ("fu_both", "FU order"),
@@ -342,6 +388,8 @@ def copies(folder, codec):
     yield "UDP missing audio", lambda: exchange(folder, sdp, mux, "udp_no_audio", "media timed out")
     yield "UDP RTCP BYE", lambda: complete("udp_end")
     yield "UDP sequence gap", lambda: exchange(folder, sdp, mux, "udp_gap", "sequence gap")
+    yield "UDP AAC gap", lambda: exchange(folder, sdp, mux, "udp_audio_gap", "sequence gap")
+    yield "UDP conflicting duplicate", lambda: exchange(folder, sdp, mux, "udp_conflict", "conflicting RTP duplicate")
     yield "UDP silence", lambda: exchange(folder, sdp, mux, "udp_absent", "media timed out")
 
     for mode, reason in [("channel", "unknown interleaved"), ("cseq", "CSeq"), ("unauthorized", "401"),
