@@ -230,6 +230,23 @@ def whole_waves():
     print(f"PASS {len(cases)} pictures with showwavespic", flush=True)
 
 
+def usual():
+    """The common form without a file: only the reports count."""
+    pairs()
+    two = [*i("poor.mp4"), *i("fine.mp4")]
+    cases = [("cropdetect", i("boxed.mp4"), "-vf", "cropdetect"), ("blackdetect", i("dark.mp4"), "-vf", "blackdetect=d=0.05"),
+             ("freezedetect", i("still.mp4"), "-vf", "freezedetect=n=0.003:d=0.5"),
+             ("psnr", two, "-lavfi", "psnr"), ("ssim", two, "-lavfi", "[0:v][1:v]ssim"), ("identity", two, "-filter_complex", "identity")]
+    for name, inputs, option, spec in cases:
+        end = ["-an", "-f", "null", "-"]
+        ref = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", *inputs, option, spec, *end], check=True, capture_output=True, timeout=300).stderr
+        got = base.bmpeg(*inputs, option, spec, *end)
+        assert got.returncode == 0, (name, got.stderr[-600:])
+        ours, theirs = report(got.stderr, name), report(ref, name)
+        assert theirs and ours == theirs, (name, "ours", ours[-3:], "FFmpeg", theirs[-3:])
+    print(f"PASS {len(cases)} reports without an output file", flush=True)
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
              "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
@@ -246,4 +263,4 @@ def refusals():
 
 
 if __name__ == "__main__":
-    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, equal_share, alikes, cycles, waves, whole_waves, refusals))
+    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, equal_share, alikes, cycles, waves, whole_waves, usual, refusals))
