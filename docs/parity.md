@@ -121,7 +121,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | lut, lutrgb, lutyuv, geq, colorkey, chromakey, noise, lenscorrection, perspective, deshake | done | `pixel_filters.py` | `perspective` with `eval=frame` is refused |
 | blend, tblend, xstack | done | `pixel_filters.py`, `graphs.py` | |
 | showinfo | done | `show_info.py` | |
-| `-f lavfi` sources | partial | `sources.py`, `sound_sources.py` | Pictures: `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2`. Sound sources include `sine`, `anullsrc` and `aevalsrc` with sample number, time and rate. Expressions support mono, stereo and 5.1. `anoisesrc` generates mono white noise with an explicit seed. No stateful expressions, loops or combined picture and sound in one source text |
+| `-f lavfi` sources | partial | `sources.py`, `sound_sources.py` | Pictures: `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2`. Sound sources include `sine`, `anullsrc` and `aevalsrc` with sample number, time and rate. Expressions support mono, stereo and 5.1. `anoisesrc` generates mono white or pink noise with an explicit seed. No stateful expressions, loops or combined picture and sound in one source text |
 | yadif, bwdif, interlace, tinterlace, setfield, fieldorder | done | `interlace.py` | Exact on yuv420p. `interlace` refuses interlaced input, `fieldorder` refuses odd heights |
 | framerate, thumbnail | done | `rate_filters.py` | Exact on yuv420p |
 | cropdetect, blackdetect, blackframe, freezedetect | done | `measure_filters.py` | `cropdetect`: `mode=black` only |
