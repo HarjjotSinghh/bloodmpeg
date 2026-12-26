@@ -1,0 +1,158 @@
+namespace rtsp
+
+// RTP after interleaving. No packet reordering is expected on TCP.
+const MAX_FRAME: u64 = 8388608
+const WRAP: u64 = 4294967296
+
+pub struct Frame { pub ticks: u64, pub data: Vec<u8>, pub key: bool }
+
+fn num(b: [u8], pos: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v * 256 + b[pos + i].to_u64() }
+    v
+}
+
+pub fn Track.complete(t: Track) -> bool { t.fragment.is_empty() && t.picture.is_empty() }
+
+/// Keep one access unit in decode order. The RTP clock is presentation time.
+priv fn nal(mut t: Track, data: [u8]) fails { Error } {
+    check(!data.is_empty() && data[0] & 128 == 0, "invalid H.264 NAL")?
+    let kind = data[0] & 31
+    check(kind >= 1 && kind <= 23, "unsupported H.264 NAL")?
+    if kind == 7 || kind == 8 {
+        check(data.len() <= 65535, "oversized AVC settings")?
+        if kind == 7 {
+            check(data.len() >= 4 && (t.sps.is_empty() || std.bytes.eq(data, t.sps)), "invalid or changed SPS")?
+            t.sps = data.to_vec()
+        } else {
+            check(data.len() >= 2 && (t.pps.is_empty() || std.bytes.eq(data, t.pps)), "invalid or changed PPS")?
+            t.pps = data.to_vec()
+        }
+    }
+    check(t.picture.len() + 4 + data.len() <= MAX_FRAME, "RTP picture exceeds 8 MiB")?
+    t.picture.push_u32_be(data.len().to_u32())
+    t.picture.push_bytes(data)
+    if kind <= 5 { t.slice_seen = true }
+    if kind == 5 { t.key = true }
+}
+
+priv fn video(mut t: Track, data: [u8], marker: bool) -> Vec<Frame> fails { Error } {
+    let kind = data[0] & 31
+    check(kind == 28 || t.fragment.is_empty(), "interrupted FU-A")?
+    if kind == 24 {
+        let at: u64 = 1
+        check(data.len() > 1, "empty STAP-A")?
+        while at < data.len() {
+            check(at + 2 <= data.len(), "short STAP-A")?
+            let n = num(data, at, 2)
+            at += 2
+            check(n > 0 && at + n <= data.len(), "bad STAP-A size")?
+            nal(mut t, data[at..at + n])?
+            at += n
+        }
+    } else if kind == 28 {
+        check(data.len() > 2 && data[1] & 32 == 0, "short or malformed FU-A")?
+        let start = data[1] & 128 != 0
+        let end = data[1] & 64 != 0
+        let header = (data[0] & 224) | (data[1] & 31)
+        check(start == t.fragment.is_empty() && !(start && end), "bad FU-A order")?
+        if start { t.fragment.push(header) }
+        check(t.fragment[0] == header && t.fragment.len() + data.len() <= MAX_FRAME, "bad FU-A header or size")?
+        t.fragment.push_bytes(data[2..data.len()])
+        if end {
+            let full = std.mem.take(mut t.fragment)
+            nal(mut t, full)?
+        }
+    } else { nal(mut t, data)? }
+    if !marker { return [] }
+    check(t.fragment.is_empty(), "unfinished FU-A")?
+    if !t.slice_seen { t.picture.clear(); return [] }
+    check(!t.sps.is_empty() && !t.pps.is_empty(), "missing H.264 parameter sets")?
+    let key = t.key
+    t.key = false
+    t.slice_seen = false
+    [Frame { ticks: t.ticks, key, data: std.mem.take(mut t.picture) }]
+}
+
+/// MPEG4-GENERIC AAC-hbr with 13-bit sizes and three-bit indices.
+priv fn audio(mut t: Track, data: [u8], marker: bool) -> Vec<Frame> fails { Error } {
+    check(data.len() >= 4, "short AAC payload")?
+    let bits = num(data, 0, 2)
+    check(bits > 0 && bits % 16 == 0 && bits / 8 + 2 < data.len(), "invalid AU headers")?
+    let count = bits / 16
+    let at = 2 + bits / 8
+    let frames: Vec<Frame> = []
+    for i in 0..count {
+        let head = num(data, 2 + i * 2, 2)
+        let n = head >> 3
+        check(head & 7 == 0 && n > 0, "unsupported AAC size or index")?
+        let ticks = t.ticks + i * 1024
+        if count == 1 && (!marker || !t.fragment.is_empty()) {
+            check(t.fragment.len() + data.len() - at <= n, "oversized AAC fragment")?
+            t.fragment.push_bytes(data[at..data.len()])
+            if !marker { return [] }
+            check(t.fragment.len() == n, "unfinished AAC fragment")?
+            frames.push(Frame { ticks, data: std.mem.take(mut t.fragment), key: true })
+            return frames
+        }
+        check(t.fragment.is_empty() && marker && at + n <= data.len(), "bad AAC packet size")?
+        frames.push(Frame { ticks, data: data[at..at + n].to_vec(), key: true })
+        at += n
+    }
+    check(at == data.len(), "extra AAC payload")?
+    frames
+}
+
+pub fn Track.packet(mut t: Track, b: [u8]) -> Vec<Frame> fails { Error } {
+    check(!t.ended && b.len() >= 12 && b[0] >> 6 == 2 && (b[1] & 127).to_u64() == t.payload, "invalid RTP header")?
+    let at = 12 + (b[0] & 15).to_u64() * 4
+    if b[0] & 16 != 0 {
+        check(at + 4 <= b.len(), "short RTP extension")?
+        at += 4 + num(b, at + 2, 2) * 4
+    }
+    let end = b.len()
+    if b[0] & 32 != 0 {
+        let pad = b[end - 1].to_u64()
+        check(pad > 0 && pad < end, "invalid RTP padding")?
+        end -= pad
+    }
+    check(at < end, "missing RTP payload")?
+    let seq = num(b, 2, 2)
+    let stamp = num(b, 4, 4)
+    let source = num(b, 8, 4)
+    if t.next is .Some(expected) {
+        check(expected == seq, "RTP sequence gap")?
+        check(t.source == source, "RTP source changed")?
+        check(stamp == t.last || t.complete(), "RTP timestamp changed inside a frame")?
+        let delta = (stamp + WRAP - t.last) % WRAP
+        if delta > WRAP / 2 {
+            check(t.video && WRAP - delta <= t.ticks && WRAP - delta <= t.rate * 60, "RTP timestamp reversed")?
+            t.ticks -= WRAP - delta
+        } else {
+            check(delta <= t.rate * 3600 && t.ticks + delta <= t.rate * 4000000, "RTP timestamp jump")?
+            t.ticks += delta
+        }
+    }
+    t.source = source
+    t.last = stamp
+    t.next = .Some((seq + 1) % 65536)
+    let marker = b[1] & 128 != 0
+    if t.video { return video(mut t, b[at..end], marker)? }
+    audio(mut t, b[at..end], marker)?
+}
+
+/// RTCP BYE may follow a sender report in a compound packet.
+pub fn Track.report(mut t: Track, b: [u8]) fails { Error } {
+    let at: u64 = 0
+    while at < b.len() {
+        check(at + 4 <= b.len() && b[at] >> 6 == 2, "short RTCP header")?
+        let end = at + 4 + num(b, at + 2, 2) * 4
+        check(end <= b.len(), "bad RTCP length")?
+        if b[at + 1] == 203 {
+            let count = (b[at] & 31).to_u64()
+            check(at + 4 + count * 4 <= end, "short RTCP BYE")?
+            for i in 0..count { if num(b, at + 4 + i * 4, 4) == t.source { t.ended = true } }
+        }
+        at = end
+    }
+}
