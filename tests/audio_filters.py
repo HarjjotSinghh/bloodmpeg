@@ -213,6 +213,49 @@ def resample_cases():
     return len(cases) + 1 + len(after)
 
 
+def loudness(path):
+    """The RMS level in dB of the middle of a sound, decoded by FFmpeg."""
+    raw = work / "level.raw"
+    done = ffmpeg("-ss", "0.3", "-t", "0.4", "-i", path, "-map", "0:a", "-f", "s16le", raw)
+    assert done.returncode == 0, done.stderr
+    values = struct.unpack("<%dh" % (raw.stat().st_size // 2), raw.read_bytes())
+    return 10 * math.log10(sum(v * v for v in values) / len(values))
+
+
+def level_cases():
+    """-ac into lossy codecs. FFmpeg mixes between floats at full gain and is quieter elsewhere, so
+    the level depends on the source and on the encoder. The coded sounds differ by a little."""
+    stereo = "0.2*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)"
+    six = "|".join(f"0.1*sin(2*PI*{f}*t)" for f in (440, 440, 440, 60, 440, 440)) + ":c=5.1"
+    codecs = os.environ.get("BMPEG_TEST_CODECS") == "1"
+    outputs = ["m4a", "wav"] + (["mp3", "opus"] if codecs else [])
+    sources = [(stereo, "16.wav", "pcm_s16le"), (stereo, "24.wav", "pcm_s24le"), (stereo, "f.wav", "pcm_f32le"),
+               (stereo, "a.m4a", "aac"), (six, "16.wav", "pcm_s16le"), (six, "f.wav", "pcm_f32le"),
+               (six, "a.m4a", "aac"), (six, "a.ac3", "ac3")]
+    if codecs:
+        sources += [(stereo, "m.mp3", "libmp3lame"), (stereo, "o.opus", "libopus")]
+    count = 0
+    for number, (wave, suffix, codec) in enumerate(sources):
+        source = work / f"level{number}{suffix}"
+        made = ffmpeg("-f", "lavfi", "-i", f"aevalsrc={wave}:s=48000:d=1", "-c:a", codec, source)
+        assert made.returncode == 0, made.stderr
+        for channels in ("1", "2") if wave is six else ("1",):
+            for suffix in outputs:
+                ours, theirs = work / f"level.{suffix}", work / f"wanted.{suffix}"
+                ours.unlink(missing_ok=True)
+                bmpeg("-i", source, "-ac", channels, ours)
+                done = ffmpeg("-i", source, "-ac", channels, theirs)
+                assert done.returncode == 0, done.stderr
+                gap = loudness(ours) - loudness(theirs)
+                assert abs(gap) < 0.3, (source.name, channels, suffix, gap)
+                count += 1
+    # A filter that reports runs on the mix of more than two channels.
+    noted = bmpeg("-i", work / "level4" "16.wav", "-af", "volumedetect", "-ac", "2", work / "noted.m4a")
+    assert b"max_volume" in noted.stderr, noted.stderr
+    print(f"ok {count + 1} mix level cases")
+    return count + 1
+
+
 def chain_with_filters():
     """New filters before and after pass filters must keep the order FFmpeg applies them in."""
     stereo = work / "s44.wav"
@@ -342,7 +385,7 @@ def main():
         rng = random.Random(7)
         write_wav(work / "neg.wav", 2, 8000, [rng.choice([-32768, -20001, -3, -2, -1, 0, 1, 2, 5, 17000, 32767])
                                               for _ in range(4000)] * 1)
-        total = (exact_cases() + biquad_cases() + resample_cases() + chain_with_filters()
+        total = (exact_cases() + biquad_cases() + resample_cases() + level_cases() + chain_with_filters()
                  + silence_cases() + flac_output() + refusals())
         print(f"ok {total} cases")
 
