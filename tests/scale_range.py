@@ -36,11 +36,11 @@ def frames(path):
     return ff("-i", path, "-f", "rawvideo", "-")
 
 
-def compare(source, spec, graph=False):
+def compare(source, spec, graph=""):
     global checks
     args = ["-i", source]
     if graph:
-        args += ["-filter_complex", "[0:v]" + spec + "[v]", "-map", "[v]"]
+        args += ["-filter_complex", "[0:v]" + spec + graph, "-map", graph]
     else:
         args += ["-vf", spec]
     args += ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "0"]
@@ -65,14 +65,16 @@ for name, mark in (("untagged", "null"), ("tv", "setparams=range=tv:colorspace=b
         for size in ("", "48:32:"):
             chain = f"scale={size}out_range={dest}"
             compare(path, chain)
-            compare(path, chain, graph=True)
+            compare(path, chain, graph="[v]")
+        # [out] also exercises the single-input graph planner.
+        compare(path, "scale=out_range=" + dest, graph="[out]")
         compare(path, "scale=out_range=pc,hflip,scale=out_range=" + dest)
-        compare(path, "scale=out_range=tv,scale=out_range=" + dest, graph=True)
+        compare(path, "scale=out_range=tv,scale=out_range=" + dest, graph="[v]")
     compare(path, "scale=in_range=tv:out_range=pc")
     compare(path, "scale=in_range=pc:out_range=tv")
     compare(path, "scale=in_range=auto:out_range=pc")
     # A null node requests the graph engine. FPS divides the simple chain into stages.
-    compare(path, "null,scale=out_range=tv", graph=True)
+    compare(path, "null,scale=out_range=tv", graph="[v]")
     compare(path, "scale=out_range=pc,fps=4,scale=out_range=tv")
 
 # The file header is the only source of the range for Y4M.
@@ -80,6 +82,9 @@ ff("-i", "pc.mp4", "-pix_fmt", "yuv420p", "-color_range", "pc", "full.y4m")
 assert b"XCOLORRANGE=FULL" in Path("full.y4m").read_bytes().splitlines()[0]
 compare("full.y4m", "scale=out_range=tv")
 compare("full.y4m", "scale=out_range=pc")
+compare("full.y4m", "scale=in_range=tv:out_range=pc")
+compare("pc.mp4", "scale=out_range=tv,format=yuv420p,scale=out_range=pc")
+compare("pc.mp4", "scale=out_range=tv,scale=out_range=pc")
 
 for bad in ("out_range=most", "in_range=bogus:out_range=pc", "out_range=3"):
     run("-i", "pc.mp4", "-vf", "scale=" + bad, "bad.mp4", reject=True)
