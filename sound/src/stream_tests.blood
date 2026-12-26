@@ -1,0 +1,300 @@
+namespace sound
+
+/// A short stereo WAV with a pattern in it.
+fn pattern(frames: u64, channels: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..frames * channels {
+        let x = ((i * 7919 + i / 3 * 104729) % 60011).to_u16()
+        v.push_u16_le(x)
+    }
+    v
+}
+
+fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.slice.to_vec(bytes))?
+}
+
+fn drain(mut s: PcmSource, step: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    while s.read(step, mut all)? > 0 { }
+    all.into_vec()
+}
+
+struct Got {
+    frames: u64
+    rate: u64
+    channels: u64
+    parts: Vec<Vec<u8>>
+}
+
+/// For each pair in `plan` (first sample, step) seeks there and reads to the end in pieces of that many samples. Closes the file.
+fn run(move s: PcmSource, plan: [u64]) -> Got needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let parts: Vec<Vec<u8>> = []
+    let got = Got { frames: s.frames, rate: s.rate, channels: s.channels, parts: [] }
+    try {
+        let i: u64 = 0
+        while i < plan.len() {
+            s.seek(plan[i])?
+            parts.push(drain(mut s, plan[i + 1])?)
+            i += 2
+        }
+    } catch { e => { s.close(); fail e } }
+    s.close()
+    got.parts = parts
+    got
+}
+
+test "a WAV file reads in pieces of any size" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for channels in [1u64, 2u64] {
+            let pcm = pattern(10007, channels)
+            let wav = pcm_to_wav(pcm, 44100, channels.to_u8())?
+            save("$dir/a.wav", wav)?
+            let g = run(PcmSource.open("$dir/a.wav")?, [0, 1000, 5000, 77])?
+            assert g.rate == 44100 && g.channels == channels && g.frames == 10007
+            assert g.parts[0] == pcm
+            assert g.parts[1] == std.slice.to_vec(pcm[5000 * channels * 2..pcm.len()])
+        }
+    }
+}
+
+/// A WAV file with the given riff size, a LIST chunk of odd length, and a data chunk of the given size.
+fn odd_wav(riff_size: u64, data_size: u64, pcm: [u8]) -> Vec<u8> {
+    let v = std.bytes.of_str("RIFF")
+    put32(mut v, riff_size)
+    for b in std.bytes.of_str("WAVE") { v.push(b) }
+    chunk(mut v, "fmt ", fmt_body(1, 2, 48000, 16))
+    chunk(mut v, "LIST", [1, 2, 3])
+    for b in std.bytes.of_str("data") { v.push(b) }
+    put32(mut v, data_size)
+    v.push_bytes(pcm)
+    v
+}
+
+test "a WAV file with a streamed size and odd chunks reads as the in-memory reader does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let pcm = pattern(3000, 2)
+        save("$dir/streamed.wav", odd_wav(0xffffffff, 0xffffffff, pcm))?
+        let g = run(PcmSource.open("$dir/streamed.wav")?, [0, 4096])?
+        assert g.frames == 3000
+        assert g.parts[0] == pcm
+        let plain = odd_wav(4 + 24 + 12 + 8 + pcm.len(), pcm.len(), pcm)
+        save("$dir/plain.wav", plain)?
+        let p = run(PcmSource.open("$dir/plain.wav")?, [0, 4096])?
+        assert p.frames == 3000 && p.rate == 48000 && p.parts[0] == pcm
+        assert wav_pcm(plain)?.bytes == pcm
+    }
+}
+
+test "an RF64 file reads with the sizes from its ds64 chunk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let pcm = pattern(3000, 2)
+        let big = std.bytes.of_str("RF64")
+        put32(mut big, 0xffffffff)
+        for b in std.bytes.of_str("WAVEds64") { big.push(b) }
+        put32(mut big, 28)
+        big.push_u64_le(4 + 36 + 24 + 8 + pcm.len())
+        big.push_u64_le(pcm.len())
+        big.push_u64_le(3000)
+        put32(mut big, 0)
+        chunk(mut big, "fmt ", fmt_body(1, 2, 48000, 16))
+        for b in std.bytes.of_str("data") { big.push(b) }
+        put32(mut big, 0xffffffff)
+        big.push_bytes(pcm)
+        save("$dir/big.wav", big)?
+        let r = run(PcmSource.open("$dir/big.wav")?, [0, 999])?
+        assert r.frames == 3000 && r.rate == 48000
+        assert r.parts[0] == pcm
+        // A file that stops short of the sizes it declares is refused.
+        save("$dir/cut.wav", big[0..big.len() - 10])?
+        assert !(opens("$dir/cut.wav")?)
+    }
+}
+
+fn opens(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = run(PcmSource.open(path)?, [0, 5000])?
+        true } catch { Error.Truncated => false, Error.Malformed => false, Error.Unsupported => false, Error.Empty => false, Error.TooLarge => false, Error.ChecksumMismatch => false, e => fail e }
+}
+
+fn memory_refuses(d: [u8]) -> bool {
+    try { let _ = wav_pcm(d)?
+        false } catch { Error.Truncated => true, Error.Malformed => true, Error.Unsupported => true, Error.Empty => true, Error.TooLarge => true, Error.ChecksumMismatch => true }
+}
+
+fn flipped(d: [u8], at: u64, to: u8) -> Vec<u8> {
+    let v = std.slice.to_vec(d)
+    v[at] = to
+    v
+}
+
+test "damaged and cut WAV files are refused as the in-memory reader refuses them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let wav = pcm_to_wav(pattern(500, 2), 44100, 2)?
+        let cases: Vec<Vec<u8>> = [
+            std.slice.to_vec(wav[0..11]),
+            std.slice.to_vec(wav[0..400]),
+            std.slice.to_vec(wav[0..40]),
+            std.slice.to_vec(wav[0..44]),
+            flipped(wav, 8, 0x58),
+            flipped(wav, 0, 0x4a),
+            flipped(wav, 22, 3),
+            flipped(wav, 34, 24),
+            flipped(wav, 32, 3),
+        ]
+        for c in cases {
+            save("$dir/bad.wav", c)?
+            assert memory_refuses(c)
+            assert !(opens("$dir/bad.wav")?)
+        }
+        save("$dir/good.wav", wav)?
+        assert opens("$dir/good.wav")?
+    }
+}
+
+test "WAV headers equal the in-memory header and become RF64 when sizes outgrow 32 bits" {
+    for channels in [1u64, 2u64] {
+        for frames in [1u64, 4000] {
+            let pcm = pattern(frames, channels)
+            let whole = wav_header(44100, channels, pcm.len())?
+            whole.push_bytes(pcm)
+            assert whole == pcm_to_wav(pcm, 44100, channels.to_u8())?
+        }
+    }
+    let gib = 1024 * 1024 * 1024
+    let big = wav_header(48000, 2, 5 * gib)?
+    assert big.len() == 80
+    assert tag_at(big, 0, "RF64") && tag_at(big, 12, "ds64") && tag_at(big, 48, "fmt ") && tag_at(big, 72, "data")
+    assert le32(big, 4) == 0xffffffff && le32(big, 72 + 4) == 0xffffffff
+    assert le64(big, 20) == 72 + 5 * gib && le64(big, 28) == 5 * gib && le64(big, 36) == 5 * gib / 4
+    let edge = wav_header(8000, 1, 0xffffffff - 37)?
+    assert edge.len() == 44
+    assert wav_header(8000, 1, 0xffffffff - 35)?.len() == 80
+    assert header_refused(8000, 1, 0)
+    assert header_refused(8000, 3, 6)
+}
+
+/// Pushes `pcm` in pieces of `step` bytes and finishes the file.
+fn fill(move k: FlacSink, pcm: [u8], step: u64) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try {
+        let at: u64 = 0
+        while at < pcm.len() {
+            let to = std.num.min(at + step, pcm.len())
+            k.push(pcm[at..to])?
+            at = to
+        }
+    } catch { e => { k.abort(); fail e } }
+    k.finish()?
+}
+
+test "a FLAC sink writes the bytes of the in-memory encoder and the source reads them back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        for channels in [1u64, 2u64] {
+            for frames in [1u64, 4095, 4096, 4097, 20000] {
+                let pcm = pattern(frames, channels)
+                let wav = pcm_to_wav(pcm, 44100, channels.to_u8())?
+                let fd = std.sys.Fs.open("$dir/a.flac", .Truncate)?
+                let made = fill(FlacSink.start(move fd, 44100, channels)?, pcm, 1000 * channels * 2)?
+                let file = std.sys.Fs.read("$dir/a.flac")?
+                assert made == file.len()
+                assert file == to_flac(wav)?
+                let g = run(PcmSource.open("$dir/a.flac")?, [0, 3000, frames / 2, 4500, 0, 1])?
+                assert g.frames == frames && g.rate == 44100 && g.channels == channels
+                assert g.parts[0] == pcm
+                assert g.parts[1] == std.slice.to_vec(pcm[frames / 2 * channels * 2..pcm.len()])
+                assert g.parts[2] == pcm
+            }
+        }
+    }
+}
+
+test "damaged and cut FLAC files are refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let flac_file = to_flac(pcm_to_wav(pattern(9000, 2), 44100, 2)?)?
+        for n in [3u64, 10, 41, 42, 60, 1000, flac_file.len() - 1] {
+            save("$dir/bad.flac", flac_file[0..n])?
+            assert !(reads_all("$dir/bad.flac")?)
+        }
+        for at in [50u64, 200, flac_file.len() / 2, flac_file.len() - 3] {
+            save("$dir/bad.flac", flipped(flac_file, at, flac_file[at] ^ 0x10))?
+            assert !(reads_all("$dir/bad.flac")?)
+        }
+        save("$dir/ok.flac", flac_file)?
+        assert reads_all("$dir/ok.flac")?
+        let extra = std.slice.to_vec(flac_file)
+        extra.push_bytes([0u8, 1, 2, 3])
+        save("$dir/extra.flac", extra)?
+        assert !(reads_all("$dir/extra.flac")?)
+    }
+}
+
+fn reads_all(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { opens(path)? }
+
+fn header_refused(rate: u64, channels: u64, bytes: u64) -> bool {
+    try { let _ = wav_header(rate, channels, bytes)?
+        false } catch { Error.Truncated => true, Error.Malformed => true, Error.Unsupported => true, Error.Empty => true, Error.TooLarge => true, Error.ChecksumMismatch => true }
+}
+
+/// Reads `first..last` of a FLAC file, then the rest through `finish`, and says what came of it.
+fn part_then_finish(file: str, first: u64, last: u64, finish: bool) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let s = PcmSource.open(file)?
+    try {
+        s.seek(first)?
+        let part = std.bytes.Bytes.new()
+        let _ = s.read(last - first, mut part)?
+        if finish { s.finish()? } else { let _ = s.read(1, mut part)? }
+        PcmSource.close(move s)
+        "ok"
+    } catch {
+        Error.ChecksumMismatch => { PcmSource.close(move s); "checksum" },
+        Error.Truncated => { PcmSource.close(move s); "truncated" },
+        Error.Malformed => { PcmSource.close(move s); "malformed" },
+        Error.Unsupported => { PcmSource.close(move s); "unsupported" },
+        Error.Empty => { PcmSource.close(move s); "empty" },
+        Error.TooLarge => { PcmSource.close(move s); "too large" },
+        std.sys.IoError { path, kind } => { PcmSource.close(move s); fail std.sys.IoError { path, kind } }
+    }
+}
+
+test "the signature in a FLAC header is checked at the end, whatever part was read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("sound")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let flac_file = to_flac(pcm_to_wav(pattern(9000, 2), 44100, 2)?)?
+        save("$dir/ok.flac", flac_file)?
+        // The signature is bytes 26 to 41. Changing one of them changes nothing in the sound.
+        save("$dir/sig.flac", flipped(flac_file, 30, flac_file[30] ^ 0x04))?
+        assert !memory_refuses_flac(flac_file)
+        assert memory_refuses_flac(flipped(flac_file, 30, flac_file[30] ^ 0x04))
+        for (first, last) in [(0u64, 9000u64), (0, 100), (4000, 5000), (8999, 9000)] {
+            assert part_then_finish("$dir/ok.flac", first, last, true)? == "ok"
+            assert part_then_finish("$dir/sig.flac", first, last, true)? == "checksum"
+        }
+        // Read from the start to the end without `finish`: the end of the file does the check.
+        assert part_then_finish("$dir/ok.flac", 0, 9000, false)? == "ok"
+        assert part_then_finish("$dir/sig.flac", 0, 9000, false)? == "checksum"
+    }
+}
+
+fn memory_refuses_flac(d: [u8]) -> bool {
+    try { let _ = to_wav(d)?
+        false } catch { Error.Truncated => true, Error.Malformed => true, Error.Unsupported => true, Error.Empty => true, Error.TooLarge => true, Error.ChecksumMismatch => true }
+}

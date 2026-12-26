@@ -1,0 +1,174 @@
+namespace aacenc
+
+// Sound that arrives in pieces, for `encode` and for callers that cannot hold all of it.
+//
+// Choosing the price of a bit looks at the whole sound, so it takes two passes: a `Scan` takes
+// every sample once to find where attacks are and to keep the frames the price is measured on,
+// then an `Encoder` takes them again to write the packets. The packets are those `encode` makes
+// for the same sound, bit for bit, however the sound is cut into pieces.
+//
+// The memory in use does not depend on the length of the sound beyond one flag per packet.
+
+/// Samples per channel in the pieces that `encode` hands over.
+const PIECE: u64 = 65536
+
+/// The first pass.
+pub struct Scan {
+    priv rate: u64
+    priv channels: u64
+    priv bitrate: u64
+    priv count: u64
+    priv frames: u64
+    priv detector: Detector
+    priv trials: Trials
+    priv seen: u64
+}
+
+/// Checks the format and the length of the sound and starts the first pass over `count` samples
+/// per channel.
+pub fn Scan.new(rate: u64, channels: u64, bitrate: u64, count: u64) -> Scan fails { Error } {
+    let _ = check_format(rate, channels, bitrate)?
+    if count == 0 { fail Error { reason: "no sound to encode" } }
+    let frames = (count + FRAME - 1) / FRAME + 1
+    if frames > MOST_PACKETS { fail Error { reason: "sound is too long for one AAC track" } }
+    Scan {
+        rate
+        channels
+        bitrate
+        count
+        frames
+        detector: new_detector(rate, channels, frames, count)
+        trials: new_trials(frames, channels)
+        seen: 0
+    }
+}
+
+/// Takes the next samples. The pieces may have any length but must hold whole samples.
+pub fn Scan.feed(mut s: Scan, pcm: [u8]) -> () fails { Error } {
+    if pcm.len() % (2 * s.channels) != 0 { fail Error { reason: "PCM data ends inside a sample" } }
+    let n = pcm.len() / (2 * s.channels)
+    if n > s.count - s.seen { fail Error { reason: "more sound than the first pass was told of" } }
+    s.detector.feed(pcm)
+    s.trials.take(pcm, s.channels, s.count, s.seen)
+    s.seen += n
+}
+
+/// Ends the first pass, which must have taken all the sound, and finds the price of a bit.
+pub fn Scan.finish(move s: Scan) -> Encoder fails { Error } {
+    if s.seen != s.count { fail Error { reason: "the first pass ended before the end of the sound" } }
+    let Scan { rate, channels, bitrate, count, frames, detector, trials, .. } = move s
+    let shapes = detector.shapes()
+    let c = new_coder(rate, channels, bitrate)?
+    let share = bitrate.to_f64() * FRAME.to_f64() / rate.to_f64()
+    // Frames spread evenly over the file stand for the ones around them.
+    let tried = trial_count(frames)
+    let sizes = floats(tried)
+    let price = find_price(mut c, trials, shapes, share, mut sizes)?
+    let mean = 0.0
+    for v in sizes { mean += v / tried.to_f64() }
+    // If even the lowest price takes fewer bits than asked for, aim for what it does take.
+    let scale = std.f64.min(1.0, share / mean)
+    Encoder {
+        rate
+        channels
+        count
+        frames
+        coder: c
+        shapes
+        price
+        sizes
+        scale
+        share
+        over: 0.0
+        next: 0
+        base: 0
+        fed: 0
+        held: std.bytes.Bytes.new()
+    }
+}
+
+/// The second pass.
+pub struct Encoder {
+    priv rate: u64
+    priv channels: u64
+    priv count: u64
+    priv frames: u64
+    priv coder: Coder
+    priv shapes: Vec<u64>
+    priv price: f64
+    priv sizes: Vec<f64>
+    priv scale: f64
+    priv share: f64
+    /// Bits spent beyond the plan so far.
+    priv over: f64
+    /// The next frame to make.
+    priv next: u64
+    /// The number of the first sample in `held`, and how many have arrived in all.
+    priv base: u64
+    priv fed: u64
+    /// The samples that frames still to come need.
+    priv held: std.bytes.Bytes
+}
+
+/// Takes the next samples, the same as the first pass did in the same order, and returns the packets
+/// that are complete now. The pieces may have any length but must hold whole samples.
+pub fn Encoder.push(mut e: Encoder, pcm: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    if pcm.len() % (2 * e.channels) != 0 { fail Error { reason: "PCM data ends inside a sample" } }
+    let n = pcm.len() / (2 * e.channels)
+    if n > e.count - e.fed { fail Error { reason: "more sound than the first pass was told of" } }
+    e.held.push_bytes(pcm)
+    e.fed += n
+    let out: Vec<Vec<u8>> = []
+    // Frame k reads up to the sample before (k + 1) * 1024, or the end of the sound.
+    while e.next < e.frames && least((e.next + 1) * FRAME, e.count) <= e.fed {
+        let k = e.next
+        let block = floats(e.channels * 2 * FRAME)
+        fill_window(mut block, e.held.view_of(), e.channels, e.count, e.base, k)
+        prepare(mut e.coder, block, e.shapes[k])?
+        // Work off a surplus over about two seconds of sound.
+        let own = std.f64.clamp(e.price * std.f64.exp2(e.over / (40.0 * e.share)), LEAST_PRICE, MOST_PRICE)
+        let packet = finish(mut e.coder, own)
+        // Bound the search even if a future quantizer stops reducing the packet.
+        let retries: u64 = 0
+        while packet.len() > most_bytes(e.coder) {
+            if retries == 160 { fail Error { reason: "AAC packet exceeds the per-channel bit limit" } }
+            retries += 1
+            own = own * 1.15
+            packet = finish(mut e.coder, own)
+        }
+        e.over += (packet.len() * 8).to_f64() - e.sizes[k * e.sizes.len() / e.frames] * e.scale
+        out.push(packet)
+        e.next += 1
+    }
+    e.release()
+    out
+}
+
+/// Lets go of the samples that no frame to come reads. Frame k starts at sample k * 1024 - 1024.
+priv fn Encoder.release(mut e: Encoder) -> () {
+    let needed = if e.next == 0 { 0 } else { (e.next - 1) * FRAME }
+    let end = e.base + e.held.len() / (2 * e.channels)
+    let cut = least(needed, end)
+    if cut <= e.base { return }
+    let size = 2 * e.channels
+    let rest = std.bytes.Bytes.with_capacity(e.held.len() - (cut - e.base) * size)
+    rest.push_bytes(e.held.view_of()[(cut - e.base) * size..e.held.len()])
+    e.held = rest
+    e.base = cut
+}
+
+/// Whether every packet has been made.
+pub fn Encoder.done(e: Encoder) -> bool { e.next == e.frames }
+
+/// The number of packets in all, the first of which holds only start-up sound.
+pub fn Encoder.frames(e: Encoder) -> u64 { e.frames }
+
+/// The decoder configuration that goes in an MP4 file or an ADTS header.
+pub fn Encoder.config(e: Encoder) -> Vec<u8> { config_bytes(e.rate, e.channels) }
+
+/// The start-up sound before the first real sample, and what the last packet holds beyond the end.
+pub fn Encoder.delay_ns(e: Encoder) -> u64 { nanoseconds(FRAME, e.rate) }
+pub fn Encoder.padding_ns(e: Encoder) -> u64 { nanoseconds((e.frames - 1) * FRAME - e.count, e.rate) }
+
+/// The start of packet `k` in milliseconds.
+pub fn frame_time_ms(k: u64, rate: u64) -> u64 { (k * FRAME * 1000 + rate / 2) / rate }

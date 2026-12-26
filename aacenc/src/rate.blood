@@ -6,40 +6,49 @@ const MOST_PRICE: f64 = 4000.0
 /// Frames tried before encoding to find the price.
 const TRIALS: u64 = 96
 
-/// Encodes all frames at the target average bitrate.
-priv fn run(pcm: [u8], channels: u64, frames: u64, rate: u64, bitrate: u64) -> Vec<Vec<u8>> fails { Error } {
-    let shapes = sequences(pcm, channels, frames, rate)
-    let c = new_coder(rate, channels, bitrate)?
-    let share = bitrate.to_f64() * FRAME.to_f64() / rate.to_f64()
-    // Frames spread evenly over the file stand for the ones around them.
-    let trials = least(frames, TRIALS)
-    let sizes = floats(trials)
-    let price = find_price(mut c, pcm, shapes, share, mut sizes)?
-    let mean = 0.0
-    for v in sizes { mean += v / trials.to_f64() }
-    // If even the lowest price takes fewer bits than asked for, aim for what it does take.
-    let scale = std.f64.min(1.0, share / mean)
+/// The frame that stands for the `i`-th of `count` equal parts of the `frames` when measuring.
+///
+/// Taking the middle one each time could fall into step with a beat, so the choice is spread
+/// evenly by multiples of the golden ratio.
+priv fn trial_frame(i: u64, count: u64, frames: u64) -> u64 {
+    let first = i * frames / count
+    let width = (i + 1) * frames / count - first
+    first + (i * 618 + 309) % 1000 * width / 1000
+}
 
-    let packets = Vec.with_capacity<Vec<u8>>(frames)
-    // Bits spent beyond the plan so far.
-    let over = 0.0
-    for k in 0..frames {
-        prepare(mut c, pcm, k, shapes[k])?
-        // Work off a surplus over about two seconds of sound.
-        let own = std.f64.clamp(price * std.f64.exp2(over / (40.0 * share)), LEAST_PRICE, MOST_PRICE)
-        let packet = finish(mut c, own)
-        // Bound the search even if a future quantizer stops reducing the packet.
-        let retries: u64 = 0
-        while packet.len() > most_bytes(c) {
-            if retries == 160 { fail Error { reason: "AAC packet exceeds the per-channel bit limit" } }
-            retries += 1
-            own = own * 1.15
-            packet = finish(mut c, own)
-        }
-        over += (packet.len() * 8).to_f64() - sizes[k * trials / frames] * scale
-        packets.push(packet)
+/// Frames tried before encoding to find the price, and the rough search among them.
+priv fn trial_count(frames: u64) -> u64 { least(frames, TRIALS) }
+priv fn rough_count(frames: u64) -> u64 { least(trial_count(frames), 12) }
+
+/// The input of every frame that `find_price` measures, kept so that the sound it comes from need
+/// not be at hand then.
+struct Trials {
+    /// The frames in increasing order, and the window of each.
+    ks: Vec<u64>
+    windows: Vec<Vec<f64>>
+}
+
+priv fn new_trials(frames: u64, channels: u64) -> Trials {
+    let ks: Vec<u64> = []
+    for i in 0..rough_count(frames) { ks.push(trial_frame(i, rough_count(frames), frames)) }
+    for i in 0..trial_count(frames) {
+        let k = trial_frame(i, trial_count(frames), frames)
+        if !ks.contains(k) { ks.push(k) }
     }
-    packets
+    ks.sort()
+    Trials { windows: [floats(channels * 2 * FRAME) for _ in 0..ks.len()], ks }
+}
+
+/// Takes the part of the sound that `pcm` holds, which starts at sample number `from`.
+fn Trials.take(mut t: Trials, pcm: [u8], channels: u64, count: u64, from: u64) -> () {
+    for i in 0..t.ks.len() { fill_window(mut t.windows[i], pcm, channels, count, from, t.ks[i]) }
+}
+
+/// Where the window of frame `k` is. `k` must be one of the frames taken.
+fn Trials.find(t: Trials, k: u64) -> u64 {
+    let i: u64 = 0
+    while t.ks[i] != k { i += 1 }
+    i
 }
 
 /// The largest packet a decoder has to take.
@@ -47,21 +56,21 @@ priv fn most_bytes(c: Coder) -> u64 { MOST_BITS * c.channels / 8 }
 
 /// Finds the price at which sample frames average `share` bits. `sizes` gets their sizes there.
 priv fn find_price(
-    mut c: Coder, pcm: [u8], shapes: Vec<u64>, share: f64, mut sizes: Vec<f64>,
+    mut c: Coder, trials: Trials, shapes: Vec<u64>, share: f64, mut sizes: Vec<f64>,
 ) -> f64 fails { Error } {
-    let trials = sizes.len()
+    let count = sizes.len()
     // A rough search on few frames, then a fine one on all of them around its result.
-    let rough = least(trials, 12)
-    let (guess, _) = scan(mut c, pcm, shapes, share, rough, LEAST_PRICE, MOST_PRICE, 13)?
+    let rough = rough_count(shapes.len())
+    let (guess, _) = scan(mut c, trials, shapes, share, rough, LEAST_PRICE, MOST_PRICE, 13)?
     // Sixteen steps of three cover the whole range of prices.
     for attempt in 0u64..16 {
         let low = std.f64.max(LEAST_PRICE, guess / 3.0)
         let high = std.f64.min(MOST_PRICE, guess * 3.0)
-        let (price, found) = scan(mut c, pcm, shapes, share, trials, low, high, 4)?
+        let (price, found) = scan(mut c, trials, shapes, share, count, low, high, 4)?
         // The few frames can be so unlike the rest that the price lies outside this range.
         let outside = (price <= low && low > LEAST_PRICE) || (price >= high && high < MOST_PRICE)
         if !outside || attempt == 15 {
-            for i in 0..trials { sizes[i] = found[i] }
+            for i in 0..count { sizes[i] = found[i] }
             return price
         }
         guess = price
@@ -72,7 +81,7 @@ priv fn find_price(
 /// Measures `count` frames at `points` prices spaced evenly by ratio, and interpolates the price at
 /// which they average `share` bits, along with the size of each frame at that price.
 priv fn scan(
-    mut c: Coder, pcm: [u8], shapes: Vec<u64>, share: f64, count: u64, low: f64, high: f64, points: u64,
+    mut c: Coder, trials: Trials, shapes: Vec<u64>, share: f64, count: u64, low: f64, high: f64, points: u64,
 ) -> (f64, Vec<f64>) fails { Error } {
     let frames = shapes.len()
     let ratio = std.f64.pow(high / low, 1.0 / (points - 1).to_f64())
@@ -80,12 +89,8 @@ priv fn scan(
     let sizes: Vec<Vec<f64>> = [floats(count) for _ in 0..points]
     let means = floats(points)
     for i in 0..count {
-        // One of the frames this one stands for. Taking the middle one each time could fall into step
-        // with a beat, so spread the choice evenly by multiples of the golden ratio.
-        let first = i * frames / count
-        let width = (i + 1) * frames / count - first
-        let k = first + (i * 618 + 309) % 1000 * width / 1000
-        prepare(mut c, pcm, k, shapes[k])?
+        let k = trial_frame(i, count, frames)
+        prepare(mut c, trials.windows[trials.find(k)], shapes[k])?
         for p in 0..points {
             // A packet over the limit will be made to fit it, and the bits go to others.
             sizes[p][i] = (least(finish(mut c, prices[p]).len(), most_bytes(c)) * 8).to_f64()
