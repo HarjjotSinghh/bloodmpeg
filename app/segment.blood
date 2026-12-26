@@ -119,12 +119,14 @@ priv fn seg_piece(s: SegJob, p: CarryPlan, from: CarryFrom, a: [u64], b: [u64], 
     let low: i64 = 0
     for i in 0..p.tracks.len() {
         if a[i] == b[i] { continue }
-        let track = seg_track(p.tracks[i], a[i], b[i], shift)
+        // Matroska stores the audio block time before subtracting CodecDelay.
+        let delay = if s.format == "mkv" && p.tracks[i].sort == 2 { p.tracks[i].lead } else { 0 }
+        let track = seg_track(p.tracks[i], a[i], b[i], shift + delay)
         low = std.num.min(low, track.units[0].dts)
         tracks.push(move track)
     }
     let piece = CarryPlan { tracks, early: (-low).to_u64() }
-    if s.format == "ts" { let _ = carry_to_ts(piece, from, path, false)? }
+    if s.format == "ts" { seg_ts(piece, from, path)? }
     else if s.format == "mkv" { carry_to_mkv(piece, from, path)? }
     else { carry_to_mp4(piece, from, path, false)? }
 }
@@ -171,26 +173,26 @@ priv fn seg_raw(s: SegJob, path: str) -> Vec<SegEntry> needs { std.sys.Fs } fail
     let delay = file.tracks[0].start
     let length = file.tracks[0].length
     let entries: Vec<SegEntry> = []
+    // FFmpeg groups PCM in powers of two up to a tenth of a second.
+    let block: u64 = 1
+    if s.format == "wav" { while block * 2 <= rate / 10 { block *= 2 } }
     let first: u64 = 0
     let begin: u64 = 0
     let samples: u64 = 0
     for k in 1..deltas.len() + 1 {
         samples += deltas[k - 1]
         let at = (samples * 90000 + rate / 2) / rate
-        if k < deltas.len() && at < s.target(entries.len()) { continue }
+        if k < deltas.len() && (samples % block != 0 || at < s.target(entries.len())) { continue }
         let name = seg_path(s, entries.len())?
         file.tracks[0].spans = spans[first..k].to_vec()
         file.tracks[0].deltas = deltas[first..k].to_vec()
-        file.tracks[0].start = if first == 0 { delay } else { 0 }
-        file.tracks[0].length = if k == deltas.len() && length > 0 && delay + length > begin {
+        // Every MP3 piece carries an Info header. Even when encoder delay
+        // is zero, the decoder skips its own 529 startup samples.
+        file.tracks[0].start = if first == 0 { delay } else if s.format == "mp3" { 529 } else { 0 }
+        file.tracks[0].length = if k == deltas.len() && length > 0 && delay + length > begin + file.tracks[0].start {
             delay + length - begin - file.tracks[0].start
         } else { 0 }
-        if s.format == "flac" && file.tracks[0].setup.len() >= 42 {
-            let total = samples - begin
-            file.tracks[0].setup[21] = file.tracks[0].setup[21] & 0xF0 | (total >> 32 & 15).to_u8()
-            for j in 0..4 { file.tracks[0].setup[22 + j] = (total >> (24 - 8 * j) & 255).to_u8() }
-            for j in 26..42 { file.tracks[0].setup[j] = 0 }
-        }
+        if s.format == "flac" { raw_flac_total(mut file.tracks[0], samples - begin) }
         cli_write_file(name, sound_raw(file, 0)?.data)?
         entries.push(SegEntry { name, start: ((begin * 90000 + rate / 2) / rate).to_i64(), end: at.to_i64() })
         begin = samples
@@ -265,4 +267,73 @@ fn seg_run(args: [str], overwrite: bool, level: i64) needs { av1enc.Native, hevc
         entries = seg_split(s, temp)?
     }
     if !s.list.is_empty() { cli_write_file(s.list, std.bytes.of_str(seg_list(s, entries)))? }
+}
+
+// The TS writer uses four bytes for every Annex B start code. When copying
+// an existing transport stream, retain the original three-byte codes too.
+// Keep the writer's PES header, clock, continuity counters and packet count.
+// A shorter payload leaves room for stuffing in the adaptation fields.
+priv fn seg_annex(mut packets: Vec<u8>, original: [u8], normal: u64) {
+    if original.len() >= normal { return }
+    let at: u64 = 0
+    while at + 188 <= packets.len() {
+        if packets[at + 1] & 0x40 != 0 && packets[at + 1] & 31 == 1 && packets[at + 2] == 0 { break }
+        at += 188
+    }
+    if at + 188 > packets.len() { return }
+    let first = at + 4 + if packets[at + 3] & 32 != 0 { packets[at + 4].to_u64() + 1 } else { 0 }
+    if first + 9 > at + 188 { return }
+    let header = 9 + packets[first + 8].to_u64()
+    if first + header > at + 188 { return }
+    let room: u64 = 0
+    let pos = at
+    while pos + 188 <= packets.len() {
+        let fill = if packets[pos + 3] & 32 != 0 { packets[pos + 4].to_u64() + 1 } else { 0 }
+        if fill >= 184 { return }
+        room += 184 - fill
+        pos += 188
+    }
+    // Extra bytes mean the muxer supplied missing parameter sets or an AUD.
+    if room != normal + header || original.len() < (packets.len() - at) / 188 { return }
+    let payload = packets[first..first + header].to_vec()
+    payload.push_bytes(original)
+    let used: u64 = 0
+    while at + 188 <= packets.len() {
+        let old = if packets[at + 3] & 32 != 0 { packets[at + 4].to_u64() + 1 } else { 0 }
+        let left = (packets.len() - at) / 188 - 1
+        let count = std.num.min(184 - old, payload.len() - used - left)
+        let fill = 184 - count
+        if fill > old {
+            packets[at + 3] = packets[at + 3] | 32
+            packets[at + 4] = (fill - 1).to_u8()
+            if old < 2 && fill >= 2 { packets[at + 5] = 0 }
+            if fill > 2 { for j in std.num.max(2u64, old)..fill { packets[at + 4 + j] = 255 } }
+        }
+        for j in 0..count { packets[at + 4 + fill + j] = payload[used + j] }
+        used += count
+        at += 188
+    }
+}
+
+priv fn seg_ts(p: CarryPlan, from: CarryFrom, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let m = carry_muxer(p)?
+    m.for_segments()
+    let r = CarryReader.new(from)?
+    let sink = CarrySink.open(path, false)?
+    errdefer remove_quiet(path)
+    defer CarrySink.close(move sink)
+    let next = [0u64 for _ in p.tracks]
+    while carry_next(p, next) is .Some(i) {
+        let t = p.tracks[i]
+        let u = t.units[next[i]]
+        next[i] += 1
+        let data = r.read(from, t, u)?
+        let packets = carry_ts_packets(mut m, p, i, u, data)?
+        if t.sort == 1 && from is .Ts(x) && r.ts is .Some(reader) {
+            let unit = x.tracks[t.source].units[u.slot]
+            seg_annex(mut packets, reader.held[t.source].data[unit.off..unit.off + unit.raw], u.len)
+        }
+        sink.push(packets)?
+    }
+    sink.flush()?
 }
