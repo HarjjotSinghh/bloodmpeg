@@ -19,8 +19,8 @@ suites = Path(__file__).resolve().parent
 failed = []
 
 if platform.machine() not in ("x86_64", "AMD64"):
-    # FFmpeg's ARM code rounds sound and pictures differently from its C code. bmpeg gives the results
-    # of the C code, so the tests compare with that.
+    # Use the portable FFmpeg path on ARM. The picture tests check x86-specific
+    # rounding separately where bmpeg preserves it on every architecture.
     plain = tempfile.TemporaryDirectory()
     wrapper = Path(plain.name, "ffmpeg")
     wrapper.write_text(f'#!/bin/sh\nexec "{shutil.which("ffmpeg")}" -cpuflags 0 "$@"\n')
