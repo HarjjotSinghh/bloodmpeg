@@ -1,0 +1,114 @@
+namespace app
+
+// The copy path reads just one indexed packet at a time. Reuse FLV's timing,
+// codec checks and enhanced HEVC headers without writing a file.
+priv fn rtmp_copy(mut link: rtmp_Link, job: FlvJob, copy: CarryJob)
+    needs { std.sys.Fs, netio.Native } fails { Problem, std.sys.IoError, rtmp.Error, flv.Error } {
+    let input = flv_open(job, true, !copy.o.no_audio)?
+    let p = carry_plan(mut input, copy.maps, copy.no_subs, copy.o)?
+    carry_upright(p)?
+    let head = flv_opening(p)?
+    let r = CarryReader.new(input.from)?
+    rtmp_send(mut link, head[13..head.len()], 0)?
+    let next = [0u64 for _ in p.tracks]
+    while carry_next(p, next) is .Some(i) {
+        let u = p.tracks[i].units[next[i]]
+        next[i] += 1
+        let data = r.read(input.from, p.tracks[i], u)?
+        let tag = flv_tag(p, i, u, data)?
+        rtmp_send(mut link, tag, flv_ms(p, u.dts))?
+    }
+    let units = p.tracks[0].units
+    let end = flv_ms(p, units[units.len() - 1].dts)
+    let tail = flv.end_tag(flv_codec(p.tracks[0])?, end)?
+    if !tail.is_empty() { rtmp_send(mut link, tail, end)? }
+}
+
+/// Live metadata leaves duration and bitrate unknown.
+priv fn rtmp_head(mut link: rtmp_Link, output: Sink, audio: Option<mp4read.Audio>)
+    needs { netio.Native } fails { Problem, rtmp.Error, flv.Error } {
+    let g = output.pipeline.dst
+    let v = flv.Video { codec: .Avc, width: g.w, height: g.h, rate: 1000000000.0 / output.frame_ns.to_f64(),
+        bytes: 0, packets: 0, level: 0, config: output.config.len() }
+    let sound: Option<flv.Sound> = .None
+    if audio is .Some(a) {
+        sound = .Some(flv.Sound { codec: .Aac, rate: a.rate, channels: a.channels, bytes: 0, packets: 0, config: a.config.len() })
+    }
+    let head = flv.head(flv.Meta { video: .Some(v), sound, ms: 0 })?
+    head.push_bytes(flv.config_tag(.Avc, output.config)?)
+    if audio is .Some(a) { head.push_bytes(flv.config_tag(.Aac, a.config)?) }
+    rtmp_send(mut link, head[13..head.len()], 0)?
+}
+
+priv fn rtmp_audio(mut link: rtmp_Link, audio: Option<mp4read.Audio>, mut next: u64, until: u64)
+    needs { netio.Native } fails { Problem, rtmp.Error, flv.Error } {
+    let .Some(a) = audio else { return }
+    while next < a.packets.len() && a.times_ms[next] <= until {
+        let ms = a.times_ms[next]
+        let tag = flv.sound_packet_tag(.Aac, a.rate, a.channels, ms, a.packets[next])?
+        rtmp_send(mut link, tag, ms)?
+        next += 1
+    }
+}
+
+/// MP4 AVC input, native H.264 without output reordering. Hold the indexed
+/// audio track and the decoder reorder queue, draining the encoder every frame.
+priv fn rtmp_encode(mut link: rtmp_Link, job: FlvJob)
+    needs { netio.Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks, vtenc.Native }
+    fails { Problem, std.sys.IoError, rtmp.Error, flv.Error, avc.Error, mp4read.Error, mp4write.Error, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error } {
+    let args = flv_less(job, "", "-")
+    let _ = args.pop() ?? ""
+    args.push("-f")
+    args.push("mp4")
+    args.push("-")
+    let o = options(args)?
+    if o.video != "h264" || o.bframes != 0 || o.depth != 0 || o.hardware || !o.extra.is_empty() ||
+        (!o.audio.is_empty() && o.audio != "aac" && o.audio != "copy") {
+        fail rtmp_bad("encoding requires native H.264 and AAC from one MP4 input")
+    }
+    o.format = "mp4"
+    o.host = text_host(o.spec)
+    o.rate_ready()?
+    let idx = file_index(o.input)?
+    let src = geometry(idx.width, idx.height)?
+    let audio = select_audio(o, idx.audio.take(), .None)?
+    let delay = if audio is .Some(a) { (a.delay_ns + 500000) / 1000000 } else { 0u64 }
+    let decoder = avc.Decoder.new(idx.config, src.w, src.h)?
+    let output = sink(o, src, idx.frame_ns, .None)?
+    defer Sink.close(move output)
+    if output.retime.is_some() || o.venc.on || o.hevcw.on { fail rtmp_bad("unsupported encoder or timing filter") }
+    let times = idx.times_ms.clone()
+    times.sort_u64()
+    let pending: Vec<Pending> = []
+    let shown: u64 = 0
+    let next: u64 = 0
+    let sent = false
+    let end: u64 = 0
+    for i in 0..times.len() {
+        if output.stop != 0 && times[shown] * 1000000 >= output.stop { break }
+        pending.push(Pending { time: idx.times_ms[i], pixels: decoder.decode(idx.packet(i)?)? })
+        while !pending.is_empty() {
+            let time = times[shown]
+            let j: u64 = 0
+            while j < pending.len() && pending[j].time != time { j += 1 }
+            if j == pending.len() { break }
+            let .Some(ready) = pending.try_remove(j) else { fail rtmp_bad("bad picture order") }
+            let Pending { pixels, .. } = move ready
+            output.push(move pixels, time * 1000000, interval(times, shown, idx.frame_ns))?
+            shown += 1
+            if output.packets.is_empty() { continue }
+            let packet = output.packets.pop() ?? fail rtmp_bad("missing picture")
+            output.used = 0
+            let ms = (output.times.pop() ?? fail rtmp_bad("missing picture time")) + delay
+            if !sent { rtmp_head(mut link, output, audio)?; sent = true }
+            rtmp_audio(mut link, audio, mut next, ms)?
+            let key = mp4write.is_idr(output.config, packet)?
+            rtmp_send(mut link, flv.picture_tag(.Avc, key, ms, 0, packet)?, ms)?
+            end = ms
+        }
+        if pending.len() > 16 || pending.len() * src.bytes() > LIMIT { fail rtmp_bad("picture reorder limit exceeded") }
+    }
+    if !sent { fail rtmp_bad("no video frames in range") }
+    rtmp_audio(mut link, audio, mut next, 0xffffffff)?
+    rtmp_send(mut link, flv.end_tag(.Avc, end)?, end)?
+}
