@@ -40,9 +40,9 @@ bmpeg -i clip.mp4 -ss 2.5 -t 5 -vn speech.wav
 bmpeg -i large.mp4 -c copy another.mp4
 ```
 
-`--probe` prints JSON for local H.264 MP4, AAC M4A or ADTS, FFV1 MKV, WAV, FLAC and Y4M files. Use seconds or a clock time for `-ss` and `-t`. The first sets the start, the second sets the duration. H.264 decoding starts at the nearest usable preceding IDR frame. Other decoders may have to process the whole prefix. Re-encode for arbitrary video boundaries. Compressed video copy needs an independently decodable start and a contiguous run of packets. AAC edits use delay and padding. Raw ADTS cannot carry those edits.
+`--probe` prints JSON for local H.264 MP4 and MOV, AAC M4A or ADTS, FFV1 MKV, WAV, FLAC and Y4M files. Use seconds or a clock time for `-ss` and `-t`. The first sets the start, the second sets the duration. H.264 decoding starts at the nearest usable preceding IDR frame. Other decoders may have to process the whole prefix. Copied cuts to MP4 can start anywhere: the file keeps the pictures from the previous keyframe and an edit list hides them, as FFmpeg does. `bmpeg` cannot read such a file back yet. Copied cuts to other formats start at a keyframe. AAC edits use delay and padding. Raw ADTS cannot carry those edits.
 
-For regular local H.264 MP4 inputs above 256 MiB, the CLI indexes up to one million video packets and reads them on demand. It accepts a movie index and individual pictures up to 64 MiB each. Audio still has to fit in 256 MiB. Use `-c copy` for a regular MP4 copy, with `-ss`, `-t` and `-metadata` if needed. This reads video twice and writes the output incrementally. A copied cut has to start at a keyframe. Audio-only conversion between WAV, FLAC, M4A, ADTS and MP4 reads and writes in chunks when it needs no filter, tag, mix or resampling.
+For regular local H.264 MP4 inputs above 256 MiB, the CLI indexes up to one million video packets and reads them on demand. It accepts a movie index and individual pictures up to 64 MiB each. Audio still has to fit in 256 MiB. Use `-c copy` for a regular MP4 copy, with `-ss`, `-t` and `-metadata` if needed. This reads video twice and writes the output incrementally. Audio-only conversion between WAV, FLAC, M4A, ADTS and MP4 reads and writes in chunks when it needs no filter, tag, mix or resampling.
 
 For local FFV1 MKV, `--probe`, stream copy and short cuts can read past 256 MiB. Stream copy reads the packets twice and writes one cluster at a time. Each header can take up to 16 MiB, each video packet up to 256 MiB and all AAC packets together up to 256 MiB. The index holds up to one million frames. Use all-intra FFV1 for cuts, which also work with `-c copy`.
 
@@ -51,6 +51,28 @@ bmpeg --probe archive.mkv
 bmpeg -i archive.mkv -c copy backup.mkv
 bmpeg -i archive.mkv -ss 90 -t 2 excerpt.y4m
 ```
+
+### Use MOV, MKV and MPEG-TS
+
+```sh
+bmpeg -i phone.mov -c copy phone.mp4
+bmpeg -i clip.mp4 clip.mov
+bmpeg -i show.mkv -map 0:v -map 0:a:1 -c copy second-language.mp4
+bmpeg -i broadcast.ts -c copy broadcast.mp4
+```
+
+These inputs and fragmented MP4 are read into memory, up to 256 MiB. MOV carries AAC or integer PCM audio and no tags. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. HEVC in MKV or MPEG-TS copies whole files only.
+
+### Save and read pictures
+
+```sh
+bmpeg -i clip.mp4 -ss 2 -frames:v 1 poster.png
+bmpeg -i clip.mp4 -vf fps=1 -q:v 3 shot-%03d.jpg
+bmpeg -framerate 24 -i frame-%04d.png -crf 20 frames.mp4
+bmpeg -i clip.mp4 -vf fps=10,scale=320:-2 clip.gif
+```
+
+PNG, JPEG, BMP and PPM work in both directions, GIF is output only. Pictures need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg.
 
 ### Work with other codecs
 
@@ -75,10 +97,10 @@ bmpeg -i talk.webm -c:a copy original.opus
 bmpeg -i talk.webm -vn decoded.wav
 ```
 
-- MP3 uses mpg123 and LAME. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass` and `areverse`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo.
+- MP3 uses mpg123 and LAME. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass`, `areverse`, `adelay`, `atrim`, `asetpts`, `aresample`, `pan`, `equalizer`, `bass`, `treble` and `silencedetect`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo, also to mix 5.1 down.
 - VP9 uses libvpx. AV1 decoding uses dav1d. Encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
 - WebM combines constant-rate VP9 or AV1 with one mono or stereo Opus track. Packet copy preserves the audio pre-skip and end trim. Use `-an` to drop audio when converting to video-only IVF. Laced tracks, timestamp gaps and multiple audio tracks are unsupported. For AAC in MP4 or FFV1 MKV, specify `-c:a opus` to include audio.
-- HEVC can be copied into MP4 from an MP4 or a raw stream on every platform, including Main 10. On Linux, a Blood decoder handles intra pictures only and refuses P and B pictures. On macOS, HEVC Main encoding and decoding use Apple VideoToolbox. The encoder can use Apple's software fallback. Output is raw Annex B with no container timestamps. Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
+- HEVC can be copied into MP4 from an MP4 or a raw stream on every platform, including Main 10. On Linux, a Blood decoder handles 8-bit 4:2:0 I, P and B pictures and refuses Main 10. On macOS, HEVC Main encoding and decoding use Apple VideoToolbox. The encoder can use Apple's software fallback. Output is raw Annex B with no container timestamps. Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
 - Keep clips short when encoding HEVC, AV1 or VP9. These paths buffer up to 256 MiB of Y4M frames before encoding.
 
 ### Mix audio
@@ -118,11 +140,12 @@ Graphs with 2 to 16 MP4 inputs support `overlay`, `hstack`, `vstack` and `concat
 
 ### Encode and remux
 
-By default, MP4 output uses native H.264 at a constant quantizer of 23. Choose either a quantizer with `-qp` or an average bitrate with `-b:v`. Lower values retain more detail. Use `-qp 0` for lossless coding or `-c copy` to keep the compressed packets. Every regular MP4 and M4A has its index at the front. The CLI accepts `-movflags +faststart`.
+By default, MP4 output uses native H.264 at a constant quantizer of 23. Choose a quantizer with `-qp`, a quality target with `-crf` or an average bitrate with `-b:v`. `-preset` takes x264's names. Slower presets add B-frames, CABAC and a wider search. Lower values retain more detail. Use `-qp 0` for lossless coding or `-c copy` to keep the compressed packets. Every regular MP4 and M4A has its index at the front. The CLI accepts `-movflags +faststart`.
 
 ```sh
 bmpeg -i out/source.mp4 -b:v 600k -g 48 -c:a aac -b:a 96k out/small.mp4
 bmpeg -i out/source.mp4 -qp 18 out/detail.mp4
+bmpeg -i out/source.mp4 -crf 21 -preset medium out/quality.mp4
 bmpeg -i out/source.mp4 -qp 0 out/lossless.mp4
 bmpeg -i out/source.mp4 -c copy out/remux.mp4
 bmpeg -i out/source.mp4 -an -c:v copy out/video.mp4
@@ -149,7 +172,7 @@ bmpeg -i out/track.m4a -c:a copy out/packets.aac
 bmpeg -i out/packets.aac out/untrimmed.wav
 ```
 
-Use M4A to preserve encoder delay and trailing padding. PCM conversion requires continuous AAC timestamps. Raw ADTS AAC has no equivalent trim metadata, so decoding an ADTS export can produce extra samples. WAV and FLAC support mono or stereo 16-bit PCM. You can convert between them in either direction. WAV and FLAC inputs are encoded to AAC-LC when the destination calls for AAC. Use `-c:a aac` or `-b:a` to re-encode an existing AAC track. The default target is 64 kb/s per channel or less at low sample rates. The encoder accepts mono and stereo at all 13 standard AAC rates. It targets an average bitrate across the whole input. Short clips can overshoot, and silence can use much less. The CLI reports the accepted range if a target is out of bounds.
+Use M4A to preserve encoder delay and trailing padding. PCM conversion requires continuous AAC timestamps. Raw ADTS AAC has no equivalent trim metadata, so decoding an ADTS export can produce extra samples. WAV holds 16, 24 or 32-bit integers or 32-bit float, FLAC holds 16 or 24 bits. Pick the WAV format with `-c:a pcm_s24le` and similar names. You can convert between them in either direction. WAV and FLAC inputs are encoded to AAC-LC when the destination calls for AAC. Use `-c:a aac` or `-b:a` to re-encode an existing AAC track. The default target is 64 kb/s per channel or less at low sample rates. The encoder accepts mono and stereo at all 13 standard AAC rates. It targets an average bitrate across the whole input. Short clips can overshoot, and silence can use much less. The CLI reports the accepted range if a target is out of bounds.
 
 ### Stream video
 
@@ -183,14 +206,14 @@ bmpeg -i out/archive.mkv -vf gray out/gray.mkv
 
 Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska supports FFV1 v3 video with an optional AAC-LC track, including files written by `bmpeg`. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
 
-Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma) and `boxblur`. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
+Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim` and `fade` (black only). `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
 
 ## Compatibility and limits
 
-- **Native H.264 input** supports one `avc1` track in an unfragmented MP4. Use square pixels, no rotation, progressive 8-bit 4:2:0, even dimensions from 16 to 4096 and one slice per picture. The decoder handles Baseline, Main and High, CABAC and CAVLC, I/P/B pictures, up to 16 short-term references, weighted prediction and 8×8 transforms. It removes right and bottom padding before filtering. Interlacing, long-term references, custom scaling matrices, transform bypass, constrained intra prediction, picture order count type 1 and adaptive reference marking other than MMCO 1 are unsupported.
-- **Native H.264 output** uses Constrained Baseline, I/P pictures, one reference and one slice per picture. The quantized encoder inserts an IDR every 120 pictures by default. Set `-g` from 1 to 255 to change it. HLS chooses an interval based on the segment target. The lossless encoder uses exact prediction and falls back to raw macroblocks when needed, with an IDR every 60 pictures. Bitrate targets are approximate. There is no hard peak rate or two-pass mode. Large or noisy streams may exceed hardware decoder limits. Raw Annex B output contains video only and carries no container timestamps.
-- **AAC-LC decoding** accepts mono or stereo, one 1024-sample frame per packet and standard sample rates from 7350 to 96000 Hz. The decoder handles long and short windows, mid/side and intensity stereo, noise substitution and temporal noise shaping. HE-AAC, multichannel decoding and mixing are unsupported. AAC stream copy can carry more channels, subject to container limits.
+- **Native H.264 input** supports one `avc1` track in MP4, MOV, MKV or MPEG-TS. Use square pixels, no rotation, progressive 8-bit 4:2:0, even dimensions from 16 to 4096. The decoder handles Baseline, Main and High, CABAC and CAVLC, I/P/B pictures, up to 16 short-term references, several slices per picture, weighted prediction, custom scaling matrices and 8×8 transforms. It crops before filtering. Interlacing, long-term references, transform bypass, picture order count type 1 and adaptive reference marking other than MMCO 1 are unsupported.
+- **Native H.264 output** uses one reference and one slice per picture. It is Constrained Baseline by default and Main when B-frames or CABAC are on. The quantized encoder inserts an IDR every 120 pictures by default. Set `-g` from 1 to 255 to change it. HLS chooses an interval based on the segment target. The lossless encoder uses exact prediction and falls back to raw macroblocks when needed, with an IDR every 60 pictures. Bitrate targets are approximate. There is no hard peak rate or two-pass mode. Large or noisy streams may exceed hardware decoder limits. Raw Annex B output contains video only and carries no container timestamps.
+- **AAC-LC decoding** accepts mono to 7.1 except seven channels, one 1024-sample frame per packet and standard sample rates from 7350 to 96000 Hz. The decoder handles long and short windows, mid/side and intensity stereo, noise substitution and temporal noise shaping. HE-AAC is unsupported. AAC stream copy can carry more channels, subject to container limits.
 - **Timing** uses rounded millisecond presentation times internally. The MP4 writer restores constant frame intervals when they fit that grid. For variable rates, the last picture uses the duration from the longest run of equal decode intervals. MP4 stream copy rebuilds decode timestamps. Complex edits, delayed audio, extra tracks and metadata such as color annotations can be rejected or lost.
 - **Resource limits** apply to buffered inputs (including audio-only extraction), buffered encoded packets and decoded WAV output at 256 MiB each. Buffered MP4 and MKV output allows up to 100,000 pictures. Indexed MP4 and MKV copies have separate limits above. The display reorder queue holds at most 16 pictures or 256 MiB. The AAC input limit is 500,000 packets. Peak memory can exceed these individual limits. Use lowercase file extensions.
 
-This prototype is for trusted clips. Blood is pre-alpha. Only the documented subset of FFmpeg options is supported. Fragmented MP4 input remains unsupported.
+This prototype is for trusted clips. Blood is pre-alpha. Only the documented subset of FFmpeg options is supported.

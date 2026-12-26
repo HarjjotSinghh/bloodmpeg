@@ -593,6 +593,58 @@ def filters():
     subprocess.run([sys.executable, suites / "filters.py", binary], check=True)
 
 
+def hevc_inter():
+    subprocess.run([sys.executable, suites / "hevc_inter.py", binary], check=True)
+
+
+def h264_streams():
+    subprocess.run([sys.executable, suites / "h264_streams.py", binary], check=True)
+
+
+def mov():
+    subprocess.run([sys.executable, suites / "mov.py", binary], check=True)
+
+
+def mov_output():
+    subprocess.run([sys.executable, suites / "mov_output.py", binary], check=True)
+
+
+def fragmented_input():
+    subprocess.run([sys.executable, suites / "fragmented_input.py", binary], check=True)
+
+
+def edit_cuts():
+    subprocess.run([sys.executable, suites / "edit_cuts.py", binary], check=True)
+
+
+def ts_input():
+    subprocess.run([sys.executable, suites / "ts_input.py", binary], check=True)
+
+
+def mkv_codecs():
+    subprocess.run([sys.executable, suites / "mkv_codecs.py", binary], check=True)
+
+
+def audio_formats():
+    subprocess.run([sys.executable, suites / "audio_formats.py", binary], check=True)
+
+
+def audio_filters():
+    subprocess.run([sys.executable, suites / "audio_filters.py", binary], check=True)
+
+
+def timing_filters():
+    subprocess.run([sys.executable, suites / "timing_filters.py", binary], check=True)
+
+
+def h264_encode():
+    subprocess.run([sys.executable, suites / "h264_encode.py", binary], check=True)
+
+
+def images():
+    subprocess.run([sys.executable, suites / "images.py", binary], check=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -623,6 +675,19 @@ with tempfile.TemporaryDirectory() as tmp:
     hevc_mp4()
     hevc_decode()
     filters()
+    hevc_inter()
+    h264_streams()
+    mov()
+    mov_output()
+    fragmented_input()
+    edit_cuts()
+    ts_input()
+    mkv_codecs()
+    audio_formats()
+    audio_filters()
+    timing_filters()
+    h264_encode()
+    images()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()
