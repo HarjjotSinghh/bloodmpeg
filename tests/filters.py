@@ -110,6 +110,8 @@ CASES = [
     ("scale=iw:32", None, 0, 0),
     ("scale=64:ih", None, 0, 0),
     ("scale=48:32:flags=print_info+area+full_chroma_int", None, 0, 0),
+    ("scale=out_range=pc", None, 0, 0),
+    ("scale=out_range=tv", None, 0, 0),
     ("scale=in_range=tv:out_range=pc", None, 0, 0),
     ("scale=in_range=full:out_range=limited", None, 0, 0),
     ("scale=in_range=pc:out_range=jpeg", None, 0, 0),
@@ -274,7 +276,7 @@ def limits(plain, spec, limit=0, floor=0):
 
 
 REFUSALS = [
-    "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=out_range=pc", "scale=in_range=most", "scale=64:32:flags=nosuch", "scale=64:32:flags=bicubic+lanczos", "scale=64:32:flags=experimental", "scale=0:0:0:0:0:0:0:0:0",
+    "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=out_range=bogus", "scale=in_range=most", "scale=64:32:flags=nosuch", "scale=64:32:flags=bicubic+lanczos", "scale=64:32:flags=experimental", "scale=0:0:0:0:0:0:0:0:0",
     "scale=iw*0.75:ih*0.75", "scale=64:32:force_original_aspect_ratio=maybe", "scale=1/0:32",
     "pad=iw-2:ih", "pad=iw+4:ih:0:0:color=nosuchcolour",
     "transpose=4", "transpose=sideways", "crop=iw+2:ih", "crop=16:16:1:0", "crop=16:16:500:0",
