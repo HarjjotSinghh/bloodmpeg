@@ -255,7 +255,8 @@ def against_ffmpeg(made):
                 ahead = 0 if ext == "m4a" else 1024 * channels
                 mine = snr(a[ahead:], kept)
                 other = snr(b[ahead:], kept)
-                assert mine > other - 12 and mine > 12, (label, mine, other)
+                # Measured: ours is about 3 dB above FFmpeg's here, so a floor with a little room.
+                assert mine > other - 1.0 and mine > 33, (label, mine, other)
                 print(f"vs ffmpeg {name} {ext} {' '.join(cut) or 'whole'}: "
                       f"length {len(a)} vs {len(b)}, start {start_time(ours):.4f} vs {start_time(theirs):.4f}, "
                       f"SNR {mine:.1f} dB vs {other:.1f} dB")
@@ -278,6 +279,53 @@ def against_ffmpeg(made):
     assert decoded("dec.flac") == decoded("dec.wav")
     os.remove("dec.flac")
     os.remove("dec.wav")
+
+
+def kind_samples(kind, channel, frames, rate):
+    """One channel of a kind of sound, the way sweeping encoders showed they differ on."""
+    rng = random.Random(11 + channel)
+
+    def smooth(values, a):
+        out, level = [], 0.0
+        for v in values:
+            level += a * (v - level)
+            out.append(level)
+        return out
+
+    if kind == "hiss":
+        out = [rng.uniform(-8000, 8000) for _ in range(frames)]
+    elif kind == "pink":
+        out = [v * 9 for v in smooth([rng.gauss(0, 4000) for _ in range(frames)], 0.08)]
+    elif kind == "mix":
+        f = 150.0 * (channel + 1)
+        n = smooth([rng.gauss(0, 6000) for _ in range(frames)], 0.12)
+        out = [sum(math.sin(2 * math.pi * f * k * i / rate) / k for k in range(1, 12)) * 4000 + n[i] * 2
+               for i in range(frames)]
+    else:  # transient: a hush with a clap every quarter second
+        out = [rng.gauss(0, 150) + (0.0 if i % 11025 > 400 else
+                                    rng.gauss(0, 12000) * math.exp(-(i % 11025) / 120.0)) for i in range(frames)]
+    return [max(-32768, min(32767, round(v))) for v in out]
+
+
+def kinds_against_ffmpeg():
+    """Several kinds of sound at the same bitrate: no more noise than FFmpeg's encoder, same size."""
+    rate, frames = 44100, 44100
+    for kind in ("hiss", "pink", "mix", "transient"):
+        left, right = (kind_samples(kind, c, frames, rate) for c in (0, 1))
+        write_wav(f"{kind}.wav", [v for pair in zip(left, right) for v in pair], 2, rate)
+        for bitrate in ("96k", "128k", "192k"):
+            convert("-i", f"{kind}.wav", "-b:a", bitrate, f"{kind}.m4a")
+            ffmpeg("-i", f"{kind}.wav", "-c:a", "aac", "-b:a", bitrate, "-y", f"{kind}.f.m4a")
+            kept = decoded(f"{kind}.wav")
+            mine = snr(decoded(f"{kind}.m4a"), kept)
+            other = snr(decoded(f"{kind}.f.m4a"), kept)
+            ours, theirs = os.path.getsize(f"{kind}.m4a"), os.path.getsize(f"{kind}.f.m4a")
+            assert mine > other - 1.0, (kind, bitrate, mine, other)
+            assert abs(ours / theirs - 1) < 0.06, (kind, bitrate, ours, theirs)
+            print(f"kind {kind} {bitrate}: SNR {mine:.1f} dB vs {other:.1f} dB, {ours} vs {theirs} bytes")
+            os.remove(f"{kind}.m4a")
+            os.remove(f"{kind}.f.m4a")
+        os.remove(f"{kind}.wav")
 
 
 def refusals(made):
@@ -505,6 +553,7 @@ def main():
     decode_equality(made)
     copy_equality(made)
     against_ffmpeg(made)
+    kinds_against_ffmpeg()
     refusals(made)
     speed()
     rf64()
