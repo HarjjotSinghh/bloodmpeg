@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { MISSING = 5, CONNECT_FAILED = 6, SEND_FAILED = 7, BAD_ADDRESS = 8 };
+enum { MISSING = 5, CONNECT_FAILED = 6, SEND_FAILED = 7, BAD_ADDRESS = 8, RECEIVE_FAILED = 9, SHORT_BUFFER = 10 };
 
 #ifdef __linux__
 #include <arpa/inet.h>
@@ -13,7 +13,8 @@ enum { MISSING = 5, CONNECT_FAILED = 6, SEND_FAILED = 7, BAD_ADDRESS = 8 };
 #include <string.h>
 
 // Public SRT_SOCKOPT values. The default transmission type is live.
-enum { SRT_CONNECTED = 5 };
+enum { SRT_CONNECTED = 5, SRT_ECONNLOST = 2001, SRT_EASYNCRCV = 6002, SRT_ETIMEOUT = 6003 };
+enum { SOCK_TIMEOUT = 3, SOCK_END = 4, RCVTIMEO = 14, TSBPDMODE = 22 };
 enum { LINGER = 7, SNDTIMEO = 13, SNDDATA = 19, SENDER = 21, CONNTIMEO = 36, PEERLATENCY = 44 };
 static struct {
     int (*startup)(void);
@@ -24,6 +25,8 @@ static struct {
     int (*getsockstate)(int);
     int (*connect)(int, const struct sockaddr *, int);
     int (*sendmsg)(int, const char *, int, int, int);
+    int (*recvmsg)(int, char *, int);
+    int (*getlasterror)(int *);
     int (*close)(int);
     int ready;
 } api;
@@ -51,6 +54,8 @@ static void load_srt(void) {
     LOAD(getsockstate)
     LOAD(connect)
     LOAD(sendmsg)
+    LOAD(recvmsg)
+    LOAD(getlasterror)
     LOAD(close)
 #undef LOAD
     if (api.startup() != 0) return;
@@ -59,7 +64,7 @@ static void load_srt(void) {
 }
 
 uint32_t bmpeg_sock_srt_open(const uint8_t *host, size_t length, uint64_t port,
-                             uint64_t connect_ms, uint64_t send_ms, uint64_t *handle) {
+                             uint64_t connect_ms, uint64_t io_ms, uint32_t receive, uint64_t *handle) {
     // Numeric addresses avoid an unbounded DNS lookup before the handshake.
     char name[INET6_ADDRSTRLEN];
     if (!length || length >= sizeof name || !port || port > 65535) return BAD_ADDRESS;
@@ -80,18 +85,45 @@ uint32_t bmpeg_sock_srt_open(const uint8_t *host, size_t length, uint64_t port,
     if (!api.ready) return MISSING;
     int s = api.create_socket();
     if (s < 0) return CONNECT_FAILED;
-    int sender = 1, connect_wait = (int)connect_ms, send_wait = (int)send_ms;
+    int sender = !receive, connect_wait = (int)connect_ms, wait = (int)io_ms;
+    // A file publisher can close as soon as it sends the last message.
+    // Read in order without holding the tail for a playback clock.
+    int playback = 0;
     // Socket.finish owns the bounded wait. Error paths must not linger.
     struct linger off = { 0, 0 };
     if (api.setsockflag(s, LINGER, &off, sizeof off) ||
         api.setsockflag(s, SENDER, &sender, sizeof sender) ||
+        (receive && api.setsockflag(s, TSBPDMODE, &playback, sizeof playback)) ||
         api.setsockflag(s, CONNTIMEO, &connect_wait, sizeof connect_wait) ||
-        api.setsockflag(s, SNDTIMEO, &send_wait, sizeof send_wait) ||
+        api.setsockflag(s, receive ? RCVTIMEO : SNDTIMEO, &wait, sizeof wait) ||
         api.connect(s, addr, size)) {
         api.close(s);
         return CONNECT_FAILED;
     }
     *handle = (uint64_t)s;
+    return 0;
+}
+
+uint32_t bmpeg_sock_srt_read(uint64_t handle, uint8_t *data, size_t length, uint64_t wait_ms, uint64_t *got) {
+    int s = (int)handle, wait = (int)wait_ms;
+    *got = 0;
+    if (api.setsockflag(s, RCVTIMEO, &wait, sizeof wait) && api.getsockstate(s) == SRT_CONNECTED)
+        return RECEIVE_FAILED;
+    // Live recvmsg requires room for a full payload even for short messages.
+    // Never return a truncated datagram as a successful read.
+    char scratch[1500];
+    char *dst = length < sizeof scratch ? scratch : (char *)data;
+    int n = api.recvmsg(s, dst, sizeof scratch);
+    if (n < 0) {
+        int error = api.getlasterror(NULL);
+        if (error == SRT_ECONNLOST) return SOCK_END;
+        if (error == SRT_EASYNCRCV || error == SRT_ETIMEOUT) return SOCK_TIMEOUT;
+        return RECEIVE_FAILED;
+    }
+    if (!n) return SOCK_END;
+    if ((size_t)n > length) return SHORT_BUFFER;
+    if (dst == scratch) memcpy(data, scratch, (size_t)n);
+    *got = (uint64_t)n;
     return 0;
 }
 
@@ -112,8 +144,13 @@ int32_t bmpeg_sock_srt_status(uint64_t handle, uint32_t latency) {
 void bmpeg_sock_srt_close(uint64_t handle) { api.close((int)handle); }
 #else
 uint32_t bmpeg_sock_srt_open(const uint8_t *host, size_t length, uint64_t port,
-                             uint64_t connect_ms, uint64_t send_ms, uint64_t *handle) {
-    (void)host; (void)length; (void)port; (void)connect_ms; (void)send_ms; (void)handle;
+                             uint64_t connect_ms, uint64_t io_ms, uint32_t receive, uint64_t *handle) {
+    (void)host; (void)length; (void)port; (void)connect_ms; (void)io_ms; (void)receive; (void)handle;
+    return MISSING;
+}
+uint32_t bmpeg_sock_srt_read(uint64_t handle, uint8_t *data, size_t length, uint64_t wait_ms, uint64_t *got) {
+    (void)handle; (void)data; (void)length; (void)wait_ms;
+    *got = 0;
     return MISSING;
 }
 uint32_t bmpeg_sock_srt_write(uint64_t handle, const uint8_t *data, size_t length) {

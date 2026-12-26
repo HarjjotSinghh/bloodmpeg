@@ -10,7 +10,8 @@ pub struct Error { pub reason: str }
 /// The C side, c/netio.c and c/srt.c. Go through `Socket`: the operations here trust their handle.
 pub extern service Native {
     fn open(host: [u8], port: u64, flags: u64, ttl: u64, timeout_ms: u64, mut handle: u64) -> u32 = "bmpeg_sock_open";
-    fn srt_open(host: [u8], port: u64, connect_ms: u64, send_ms: u64, mut handle: u64) -> u32 = "bmpeg_sock_srt_open";
+    fn srt_open(host: [u8], port: u64, connect_ms: u64, io_ms: u64, receive: u32, mut handle: u64) -> u32 = "bmpeg_sock_srt_open";
+    fn srt_read(handle: u64, mut data: [u8], wait_ms: u64, mut got: u64) -> u32 = "bmpeg_sock_srt_read";
     fn srt_write(handle: u64, data: [u8]) -> u32 = "bmpeg_sock_srt_write";
     fn srt_status(handle: u64, latency: u32) -> i32 = "bmpeg_sock_srt_status";
     fn srt_close(handle: u64) -> () = "bmpeg_sock_srt_close";
@@ -71,7 +72,7 @@ pub fn parse(url: str) -> Address fails { Error } {
     let mark = url.find("?") ?? url.len()
     let place = url[6..mark].clone()
     if place.ends_with("/") { place = place[0..place.len() - 1].clone() }
-    if place.starts_with("@") { check(kind != .Srt, "SRT supports caller output only")?; place = place[1..place.len()].clone() }
+    if place.starts_with("@") { check(kind != .Srt, "SRT supports caller mode only")?; place = place[1..place.len()].clone() }
     let colon = place.len()
     while colon > 0 && place.byte(colon - 1) != 58 { colon -= 1 }
     check(colon > 0, "expected a port in the address")?
@@ -107,7 +108,7 @@ pub fn parse(url: str) -> Address fails { Error } {
 
 priv fn address_option(mut a: Address, key: str, value: str) fails { Error } {
     if a.kind == .Srt {
-        if key == "mode" { check(value == "caller", "SRT supports caller output only")?; return }
+        if key == "mode" { check(value == "caller", "SRT supports caller mode only")?; return }
         if key == "pkt_size" || key == "payload_size" {
             a.packet = number_of(value, key, 1316)?
             check(a.packet >= 188 && a.packet % 188 == 0, "SRT packet size must hold whole MPEG-TS packets")?
@@ -151,7 +152,7 @@ priv fn address_option(mut a: Address, key: str, value: str) fails { Error } {
 pub enum Got { Bytes(u64), Late, End }
 
 /// An open socket. `close` it.
-pub struct Socket { priv handle: u64, priv srt: bool = false }
+pub struct Socket { priv handle: u64, priv srt: bool = false, priv receiver: bool = false }
 
 priv fn failure(code: u32, what: str) -> Error needs { Native } {
     if code == 1 { return Error { reason: "network streams are not supported on this system" } }
@@ -162,6 +163,8 @@ priv fn failure(code: u32, what: str) -> Error needs { Native } {
     if code == 6 { return Error { reason: "cannot connect to SRT listener" } }
     if code == 7 { return Error { reason: "cannot send SRT packet" } }
     if code == 8 { return Error { reason: "SRT caller needs a numeric IP address or localhost" } }
+    if code == 9 { return Error { reason: "cannot receive SRT packet" } }
+    if code == 10 { return Error { reason: "SRT message exceeds receive buffer" } }
     let message = Vec.zeroed_u8(200)
     let said: u64 = 0
     Native.reason(code, mut message, mut said)
@@ -171,13 +174,14 @@ priv fn failure(code: u32, what: str) -> Error needs { Native } {
 /// Opens a socket to receive or to send. A TCP address with `listen` waits for its peer up to `wait_ms`.
 pub fn open(a: Address, receive: bool, wait_ms: u64) -> Socket needs { Native } fails { Error } {
     if a.kind == .Srt {
-        check(!receive && !a.listen, "SRT supports caller output only")?
-        let send = std.num.max(1u64, std.num.min(wait_ms, 10000))
-        let connect = if a.connect_ms == 0 { std.num.min(send, 3000) } else { std.num.min(a.connect_ms, 10000) }
+        check(!a.listen, "SRT supports caller mode only")?
+        let wait = std.num.max(1u64, std.num.min(wait_ms, 10000))
+        let connect = if a.connect_ms == 0 { std.num.min(wait, 3000) } else { std.num.min(a.connect_ms, 10000) }
         let id: u64 = 0
-        let result = Native.srt_open(std.bytes.of_str(a.host), a.port, connect, send, mut id)
+        let result = Native.srt_open(std.bytes.of_str(a.host), a.port, connect, wait, if receive { 1 } else { 0 }, mut id)
+        if result == 5 && receive { fail Error { reason: "SRT input unavailable: needs system libsrt 1.5" } }
         if result != 0 { fail failure(result, "SRT") }
-        return Socket { handle: id, srt: true }
+        return Socket { handle: id, srt: true, receiver: receive }
     }
     let flags: u64 = if a.kind == .Tcp { if a.listen { 3 } else { 1 } } else if receive { 4 } else { 0 }
     let handle: u64 = 0
@@ -216,9 +220,12 @@ pub fn DatagramPair.close(pair: DatagramPair) needs { Native } {
 
 /// Reads what has arrived, or one datagram, into the front of `room`.
 pub fn Socket.read(s: Socket, mut room: Vec<u8>, wait_ms: u64) -> Got needs { Native } fails { Error } {
-    check(!s.srt, "SRT supports caller output only")?
+    check(!s.srt || s.receiver, "cannot read an SRT sender")?
     let got: u64 = 0
-    let code = Native.read(s.handle, mut room, wait_ms, mut got)
+    let code = if s.srt {
+        check(!room.is_empty(), "empty SRT receive buffer")?
+        Native.srt_read(s.handle, mut room, std.num.min(wait_ms, 10000), mut got)
+    } else { Native.read(s.handle, mut room, wait_ms, mut got) }
     if code == 0 { return .Bytes(got) }
     if code == 3 { return .Late }
     if code == 4 { return .End }
@@ -228,6 +235,7 @@ pub fn Socket.read(s: Socket, mut room: Vec<u8>, wait_ms: u64) -> Got needs { Na
 /// Sends one datagram, or more bytes of a connection.
 pub fn Socket.write(s: Socket, data: [u8], wait_ms: u64) needs { Native } fails { Error } {
     if s.srt {
+        check(!s.receiver, "cannot write to an SRT receiver")?
         check(!data.is_empty() && data.len() <= 1316 && data.len() % 188 == 0, "invalid MPEG-TS packet size for SRT")?
     }
     let code = if s.srt { Native.srt_write(s.handle, data) } else { Native.write(s.handle, data, wait_ms) }
@@ -243,7 +251,7 @@ priv fn srt_value(value: i32, what: str) -> u64 fails { Error } {
 /// Call after the last write and before deferred close. Other transports
 /// have no application-level send queue to drain here.
 pub fn Socket.finish(s: Socket, wait_ms: u64) needs { Native } fails { Error } {
-    if !s.srt { return }
+    if !s.srt || s.receiver { return }
     let start = Native.clock()
     let budget = std.num.min(wait_ms, 10000)
     let delay = srt_value(Native.srt_status(s.handle, 1), "peer latency")?
