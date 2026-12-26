@@ -27,6 +27,7 @@ AEVAL = [
     ("eval_zero", "aevalsrc=0:d=1:s=48000"),
     ("eval_sine", "aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1"),
     ("eval_default", "aevalsrc=0.125:d=0.1"),
+    ("eval_both", "aevalsrc=0.25*sin(2*PI*440*t):c=stereo:d=0.1"),
     ("eval_stereo", "aevalsrc=0.4*sin(2*PI*300*t)|0.25*cos(2*PI*600*t):s=44100:d=0.12"),
     ("eval_index", "aevalsrc=sin(2*PI*880*n/s):n=13:s=32000:d=0.07"),
     ("eval_clock", "aevalsrc=exprs=n/4096|-t:sample_rate=8000:duration=0.33333:channel_layout=stereo"),
