@@ -562,6 +562,34 @@ def encode_next():
     subprocess.run([sys.executable, suites / "encode_next.py", binary], check=True)
 
 
+def hls_master():
+    subprocess.run([sys.executable, suites / "hls_master.py", binary], check=True)
+
+
+def multi_input():
+    subprocess.run([sys.executable, suites / "multi_input.py", binary], check=True)
+
+
+def long_audio():
+    subprocess.run([sys.executable, suites / "long_audio.py", binary], check=True)
+
+
+def large_cuts():
+    subprocess.run([sys.executable, suites / "large_cuts.py", binary], check=True)
+
+
+def hevc_mp4():
+    subprocess.run([sys.executable, suites / "hevc_mp4.py", binary], check=True)
+
+
+def hevc_decode():
+    subprocess.run([sys.executable, suites / "hevc_decode.py", binary], check=True)
+
+
+def filters():
+    subprocess.run([sys.executable, suites / "filters.py", binary], check=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -585,6 +613,13 @@ with tempfile.TemporaryDirectory() as tmp:
     mixing()
     live_hls()
     large_mkv()
+    hls_master()
+    multi_input()
+    long_audio()
+    large_cuts()
+    hevc_mp4()
+    hevc_decode()
+    filters()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()
