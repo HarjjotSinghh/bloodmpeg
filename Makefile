@@ -6,6 +6,11 @@ build:
 	"$(BLOOD)" pkg fetch
 	"$(BLOOD)" check
 	mkdir -p out
+	# Keep release compilation inside small Linux cgroups. Respect explicit tuning.
+	@if [ -r /sys/fs/cgroup/memory.max ] && [ "$$(cat /sys/fs/cgroup/memory.max)" -le 6442450944 ] 2>/dev/null; then \
+		export BLOOD_JOBS="$${BLOOD_JOBS:-1}" BLOOD_QUERY_CACHE_MB="$${BLOOD_QUERY_CACHE_MB:-128}" RAYON_NUM_THREADS="$${RAYON_NUM_THREADS:-1}"; \
+		export MALLOC_ARENA_MAX="$${MALLOC_ARENA_MAX:-1}" MALLOC_TRIM_THRESHOLD_="$${MALLOC_TRIM_THRESHOLD_:-131072}"; \
+	fi; \
 	"$(BLOOD)" build --frozen app.main --release -o $(BIN)
 	@if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && command -v python3 >/dev/null; then \
 		python3 tools/benchmark.py --record-build $(BIN); \
