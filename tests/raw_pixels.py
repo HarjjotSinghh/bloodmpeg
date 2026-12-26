@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from raw_yvyu import mismatch_422
+
 bmpeg = str(Path(sys.argv[1]).resolve())
 formats = "rgb24 bgr24 rgba bgra gray yuv420p yuv422p yuv444p nv12 nv21".split()
 cases = 0
@@ -468,6 +470,12 @@ def capture_fixture(w, h, padding=None):
     return streams
 
 
+def compare_422(got, want, label, w, h, layout):
+    if got != want:
+        label = (*label, mismatch_422(got, want, w, h, layout))
+    compare(got, want, label)
+
+
 def capture_422():
     raw = ["-f", "rawvideo"]
     for w, h in [(640, 360), (16, 13), (17, 13), (3, 2), (1, 1)]:
@@ -476,7 +484,7 @@ def capture_422():
         for src, data in streams.items():
             front = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", src, "-i"]
             Path("capture.in").write_bytes(data)
-            compare(run(bmpeg, *front, "-", *raw, "-", data=data), data, ("implicit 422", w, h, src))
+            compare_422(run(bmpeg, *front, "-", *raw, "-", data=data), data, ("implicit 422", w, h, src), w, h, src)
             for dst in streams:
                 # Passthrough retains padding. Layout conversion duplicates
                 # the last visible Y in the spare slot of every odd row.
@@ -484,23 +492,26 @@ def capture_422():
                 label = (w, h, src, dst)
                 back = ["-pix_fmt", dst, *raw]
                 ref = raw_reference(w, h, src, dst, data)
-                compare(ref, expected, ("FFmpeg 422", label))
+                compare_422(ref, expected, ("FFmpeg 422", label), w, h, dst)
                 got = run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data)
-                compare(got, expected, ("pipe 422", label))
+                compare_422(got, expected, ("pipe 422", label), w, h, dst)
                 run(bmpeg, "-y", *front, "capture.in", *back, "capture.out")
-                compare(Path("capture.out").read_bytes(), expected, ("file 422", label))
+                compare_422(Path("capture.out").read_bytes(), expected, ("file 422", label), w, h, dst)
                 size = h * (w + 2*((w+1)//2) if dst == "yuv422p" else 4*((w+1)//2))
                 check(len(got) == 3*size, ("422 dimensions and count", label))
-                compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
-                        expected[:size], ("422 first frame", label))
+                compare_422(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
+                            expected[:size], ("422 first frame", label), w, h, dst)
             if src != "yuv422p":
                 for length in (len(data)//3-1, len(data)-1):
                     args = [*front, "-", "-pix_fmt", src, *raw, "-"]
                     part = subprocess.run([bmpeg, *args], input=data[:length], capture_output=True, timeout=45)
                     oracle = subprocess.run(["ffmpeg", "-v", "error", *args], input=data[:length],
                                             capture_output=True, timeout=45)
+                    detail = ("422 short", w, h, src, length)
+                    if part.stdout != oracle.stdout:
+                        detail += (mismatch_422(part.stdout, oracle.stdout, w, h, src),)
                     check((part.returncode, bool(part.stderr), part.stdout) ==
-                          (oracle.returncode, bool(oracle.stderr), oracle.stdout), ("422 short", w, h, src, length))
+                          (oracle.returncode, bool(oracle.stderr), oracle.stdout), detail)
     for src in ("yuyv422", "uyvy422", "yvyu422"):
         args = [*raw, "-s", "16x16", "-pix_fmt", src, "-i", "-"]
         data = capture_fixture(16, 16)[src]
