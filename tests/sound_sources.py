@@ -20,6 +20,11 @@ TONES = [
     ("slow", "sine=f=1.3458:d=0.8"), ("high", "sine=f=30000:d=0.1"), ("short", "sine=d=0.00003"), ("still", "sine=f=0:d=0.2"),
     ("quiet", "anullsrc=d=1"), ("quiet_mono", "anullsrc=r=48000:cl=mono:d=0.5"), ("quiet_named", "anullsrc=channel_layout=5.1:sample_rate=48000:d=0.4"),
     ("quiet_part", "anullsrc=r=8000:cl=stereo:d=0.33333"), ("quiet_order", "anullsrc=stereo:32000:d=0.25"),
+    ("quiet_one_sample", "anullsrc=r=8000:n=17:d=125us"),
+    ("quiet_one_per_frame", "anullsrc=cl=mono:r=8000:n=1:d=625us"),
+    ("quiet_partial_frame", "anullsrc=mono:8000:3:625us"),
+    ("quiet_large_frame", "anullsrc=channel_layout=mono:sample_rate=8000:nb_samples=4096:duration=625us"),
+    ("quiet_odd", "anullsrc=r=8000:n=17:d=0.33333"),
 ]
 
 
@@ -50,7 +55,22 @@ NOISE = [
     ("noise_pink_positional", "anoisesrc=44100:0.5:0.12345:pink:2147483648:19"),
     ("noise_pink_named", "anoisesrc=sample_rate=32000:amplitude=0.2:duration=0.25007:colour=pink:seed=4294967295:nb_samples=113"),
     ("noise_pink_frame", "anoisesrc=s=42:c=1:d=1:n=31"),
+    ("noise_brown", "anoisesrc=color=brown:seed=42:d=1"),
+    ("noise_brown_low", "anoisesrc=c=brown:s=0:d=0.33333:r=8000:n=17:a=0.01"),
+    ("noise_brown_positional", "anoisesrc=44100:0.5:0.12345:brown:2147483648:19"),
+    ("noise_brown_named", "anoisesrc=sample_rate=32000:amplitude=0.2:duration=0.25007:colour=brown:seed=4294967295:nb_samples=113"),
+    ("noise_brown_frame", "anoisesrc=s=42:c=2:d=1:n=31"),
 ]
+
+
+for color, alias in (("blue", 3), ("violet", 4)):
+    NOISE.extend([
+        (f"noise_{color}", f"anoisesrc=color={color}:seed=42:d=0.125"),
+        (f"noise_{color}_low", f"anoisesrc=c={color}:s=0:d=0.33333:r=8000:n=17:a=0.01"),
+        (f"noise_{color}_positional", f"anoisesrc=44100:0.5:0.12345:{color}:2147483648:19"),
+        (f"noise_{color}_named", f"anoisesrc=sample_rate=32000:amplitude=0.2:duration=0.25007:colour={color}:seed=4294967295:nb_samples=113"),
+        (f"noise_{color}_frame", f"anoisesrc=s=42:c={alias}:d=0.125:n=31"),
+    ])
 
 
 def layout(path):
@@ -119,11 +139,21 @@ def inputs():
           + [("eval_end", lavfi("aevalsrc=0.5*sin(2*PI*440*t):s=48000"), ("-t", "0.125")),
              ("eval_front", ["-t", "0.25", *lavfi("aevalsrc=0|0:s=48000")]),
              ("eval_shorter", lavfi("aevalsrc=t:d=0.5"), ("-t", "0.1")),
+             ("noise_blue_end", lavfi("anoisesrc=c=blue:s=19:a=0.75:r=32000:n=37"), ("-t", "0.125")),
+             ("noise_violet_end", lavfi("anoisesrc=c=violet:s=19:a=0.75:r=32000:n=37"), ("-t", "0.125")),
+             ("noise_brown_end", lavfi("anoisesrc=c=brown:s=19:a=0.75:r=32000:n=37"), ("-t", "0.125")),
              ("noise_pink_end", lavfi("anoisesrc=c=pink:s=19:a=0.75:r=32000"), ("-t", "0.125")),
              ("noise_end", lavfi("anoisesrc=s=1234:a=0.1"), ("-t", "0.125")),
              ("noise_front", ["-t", "0.25", *lavfi("anoisesrc=seed=32:d=0:r=44100")]),
              ("noise_shorter", lavfi("anoisesrc=s=3:d=0.5"), ("-t", "0.1")),
              ("cut", lavfi("sine"), ("-t", "0.7")), ("front", ["-t", "0.5", *lavfi("sine=r=48000")]),
+             ("quiet_min_frame", lavfi("anullsrc=r=8000:cl=mono:n=1"), ("-t", "0.001")),
+             ("quiet_max_frame", lavfi("anullsrc=r=8000:cl=mono:n=65535"), ("-t", "0.001")),
+             ("quiet_unlimited_us", lavfi("anullsrc=r=8000:cl=mono:d=-1us"), ("-t", "0.001")),
+             ("quiet_unlimited_ms", lavfi("anullsrc=r=8000:cl=mono:duration=-0.001ms"), ("-t", "0.001")),
+             ("quiet_unlimited_s", lavfi("anullsrc=r=8000:cl=mono:d=-0.000001"), ("-t", "0.001")),
+             ("quiet_odd_cut", lavfi("anullsrc=r=8000:n=17"), ("-t", "0.125")),
+             ("quiet_odd_front", ["-t", "0.125", *lavfi("anullsrc=sample_rate=8000:nb_samples=31")]),
              ("cut_quiet", lavfi("anullsrc"), ("-t", "0.31")), ("later", lavfi("sine=d=1"), ("-ss", "0.4")),
              ("until", lavfi("sine"), ("-to", "0.6"))])
 
@@ -147,6 +177,7 @@ def graph():
     every("PCM from a sound source graph", exact, [
         ("noise_graph", [], ("-filter_complex", "anoisesrc=s=42:r=48000:d=0.125:n=17[a]", "-map", "[a]")),
         ("noise_pink_graph", [], ("-filter_complex", "anoisesrc=c=pink:s=42:d=0.125:n=17[a]", "-map", "[a]")),
+        ("noise_brown_graph", [], ("-filter_complex", "anoisesrc=c=brown:s=42:d=0.125:n=17[a]", "-map", "[a]")),
     ])
     every("graphs with sound sources", film, [
         ("eval_graph", [], ("-filter_complex", "testsrc2=s=160x96:d=1[v];aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1[a]",
@@ -165,11 +196,19 @@ def refusals():
     bad += ["aevalsrc", "aevalsrc=nosuch:d=0.1", "aevalsrc=sin(:d=1", "aevalsrc=0|0:c=mono:d=1",
             "aevalsrc=0:s=0:d=1", "aevalsrc=0:n=0:d=1", "aevalsrc=0:d=bogus", "aevalsrc=0:fake=1:d=1",
             "aevalsrc=0/0:d=1", "aevalsrc='while(1,0)':d=1", "aevalsrc=0:d=1000000"]
-    bad += ["anoisesrc=d=1", "anoisesrc=s=-1:d=1", "anoisesrc=s=4294967296:d=1", "anoisesrc=s=5:c=brown:d=1",
+    bad += ["anoisesrc=d=1", "anoisesrc=s=-1:d=1", "anoisesrc=s=4294967296:d=1", "anoisesrc=s=5:c=velvet:d=1",
+            "anoisesrc=s=5:c=5:d=1", "anoisesrc=s=5:c=invalid:d=1",
             "anoisesrc=s=5:n=0:d=1", "anoisesrc=s=5:r=0:d=1", "anoisesrc=s=5:a=-1:d=1", "anoisesrc=s=5:a=1.1:d=1",
             "anoisesrc=s=5:d=-1", "anoisesrc=s=5:d=1000000", "anoisesrc=s=5:density=0.1:d=1"]
     for spec in bad:
         base.refuse(*lavfi(spec), "bad.wav", output="bad.wav")
+        tidy(spec)
+    # Bound the job so a malformed duration cannot pass as an endless source.
+    bad_quiet = ("n=0", "nb_samples=-1", "n=", "n=oops", "n=65536", "n=1048576", "nb_samples=1048577",
+                 "mono:8000:0:1", "d=", "d=-1", "duration=-2", "d=-0.5", "d=-2us", "duration=-oops", "d=--1")
+    for option in bad_quiet:
+        spec = f"anullsrc={option}"
+        base.refuse(*lavfi(spec), "-t", "0.001", "bad.wav", output="bad.wav")
         tidy(spec)
     endless = ("sine", "anullsrc", "aevalsrc=0", "anoisesrc=seed=3")
     for spec in endless:
@@ -177,7 +216,7 @@ def refusals():
     # The output cannot be written: the generated sound must still be removed.
     base.refuse(*lavfi("sine=d=1"), "nowhere/bad.wav", output="nowhere/bad.wav")
     tidy("unwritable output")
-    print(f"PASS {len(bad) + len(endless) + 1} wrong sound sources are refused", flush=True)
+    print(f"PASS {len(bad) + len(bad_quiet) + len(endless) + 1} wrong sound sources are refused", flush=True)
 
 
 if __name__ == "__main__":
