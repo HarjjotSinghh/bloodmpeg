@@ -16,7 +16,7 @@ enum PassWidth { Q, Hertz, Kilohertz }
 struct Pass { high: bool, frequency: f64, unit: PassWidth, width: f64, poles: u64 }
 
 @derive(Copy)
-enum AudioFilter { Volume(f64), Fade(Fade), Reverse, Pass(Pass) }
+enum AudioFilter { Volume(f64), Fade(Fade), Reverse, Pass(Pass), Extra }
 
 @derive(Copy)
 struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
@@ -54,13 +54,13 @@ priv fn volume_gain(text: str) -> f64 fails { Problem } {
 }
 
 // Seconds with an optional s, ms or us suffix, as whole microseconds. Extra digits are dropped.
-priv fn microseconds(name: str, text: str) -> u64 fails { Problem } {
+priv fn microseconds(label: str, name: str, text: str) -> u64 fails { Problem } {
     let suffix: u64 = if text.ends_with("ms") || text.ends_with("us") { 2 } else if text.ends_with("s") { 1 } else { 0 }
     let unit: u64 = if text.ends_with("us") { 1 } else if text.ends_with("ms") { 1000 } else { 1000000 }
     let body = text[0..text.len() - suffix].clone()
     let parts = body.split(".")
     if !plain_decimal(body) || parts[0].is_empty() || parts[0].len() > 9 {
-        fail Problem { message: "afade: invalid $name '$text'" }
+        fail Problem { message: "$label: invalid $name '$text'" }
     }
     let total = number(parts[0])? * unit
     if parts.len() == 2 {
@@ -71,7 +71,7 @@ priv fn microseconds(name: str, text: str) -> u64 fails { Problem } {
         }
     }
     // One day keeps every later sample computation far inside 64 bits.
-    if total > 86400000000 { fail Problem { message: "afade: $name '$text' exceeds 24 hours" } }
+    if total > 86400000000 { fail Problem { message: "$label: $name '$text' exceeds 24 hours" } }
     total
 }
 
@@ -89,6 +89,7 @@ priv fn audio_options(name: str) -> Vec<str> {
         return ["type t", "start_sample ss", "nb_samples ns", "start_time st", "duration d", "curve c"]
     }
     if name == "areverse" { return [] }
+    if fx_known(name) { return fx_options(name) }
     ["frequency f", "width_type t", "width w", "poles p"]
 }
 
@@ -127,8 +128,8 @@ priv fn fade_filter(v: Vec<str>) -> Fade fails { Problem } {
     if count == 0 || count > 1000000000000 || start > 1000000000000 {
         fail Problem { message: "afade: sample position out of range" }
     }
-    let start_us = if v[3].is_empty() { 0u64 } else { microseconds("start_time", v[3])? }
-    let length_us = if v[4].is_empty() { 0u64 } else { microseconds("duration", v[4])? }
+    let start_us = if v[3].is_empty() { 0u64 } else { microseconds("afade", "start_time", v[3])? }
+    let length_us = if v[4].is_empty() { 0u64 } else { microseconds("afade", "duration", v[4])? }
     if !v[4].is_empty() && length_us == 0 { fail Problem { message: "afade: duration must be positive" } }
     Fade { out, start, count, start_us, length_us, curve: if v[5].is_empty() { .Tri } else { fade_curve(v[5])? } }
 }
@@ -150,6 +151,14 @@ priv fn pass_filter(name: str, v: Vec<str>) -> Pass fails { Problem } {
     Pass { high, frequency, unit, width, poles }
 }
 
+// `name=options` splits at the first `=`. A bare name has no options.
+priv fn audio_head(text: str) -> str { if text.contains("=") { text.split("=")[0].clone() } else { text.clone() } }
+
+priv fn audio_tail(text: str) -> str {
+    let cut = audio_head(text).len()
+    if cut < text.len() { text[cut + 1..text.len()].clone() } else { "" }
+}
+
 /// Parses an `-af` chain without looking at any audio, so callers can reject it early.
 fn audio_plan(spec: str) -> Vec<AudioFilter> fails { Problem } {
     let plan = Vec.new<AudioFilter>()
@@ -157,13 +166,19 @@ fn audio_plan(spec: str) -> Vec<AudioFilter> fails { Problem } {
     for item in spec.split(",") {
         if plan.len() >= AUDIO_FILTERS { fail Problem { message: "at most $AUDIO_FILTERS audio filters" } }
         let text = item.trim().clone()
-        let cut = if text.contains("=") { text.split("=")[0].len() } else { text.len() }
-        let name = text[0..cut].clone()
+        let name = audio_head(text)
+        let body = audio_tail(text)
+        if fx_known(name) {
+            let _ = fx_parse(name, body)?
+            plan.push(.Extra)
+            continue
+        }
+        if fx_refused(name) { fail Problem { message: fx_refusal(name) } }
         if name != "volume" && name != "afade" && name != "areverse" && name != "highpass" && name != "lowpass" {
             fail Problem { message: "unknown audio filter '$name'" }
         }
-        if cut + 1 == text.len() { fail Problem { message: "$name: missing options after '='" } }
-        let v = audio_values(name, if cut < text.len() { text[cut + 1..text.len()].clone() } else { "" })?
+        if text.ends_with("=") { fail Problem { message: "$name: missing options after '='" } }
+        let v = audio_values(name, body)?
         if name == "volume" {
             if !v[1].is_empty() && v[1] != "float" { fail Problem { message: "volume: only precision=float is supported" } }
             plan.push(.Volume(if v[0].is_empty() { 1.0 } else { volume_gain(v[0])? }))
@@ -280,36 +295,62 @@ priv fn run_reverse(mut samples: Vec<f32>, channels: u64) {
 /// Applies an FFmpeg-style `-af` chain to a mono or stereo PCM16 WAV file and answers a canonical WAV.
 /// Filters store 16-bit samples. In a chain with a volume, everything from the first volume, highpass
 /// or lowpass onward runs in 32-bit float instead. FFmpeg's format negotiation gives the same split.
+/// The filters of `af_more.blood` follow the same rules and may change the length or the rate.
 fn audio_filters(wav: [u8], spec: str) -> Vec<u8> fails { Problem } {
+    let notes: Vec<str> = []
+    audio_filters_noted(wav, spec, mut notes)?
+}
+
+/// Like `audio_filters`; lines that FFmpeg prints on stderr (silencedetect) are appended to `notes`.
+fn audio_filters_noted(wav: [u8], spec: str, mut notes: Vec<str>) -> Vec<u8> fails { Problem } {
     let plan = audio_plan(spec)?
+    let items = spec.split(",")
     let pcm = try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "PCM input: $e" } }
     if pcm.bytes.len() > LIMIT - 44 { fail Problem { message: "PCM input exceeds 256 MiB" } }
-    let count = pcm.bytes.len() / 2
-    let samples = Vec.with_capacity<f32>(count)
-    for i in 0..count {
-        let word = pcm.bytes[2 * i].to_i64() | (pcm.bytes[2 * i + 1].to_i64() << 8)
-        samples.push((if word >= 32768 { word - 65536 } else { word }).to_f32())
-    }
+    let rate = pcm.rate
+    let channels = pcm.channels
+    let samples = fx_load(pcm.bytes)
     let float = false
     for step in plan { if step is .Volume(_) { float = true } }
     let whole = true
-    for step in plan {
+    for k in 0..plan.len() {
+        let step = plan[k]
         if float && !(step is .Fade(_)) && !(step is .Reverse) { whole = false }
         match step {
             .Volume(gain) => {
                 let g = gain.to_f32()
-                for i in 0..count { samples[i] = samples[i] * g }
+                for elem in mut samples { elem = elem * g }
             }
-            .Fade(f) => run_fade(mut samples, f, pcm.rate, pcm.channels, whole)?,
-            .Reverse => run_reverse(mut samples, pcm.channels),
-            .Pass(p) => run_pass(mut samples, biquad(p, pcm.rate)?, pcm.channels, whole),
+            .Fade(f) => run_fade(mut samples, f, rate, channels, whole)?,
+            .Reverse => run_reverse(mut samples, channels),
+            .Pass(p) => run_pass(mut samples, biquad(p, rate)?, channels, whole),
+            .Extra => {
+                let text = items[k].trim().clone()
+                match fx_parse(audio_head(text), audio_tail(text))? {
+                    .Band(b) => run_pass(mut samples, fx_biquad(b, rate)?, channels, whole),
+                    .Silence(s) => fx_silence(mut notes, s, samples, rate, channels),
+                    .Keep => {}
+                    .Delay(d) => {
+                        let t = fx_delay(d, samples, rate, channels)?
+                        samples = t.samples
+                    }
+                    .Cut(c) => {
+                        let t = fx_cut(c, samples, rate, channels)
+                        samples = t.samples
+                    }
+                    .Pan(p) => {
+                        let t = fx_pan(p, samples, rate, channels, whole)?
+                        channels = t.channels
+                        samples = t.samples
+                    }
+                    .Rate(r) => {
+                        let t = fx_rate(r, samples, rate, channels)?
+                        rate = t.rate
+                        samples = t.samples
+                    }
+                }
+            }
         }
     }
-    let out = Vec.with_capacity<u8>(count * 2)
-    for s in samples {
-        let v = std.f64.clamp(std.f64.round_ties_even(s.to_f64()), -32768.0, 32767.0).to_i64()
-        out.push_u16_le((if v < 0 { v + 65536 } else { v }).to_u16())
-    }
-    try { sound.pcm_to_wav(out, pcm.rate.to_u32(), pcm.channels.to_u8())? }
-        catch { e => fail Problem { message: "PCM output: $e" } }
+    fx_store(samples, rate, channels)?
 }
