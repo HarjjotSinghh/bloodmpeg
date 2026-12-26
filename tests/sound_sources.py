@@ -45,6 +45,11 @@ NOISE = [
     ("noise_high", "anoisesrc=seed=4294967295:d=0.2:colour=white"),
     ("noise_positional", "anoisesrc=44100:0.5:0.12:white:2147483648:19"),
     ("noise_silent", "anoisesrc=s=71:c=0:a=0:r=96000:d=1ms"),
+    ("noise_pink", "anoisesrc=color=pink:seed=42:d=1"),
+    ("noise_pink_short", "anoisesrc=c=pink:s=0:d=0.33333:r=8000:n=17:a=0.37"),
+    ("noise_pink_positional", "anoisesrc=44100:0.5:0.12345:pink:2147483648:19"),
+    ("noise_pink_named", "anoisesrc=sample_rate=32000:amplitude=0.2:duration=0.25007:colour=pink:seed=4294967295:nb_samples=113"),
+    ("noise_pink_frame", "anoisesrc=s=42:c=1:d=1:n=31"),
 ]
 
 
@@ -114,6 +119,7 @@ def inputs():
           + [("eval_end", lavfi("aevalsrc=0.5*sin(2*PI*440*t):s=48000"), ("-t", "0.125")),
              ("eval_front", ["-t", "0.25", *lavfi("aevalsrc=0|0:s=48000")]),
              ("eval_shorter", lavfi("aevalsrc=t:d=0.5"), ("-t", "0.1")),
+             ("noise_pink_end", lavfi("anoisesrc=c=pink:s=19:a=0.75:r=32000"), ("-t", "0.125")),
              ("noise_end", lavfi("anoisesrc=s=1234:a=0.1"), ("-t", "0.125")),
              ("noise_front", ["-t", "0.25", *lavfi("anoisesrc=seed=32:d=0:r=44100")]),
              ("noise_shorter", lavfi("anoisesrc=s=3:d=0.5"), ("-t", "0.1")),
@@ -158,7 +164,7 @@ def refusals():
     bad += ["aevalsrc", "aevalsrc=nosuch:d=0.1", "aevalsrc=sin(:d=1", "aevalsrc=0|0:c=mono:d=1",
             "aevalsrc=0:s=0:d=1", "aevalsrc=0:n=0:d=1", "aevalsrc=0:d=bogus", "aevalsrc=0:fake=1:d=1",
             "aevalsrc=0/0:d=1", "aevalsrc='while(1,0)':d=1", "aevalsrc=0:d=1000000"]
-    bad += ["anoisesrc=d=1", "anoisesrc=s=-1:d=1", "anoisesrc=s=4294967296:d=1", "anoisesrc=s=5:c=pink:d=1",
+    bad += ["anoisesrc=d=1", "anoisesrc=s=-1:d=1", "anoisesrc=s=4294967296:d=1", "anoisesrc=s=5:c=brown:d=1",
             "anoisesrc=s=5:n=0:d=1", "anoisesrc=s=5:r=0:d=1", "anoisesrc=s=5:a=-1:d=1", "anoisesrc=s=5:a=1.1:d=1",
             "anoisesrc=s=5:d=-1", "anoisesrc=s=5:d=1000000", "anoisesrc=s=5:density=0.1:d=1"]
     for spec in bad:
