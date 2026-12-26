@@ -139,6 +139,19 @@ def small(folder):
         assert square < 60, ("chroma", square)
 
 
+def wide_eight_bit(folder):
+    """Keep the full height of both chroma planes when reducing the sample depth."""
+    source = folder / "a.mov"
+    ffmpeg(*picture(seconds="0.2"), *profile("2"), source)
+    for fmt, tag in (("yuv444p", "C444"), ("yuv422p", "C422")):
+        out, ref = folder / f"{fmt}.y4m", folder / "reference.y4m"
+        ffmpeg("-i", source, "-pix_fmt", fmt, ref)
+        bmpeg("-i", source, "-pix_fmt", fmt, out)
+        assert tag in header(out), header(out)
+        got, want = planes(out, fmt), planes(ref, fmt)
+        assert want and got == want, (fmt, difference(got, want))
+
+
 def converted(folder):
     source, out = folder / "a.mov", folder / "a.mp4"
     ffmpeg(*picture("320x192", rate="30000/1001"), *TONE, "-map", "0:v", "-map", "1:a", *profile("1"), "-c:a", "pcm_s16le", source)
@@ -154,7 +167,6 @@ def refusals(folder):
     ffmpeg(*picture(seconds="0.2"), *profile("2"), folder / "a.mov")
     bmpeg("-i", folder / "a.mov", "-c:v", "copy", folder / "x.mp4", reject="bmpeg:")
     bmpeg("-i", folder / "a.mov", "-pix_fmt", "yuv422p10le", folder / "x.mp4", reject="Y4M")
-    bmpeg("-i", folder / "a.mov", "-pix_fmt", "yuv444p", folder / "x.y4m", reject="-pix_fmt")
     bmpeg("-i", folder / "a.mov", "-pix_fmt", "yuv444p12le", folder / "x.y4m", reject="needs -pix_fmt yuv422p10le")
     ffmpeg(*picture(seconds="0.2"), "-c:v", "libx264", "-pix_fmt", "yuv420p", folder / "h.mov")
     bmpeg("-i", folder / "h.mov", "-pix_fmt", "yuv422p10le", folder / "x.y4m", reject="needs ProRes")
@@ -169,4 +181,5 @@ def damaged(folder):
 
 
 if __name__ == "__main__":
-    main([profiles, default_flags, interlaced, quantizers, four, four_interlaced, alpha, small, converted, refusals, damaged], __doc__)
+    main([profiles, default_flags, interlaced, quantizers, four, four_interlaced, alpha, small, wide_eight_bit,
+          converted, refusals, damaged], __doc__)
