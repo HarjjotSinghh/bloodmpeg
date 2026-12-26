@@ -74,14 +74,25 @@ def blacks():
     print(f"PASS {len(cases) + 1} reports of blackdetect", flush=True)
 
 
+def freezes():
+    make("still.mp4", "testsrc2=s=160x120:r=25:d=1,tpad=start_mode=clone:start_duration=1.2:stop_mode=clone:stop_duration=1.6", seconds=5)
+    make("calm.mp4", "color=gray:s=160x120:r=30000/1001,noise=alls=4:allf=t")
+    cases = [("freeze_plain", "still.mp4", "freezedetect=d=1"), ("freeze_order", "still.mp4", "freezedetect=-50dB:0.4"),
+             ("freeze_names", "calm.mp4", "freezedetect=noise=0.02:duration=0.5"), ("freeze_tight", "still.mp4", "freezedetect=n=-65dB:d=0.3"),
+             ("freeze_chain", "still.mp4", "fps=10,freezedetect=n=0.003:d=0.5,vflip")]
+    for name, path, spec in cases:
+        both(name, "freezedetect", i(path), "-vf", spec)
+    print(f"PASS {len(cases)} reports of freezedetect", flush=True)
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
              "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
-             "blackdetect=enable=1"]
+             "blackdetect=enable=1", "freezedetect=d=x", "freezedetect=n=2"]
     for spec in wrong:
         base.refuse(*i("a.mp4"), "-vf", spec, "bad.mkv", output="bad.mkv")
     print(f"PASS {len(wrong)} wrong options are refused", flush=True)
 
 
 if __name__ == "__main__":
-    graphs.main((crops, blacks, refusals))
+    graphs.main((crops, blacks, freezes, refusals))
