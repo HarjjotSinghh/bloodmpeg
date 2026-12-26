@@ -1,0 +1,402 @@
+namespace jpeg
+
+// Motion JPEG pictures as planes, with FFmpeg's integer transform so the samples equal its own.
+// Supported: 8-bit baseline and extended sequential Huffman coding, grey or YCbCr with chroma at
+// full, half or quarter width and full or half height, restart intervals, pictures without Huffman
+// tables (the standard ones are used, as AVI files expect) and pictures stored as two fields.
+// Refused: progressive, lossless and arithmetic coding, RGB, CMYK, and scan data that ends early.
+// Memory is bounded by the pixel limit the caller gives: at most 3 bytes per coded pixel.
+
+/// A decoded picture. Luma is `width` by `height`; each chroma plane is that divided by `hsub`
+/// and `vsub`, rounded up. A grey picture has no chroma planes. Samples use the full range.
+pub struct Planar {
+    pub width: u64
+    pub height: u64
+    pub hsub: u64
+    pub vsub: u64
+    pub y: Vec<u8>
+    pub cb: Vec<u8>
+    pub cr: Vec<u8>
+}
+
+/// Bits looked up at once; longer codes take a second step.
+const FAST: u64 = 9
+
+/// A Huffman table ready for decoding. `fast` maps the next 9 bits to length * 256 + symbol, or 0
+/// for a longer code. `limit[n]` is the first 16-bit value above every code of `n` bits or fewer.
+struct Lookup {
+    fast: Vec<u32>
+    limit: Vec<u64>
+    offset: Vec<i64>
+    symbols: Vec<u8>
+}
+
+fn lookup_of(t: Huff) -> Lookup {
+    let fast: Vec<u32> = Vec.filled<u32>(1u64 << FAST, 0)
+    let limit: Vec<u64> = [0]
+    let offset: Vec<i64> = [0]
+    let symbols = std.slice.to_vec(t.symbols)
+    let code: u64 = 0
+    let at: u64 = 0
+    for len in 1u64..17 {
+        offset.push(at.to_i64() - code.to_i64())
+        for _ in 0..t.counts[len] {
+            if len <= FAST {
+                let entry = (len * 256 + symbols[at].to_u64()).to_u32()
+                let first = code << (FAST - len)
+                for i in first..first + (1u64 << (FAST - len)) { fast[i] = entry }
+            }
+            code += 1
+            at += 1
+        }
+        limit.push(code << (16 - len))
+        code = code << 1
+    }
+    Lookup { fast, limit, offset, symbols }
+}
+
+/// The scan's bits, from the highest down. Past the end or at a marker it supplies zero bits and
+/// counts them in `made`, so that a scan which needed them can be refused afterwards.
+@derive(Copy)
+struct Fill {
+    at: u64
+    hold: u64
+    count: u64
+    made: u64
+}
+
+/// Tops the reader up to at least 32 bits.
+fn Fill.more(mut b: Fill, d: [u8]) {
+    while b.count <= 48 {
+        let byte: u64 = 0
+        if b.at < d.len() && d[b.at] != 255 {
+            byte = d[b.at].to_u64()
+            b.at += 1
+        } else if b.at + 1 < d.len() && d[b.at + 1] == 0 {
+            byte = 255
+            b.at += 2
+        } else {
+            b.made += 8
+        }
+        b.hold = ((b.hold & 0xFFFFFFFFFFFFFF) << 8) | byte
+        b.count += 8
+    }
+}
+
+/// True when bits past the end of the data have been used.
+fn Fill.overrun(b: Fill) -> bool {
+    b.made > b.count
+}
+
+@inline(always)
+fn Fill.peek(b: Fill, n: u64) -> u64 {
+    (b.hold >> (b.count - n)) & ((1u64 << n) - 1)
+}
+
+/// Reads one symbol. The caller has at least 16 bits ready.
+@inline
+fn Fill.symbol(mut b: Fill, t: Lookup) -> u64 fails { Error } {
+    let bits = b.peek(16)
+    let entry = t.fast[bits >> (16 - FAST)].to_u64()
+    if entry != 0 {
+        b.count -= entry >> 8
+        return entry & 255
+    }
+    for len in FAST + 1..17 {
+        if bits < t.limit[len] {
+            b.count -= len
+            return t.symbols[((bits >> (16 - len)).to_i64() + t.offset[len]).to_u64()].to_u64()
+        }
+    }
+    fail Error { reason: "invalid Huffman code" }
+}
+
+/// Reads `n` bits (0 to 15) as the signed value JPEG codes with them.
+@inline
+fn Fill.signed(mut b: Fill, n: u64) -> i32 {
+    if n == 0 { return 0 }
+    let v = b.peek(n).to_i32()
+    b.count -= n
+    if v < (1i32 << (n - 1).to_i32()) { v - (1i32 << n.to_i32()) + 1 } else { v }
+}
+
+/// One component of the picture being decoded: its table numbers, its block grid, its plane and
+/// where lines go in it.
+struct Part {
+    id: u64
+    h: u64
+    v: u64
+    tq: u64
+    bw: u64
+    bh: u64
+    stride: u64
+    dc: u64 = 0
+    ac: u64 = 0
+    pred: i64 = 1024
+    plane: Vec<u8>
+}
+
+/// Decodes one block into `block`, dequantized and in row order. The 16-bit clip of the DC value
+/// and of the products is FFmpeg's.
+@overflow(wrap)
+fn planar_block(mut b: Fill, d: [u8], mut p: Part, dc: Lookup, ac: Lookup, q: [i32], mut block: [i32]) fails { Error } {
+    b.more(d)
+    let size = b.symbol(dc)?
+    p.pred = std.num.clamp(p.pred + (b.signed(size) * q[0]).to_i64(), -1073741824, 1073741824)
+    block[0] = std.num.clamp(p.pred, -32768, 32767).to_i32()
+    let i: u64 = 1
+    while i < 64 {
+        b.more(d)
+        let rs = b.symbol(ac)?
+        let s = rs & 15
+        i += rs >> 4
+        if s == 0 {
+            if rs != 240 { break }
+            i += 1
+        } else {
+            refuse(i > 63, "coefficient index past the block")?
+            block[ZIGZAG[i]] = low16(b.signed(s) * q[i])
+            i += 1
+        }
+    }
+}
+
+/// The settings of one picture while its markers are read.
+struct PlanarState {
+    tables: Tables
+    parts: Vec<Part>
+    width: u64 = 0
+    height: u64 = 0
+    hmax: u64 = 1
+    vmax: u64 = 1
+    fields: u64 = 1
+    field: u64 = 0
+    done: Vec<bool>
+}
+
+/// Skips to just past the restart marker that has to come next.
+fn planar_restart(mut b: Fill, d: [u8]) fails { Error } {
+    refuse(b.overrun(), "the scan data ends early")?
+    while b.at + 1 < d.len() && !(d[b.at] == 255 && d[b.at + 1] >= 0xD0 && d[b.at + 1] <= 0xD7) {
+        refuse(d[b.at] == 255 && d[b.at + 1] != 0 && d[b.at + 1] != 255, "missing restart marker")?
+        b.at += 1
+    }
+    refuse(b.at + 1 >= d.len(), "missing restart marker")?
+    b = Fill { at: b.at + 2, hold: 0, count: 0, made: 0 }
+}
+
+/// Decodes one scan and returns where its data ends.
+fn PlanarState.scan(mut s: PlanarState, d: [u8], which: [u64], at: u64) -> u64 fails { Error } {
+    let dcs: Vec<Lookup> = []
+    let acs: Vec<Lookup> = []
+    let quants: Vec<Vec<i32>> = []
+    for i in which {
+        dcs.push(lookup_of(s.tables.dc[s.parts[i].dc]))
+        acs.push(lookup_of(s.tables.ac[s.parts[i].ac]))
+        let q: Vec<i32> = []
+        for k in 0u64..64 { q.push(s.tables.quant[s.parts[i].tq * 64 + k].to_i32()) }
+        quants.push(q)
+        s.parts[i].pred = 1024
+    }
+    let alone = which.len() == 1
+    let first = which[0]
+    let cols = if alone { div_up(div_up(s.width * s.parts[first].h, s.hmax), 8) } else { div_up(s.width, 8 * s.hmax) }
+    let rows = if alone { div_up(div_up(s.height * s.parts[first].v, s.vmax), 8) } else { div_up(s.height, 8 * s.vmax) }
+    let block: Vec<i32> = Vec.filled<i32>(64, 0)
+    let b = Fill { at, hold: 0, count: 0, made: 0 }
+    for u in 0..rows * cols {
+        if s.tables.ri > 0 && u > 0 && u % s.tables.ri == 0 {
+            planar_restart(mut b, d)?
+            for i in which { s.parts[i].pred = 1024 }
+        }
+        for j in 0..which.len() {
+            let i = which[j]
+            let h = if alone { 1 } else { s.parts[i].h }
+            let v = if alone { 1 } else { s.parts[i].v }
+            for k in 0..h * v {
+                planar_block(mut b, d, mut s.parts[i], dcs[j], acs[j], quants[j], mut block)?
+                let bx = (u % cols) * h + k % h
+                let by = (u / cols) * v + k / h
+                let stride = s.parts[i].stride
+                let to = (by * 8 * s.fields + s.field) * stride + bx * 8
+                simple_put(mut s.parts[i].plane, to, stride * s.fields, mut block)
+            }
+        }
+        refuse(b.overrun(), "the scan data ends early")?
+    }
+    b.at
+}
+
+/// Reads the frame header of the first field or checks that the second one repeats it.
+fn PlanarState.frame(mut s: PlanarState, seg: [u8], full_height: u64, max_pixels: u64) fails { Error } {
+    let f = read_sof(seg, false, max_pixels)?
+    if s.field == 1 {
+        refuse(f.width != s.width || f.height != s.height || f.comps.len() != s.parts.len(), "the two fields differ in size")?
+        for i in 0..f.comps.len() {
+            let c = f.comps[i]
+            refuse(c.h != s.parts[i].h || c.v != s.parts[i].v || c.id != s.parts[i].id, "the two fields differ in layout")?
+            s.parts[i].tq = c.tq
+        }
+        return
+    }
+    refuse(!s.parts.is_empty(), "the picture has two frame headers")?
+    s.width = f.width
+    s.height = f.height
+    s.hmax = f.hmax
+    s.vmax = f.vmax
+    s.fields = if full_height > 0 && f.height * 4 < full_height * 3 { 2 } else { 1 }
+    refuse(f.width * f.height * s.fields > max_pixels, "picture has too many pixels")?
+    for i in 0..f.comps.len() {
+        let c = f.comps[i]
+        refuse(i == 0 && (c.h != f.hmax || c.v != f.vmax), "unsupported sampling factors")?
+        refuse(i == 2 && (c.h != f.comps[1].h || c.v != f.comps[1].v), "unsupported sampling factors")?
+        refuse(f.vmax / c.v > 2, "unsupported sampling factors")?
+        // A single component is never subsampled, whatever its factors say.
+        let h = if f.comps.len() == 1 { 1 } else { c.h }
+        let v = if f.comps.len() == 1 { 1 } else { c.v }
+        let bw = if f.comps.len() == 1 { div_up(f.width, 8) } else { c.bw }
+        let bh = if f.comps.len() == 1 { div_up(f.height, 8) } else { c.bh }
+        let size = bw * 8 * bh * 8 * s.fields
+        s.parts.push(Part { id: c.id, h, v, tq: c.tq, bw, bh, stride: bw * 8, plane: Vec.filled<u8>(size, 0) })
+        s.done.push(false)
+    }
+    if f.comps.len() == 1 {
+        s.hmax = 1
+        s.vmax = 1
+    } else {
+        let letters = f.comps[0].id == 82 && f.comps[1].id == 71 && f.comps[2].id == 66
+        refuse(letters || s.tables.adobe == 0, "RGB pictures are not supported as video")?
+    }
+}
+
+/// Reads a scan header: which components it holds, with their Huffman tables set.
+fn PlanarState.scan_header(mut s: PlanarState, seg: [u8]) -> Vec<u64> fails { Error } {
+    refuse(s.parts.is_empty(), "scan before the frame header")?
+    refuse(seg.len() < 1, "scan header cut short")?
+    let n = seg[0].to_u64()
+    refuse(n < 1 || n > s.parts.len() || seg.len() != 4 + 2 * n, "bad scan header")?
+    let which: Vec<u64> = []
+    for j in 0..n {
+        let found = s.parts.len()
+        for i in 0..s.parts.len() { if s.parts[i].id == seg[1 + 2 * j].to_u64() { found = i } }
+        refuse(found == s.parts.len(), "scan uses an unknown component")?
+        refuse(s.done[found], "scan repeats a component")?
+        s.done[found] = true
+        let dc = seg[2 + 2 * j].to_u64() >> 4
+        let ac = seg[2 + 2 * j].to_u64() & 15
+        refuse(dc > 3 || ac > 3, "scan uses a bad table")?
+        refuse(s.tables.dc[dc].counts.is_empty() || s.tables.ac[ac].counts.is_empty(), "missing Huffman table")?
+        refuse(!s.tables.have_q[s.parts[found].tq], "missing quantization table")?
+        s.parts[found].dc = dc
+        s.parts[found].ac = ac
+        which.push(found)
+    }
+    which
+}
+
+fn PlanarState.complete(s: PlanarState) -> bool {
+    if s.done.is_empty() { return false }
+    for d in s.done { if !d { return false } }
+    true
+}
+
+/// The rows and columns the picture shows, without the padding of whole blocks.
+fn cropped(plane: [u8], stride: u64, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h { out.push_bytes(plane[y * stride..y * stride + w]) }
+    out
+}
+
+fn PlanarState.finish(s: PlanarState) -> Planar {
+    let height = s.height * s.fields
+    let y = cropped(s.parts[0].plane, s.parts[0].stride, s.width, height)
+    if s.parts.len() == 1 {
+        return Planar { width: s.width, height, hsub: 1, vsub: 1, y, cb: [], cr: [] }
+    }
+    let hsub = s.hmax / s.parts[1].h
+    let vsub = s.vmax / s.parts[1].v
+    let cw = div_up(s.width, hsub)
+    let ch = div_up(s.height, vsub) * s.fields
+    Planar {
+        width: s.width
+        height
+        hsub
+        vsub
+        y
+        cb: cropped(s.parts[1].plane, s.parts[1].stride, cw, ch)
+        cr: cropped(s.parts[2].plane, s.parts[2].stride, cw, ch)
+    }
+}
+
+/// Decodes one Motion JPEG picture. `full_height` is the height the container gives, or 0: a
+/// picture less than three quarters as high holds one field, and the other field follows it in the
+/// same data. `max_pixels` caps width times height. Data after the last scan is ignored, and the
+/// end marker may be missing, because both happen in files that play everywhere.
+pub fn decode_planar(d: [u8], full_height: u64, max_pixels: u64) -> Planar fails { Error } {
+    refuse(d.len() < 4 || d[0] != 255 || d[1] != 0xD8, "not a JPEG picture")?
+    let tables = tables_new()
+    tables.read_dht(STANDARD_DHT)?
+    let s = PlanarState { tables, parts: [], done: [] }
+    let at: u64 = 2
+    while true {
+        at = next_marker(d, at)
+        refuse(at + 1 >= d.len(), "the picture has no scan for every component")?
+        let m = d[at + 1].to_u64()
+        at += 2
+        if m == 0xD8 || m == 0xD9 || m == 0x01 { continue }
+        refuse(at + 2 > d.len(), "segment cut short")?
+        let len = be16(d, at)
+        refuse(len < 2 || at + len > d.len(), "segment cut short")?
+        let seg = d[at + 2..at + len]
+        at += len
+        if m == 0xDB {
+            s.tables.read_dqt(seg)?
+        } else if m == 0xC4 {
+            s.tables.read_dht(seg)?
+        } else if m == 0xDD {
+            refuse(seg.len() != 2, "bad restart interval")?
+            s.tables.ri = be16(seg, 0)
+        } else if m == 0xEE && seg.len() >= 12 && std.bytes.eq(seg[0..5], [65, 100, 111, 98, 101]) {
+            s.tables.adobe = seg[11].to_i64()
+        } else if m == 0xC0 || m == 0xC1 {
+            s.frame(seg, full_height, max_pixels)?
+        } else if m > 0xC0 && m <= 0xCF && m != 0xC8 && m != 0xCC {
+            fail Error { reason: "only baseline Motion JPEG is supported" }
+        } else if m == 0xDA {
+            let which = s.scan_header(seg)?
+            at = s.scan(d, which, at)?
+            if s.complete() {
+                s.field += 1
+                if s.field == s.fields { return s.finish() }
+                for i in 0..s.done.len() { s.done[i] = false }
+            }
+        }
+    }
+    fail Error { reason: "the picture has no scan" }
+}
+
+/// The Huffman tables of the JPEG standard, Annex K.3, as a DHT segment. Motion JPEG in AVI may leave
+/// them out of its pictures.
+const STANDARD_DHT: [u8; 416] = [
+    0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 0,
+    2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4,
+    17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35,
+    66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37,
+    38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74,
+    83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118,
+    119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153,
+    154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194,
+    195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227,
+    228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 17, 0, 2,
+    1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0, 1, 2, 3, 17, 4,
+    5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177,
+    193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25,
+    26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74,
+    83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118,
+    119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152,
+    153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186,
+    194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227,
+    228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250
+]
