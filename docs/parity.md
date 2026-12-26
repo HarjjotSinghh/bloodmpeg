@@ -90,7 +90,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Copy sound between containers | partial | `packet_copy.py` | Direct local MKV and TS track extraction, compatible MKV to MP4 and MOV copies, MP4 with MP3 to TS, padded Opus in MKV. No FLAC or Opus in MOV. Audio limit 256 MiB |
 | Replace sound alongside copied or encoded video | partial | `sound_mux.py` | Matroska, WebM, MP4, MOV and MPEG-TS inputs. MKV defaults to AAC instead of Vorbis. Audio tracks are limited to 256 MiB. No E-AC-3 encoder |
 | Sound and films from standard input | done | `raw_sound.py` | `-i -`, `pipe:` and `pipe:0`, for every kind of file that bmpeg reads. All but Y4M, and MPEG-TS and FLV named with `-f`, go through a temporary file next to the output |
-| HE-AAC v1 and v2 decoding | partial | `he_aac.py` | Tested with generated streams only. Not in MKV. No copy to MP4 or M4A |
+| HE-AAC v1 and v2 decoding | partial | `he_aac.py` | Generated samples only. Uncut local copies to MP4 and M4A preserve packet times. ADTS detection checks the first packet of an `.aac` file. No MKV decoding |
 | AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 with spectral extension, without 7.1 extension streams, enhanced coupling or adaptive hybrid transform |
 | Vorbis decoding | done | `vorbis.py` | Ogg up to 256 MiB, with chained streams and both floor types |
 | MP1 and MP2 files as input | done | `mp2.py` | Same samples as FFmpeg |
