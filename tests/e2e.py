@@ -853,6 +853,7 @@ def ass_subtitles():
 
 def cli_options():
     suite("cli_options.py")
+    suite("everyday_options.py")
 
 
 def null_output():
