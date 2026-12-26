@@ -37,7 +37,8 @@ def command(*args, timeout=300):
 
 
 def ffmpeg(*args):
-    return command("ffmpeg", "-nostdin", "-v", "error", "-y", *args)
+    extra = ["-x265-params", "pools=none:log-level=error"] if "libx265" in args and "-x265-params" not in args else []
+    return command("ffmpeg", "-nostdin", "-v", "error", "-y", *args[:-1], *extra, args[-1])
 
 
 def bmpeg(*args, reject=False):
