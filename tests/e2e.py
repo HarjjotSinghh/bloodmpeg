@@ -620,6 +620,7 @@ def hevc_decode():
 
 def filters():
     suite("filters.py")
+    suite("scale_range.py")
 
 
 def graphs():

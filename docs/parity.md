@@ -101,7 +101,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 |---|---|---|---|
 | hflip, vflip, negate | done | `e2e.py` video, `filters.py` | |
 | crop, pad, transpose, drawbox, format, eq, boxblur | done | `filters.py` | Exact on yuv420p |
-| scale | partial | `filters.py`, `graphs.py` | The tested kernels and ranges are exact on x86, and one level away at most elsewhere. `out_range` needs `in_range` |
+| scale | partial | `filters.py`, `graphs.py`, `scale_range.py` | The tested kernels and ranges are exact on x86, and one level away at most elsewhere. With explicit YUV420P output, `out_range` infers range from the input and earlier filters |
 | overlay, hstack, vstack, split on one input | done | `workflows.py` | |
 | overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py`, `graphs.py` | MP4, MOV, MKV, TS, PNG and JPEG inputs. Odd and moving overlay positions, `enable` |
 | concat with audio | done | `multi_input.py`, `graphs.py` | |
