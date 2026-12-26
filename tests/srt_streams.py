@@ -86,6 +86,30 @@ def interrupted(binary, path, drop):
             listener.communicate()
 
 
+def roundtrip(binary, path):
+    """Send to a second bmpeg process and verify both remuxes against the source."""
+    n = port()
+    url = f"srt://127.0.0.1:{n}"
+    output = path.with_name("roundtrip.ts")
+    receiver = subprocess.Popen([binary, "-i", url + "?mode=listener&timeout=3000000",
+                                 "-c", "copy", output], env=ENV, stderr=subprocess.PIPE)
+    try:
+        wait_bound(receiver, n)
+        sender = subprocess.run([binary, "-i", path, "-c", "copy", "-f", "mpegts",
+                                 url + "?mode=caller&pkt_size=376"],
+                                env=ENV, capture_output=True, timeout=10)
+        assert sender.returncode == 0, sender
+        _, error = receiver.communicate(timeout=6)
+        assert receiver.returncode == 0, error
+        same(output, path)
+        for kind in ("v", "a"):
+            assert decoded(output, kind) == decoded(path, kind), kind
+    finally:
+        if receiver.poll() is None:
+            receiver.kill()
+            receiver.communicate()
+
+
 def verify(binary, folder):
     path = source(folder)
 
@@ -94,11 +118,17 @@ def verify(binary, folder):
                               env=ENV, capture_output=True, timeout=10)
 
     url = f"srt://127.0.0.1:{port()}"
-    for args in (["-i", url + "?mode=listener", "-c", "copy", folder / "in.mp4"],
+    for args in (["-i", url + "?mode=rendezvous", "-c", "copy", folder / "in.mp4"],
                  ["-i", path, "-c", "copy", "-f", "flv", url]):
         result = subprocess.run([binary, *args], env=ENV, capture_output=True, timeout=5)
         assert result.returncode == 1 and b"network: srt" in result.stderr, result
     assert not (folder / "in.mp4").exists()
+    # A listener is an input only. Reject it as an output before trying
+    # to read the source, even if the source itself would fail.
+    invalid = subprocess.run([binary, "-i", folder / "absent.ts", "-c", "copy",
+                              "-f", "mpegts", url + "?mode=listener"],
+                             env=ENV, capture_output=True, timeout=5)
+    assert invalid.returncode == 1 and b"SRT output requires caller mode" in invalid.stderr, invalid
     for query in ("mode=listener", "mode=rendezvous", "passphrase=hidden", "listen=1",
                   "pkt_size=187", "timeout=0", "connect_timeout=10001", "unknown=1"):
         result = invoke(f"srt://127.0.0.1:{port()}?{query}")
@@ -120,9 +150,10 @@ def verify(binary, folder):
 
     for size in (1316, 376):
         listen(path, send, size)
+    roundtrip(binary, path)
     interrupted(binary, path, drop=True)
     interrupted(binary, path, drop=False)
-    print("SRT audio/video remux, missing and dropped peers, latency and invalid options passed")
+    print("SRT audio/video remux, loopback, missing and dropped peers, latency and invalid options passed")
 
 
 if __name__ == "__main__":
