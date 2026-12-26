@@ -303,6 +303,58 @@ def p010():
         run(bmpeg, *raw, "-pix_fmt", src, "-s", "3x3", "-i", "-", *opts, *raw, "-", data=packed, bad=True)
 
 
+def ten_film():
+    # -qp 0 preserves the reduced 8-bit planes exactly. Use each input's
+    # direct conversion, since FFmpeg phases V differently for P010.
+    encode = ["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"]
+    decode = ["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
+    for w, h, rate in [(18, 18, 25), (96, 64, 30)]:
+        size = w*h*3//2
+        for src, data in zip(("yuv420p10le", "p010le"), p010_fixture(w, h)):
+            label = (src, w, h, rate)
+            args = ["-f", "rawvideo", "-video_size", f"{w}x{h}", "-pixel_format", src,
+                    "-framerate", str(rate), "-i"]
+            expected = raw_reference(w, h, src, "yuv420p", data)
+            check(len(expected) == 3*size, ("ten-bit reference", label))
+            Path("ten-film.in").write_bytes(data)
+            for source, frames in [("ten-film.in", 3), ("pipe:0", 2)]:
+                limit = ["-frames:v", "2"] if frames == 2 else []
+                path = "ten-film.mp4"
+                run(bmpeg, "-y", *args, source, *limit, *encode, path,
+                    data=data if source == "pipe:0" else None)
+                count(path, frames, f"{rate}/1")
+                info = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                           "stream=codec_name,width,height,pix_fmt", "-of", "csv=p=0", path)
+                check(info.strip() == f"h264,{w},{h},yuv420p".encode(), (label, info))
+                compare(ff("-i", path, *decode), expected[:frames*size], ("ten-bit MP4", label, source))
+
+            # A short first picture fails without publishing a file. A partial
+            # final picture warns and leaves only complete decoded frames.
+            short = f"short-{src}-{w}.mp4"
+            for length in (1, 2*size-1, len(data)-1):
+                result = subprocess.run([bmpeg, "-y", *args, "-", *encode, short],
+                                        input=data[:length], capture_output=True, timeout=45)
+                complete = length // (2*size)
+                check(result.returncode == (0 if complete else 69) and result.stderr and not result.stdout,
+                      ("short ten-bit MP4", label, length, result.stderr))
+                if complete:
+                    count(short, complete, f"{rate}/1")
+                    compare(ff("-i", short, *decode), expected[:complete*size], ("short film planes", label))
+                else:
+                    check(not Path(short).exists(), ("partial film left output", label))
+
+    for index, src in enumerate(("yuv420p10le", "p010le")):
+        for w, h in [(17, 16), (16, 17), (16, 16)]:
+            data = p010_fixture(w, h)[index]
+            args = ["-f", "rawvideo", "-s", f"{w}x{h}", "-pix_fmt", src, "-i", "-"]
+            if w % 2 or h % 2:
+                run(bmpeg, *args, *encode, "odd-ten.mp4", data=data, bad=True)
+            else:
+                for opts in (["-vf", "hflip"], ["-pix_fmt", "yuv420p10le"], ["-pix_fmt", "nv12"]):
+                    run(bmpeg, *args, "-c:v", "libx264", *opts, "bad-ten.mp4", data=data, bad=True)
+                run(bmpeg, *args, "-c:v", "ffv1", "bad-ten.mkv", data=data, bad=True)
+
+
 def p010_references(w, h, planar):
     # Use the independent planar ten-bit stream. FFmpeg's planar-to-planar
     # path restarts the same 2x2 rounding pattern on every plane. Its P010
@@ -697,6 +749,7 @@ with tempfile.TemporaryDirectory() as folder:
     p010()
     nv_camera()
     camera_p010()
+    ten_film()
     capture_422()
     capture_video()
     image_outputs()
