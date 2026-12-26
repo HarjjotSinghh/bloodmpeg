@@ -102,7 +102,7 @@ def streams_of(path):
 
 
 for opts in (["-tag:v", "avc1"], ["-video_track_timescale", "90000"],
-             ["-disposition:a:0", "0"], ["-disposition:v:0", "default"]):
+             ["-disposition:a:0", "0"], ["-disposition:a:0", "forced"], ["-disposition:v:0", "default"]):
     args = ["-i", "eng.mp4", "-c", "copy", *opts]
     ff(*args, "ref.mp4")
     run(*args, "out.mp4")
@@ -110,6 +110,7 @@ for opts in (["-tag:v", "avc1"], ["-video_track_timescale", "90000"],
         for key in ("time_base", "codec_tag_string", "nb_frames"):
             assert out[key] == ref[key], (opts, key, out[key], ref[key])
         assert out["disposition"]["default"] == ref["disposition"]["default"], opts
+        assert out["disposition"]["forced"] == ref["disposition"]["forced"], opts
 for opts in (["-display_rotation", "90"], ["-itsoffset", "1"]):
     args = [*opts, "-i", "keys.mp4", "-c", "copy"]
     ff(*args, "ref.mp4")
