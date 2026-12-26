@@ -1,0 +1,683 @@
+namespace mp4write
+
+// Reads the audio of an .aac, .m4a or .mp4 file without loading it. The tables are read as
+// `mp4read.extract_audio` and `mp4read.read_adts` read them, and the packets stay in the file until
+// `AudioSource.read` asks for them. Those parsers are private to mp4read, so the code below follows
+// them closely. It gives the same Audio and the same refusals for any file that both can read.
+// Everything here has the prefix `src_` so that it does not meet other names in this package.
+
+/// Bytes that are read at once when packets lie side by side.
+const SRC_AHEAD: u64 = 1048576
+/// Bytes in the moov box, which is held in memory while it is read.
+const SRC_MAX_MOOV: u64 = 64 * 1024 * 1024
+/// Boxes at the top level of the file.
+const SRC_MAX_BOXES: u64 = 10000
+/// Bytes of an ADTS header without a checksum, and the most that its size field can say.
+const SRC_ADTS_HEAD: u64 = 7
+const SRC_MAX_ADTS: u64 = 8191
+/// Bytes between two packets that still count as side by side. ADTS headers are in between.
+const SRC_GAP: u64 = 16
+
+/// The AAC packets of a file, with everything else about the track. The file stays open until `close`.
+pub linear struct AudioSource {
+    priv fd: std.os.Fd
+    /// The track as `extract_audio` returns it, but with no packets in it.
+    pub info: mp4read.Audio
+    priv spans: Vec<mp4read.Span>
+    priv cache: std.bytes.Bytes
+    priv cache_at: u64
+}
+
+priv fn src_source(move fd: std.os.Fd, move info: mp4read.Audio, move spans: Vec<mp4read.Span>) -> AudioSource {
+    AudioSource { fd: move fd, info, spans, cache: std.bytes.Bytes.new(), cache_at: 0 }
+}
+
+/// Opens an .aac file that `mp4read.read_adts` would accept.
+///
+/// The frames are found with one pass over the headers. A file may have 500000 frames.
+pub fn AudioSource.open_adts(path: str) -> AudioSource needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    let found = try { src_scan_adts(fd)? } catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    let (info, spans) = found
+    src_source(move fd, move info, move spans)
+}
+
+/// Opens an .m4a or .mp4 file that `mp4read.extract_audio` would accept. The moov box may take 64 MiB
+/// and the other tracks are not read.
+pub fn AudioSource.open_mp4(path: str) -> AudioSource needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    let found = try { src_scan_mp4(fd)? } catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    let (info, spans) = found
+    src_source(move fd, move info, move spans)
+}
+
+/// Closes the file.
+pub fn AudioSource.close(move s: AudioSource) needs { std.sys.Fs } {
+    let AudioSource { fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The number of packets.
+pub fn AudioSource.count(s: AudioSource) -> u64 { s.spans.len() }
+
+/// Reads packet `i`. Packets that follow it closely are read with it, so asking for them in order is cheap.
+pub fn AudioSource.read(mut s: AudioSource, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    if i >= s.spans.len() { fail mp4read.Error { at: 0, reason: "no such packet" } }
+    let sp = s.spans[i]
+    if sp.at < s.cache_at || sp.at + sp.size > s.cache_at + s.cache.len() {
+        let end = sp.at + sp.size
+        let j = i + 1
+        while j < s.spans.len() && s.spans[j].at >= end && s.spans[j].at - end <= SRC_GAP
+            && s.spans[j].at + s.spans[j].size - sp.at <= SRC_AHEAD {
+            end = s.spans[j].at + s.spans[j].size
+            j += 1
+        }
+        s.cache = std.bytes.Bytes.with_capacity(end - sp.at)
+        s.cache_at = sp.at
+        let got = std.sys.Fs.read_at(s.fd, sp.at, end - sp.at, mut s.cache)?
+        if got != end - sp.at {
+            s.cache = std.bytes.Bytes.new()
+            fail mp4read.Error { at: sp.at + got, reason: "file ends early" }
+        }
+    }
+    let from = sp.at - s.cache_at
+    std.slice.to_vec(s.cache.view_of()[from..from + sp.size])
+}
+
+priv fn src_read_exact(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let got = std.sys.Fs.read_at(fd, at, size, mut bytes)?
+    if got != size { fail mp4read.Error { at: at + got, reason: "file ends early" } }
+    bytes.into_vec()
+}
+
+/// `size` bytes at `at` from a window of the file. The window moves ahead when it is passed.
+priv fn src_window(fd: std.os.Fd, mut window: std.bytes.Bytes, mut from: u64, at: u64, size: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError }
+{
+    if at < from || at + size > from + window.len() {
+        window = std.bytes.Bytes.with_capacity(SRC_AHEAD)
+        from = at
+        let _ = std.sys.Fs.read_at(fd, at, SRC_AHEAD, mut window)?
+        if window.len() < size { fail mp4read.Error { at: at + window.len(), reason: "file ends early" } }
+    }
+    std.slice.to_vec(window.view_of()[at - from..at - from + size])
+}
+
+/// The frames of an .aac file, in the order and with the checks of `mp4read.read_adts`.
+priv fn src_scan_adts(fd: std.os.Fd) -> (mp4read.Audio, Vec<mp4read.Span>) needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    let seen = std.sys.Fs.stat_fd(fd)?
+    if !(seen.kind is .File) { fail mp4read.Error { at: 0, reason: "not a regular file" } }
+    let len = seen.len
+    if len == 0 { fail mp4read.Error { at: 0, reason: "no ADTS frames" } }
+    let config: Vec<u8> = []
+    let rate: u64 = 0
+    let channels: u64 = 0
+    let spans: Vec<mp4read.Span> = []
+    let times_ms: Vec<u64> = []
+    let window = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < len {
+        let left = len - at
+        if left < SRC_ADTS_HEAD { fail mp4read.Error { at, reason: "short ADTS header" } }
+        let h = src_window(fd, mut window, mut from, at, SRC_ADTS_HEAD)?
+        let head = SrcAtom { kind: 0, at, start: 0, end: SRC_ADTS_HEAD }
+        if src_bits(h, head, 0, 12)? != 0xFFF || src_bits(h, head, 13, 2)? != 0 {
+            fail mp4read.Error { at, reason: "no ADTS frame here" }
+        }
+        if src_bits(h, head, 16, 2)? != 1 { fail mp4read.Error { at, reason: "audio is not AAC-LC" } }
+        let index = src_bits(h, head, 18, 4)?
+        if index >= src_sample_rates().len() { fail mp4read.Error { at, reason: "bad audio sample rate" } }
+        let number = src_bits(h, head, 23, 3)?
+        if number == 0 { fail mp4read.Error { at, reason: "unsupported audio channels" } }
+        let size = src_bits(h, head, 30, 13)?
+        if src_bits(h, head, 54, 2)? != 0 { fail mp4read.Error { at, reason: "more than one packet in an ADTS frame" } }
+        let skip = if src_bits(h, head, 15, 1)? == 1 { SRC_ADTS_HEAD } else { SRC_ADTS_HEAD + 2 }
+        if size < skip { fail mp4read.Error { at, reason: "bad ADTS frame size" } }
+        if size == skip { fail mp4read.Error { at, reason: "empty frame" } }
+        if size > left { fail mp4read.Error { at, reason: "ADTS frame runs past the file" } }
+        if spans.len() == MAX_SOUNDS { fail mp4read.Error { at, reason: "too many frames" } }
+
+        let word = (2 << 11) | (index << 7) | (number << 3)
+        let own: Vec<u8> = [(word >> 8).to_u8(), (word & 255).to_u8()]
+        if spans.len() == 0 {
+            let format = src_sound_format(own, SrcAtom { kind: 0, at, start: 0, end: 2 })?
+            rate = format.rate
+            channels = format.channels
+            config = own
+        } else if own != config {
+            fail mp4read.Error { at, reason: "audio format changes" }
+        }
+        times_ms.push(src_millis(spans.len() * AAC_FRAME, rate))
+        spans.push(mp4read.Span { at: at + skip, size: size - skip })
+        at += size
+    }
+    (mp4read.Audio { config, rate, channels, packets: [], times_ms, delay_ns: 0, padding_ns: 0 }, spans)
+}
+
+/// The moov box, the first mdat box and where a second one starts, by file offset. This reads only
+/// the headers of the top-level boxes.
+priv fn src_scan(fd: std.os.Fd, len: u64) -> (SrcAtom, Option<SrcAtom>, Option<u64>) needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    let moov: Option<SrcAtom> = .None
+    let mdat: Option<SrcAtom> = .None
+    let second: Option<u64> = .None
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < len {
+        if count == SRC_MAX_BOXES { fail mp4read.Error { at, reason: "too many boxes" } }
+        let room = len - at
+        let head = src_read_exact(fd, at, std.num.min(room, 16))?
+        let a = try { src_atom(head, 0, SrcAtom { kind: 0, at: 0, start: 0, end: room })? } catch { e => fail src_in_file(e, at) }
+        a = SrcAtom { kind: a.kind, at, start: at + a.start, end: at + a.end }
+        if count == 0 && a.kind != src_tag("ftyp") { fail mp4read.Error { at: 0, reason: "not an MP4 file" } }
+        if a.kind == src_tag("moov") {
+            if moov.is_some() { fail mp4read.Error { at, reason: "more than one moov box" } }
+            moov = .Some(a)
+        } else if a.kind == src_tag("mdat") {
+            if mdat.is_some() { second = .Some(at) } else { mdat = .Some(a) }
+        }
+        at = a.end
+        count += 1
+    }
+    let .Some(found) = moov else { fail mp4read.Error { at: 0, reason: "no moov box" } }
+    (found, mdat, second)
+}
+
+/// What a track holds, such as "soun".
+priv fn src_handler(d: [u8], trak: SrcAtom) -> u64 fails { mp4read.Error } {
+    src_field(d, src_need(d, src_need(d, trak, "mdia")?, "hdlr")?, 8, 4)?
+}
+
+/// The only audio track in the moov box.
+priv fn src_sound_track(d: [u8], moov: SrcAtom) -> SrcAtom fails { mp4read.Error } {
+    let sound: Option<SrcAtom> = .None
+    let at = moov.start
+    while at < moov.end {
+        let a = src_atom(d, at, moov)?
+        at = a.end
+        if a.kind != src_tag("trak") || src_handler(d, a)? != src_tag("soun") { continue }
+        if sound.is_some() { fail mp4read.Error { at: a.at, reason: "more than one audio track" } }
+        sound = .Some(a)
+    }
+    let .Some(track) = sound else { fail mp4read.Error { at: moov.at, reason: "no audio track" } }
+    track
+}
+
+/// The audio track of an MP4 file, in the order and with the checks of `mp4read.extract_audio`.
+priv fn src_scan_mp4(fd: std.os.Fd) -> (mp4read.Audio, Vec<mp4read.Span>) needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    let seen = std.sys.Fs.stat_fd(fd)?
+    if !(seen.kind is .File) { fail mp4read.Error { at: 0, reason: "not a regular file" } }
+    if seen.len < 8 { fail mp4read.Error { at: 0, reason: "not an MP4 file" } }
+    let (place, media, second) = src_scan(fd, seen.len)?
+    let base = place.at
+    let size = place.end - base
+    if size > SRC_MAX_MOOV { fail mp4read.Error { at: base, reason: "moov box is too large" } }
+    let d = src_read_exact(fd, base, size)?
+    let moov = SrcAtom { kind: place.kind, at: 0, start: place.start - base, end: size }
+    try {
+        if src_find(d, moov, 0, "mvex")?.is_some() { fail mp4read.Error { at: moov.at, reason: "fragmented file" } }
+    } catch { e => fail src_in_file(e, base) }
+    let .Some(mdat) = media else { fail mp4read.Error { at: 0, reason: "no mdat box" } }
+    if second is .Some(at) { fail mp4read.Error { at, reason: "more than one mdat box" } }
+    try {
+        let scale = src_timescale(d, src_need(d, moov, "mvhd")?)?
+        let track = src_sound_track(d, moov)?
+        let left = mdat.end - mdat.start
+        src_read_audio(d, track, SrcMap { moov, mdat, scale, base }, mut left)?
+    } catch { e => fail src_in_file(e, base) }
+}
+
+// What follows is the parsing of mp4read, with its names prefixed.
+
+const MAX_SOUNDS: u64 = 500000
+
+/// Times up to here can be multiplied by 1000 without overflow.
+const MAX_TICKS: u64 = 0x20000000000000
+
+/// Larger durations are negative numbers to some readers.
+const MAX_DELTA: u64 = 0x7FFFFFFF
+
+@derive(Copy)
+priv struct SrcAtom {
+    kind: u64
+    at: u64
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+priv struct SrcFormat {
+    rate: u64
+    channels: u64
+    /// The channel configuration, which is zero for a layout that is spelled out.
+    number: u64
+}
+
+/// Decode times in ticks.
+priv struct SrcClock {
+    ticks: Vec<u64>
+    /// Where the last sample ends.
+    total: u64
+    /// The delta with the longest run.
+    nominal: u64
+}
+
+/// The part of a track that plays. Without an edit list it is all of it, from time zero.
+@derive(Copy)
+priv struct SrcEdit {
+    at: u64
+    /// Track ticks of nothing before the track starts.
+    wait: u64
+    /// The track tick that plays first.
+    start: u64
+    /// In movie ticks. Zero means no limit.
+    length: u64
+}
+
+/// What the parsers need to know about a file. Tables are read from a buffer that holds the moov
+/// box, which is either the whole file or that box alone.
+priv struct SrcMap {
+    /// In the buffer.
+    moov: SrcAtom
+    /// In the file.
+    mdat: SrcAtom
+    /// The movie clock's ticks per second.
+    scale: u64
+    /// Where the buffer starts in the file.
+    base: u64
+}
+
+/// Turns a file offset into an offset from `base`. It wraps around when the media data comes before
+/// the buffer, and `in_file` undoes that.
+@overflow(wrap)
+priv fn src_in_buffer(at: u64, base: u64) -> u64 { at - base }
+
+@overflow(wrap)
+priv fn src_in_file(e: mp4read.Error, base: u64) -> mp4read.Error { mp4read.Error { at: e.at + base, reason: e.reason.clone() } }
+
+/// A big-endian number of `size` bytes, `offset` bytes into the atom's payload.
+priv fn src_field(d: [u8], a: SrcAtom, offset: u64, size: u64) -> u64 fails { mp4read.Error } {
+    if a.end - a.start < offset + size { fail mp4read.Error { at: a.at, reason: "short box" } }
+    let from = a.start + offset
+    let v: u64 = 0
+    for i in from..from + size {
+        v = (v << 8) | d[i].to_u64()
+    }
+    v
+}
+
+priv fn src_tag(name: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 { v = v * 256 + name.byte(i).to_u64() }
+    v
+}
+
+/// The box at `at` inside `parent`. The whole file is a parent of kind 0.
+priv fn src_atom(d: [u8], at: u64, parent: SrcAtom) -> SrcAtom fails { mp4read.Error } {
+    let room = SrcAtom { kind: 0, at, start: at, end: parent.end }
+    let size = src_field(d, room, 0, 4)?
+    let kind = src_field(d, room, 4, 4)?
+    let head: u64 = 8
+    if size == 1 {
+        size = src_field(d, room, 8, 8)?
+        head = 16
+    } else if size == 0 && parent.kind == 0 {
+        size = parent.end - at
+    }
+    if size < head { fail mp4read.Error { at, reason: "bad box size" } }
+    if size > parent.end - at { fail mp4read.Error { at, reason: "box runs past its parent" } }
+    SrcAtom { kind, at, start: at + head, end: at + size }
+}
+
+/// The only `name` box in `parent`. The first `skip` payload bytes are not boxes.
+priv fn src_find(d: [u8], parent: SrcAtom, skip: u64, name: str) -> Option<SrcAtom> fails { mp4read.Error } {
+    let _ = src_field(d, parent, skip, 0)?
+    let want = src_tag(name)
+    let found: Option<SrcAtom> = .None
+    let at = parent.start + skip
+    while at < parent.end {
+        let a = src_atom(d, at, parent)?
+        if a.kind == want {
+            if found.is_some() { fail mp4read.Error { at, reason: "more than one $name box" } }
+            found = .Some(a)
+        }
+        at = a.end
+    }
+    found
+}
+
+priv fn src_need(d: [u8], parent: SrcAtom, name: str) -> SrcAtom fails { mp4read.Error } {
+    let .Some(a) = src_find(d, parent, 0, name)? else { fail mp4read.Error { at: parent.at, reason: "no $name box" } }
+    a
+}
+
+/// Row count of a version 0 table whose rows start `head` bytes in, right after the count.
+priv fn src_rows(d: [u8], a: SrcAtom, head: u64, width: u64) -> u64 fails { mp4read.Error } {
+    if src_field(d, a, 0, 1)? != 0 { fail mp4read.Error { at: a.at, reason: "unknown table version" } }
+    let n = src_field(d, a, head - 4, 4)?
+    if a.end - a.start - head != n * width { fail mp4read.Error { at: a.at, reason: "bad table size" } }
+    n
+}
+
+/// Whether a box with a version byte uses its version 1 layout.
+priv fn src_wide(d: [u8], a: SrcAtom) -> bool fails { mp4read.Error } {
+    let version = src_field(d, a, 0, 1)?
+    if version > 1 { fail mp4read.Error { at: a.at, reason: "unknown box version" } }
+    version == 1
+}
+
+/// Ticks per second from an mvhd or mdhd box.
+priv fn src_timescale(d: [u8], a: SrcAtom) -> u64 fails { mp4read.Error } {
+    let offset: u64 = if src_wide(d, a)? { 20 } else { 12 }
+    let scale = src_field(d, a, offset, 4)?
+    if scale == 0 { fail mp4read.Error { at: a.at, reason: "bad timescale" } }
+    scale
+}
+
+/// Accepts no edit list, or one edit at normal speed that may follow one empty edit.
+priv fn src_read_edit(d: [u8], trak: SrcAtom, movie_scale: u64, scale: u64) -> SrcEdit fails { mp4read.Error } {
+    let edit = SrcEdit { at: trak.at, wait: 0, start: 0, length: 0 }
+    let .Some(edts) = src_find(d, trak, 0, "edts")? else { return edit }
+    let .Some(elst) = src_find(d, edts, 0, "elst")? else { return edit }
+    let at = elst.at
+    edit.at = at
+    let size: u64 = if src_wide(d, elst)? { 8 } else { 4 }
+    let empty: u64 = if size == 8 { std.u64.MAX } else { 0xFFFFFFFF }
+    let n = src_field(d, elst, 4, 4)?
+    if n == 0 { return edit }
+    let row: u64 = 8
+    if src_field(d, elst, row + size, size)? == empty {
+        let wait = src_field(d, elst, row, size)?
+        if wait > MAX_DELTA { fail mp4read.Error { at, reason: "edit starts too late" } }
+        // The movie clock is often the coarser one, so FFmpeg rounds to the nearest tick too.
+        edit.wait = (wait * scale + movie_scale / 2) / movie_scale
+        if edit.wait > MAX_TICKS { fail mp4read.Error { at, reason: "edit starts too late" } }
+        row += size * 2 + 4
+        n -= 1
+        if n == 0 { fail mp4read.Error { at, reason: "edit list shows nothing" } }
+    }
+    if n > 1 { fail mp4read.Error { at, reason: "more than one edit" } }
+    edit.length = src_field(d, elst, row, size)?
+    edit.start = src_field(d, elst, row + size, size)?
+    if edit.start == empty { fail mp4read.Error { at, reason: "edit list shows nothing" } }
+    if edit.start > MAX_TICKS { fail mp4read.Error { at, reason: "bad edit start" } }
+    if src_field(d, elst, row + size * 2, 4)? != 0x10000 { fail mp4read.Error { at, reason: "edit changes the speed" } }
+    edit
+}
+
+priv fn src_millis(ticks: u64, scale: u64) -> u64 { (ticks * 1000 + scale / 2) / scale }
+
+priv fn src_read_clock(d: [u8], stts: SrcAtom, frames: u64) -> SrcClock fails { mp4read.Error } {
+    let ticks: Vec<u64> = []
+    let total: u64 = 0
+    let nominal: u64 = 0
+    let most: u64 = 0
+    for i in 0..src_rows(d, stts, 8, 8)? {
+        let n = src_field(d, stts, 8 + i * 8, 4)?
+        let delta = src_field(d, stts, 12 + i * 8, 4)?
+        if n > frames - ticks.len() { fail mp4read.Error { at: stts.at, reason: "more times than frames" } }
+        if delta > MAX_DELTA { fail mp4read.Error { at: stts.at, reason: "bad frame duration" } }
+        // Only the very last frame may leave its duration out.
+        if delta == 0 && n > 0 && (n > 1 || ticks.len() + 1 != frames) {
+            fail mp4read.Error { at: stts.at, reason: "two frames at the same time" }
+        }
+        if n > most {
+            most = n
+            nominal = delta
+        }
+        for k in 0..n {
+            ticks.push(total)
+            total += delta
+        }
+    }
+    if ticks.len() != frames { fail mp4read.Error { at: stts.at, reason: "fewer times than frames" } }
+    SrcClock { ticks, total, nominal }
+}
+
+/// Where the samples of a track are. No two samples in the file may share bytes, so `left` counts
+/// down what the mdat box can still hold.
+priv fn src_locate(d: [u8], stbl: SrcAtom, source: SrcMap, limit: u64, mut left: u64) -> Vec<mp4read.Span> fails { mp4read.Error } {
+    let mdat = source.mdat
+    let stsz = src_need(d, stbl, "stsz")?
+    let same = src_field(d, stsz, 4, 4)?
+    let frames = src_field(d, stsz, 8, 4)?
+    if frames == 0 { fail mp4read.Error { at: stsz.at, reason: "track has no packets" } }
+    if frames > limit { fail mp4read.Error { at: stsz.at, reason: "too many frames" } }
+    let _ = src_rows(d, stsz, 12, if same == 0 { 4 } else { 0 })?
+
+    let width: u64 = 4
+    let table = src_find(d, stbl, 0, "stco")?
+    if src_find(d, stbl, 0, "co64")? is .Some(long) {
+        if table.is_some() { fail mp4read.Error { at: long.at, reason: "both stco and co64" } }
+        width = 8
+        table = .Some(long)
+    }
+    let .Some(offsets) = table else { fail mp4read.Error { at: stbl.at, reason: "no chunk offsets" } }
+    let chunks = src_rows(d, offsets, 8, width)?
+    let stsc = src_need(d, stbl, "stsc")?
+    let runs = src_rows(d, stsc, 8, 12)?
+    if runs == 0 || src_field(d, stsc, 8, 4)? != 1 { fail mp4read.Error { at: stsc.at, reason: "bad chunk map" } }
+
+    let packets: Vec<mp4read.Span> = []
+    let run: u64 = 0
+    for c in 0..chunks {
+        if run + 1 < runs && src_field(d, stsc, 20 + run * 12, 4)? == c + 1 { run += 1 }
+        let per_chunk = src_field(d, stsc, 12 + run * 12, 4)?
+        if per_chunk == 0 || src_field(d, stsc, 16 + run * 12, 4)? != 1 {
+            fail mp4read.Error { at: stsc.at, reason: "bad chunk map" }
+        }
+        if per_chunk > frames - packets.len() { fail mp4read.Error { at: stsc.at, reason: "chunks hold too many frames" } }
+        let at = src_field(d, offsets, 8 + c * width, width)?
+        if at < mdat.start || at > mdat.end { fail mp4read.Error { at: offsets.at, reason: "chunk outside the media data" } }
+        for k in 0..per_chunk {
+            let size = if same != 0 { same } else { src_field(d, stsz, 12 + packets.len() * 4, 4)? }
+            if size == 0 { fail mp4read.Error { at: stsz.at, reason: "empty frame" } }
+            if size > mdat.end - at {
+                fail mp4read.Error { at: src_in_buffer(at, source.base), reason: "frame outside the media data" }
+            }
+            if size > left { fail mp4read.Error { at: src_in_buffer(at, source.base), reason: "frames overlap" } }
+            left -= size
+            packets.push(mp4read.Span { at, size })
+            at += size
+        }
+    }
+    // A run that never started has a chunk number that is out of order or past the end.
+    if run + 1 != runs { fail mp4read.Error { at: stsc.at, reason: "bad chunk map" } }
+    if packets.len() != frames { fail mp4read.Error { at: stsc.at, reason: "chunks hold too few frames" } }
+    packets
+}
+
+/// The MPEG-4 descriptor at `offset`, which must have this tag.
+priv fn src_descriptor(d: [u8], parent: SrcAtom, offset: u64, kind: u64) -> SrcAtom fails { mp4read.Error } {
+    if src_field(d, parent, offset, 1)? != kind { fail mp4read.Error { at: parent.at, reason: "bad esds descriptor" } }
+    let size: u64 = 0
+    let p = offset + 1
+    // Seven bits a byte. The top bit says that another byte follows, up to four.
+    loop {
+        let b = src_field(d, parent, p, 1)?
+        p += 1
+        size = size * 128 + (b & 127)
+        if b < 128 { break }
+        if p == offset + 5 { fail mp4read.Error { at: parent.at, reason: "bad esds descriptor" } }
+    }
+    let _ = src_field(d, parent, p + size, 0)?
+    let start = parent.start + p
+    SrcAtom { kind, at: parent.at, start, end: start + size }
+}
+
+/// Up to 32 bits of the atom's payload, starting `from` bits in.
+priv fn src_bits(d: [u8], a: SrcAtom, from: u64, count: u64) -> u64 fails { mp4read.Error } {
+    let v: u64 = 0
+    for i in from..from + count { v = v * 2 + ((src_field(d, a, i / 8, 1)? >> (7 - i % 8)) & 1) }
+    v
+}
+
+/// Finds the AudioSpecificConfig in an mp4a entry's esds box.
+priv fn src_sound_config(d: [u8], esds: SrcAtom) -> SrcAtom fails { mp4read.Error } {
+    if src_field(d, esds, 0, 4)? != 0 { fail mp4read.Error { at: esds.at, reason: "unknown box version" } }
+    let stream = src_descriptor(d, esds, 4, 3)?
+    // The top three flags announce optional fields that MP4 files have no use for.
+    if src_field(d, stream, 2, 1)? >= 32 { fail mp4read.Error { at: esds.at, reason: "bad esds descriptor" } }
+    let decoder = src_descriptor(d, stream, 3, 4)?
+    if src_field(d, decoder, 0, 1)? != 0x40 { fail mp4read.Error { at: esds.at, reason: "audio is not AAC-LC" } }
+    src_descriptor(d, decoder, 13, 5)?
+}
+
+/// Channel count of a layout spelled out in the configuration, and the bit where it ends.
+/// FFmpeg writes one for layouts without a number of their own, such as 5.1(side).
+priv fn src_channel_layout(d: [u8], asc: SrcAtom, from: u64, index: u64) -> (u64, u64) fails { mp4read.Error } {
+    // A tag, then the profile and sample rate again, which have to agree.
+    if src_bits(d, asc, from + 4, 2)? != 1 || src_bits(d, asc, from + 6, 4)? != index {
+        fail mp4read.Error { at: asc.at, reason: "unsupported audio channels" }
+    }
+    // Front, side and back elements, then those for low frequencies, data and coupling.
+    let speakers = src_bits(d, asc, from + 10, 4)? + src_bits(d, asc, from + 14, 4)? + src_bits(d, asc, from + 18, 4)?
+    let channels = src_bits(d, asc, from + 22, 2)?
+    let others = channels * 4 + src_bits(d, asc, from + 24, 3)? * 4 + src_bits(d, asc, from + 27, 4)? * 5
+    let p = from + 31
+    // Three optional notes on mixing down.
+    for size in [4u64, 4, 3] { p += if src_bits(d, asc, p, 1)? == 1 { size + 1 } else { 1 } }
+    // One bit for each speaker element says whether it is a pair.
+    for _ in 0..speakers {
+        channels += 1 + src_bits(d, asc, p, 1)?
+        p += 5
+    }
+    // A comment follows on the next whole byte, after its length.
+    p = (p + others + 7) / 8 * 8
+    p += 8 + src_bits(d, asc, p, 8)? * 8
+    let _ = src_field(d, asc, p / 8, 0)?
+    (channels, p)
+}
+
+/// Samples per second for each index that AAC gives to a rate.
+priv fn src_sample_rates() -> Vec<u64> {
+    [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+}
+
+/// Sample rate and channel count from an AudioSpecificConfig.
+priv fn src_sound_format(d: [u8], asc: SrcAtom) -> SrcFormat fails { mp4read.Error } {
+    let at = asc.at
+    if src_bits(d, asc, 0, 5)? != 2 { fail mp4read.Error { at, reason: "audio is not AAC-LC" } }
+    let rates = src_sample_rates()
+    let index = src_bits(d, asc, 5, 4)?
+    let p: u64 = 9
+    let rate: u64 = 0
+    if index == 15 {
+        rate = src_bits(d, asc, 9, 24)?
+        p = 33
+    } else if index < rates.len() {
+        rate = rates[index]
+    }
+    if rate == 0 || rate > 96000 { fail mp4read.Error { at, reason: "bad audio sample rate" } }
+    // 960-sample frames, a core coder, and an extension flag that AAC-LC does not have.
+    if src_bits(d, asc, p + 4, 3)? != 0 { fail mp4read.Error { at, reason: "unsupported AAC frames" } }
+    // Zero stands for a layout that follows, 13 for 24 channels.
+    let counts: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 8, 0]
+    let number = src_bits(d, asc, p, 4)?
+    let channels = counts[number]
+    p += 7
+    if number == 0 {
+        let (counted, end) = src_channel_layout(d, asc, p, index)?
+        channels = counted
+        p = end
+    }
+    if channels == 0 || channels > 8 { fail mp4read.Error { at, reason: "unsupported audio channels" } }
+    // FFmpeg adds a note that says whether the high frequencies are coded apart, as in HE-AAC.
+    if (asc.end - asc.start) * 8 >= p + 17 && src_bits(d, asc, p, 11)? == 0x2B7 && src_bits(d, asc, p + 16, 1)? != 0 {
+        fail mp4read.Error { at, reason: "audio is not AAC-LC" }
+    }
+    SrcFormat { rate, channels, number }
+}
+
+/// The only entry of a sample description table.
+priv fn src_description(d: [u8], stbl: SrcAtom) -> SrcAtom fails { mp4read.Error } {
+    let stsd = src_need(d, stbl, "stsd")?
+    if src_field(d, stsd, 4, 4)? != 1 { fail mp4read.Error { at: stsd.at, reason: "need one sample description" } }
+    src_atom(d, stsd.start + 8, stsd)?
+}
+
+/// An audio track without its packets, and where those are.
+priv fn src_read_audio(d: [u8], trak: SrcAtom, source: SrcMap, mut left: u64) -> (mp4read.Audio, Vec<mp4read.Span>) fails { mp4read.Error } {
+    let movie_scale = source.scale
+    let mdia = src_need(d, trak, "mdia")?
+    let stbl = src_need(d, src_need(d, mdia, "minf")?, "stbl")?
+    let entry = src_description(d, stbl)?
+    if entry.kind != src_tag("mp4a") { fail mp4read.Error { at: entry.at, reason: "audio codec is not mp4a" } }
+    // QuickTime's later versions have more fields in front of the boxes.
+    if src_field(d, entry, 8, 2)? != 0 { fail mp4read.Error { at: entry.at, reason: "unknown audio description" } }
+    let .Some(esds) = src_find(d, entry, 28, "esds")? else { fail mp4read.Error { at: entry.at, reason: "no esds box" } }
+    let asc = src_sound_config(d, esds)?
+    let SrcFormat { rate, channels, .. } = src_sound_format(d, asc)?
+    let mdhd = src_need(d, mdia, "mdhd")?
+    if src_timescale(d, mdhd)? != rate { fail mp4read.Error { at: mdhd.at, reason: "audio clock is not its sample rate" } }
+
+    let edit = src_read_edit(d, trak, movie_scale, rate)?
+    if edit.wait != 0 { fail mp4read.Error { at: edit.at, reason: "audio starts late" } }
+    let packets = src_locate(d, stbl, source, MAX_SOUNDS, mut left)?
+    let clock = src_read_clock(d, src_need(d, stbl, "stts")?, packets.len())?
+    let last = clock.ticks[packets.len() - 1]
+    // The last packet is cut short by its own duration, by the edit, or by both.
+    let end = std.num.min(clock.total, last + AAC_FRAME)
+    if edit.length != 0 {
+        // Past the end of the track the exact length does not matter.
+        let seconds = std.num.min(edit.length / movie_scale, clock.total / rate + 1)
+        let rest = ((edit.length % movie_scale) * rate + movie_scale / 2) / movie_scale
+        end = std.num.min(end, edit.start + seconds * rate + rest)
+    }
+    if end <= last || end <= edit.start { fail mp4read.Error { at: edit.at, reason: "edit cuts off audio packets" } }
+    // Nanoseconds of a longer delay would not fit.
+    if edit.start > 0xFFFFFFFF { fail mp4read.Error { at: edit.at, reason: "bad edit start" } }
+    let times_ms: Vec<u64> = []
+    for t in clock.ticks { times_ms.push(src_millis(t, rate)) }
+    let audio = mp4read.Audio {
+        config: std.slice.to_vec(d[asc.start..asc.end]),
+        rate,
+        channels,
+        packets: [],
+        times_ms,
+        delay_ns: (edit.start * 1000000000 + rate / 2) / rate,
+        padding_ns: ((last + AAC_FRAME - end) * 1000000000 + rate / 2) / rate,
+    }
+    if edit.start != 0 || edit.length != 0 { return (audio, packets) }
+    let found = try { src_read_gapless(d, source.moov)? } catch { mp4read.Error { .. } => .None }
+    let .Some((start, end, kept)) = found else { return (audio, packets) }
+    let total = packets.len() * AAC_FRAME
+    if kept == 0 || kept > total || start + end != total - kept { return (audio, packets) }
+    if end >= AAC_FRAME { fail mp4read.Error { at: source.moov.at, reason: "gapless tag cuts off audio packets" } }
+    audio.delay_ns = (start * 1000000000 + audio.rate / 2) / audio.rate
+    audio.padding_ns = (end * 1000000000 + audio.rate / 2) / audio.rate
+    (audio, packets)
+}
+
+/// Up to 16 hexadecimal digits of the atom's payload.
+priv fn src_hex_field(d: [u8], a: SrcAtom, offset: u64, digits: u64) -> u64 fails { mp4read.Error } {
+    let v: u64 = 0
+    for i in offset..offset + digits {
+        let c = src_field(d, a, i, 1)?
+        let n: u64 = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else {
+            fail mp4read.Error { at: a.at, reason: "bad hexadecimal number" }
+        }
+        v = v * 16 + n
+    }
+    v
+}
+
+/// The iTunSMPB tag, where Apple's encoder says how many samples to drop at the start and at the
+/// end and how many are left in between.
+priv fn src_read_gapless(d: [u8], moov: SrcAtom) -> Option<(u64, u64, u64)> fails { mp4read.Error } {
+    let meta = src_need(d, src_need(d, moov, "udta")?, "meta")?
+    let .Some(list) = src_find(d, meta, 4, "ilst")? else { return .None }
+    let at = list.start
+    while at < list.end {
+        let item = src_atom(d, at, list)?
+        at = item.end
+        if item.kind != src_tag("----") { continue }
+        let name = src_need(d, item, "name")?
+        if d[name.start..name.end] != b"\x00\x00\x00\x00iTunSMPB" { continue }
+        // Four numbers after the value's type and language, each with a space in front.
+        let value = src_need(d, item, "data")?
+        return .Some((src_hex_field(d, value, 18, 8)?, src_hex_field(d, value, 27, 8)?, src_hex_field(d, value, 36, 16)?))
+    }
+    .None
+}
