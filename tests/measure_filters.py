@@ -184,15 +184,24 @@ def alikes():
     print(f"PASS {len(cases) + 1} films with mpdecimate", flush=True)
 
 
+def cycles():
+    cases = [("plain", "film.mp4", "decimate"), ("cycle", "film.mp4", "decimate=cycle=4"), ("luma", "film.mp4", "decimate=chroma=0:blockx=16:blocky=8"),
+             ("scene", "film.mp4", "decimate=dupthresh=0:scthresh=1"), ("mixed", "mix.mp4", "decimate=mixed=1"), ("late", "film.mp4", "setpts=PTS+1.03/TB,decimate")]
+    for name, path, spec in cases:
+        sifted(f"cycle_{name}", i(path), "-vf", spec)
+    print(f"PASS {len(cases)} films with decimate", flush=True)
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
              "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
              "blackdetect=enable=1", "freezedetect=d=x", "freezedetect=n=2", "blackframe=amount=101",
-             "blackframe=threshold=256", "psnr", "mpdecimate=frac=2", "mpdecimate=min=0"]
+             "blackframe=threshold=256", "psnr", "mpdecimate=frac=2", "mpdecimate=min=0", "decimate=cycle=1",
+             "decimate=blockx=12", "decimate=ppsrc=1", "decimate=dupthresh=x"]
     for spec in wrong:
         base.refuse(*i("a.mp4"), "-vf", spec, "bad.mkv", output="bad.mkv")
     print(f"PASS {len(wrong)} wrong options are refused", flush=True)
 
 
 if __name__ == "__main__":
-    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, equal_share, alikes, refusals))
+    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, equal_share, alikes, cycles, refusals))
