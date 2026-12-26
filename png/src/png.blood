@@ -1,0 +1,310 @@
+/// Reads and writes PNG files (ISO/IEC 15948) and zlib streams, in Blood with no library.
+///
+/// `encode` writes 8-bit RGB with an adaptive filter per row and a deflate stream that picks the
+/// best of stored, fixed and dynamic blocks. `decode` reads every colour type and bit depth,
+/// interlaced or not, and returns 8-bit RGB (alpha is dropped, 16-bit samples keep their high
+/// byte). It refuses pictures larger than the caller allows, and never lets a compressed stream
+/// grow past the size its header promises.
+namespace png
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// A decoded picture: `rgb` holds `width * height * 3` bytes in rows from the top.
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    pub rgb: Vec<u8>
+}
+
+const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+/// Neither side of a picture may pass this.
+const MAX_SIDE: u64 = 65535
+/// Adam7: first column, first row, column step and row step of each pass.
+const PASS_X: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+const PASS_Y: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+const PASS_DX: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+const PASS_DY: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+
+fn put_u32(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+fn get_u32(d: [u8], at: u64) -> u64 {
+    (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64()
+}
+
+fn put_chunk(mut out: Vec<u8>, table: [u32], kind: str, body: [u8]) {
+    put_u32(mut out, body.len())
+    let tag = std.bytes.of_str(kind)
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    let crc = crc_add(table, crc_add(table, 0, tag), body)
+    put_u32(mut out, crc.to_u64())
+}
+
+/// Sum of the filtered bytes read as signed numbers: small means the filter predicted well.
+fn cost(row: [u8]) -> u64 {
+    let total: u64 = 0
+    for b in row {
+        let v = b.to_u64()
+        total += if v < 128 { v } else { 256 - v }
+    }
+    total
+}
+
+fn paeth(a: u64, b: u64, c: u64) -> u64 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = (p - a.to_i64()).abs()
+    let pb = (p - b.to_i64()).abs()
+    let pc = (p - c.to_i64()).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Writes the filtered row for `kind` (0 to 4) into `out`. `prev` is the row above, or zeros.
+fn filter_row(kind: u64, row: [u8], prev: [u8], bpp: u64, mut out: Vec<u8>) {
+    out.clear()
+    for i in 0..row.len() {
+        let x = row[i].to_u64()
+        let a = if i >= bpp { row[i - bpp].to_u64() } else { 0 }
+        let b = prev[i].to_u64()
+        let c = if i >= bpp { prev[i - bpp].to_u64() } else { 0 }
+        let predicted = if kind == 0 { 0 } else if kind == 1 { a } else if kind == 2 { b } else if kind == 3 { (a + b) / 2 } else { paeth(a, b, c) }
+        out.push(((x + 256 - predicted) & 255).to_u8())
+    }
+}
+
+/// Encodes 8-bit RGB (`width * height * 3` bytes) as a PNG. `level` is the deflate effort from 0
+/// (stored) to 9.
+pub fn encode(width: u64, height: u64, rgb: [u8], level: u64) -> Vec<u8> fails { Error } {
+    refuse(width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE, "the picture size is not valid for PNG")?
+    refuse(rgb.len() != width * height * 3, "the pixel data does not match the picture size")?
+    let stride = width * 3
+    let raw: Vec<u8> = Vec.with_capacity(height * (stride + 1))
+    let zero: Vec<u8> = Vec.with_capacity(stride)
+    for _ in 0..stride { zero.push(0) }
+    let trial: Vec<u8> = Vec.with_capacity(stride)
+    let best: Vec<u8> = Vec.with_capacity(stride)
+    for y in 0..height {
+        let row = rgb[y * stride..(y + 1) * stride]
+        let prev = if y == 0 { zero.view_of() } else { rgb[(y - 1) * stride..y * stride] }
+        let best_cost: u64 = 0xFFFF_FFFF_FFFF
+        let best_kind: u64 = 0
+        for kind in 0u64..5 {
+            filter_row(kind, row, prev, 3, mut trial)
+            let c = cost(trial.view_of())
+            if c < best_cost {
+                best_cost = c
+                best_kind = kind
+                best.clear()
+                best.push_bytes(trial.view_of())
+            }
+        }
+        raw.push(best_kind.to_u8())
+        raw.push_bytes(best.view_of())
+    }
+    let table = crc_table()
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2 + 128)
+    out.push_bytes(SIGNATURE)
+    let ihdr: Vec<u8> = []
+    put_u32(mut ihdr, width)
+    put_u32(mut ihdr, height)
+    ihdr.push(8)
+    ihdr.push(2)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    put_chunk(mut out, table, "IHDR", ihdr.view_of())
+    let packed = zlib_compress(raw.view_of(), level)
+    put_chunk(mut out, table, "IDAT", packed.view_of())
+    let none: Vec<u8> = []
+    put_chunk(mut out, table, "IEND", none.view_of())
+    out
+}
+
+/// What the header says about the picture.
+@derive(Copy)
+struct Header {
+    width: u64
+    height: u64
+    depth: u64
+    kind: u64
+    interlaced: bool
+}
+
+fn Header.channels(h: Header) -> u64 {
+    if h.kind == 2 { 3 } else if h.kind == 4 { 2 } else if h.kind == 6 { 4 } else { 1 }
+}
+
+fn Header.bits_per_pixel(h: Header) -> u64 { h.channels() * h.depth }
+
+/// Bytes in a row of `w` pixels.
+fn Header.row_bytes(h: Header, w: u64) -> u64 { (w * h.bits_per_pixel() + 7) / 8 }
+
+/// The size of a pass: pixels across and down. A plain picture is one pass over the whole.
+fn pass_size(h: Header, pass: u64) -> (u64, u64) {
+    if !h.interlaced { return (h.width, h.height) }
+    let w = (h.width + PASS_DX[pass] - 1 - PASS_X[pass]) / PASS_DX[pass]
+    let rows = (h.height + PASS_DY[pass] - 1 - PASS_Y[pass]) / PASS_DY[pass]
+    if h.width <= PASS_X[pass] || h.height <= PASS_Y[pass] { (0, 0) } else { (w, rows) }
+}
+
+fn Header.passes(h: Header) -> u64 { if h.interlaced { 7 } else { 1 } }
+
+/// The bytes of filtered data the whole picture needs.
+fn Header.raw_size(h: Header) -> u64 {
+    let total: u64 = 0
+    for pass in 0..h.passes() {
+        let s = pass_size(h, pass)
+        if s.0 > 0 && s.1 > 0 { total += s.1 * (1 + h.row_bytes(s.0)) }
+    }
+    total
+}
+
+/// The sample at `index` of a row, `depth` bits wide, as a number.
+fn sample(row: [u8], index: u64, depth: u64) -> u64 {
+    if depth == 8 { return row[index].to_u64() }
+    if depth == 16 { return (row[index * 2].to_u64() << 8) | row[index * 2 + 1].to_u64() }
+    let bit = index * depth
+    let shift = 8 - depth - (bit % 8)
+    (row[bit / 8].to_u64() >> shift) & ((1u64 << depth) - 1)
+}
+
+/// Scales a sample of `depth` bits to 8 bits.
+fn scale8(v: u64, depth: u64) -> u8 {
+    if depth == 8 { return v.to_u8() }
+    if depth == 16 { return (v >> 8).to_u8() }
+    (v * 255 / ((1u64 << depth) - 1)).to_u8()
+}
+
+/// Undoes the filters of one pass in place. Returns where the pass ends in `raw`.
+fn unfilter(h: Header, mut raw: Vec<u8>, from: u64, w: u64, rows: u64) -> u64 fails { Error } {
+    let stride = h.row_bytes(w)
+    let bpp = std.num.max(1, h.bits_per_pixel() / 8)
+    let at = from
+    for y in 0..rows {
+        let kind = raw[at].to_u64()
+        refuse(kind > 4, "unknown PNG filter type")?
+        let start = at + 1
+        for i in 0..stride {
+            let a = if i >= bpp { raw[start + i - bpp].to_u64() } else { 0 }
+            let b = if y > 0 { raw[start + i - stride - 1].to_u64() } else { 0 }
+            let c = if y > 0 && i >= bpp { raw[start + i - stride - 1 - bpp].to_u64() } else { 0 }
+            let predicted = if kind == 0 { 0 } else if kind == 1 { a } else if kind == 2 { b } else if kind == 3 { (a + b) / 2 } else { paeth(a, b, c) }
+            raw[start + i] = ((raw[start + i].to_u64() + predicted) & 255).to_u8()
+        }
+        at = start + stride
+    }
+    at
+}
+
+/// Decodes a PNG. `max_pixels` bounds width times height.
+pub fn decode(data: [u8], max_pixels: u64) -> Image fails { Error } {
+    refuse(data.len() < 8 || !std.bytes.eq(data[0..8], SIGNATURE), "not a PNG file")?
+    let table = crc_table()
+    let at: u64 = 8
+    let header = Header { width: 0, height: 0, depth: 0, kind: 0, interlaced: false }
+    let seen_header = false
+    let palette: Vec<u8> = []
+    let packed: Vec<u8> = []
+    let seen_data = false
+    let ended = false
+    while !ended {
+        refuse(at + 12 > data.len(), "the PNG file ends early")?
+        let len = get_u32(data, at)
+        refuse(len > 0x7FFF_FFFF || at + 12 + len > data.len(), "the PNG file ends early")?
+        let kind = data[at + 4..at + 8]
+        let body = data[at + 8..at + 8 + len]
+        let critical = (kind[0] & 32) == 0
+        if critical {
+            let crc = crc_add(table, crc_add(table, 0, kind), body)
+            refuse(crc.to_u64() != get_u32(data, at + 8 + len), "damaged PNG chunk")?
+        }
+        if std.bytes.eq(kind, "IHDR") {
+            refuse(seen_header || len != 13, "invalid PNG header")?
+            let w = get_u32(body, 0)
+            let h = get_u32(body, 4)
+            refuse(w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE, "invalid PNG picture size")?
+            refuse(w * h > max_pixels, "the PNG picture is larger than this build accepts")?
+            let depth = body[8].to_u64()
+            let ct = body[9].to_u64()
+            let ok = if ct == 0 { depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16 }
+                else if ct == 3 { depth == 1 || depth == 2 || depth == 4 || depth == 8 }
+                else if ct == 2 || ct == 4 || ct == 6 { depth == 8 || depth == 16 }
+                else { false }
+            refuse(!ok, "unsupported PNG colour type or bit depth")?
+            refuse(body[10] != 0 || body[11] != 0 || body[12] > 1, "unsupported PNG compression, filter or interlace method")?
+            header = Header { width: w, height: h, depth, kind: ct, interlaced: body[12] == 1 }
+            seen_header = true
+        } else if std.bytes.eq(kind, "PLTE") {
+            refuse(!seen_header || seen_data, "misplaced PNG palette")?
+            refuse(len == 0 || len % 3 != 0 || len > 768, "invalid PNG palette")?
+            palette.clear()
+            palette.push_bytes(body)
+        } else if std.bytes.eq(kind, "IDAT") {
+            refuse(!seen_header, "PNG image data before the header")?
+            packed.push_bytes(body)
+            seen_data = true
+        } else if std.bytes.eq(kind, "IEND") {
+            ended = true
+        } else {
+            refuse(critical, "unknown critical PNG chunk")?
+        }
+        at += 12 + len
+    }
+    refuse(!seen_header || !seen_data, "the PNG file has no image data")?
+    refuse(header.kind == 3 && palette.len() == 0, "the PNG file has no palette")?
+    let size = header.raw_size()
+    refuse(size > 1024 * 1024 * 1024, "the PNG picture is larger than this build accepts")?
+    let raw = zlib_decompress(packed.view_of(), size)?
+    refuse(raw.len() != size, "the PNG image data is too short")?
+    let rgb: Vec<u8> = Vec.with_capacity(header.width * header.height * 3)
+    for _ in 0..header.width * header.height * 3 { rgb.push(0) }
+    let from: u64 = 0
+    for pass in 0..header.passes() {
+        let s = pass_size(header, pass)
+        if s.0 == 0 || s.1 == 0 { continue }
+        let end = unfilter(header, mut raw, from, s.0, s.1)?
+        let stride = header.row_bytes(s.0)
+        let x0 = if header.interlaced { PASS_X[pass] } else { 0 }
+        let y0 = if header.interlaced { PASS_Y[pass] } else { 0 }
+        let dx = if header.interlaced { PASS_DX[pass] } else { 1 }
+        let dy = if header.interlaced { PASS_DY[pass] } else { 1 }
+        for py in 0..s.1 {
+            let row = raw[from + py * (stride + 1) + 1..from + (py + 1) * (stride + 1)]
+            let y = y0 + py * dy
+            for px in 0..s.0 {
+                let to = (y * header.width + x0 + px * dx) * 3
+                let r: u8 = 0
+                let g: u8 = 0
+                let b: u8 = 0
+                if header.kind == 0 || header.kind == 4 {
+                    let v = scale8(sample(row, px * header.channels(), header.depth), header.depth)
+                    r = v
+                    g = v
+                    b = v
+                } else if header.kind == 3 {
+                    let i = sample(row, px, header.depth)
+                    if i * 3 + 2 < palette.len() {
+                        r = palette[i * 3]
+                        g = palette[i * 3 + 1]
+                        b = palette[i * 3 + 2]
+                    }
+                } else {
+                    let n = header.channels()
+                    r = scale8(sample(row, px * n, header.depth), header.depth)
+                    g = scale8(sample(row, px * n + 1, header.depth), header.depth)
+                    b = scale8(sample(row, px * n + 2, header.depth), header.depth)
+                }
+                rgb[to] = r
+                rgb[to + 1] = g
+                rgb[to + 2] = b
+            }
+        }
+        from = end
+    }
+    Image { width: header.width, height: header.height, rgb }
+}
