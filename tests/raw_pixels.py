@@ -1,5 +1,7 @@
 """Raw pictures and image pipes, compared to the local FFmpeg oracle."""
+import math
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -34,6 +36,30 @@ def compare(got, want, label, limit=0):
     check(diff <= limit, (label, diff, limit))
 
 
+def scaled_output(src, raw):
+    size = [*src, "-s", "48x32", *raw, "-"]
+    scaled = [*src, "-vf", "scale=48:32", *raw, "-"]
+    accurate = [*src, "-vf", "scale=48:32:flags=bicubic+accurate_rnd", *raw, "-"]
+    got, want = run(bmpeg, *size), ff(*size)
+    compare(got, run(bmpeg, *scaled), "bmpeg -s versus scale")
+    compare(want, ff(*scaled), "FFmpeg -s versus scale")
+    compare(run(bmpeg, *accurate), ff(*accurate), "accurate bicubic rounding")
+    compare_scale(got, want, size, 59)
+
+
+def compare_scale(got, want, label, floor):
+    if platform.machine() in ("x86_64", "AMD64"):
+        compare(got, want, label)
+    else:
+        # The FFmpeg C scaler rounds differently from x86. Use the film and plain
+        # bicubic bounds from filters.py in addition to the exact checks above.
+        compare(got, want, label, 1)
+        mse = sum((a - b) ** 2 for a, b in zip(got, want)) / len(got)
+        psnr = 10 * math.log10(255 ** 2 / mse) if mse else math.inf
+        print(f"{label} C scaler PSNR {psnr:.2f} dB")
+        check(psnr >= floor, (label, psnr))
+
+
 def outputs():
     ff("-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10:duration=1",
        "-c:v", "libx264", "-pix_fmt", "yuv420p", "film.mp4")
@@ -54,8 +80,9 @@ def outputs():
         compare(Path(name + ".bin").read_bytes(), want, name, limit)
     run(bmpeg, *src, "-pix_fmt", "rgb24", "inferred.rgb")
     compare(Path("inferred.rgb").read_bytes(), Path("rgb24.bin").read_bytes(), "rgb suffix")
+    scaled_output(src, raw)
     for opts in (["-vf", "format=gray"], ["-vf", "hflip,format=bgr24"],
-                 ["-ss", "0.2", "-t", "0.4", "-vf", "vflip"], ["-s", "48x32"],
+                 ["-ss", "0.2", "-t", "0.4", "-vf", "vflip"],
                  ["-frames:v", "3", "-pix_fmt", "nv12"]):
         args = [*src, *opts, *raw, "-"]
         compare(run(bmpeg, *args), ff(*args), opts, 4 if "format=" in str(opts) else 0)
@@ -142,7 +169,16 @@ def graph():
     check(len(list(Path(".").glob("out-*.png"))) == 10, "numbered pictures")
     run(bmpeg, *args, "out-%03d.png", bad=True)
     got = ff("-i", "out-%03d.png", "-f", "rawvideo", "-")
-    want = ff(*args, "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+    raw = ["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
+    want = ff(*args, *raw)
+    if platform.machine() not in ("x86_64", "AMD64"):
+        # Check scaling before RGB conversion amplifies a one-level chroma difference.
+        # Give FFmpeg the same YUV planes as the PNG writer for the RGB check.
+        planes = run(bmpeg, *args, *raw)
+        compare_scale(planes, want, "graph scale", 58)
+        accurate = [*args[:3], "[0:v]scale=32:24:flags=bicubic+accurate_rnd[v]", *args[4:]]
+        compare(run(bmpeg, *accurate, *raw), ff(*accurate, *raw), "accurate graph rounding")
+        want = planes
     rgb = ff("-f", "rawvideo", "-s", "32x24", "-pix_fmt", "yuv420p", "-i", "-",
              "-pix_fmt", "rgb24", "-f", "rawvideo", "-", data=want)
     compare(got, rgb, "graph order and samples", 4)
