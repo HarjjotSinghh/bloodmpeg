@@ -60,13 +60,28 @@ def crops():
     print(f"PASS {len(cases) + 1} reports of cropdetect", flush=True)
 
 
+def blacks():
+    make("dark.mp4", "testsrc2=s=160x120:r=25,drawbox=c=black:t=fill:enable='lt(t,0.6)+between(t,1,1.7)+gt(t,2.3)'")
+    make("half.mp4", "testsrc2=s=160x120:r=30000/1001,drawbox=w=iw*0.9:c=black:t=fill:enable='between(t,0.5,1.5)'", "-bf", "3")
+    cases = [("black_plain", "dark.mp4", "blackdetect=d=0.5"), ("black_order", "dark.mp4", "blackdetect=0.1:0.9:0.05"),
+             ("black_names", "half.mp4", "blackdetect=black_min_duration=0.2:picture_black_ratio_th=0.85:pixel_black_th=0.2"),
+             ("black_end", "black.mp4", "blackdetect=d=0.3"), ("black_chain", "dark.mp4", "fps=10,blackdetect=d=0.2,hflip"),
+             ("black_late", "half.mp4", "setpts=PTS+3/TB,blackdetect=d=0.2:pic_th=0.8")]
+    for name, path, spec in cases:
+        both(name, "blackdetect", i(path), "-vf", spec)
+    quiet = base.bmpeg(*i("dark.mp4"), "-vf", "blackdetect", *written("quiet"))
+    assert quiet.returncode == 0 and not report(quiet.stderr, "blackdetect"), quiet.stderr[-400:]
+    print(f"PASS {len(cases) + 1} reports of blackdetect", flush=True)
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
-             "cropdetect=round=-1", "cropdetect=limit=x"]
+             "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
+             "blackdetect=enable=1"]
     for spec in wrong:
         base.refuse(*i("a.mp4"), "-vf", spec, "bad.mkv", output="bad.mkv")
     print(f"PASS {len(wrong)} wrong options are refused", flush=True)
 
 
 if __name__ == "__main__":
-    graphs.main((crops, refusals))
+    graphs.main((crops, blacks, refusals))
