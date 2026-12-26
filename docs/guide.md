@@ -328,6 +328,8 @@ bmpeg -i out/source.mp4 -g 24 -hls_time 1 -b:v 600k -c:a aac -b:a 96k out/show.m
 bmpeg -i out/source.mp4 -movflags +empty_moov out/fragmented.mp4
 bmpeg -i out/source.mp4 -c copy -f dash out/show.mpd
 bmpeg -re -i out/source.mp4 -c copy -f mpegts udp://127.0.0.1:5000
+bmpeg -re -i out/source.mp4 -c copy -f flv rtmp://127.0.0.1:1935/app/key
+bmpeg -i rtmp://127.0.0.1:1935/app/key -t 5 -c copy received.mp4
 ```
 
 Y4M files and stdin (`-` or `pipe:0`) are read one frame at a time. Send Annex B H.264, MPEG-TS or fragmented MP4 to stdout with `-f h264`, `-f mpegts` or `-f mp4` and `-` or `pipe:1`. The first frame can leave before the next one arrives. Fragmented MP4 uses one fragment per packet. Use `-c copy` to preserve H.264 packets, including B-frames, when converting a regular MP4 to fragmented MP4. ADTS audio can also go to stdout with `-f adts` after encoding finishes.
@@ -349,7 +351,9 @@ HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory
 
 `-var_stream_map` writes several HLS playlists from one input, with `%v` in the output name, and `-master_pl_name` adds the master playlist. `agroup:NAME` makes a group of separate sound. `-hls_key_info_file` encrypts MPEG-TS segments with AES-128. The rate of a variant in the master playlist includes the sound of its group.
 
-DASH output is a static manifest that appears when everything is written, with fragmented MP4 segments for each stream. `udp://`, `rtp://` and `tcp://` addresses carry MPEG-TS, and a TCP input may also be Matroska. A UDP or RTP input ends after five seconds of silence. An output to the network is made in full before the first byte is sent. There is no RTMP, RTSP or SRT.
+DASH output is a static manifest that appears when everything is written, with fragmented MP4 segments for each stream. `udp://`, `rtp://` and `tcp://` addresses carry MPEG-TS, and a TCP input may also be Matroska. A UDP or RTP input ends after five seconds of silence. These MPEG-TS outputs are made in full before the first byte is sent.
+
+RTMP sends packets as they are read or encoded. Use `-re` for real-time pacing. Packet copy supports H.264 and HEVC. Live H.264 encoding needs an indexed H.264 MP4 source. RTMP input records a temporary FLV before conversion, up to 16 GiB. Set `-t` for a live source. Put `-listen 1` before the input or output URL to accept a connection. RTMPS, RTSP and SRT are unavailable.
 
 ### Use the Mac's video hardware
 
