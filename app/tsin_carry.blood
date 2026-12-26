@@ -9,14 +9,19 @@ namespace app
 /// Where packet data comes from.
 enum CarryFrom {
     Ts(TsIndex)
-    /// A transport stream, and the packets of one more track, whose source is the number of its tracks.
-    TsWith(TsIndex, Vec<Vec<u8>>)
     Mkv(mkvread.Mkv)
     /// The packets of every track, in memory.
     Memory(Vec<Vec<Vec<u8>>>)
     /// A large MP4 file, and the packets of its sound.
     Mp4(mp4read.Index, Vec<Vec<u8>>)
+    /// Any MP4 file by its tables, or a file of sound in memory.
+    File(mp4read.TrackFile)
+    /// Several inputs. The source of a track is `CARRY_PART` times the number of its input, plus its
+    /// source in that.
+    Many(Vec<CarryFrom>)
 }
+
+const CARRY_PART: u64 = 1 << 32
 
 /// One packet. Times are on the 90 kHz clock and may be negative.
 @derive(Copy)
@@ -395,6 +400,9 @@ fn carry_pick(tracks: [CarryTrack], maps: [CarryMap], no_audio: bool, no_subs: b
     picks
 }
 
+/// Whether pictures are copied. They are the first track then.
+fn CarryPlan.pictures(p: CarryPlan) -> bool { p.tracks[0].sort == 1 }
+
 /// How much FFmpeg wants a track among those of its kind.
 priv fn carry_score(t: CarryTrack) -> u64 {
     if t.sort == 17 { return 1 }
@@ -409,6 +417,7 @@ fn carry_map_text(m: CarryMap) -> str {
 }
 
 /// Takes the tracks that the job names out of `input` and puts them on the clock of the output.
+/// The first track is the video. Without one, all tracks are sound.
 fn carry_plan(mut input: CarryInput, maps: [CarryMap], no_subs: bool, o: Options) -> CarryPlan fails { Problem } {
     let picks = carry_pick(input.tracks, maps, o.no_audio, no_subs || maps.is_empty())?
     for i in picks {
@@ -422,7 +431,7 @@ fn carry_plan(mut input: CarryInput, maps: [CarryMap], no_subs: bool, o: Options
     for sort in [1u64, 2] {
         for i in picks { if input.tracks[i].sort == sort { tracks.push(carry_take(mut input.tracks[i])) } }
     }
-    ts_in_need(!tracks.is_empty() && tracks[0].sort == 1, "stream copy to this format needs a video track")?
+    ts_in_need(!tracks.is_empty(), "no stream to copy")?
     ts_in_need(tracks.len() == 1 || tracks[1].sort == 2, "only one video track can be copied to this format")?
     for t in tracks {
         if t.kind == .Private { fail Problem { message: "codec ${t.codec} cannot be copied to this format" } }
@@ -430,10 +439,10 @@ fn carry_plan(mut input: CarryInput, maps: [CarryMap], no_subs: bool, o: Options
     if o.start_ns > LONGEST_NS || o.duration_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
     for i in 0..tracks.len() {
         carry_move(mut tracks[i], origin)
-        if i == 0 { carry_cut_video(mut tracks[0], o)? } else { carry_cut_sound(mut tracks[i], o)? }
+        if tracks[i].sort == 1 { carry_cut_video(mut tracks[0], o)? } else { carry_cut_sound(mut tracks[i], o)? }
         carry_move(mut tracks[i], (cut_ms(o.start_ns) * 90).to_i64())
     }
-    carry_decode(mut tracks[0])?
+    if tracks[0].sort == 1 { carry_decode(mut tracks[0])? }
     let early: i64 = 0
     for t in tracks { early = std.num.min(early, t.units[0].dts) }
     CarryPlan { tracks, early: (-early).to_u64() }
@@ -623,31 +632,52 @@ fn carry_next(p: CarryPlan, next: [u64]) -> Option<u64> {
 // Packet data
 
 /// What reading needs to remember.
-struct CarryReader { ts: Option<TsIxReader> }
+struct CarryReader {
+    ts: Option<TsIxReader> = .None
+    /// The readers of several inputs.
+    parts: Vec<CarryReader> = []
+}
 
 fn CarryReader.new(from: CarryFrom) -> CarryReader needs { std.sys.Fs } fails { std.sys.IoError } {
     match from {
         .Ts(x) => CarryReader { ts: .Some(TsIxReader.new(x)?) },
-        .TsWith(x, _) => CarryReader { ts: .Some(TsIxReader.new(x)?) },
-        _ => CarryReader { ts: .None }
+        .Many(parts) => {
+            let out = CarryReader {}
+            for part in parts { out.parts.push(CarryReader.new(part)?) }
+            out
+        },
+        _ => CarryReader {}
     }
 }
 
 /// The data of a packet: pictures as length-prefixed NAL units, AAC without a header.
 fn CarryReader.read(mut r: CarryReader, from: CarryFrom, t: CarryTrack, u: CarryUnit) -> Vec<u8>
     needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
-    let data = match from {
-        .Ts(x) => carry_read_ts(mut r, x, t.source, u.slot)?,
-        .TsWith(x, more) => if t.source < x.tracks.len() { carry_read_ts(mut r, x, t.source, u.slot)? } else { more[u.slot].clone() },
-        .Mkv(m) => try { m.packet(t.source, u.slot)? } catch {
+    let data = carry_fetch(mut r, from, t.source, u.slot)?
+    ts_in_need(data.len() == u.len, "the input changed while it was read")?
+    data
+}
+
+/// Packet `slot` of the track `source`.
+priv fn carry_fetch(mut r: CarryReader, from: CarryFrom, source: u64, slot: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    match from {
+        .Ts(x) => carry_read_ts(mut r, x, source, slot)?,
+        .Mkv(m) => try { m.packet(source, slot)? } catch {
             mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
         },
-        .Memory(tracks) => tracks[t.source][u.slot].clone(),
-        .Mp4(idx, sound) => if t.source == 0 { carry_mp4_packet(idx, u.slot)? } else { sound[u.slot].clone() },
+        .Memory(tracks) => tracks[source][slot].clone(),
+        .File(f) => try { f.sample(source, slot)? } catch {
+            mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" },
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        },
+        .Mp4(idx, sound) => if source == 0 { carry_mp4_packet(idx, slot)? } else { sound[slot].clone() },
+        .Many(parts) => {
+            let i = source / CARRY_PART
+            carry_fetch(mut r.parts[i], parts[i], source % CARRY_PART, slot)?
+        },
     }
-    ts_in_need(data.len() == u.len, "the input changed while it was read")?
-    data
 }
 
 priv fn carry_read_ts(mut r: CarryReader, x: TsIndex, i: u64, slot: u64) -> Vec<u8>

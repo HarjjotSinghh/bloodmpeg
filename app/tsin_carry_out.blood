@@ -37,10 +37,11 @@ priv fn carry_remove(path: str) needs { std.sys.Fs } {
     try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return }
 }
 
-/// The time at which the last picture ends.
-priv fn carry_end(units: [CarryUnit]) -> i64 {
+/// The time at which the last picture ends, or the last packet of the first sound without pictures.
+fn carry_end(t: CarryTrack) -> i64 {
     let end: i64 = 0
-    for u in units { end = std.num.max(end, u.pts + u.dur.to_i64()) }
+    let least = if t.sort == 2 { carry_sound_ns(t) * 9 / 100000 } else { 0 }
+    for u in t.units { end = std.num.max(end, u.pts + (if u.dur > 0 && t.sort == 1 { u.dur } else { least }).to_i64()) }
     end
 }
 
@@ -50,7 +51,8 @@ priv fn carry_end(units: [CarryUnit]) -> i64 {
 priv fn carry_muxer(p: CarryPlan) -> tswrite.Muxer fails { Problem } {
     carry_upright(p)?
     let sounds: Vec<tswrite.Sound> = []
-    for i in 1..p.tracks.len() {
+    let seen = p.pictures()
+    for i in (if seen { 1u64 } else { 0 })..p.tracks.len() {
         let t = p.tracks[i]
         let codec: tswrite.Codec = match t.kind {
             .Aac => .Aac,
@@ -61,7 +63,7 @@ priv fn carry_muxer(p: CarryPlan) -> tswrite.Muxer fails { Problem } {
         }
         sounds.push(tswrite.Sound { codec, config: t.config.clone(), rate: t.rate, channels: t.channels, language: t.language.clone() })
     }
-    try { tswrite.Muxer.with(p.tracks[0].config, p.tracks[0].kind == .Hevc, sounds)? }
+    try { if !seen { tswrite.Muxer.sound_only(sounds)? } else { tswrite.Muxer.with(p.tracks[0].config, p.tracks[0].kind == .Hevc, sounds)? } }
     catch { tswrite.Error { reason } => fail Problem { message: "MPEG-TS: $reason" } }
 }
 
@@ -69,7 +71,8 @@ priv fn carry_muxer(p: CarryPlan) -> tswrite.Muxer fails { Problem } {
 priv fn carry_ts_packets(mut m: tswrite.Muxer, p: CarryPlan, i: u64, u: CarryUnit, data: [u8]) -> Vec<u8> fails { Problem } {
     let pts = (u.pts + p.early.to_i64()).to_u64()
     let dts = (u.dts + p.early.to_i64()).to_u64()
-    try { if i == 0 { m.video(data, pts, dts)? } else { m.sound(i - 1, data, pts)? } }
+    let first: u64 = if p.pictures() { 1 } else { 0 }
+    try { if i < first { m.video(data, pts, dts)? } else { m.sound(i - first, data, pts)? } }
     catch { tswrite.Error { reason } => fail Problem { message: "MPEG-TS: $reason" } }
 }
 
@@ -99,7 +102,7 @@ fn carry_to_hls(p: CarryPlan, from: CarryFrom, path: str, o: hls.Options, fmp4: 
     needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let r = CarryReader.new(from)?
     // Leading pictures of a keyframe show before the segment that it starts.
-    let options = hls.Options { independent: o.independent && !carry_leads(p.tracks[0].units), ..o.clone() }
+    let options = hls.Options { independent: o.independent && !carry_leads(p.tracks[0].units), sound: !p.pictures(), ..o.clone() }
     try {
         if fmp4 { carry_hls_fmp4(p, from, mut r, path, options)? } else { carry_hls_ts(p, from, mut r, path, options)? }
     } catch {
@@ -121,6 +124,7 @@ priv fn carry_hls_ts(p: CarryPlan, from: CarryFrom, mut r: CarryReader, path: st
     needs { std.sys.Fs } fails { Problem, hls.Error, std.sys.IoError } {
     let m = carry_muxer(p)?
     let w = hls.Writer.with(path, o)?
+    if !p.pictures() { carry_hls_sound(p, from, mut r, move m, move w)?; return }
     let next = [0u64 for _ in p.tracks]
     // Sound goes with the picture before it. What comes before the first picture goes with that one.
     let held: Vec<u8> = []
@@ -140,7 +144,27 @@ priv fn carry_hls_ts(p: CarryPlan, from: CarryFrom, mut r: CarryReader, path: st
         ts_in_need(held.len() <= hls_sound_limit(), "too much sound for one picture")?
     }
     if picture is .Some(v) { w.push(held, carry_hls_ns(v.pts), v.key)? }
-    w.finish(carry_hls_ns(carry_end(p.tracks[0].units)))?
+    w.finish(carry_hls_ns(carry_end(p.tracks[0])))?
+}
+
+/// Segments of a program without pictures. Every packet can start one.
+priv fn carry_hls_sound(p: CarryPlan, from: CarryFrom, mut r: CarryReader, move m: tswrite.Muxer, move w: hls.Writer)
+    needs { std.sys.Fs } fails { Problem, hls.Error, std.sys.IoError } {
+    let next = [0u64 for _ in p.tracks]
+    let first = true
+    while carry_next(p, next) is .Some(k) {
+        let i = if first { 0 } else { k }
+        first = false
+        let u = p.tracks[i].units[next[i]]
+        next[i] += 1
+        let data = r.read(from, p.tracks[i], u)?
+        let time = carry_hls_ns(u.pts)
+        // Only the first track cuts, so that a segment never starts between two sounds of one time.
+        let cuts = i == 0 && w.starts(time)
+        if cuts { m.restart() }
+        w.push(carry_ts_packets(mut m, p, i, u, data)?, time, cuts)?
+    }
+    w.finish(carry_hls_ns(carry_end(p.tracks[0])))?
 }
 
 /// A segment holds 64 MiB, so nothing larger can go into one.
@@ -155,14 +179,18 @@ priv fn carry_hls_fmp4(p: CarryPlan, from: CarryFrom, mut r: CarryReader, path: 
             .Avc => .Avc,
             .Hevc => .Hevc,
             .Aac => .Aac,
+            .Mpeg => .Mpeg,
+            .Ac3 => .Ac3,
+            .Eac3 => .Eac3,
             _ => { fail Problem { message: "codec ${t.codec} cannot be copied to fragmented MP4" } }
         }
-        tracks.push(hls.Track { kind, config: t.config.clone(), width: t.width, height: t.height, rate: t.rate,
+        let config = if t.sort == 1 { t.config.clone() } else { carry_sound_config(t, r.read(from, t, t.units[0])?)? }
+        tracks.push(hls.Track { kind, config, width: t.width, height: t.height, rate: t.rate,
             channels: t.channels, language: t.language.clone() })
     }
     let w = hls.Writer.fragmented(path, o, tracks, p.early)?
     let next = [0u64 for _ in p.tracks]
-    // The first sample must be a picture, even if sound starts earlier.
+    // The first sample must be of the first track, even if another starts earlier.
     let first = true
     while carry_next(p, next) is .Some(k) {
         let i = if first { 0 } else { k }
@@ -171,10 +199,10 @@ priv fn carry_hls_fmp4(p: CarryPlan, from: CarryFrom, mut r: CarryReader, path: 
         next[i] += 1
         let data = r.read(from, p.tracks[i], u)?
         let shift = p.early.to_i64()
-        let duration = if i == 0 { u.dur } else { std.num.max(1, u.dur) }
+        let duration = carry_unit_ticks(p.tracks[i], next[i] - 1)
         w.push_sample(hls.Sample { track: i, pts: (u.pts + shift).to_u64(), dts: (u.dts + shift).to_u64(), duration, key: u.key }, data)?
     }
-    w.finish(carry_hls_ns(carry_end(p.tracks[0].units)))?
+    w.finish(carry_hls_ns(carry_end(p.tracks[0])))?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -192,9 +220,9 @@ fn carry_to_mkv(p: CarryPlan, from: CarryFrom, path: str) needs { std.sys.Fs } f
     for i in 0..p.tracks.len() {
         let t = p.tracks[i]
         starts.push(frames.len())
-        let length = if i == 0 { carry_step(t.units) * 100000 / 9 } else { carry_sound_ns(t) }
+        let length = if t.sort == 1 { carry_step(t.units) * 100000 / 9 } else { carry_sound_ns(t) }
         // Sound that starts before zero is there to be decoded and not heard.
-        let delay: i64 = if i > 0 && t.units[0].pts < 0 { -t.units[0].pts } else { 0 }
+        let delay: i64 = if t.sort == 2 && t.units[0].pts < 0 { -t.units[0].pts } else { 0 }
         tracks.push(mkvwrite.TrackInfo {
             kind: t.sort, codec: carry_mkv_name(t), private: t.config.clone(), width: t.width, height: t.height,
             rate: t.rate, channels: t.channels, bit_depth: 0, default_ns: length, delay_ns: delay.to_u64() * 100000 / 9, preroll_ns: 0,
@@ -233,10 +261,17 @@ fn carry_to_mkv(p: CarryPlan, from: CarryFrom, path: str) needs { std.sys.Fs } f
 
 /// How long the packets of a sound track last.
 priv fn carry_sound_ns(t: CarryTrack) -> u64 {
-    let samples: u64 = if t.kind == .Aac { 1024 } else if t.kind == .Mpeg && t.layer == 1 { 384 }
-        else if t.kind == .Mpeg { if t.layer == 3 && t.rate < 32000 { 576 } else { 1152 } } else { 1536 }
+    let samples = carry_sound_samples(t)
     if t.kind == .Eac3 && t.units[0].dur > 0 { return t.units[0].dur * 100000 / 9 }
     (samples * 1000000000 + t.rate / 2) / t.rate
+}
+
+/// How long packet `k` lasts in ticks.
+priv fn carry_unit_ticks(t: CarryTrack, k: u64) -> u64 {
+    if t.sort == 1 { return t.units[k].dur }
+    let least = std.num.max(1, carry_sound_ns(t) * 9 / 100000)
+    if k + 1 == t.units.len() { return least }
+    (t.units[k + 1].pts - t.units[k].pts).to_u64()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -248,18 +283,23 @@ fn carry_to_mp4(p: CarryPlan, from: CarryFrom, path: str, fast: bool)
     carry_upright(p)?
     let video = p.tracks[0]
     let hevc = video.kind == .Hevc
-    let entry = ts_in_video_entry(hevc, video.width, video.height, video.config)
-    let tracks: Vec<TsInTrack> = [ts_in_video_track(1, video.units, video.width, video.height, move entry)?]
-    for i in 1..p.tracks.len() {
+    let r = CarryReader.new(from)?
+    let tracks: Vec<TsInTrack> = []
+    for i in 0..p.tracks.len() {
         let t = p.tracks[i]
-        if t.kind != .Aac { fail Problem { message: "codec ${t.codec} cannot be copied to MP4" } }
-        tracks.push(ts_in_audio_track(i + 1, t.units, t.config, t.rate, t.channels)?)
+        if t.sort == 1 {
+            let entry = ts_in_video_entry(hevc, t.width, t.height, t.config)
+            tracks.push(ts_in_video_track(i + 1, t.units, t.width, t.height, move entry)?)
+        } else {
+            let config = carry_sound_config(t, r.read(from, t, t.units[0])?)?
+            tracks.push(carry_sound_entry_track(i + 1, t, config)?)
+        }
     }
     for i in 0..tracks.len() { tracks[i].language = p.tracks[i].language.clone() }
     let body: u64 = 0
     for t in p.tracks { for u in t.units { body += u.len } }
     let head: Vec<u8> = []
-    ts_in_ftyp(mut head, hevc)
+    ts_in_ftyp(mut head, hevc || !p.pictures())
     let wide = body + 8 > 0xFFFFFFFF
     let start = head.len() + if wide { 16 } else { 8 }
     let order = carry_mp4_order(p, mut tracks, start)
@@ -276,7 +316,6 @@ fn carry_to_mp4(p: CarryPlan, from: CarryFrom, path: str, fast: bool)
     ts_in_num(mut head, if wide { 1 } else { body + 8 }, 4)
     head.push_bytes(std.bytes.of_str("mdat"))
     if wide { ts_in_num(mut head, body + 16, 8) }
-    let r = CarryReader.new(from)?
     let s = CarrySink.open(path, false)?
     errdefer carry_remove(path)
     defer CarrySink.close(move s)
