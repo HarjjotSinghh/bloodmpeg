@@ -373,7 +373,7 @@ DASH output is a static manifest that appears when everything is written, with f
 
 RTMP sends packets as they are read or encoded. Use `-re` for real-time pacing. Packet copy supports H.264 and HEVC. Live H.264 encoding needs an indexed H.264 MP4 source. RTMP input records a temporary FLV before conversion, up to 16 GiB. Set `-t` for a live source. Put `-listen 1` before the input or output URL to accept a connection. RTMPS and SRT are unavailable.
 
-For a camera that sends H.264 or HEVC with AAC over RTSP, use `bmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/movie -t 5 -c copy out.mp4`. The input is recorded to a temporary file before conversion. Use a local output file. TCP is the default. For unicast UDP use `-rtsp_transport udp` before `-i`. The camera must send each track from the same host as the control connection, using consecutive RTP and RTCP ports. Lost or reordered packets stop recording. Login and publishing are unavailable.
+For a camera that sends H.264 or HEVC with AAC over RTSP, use `bmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/movie -t 5 -c copy out.mp4`. The input is recorded to a temporary file before conversion. Use a local output file. TCP is the default. For unicast UDP use `-rtsp_transport udp` before `-i`. The camera must send each track from the same host as the control connection, using consecutive RTP and RTCP ports. For UDP, bmpeg can put packets back in order and ignore identical duplicates. Each track can hold 32 waiting packets up to 512 KiB in total. Recording stops if a gap lasts 200 ms or a duplicate carries different data. Login and publishing are unavailable.
 
 ### Use the Mac's video hardware
 
