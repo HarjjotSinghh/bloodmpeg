@@ -654,6 +654,7 @@ def more_filters():
     suite("show_info.py")
     suite("sources.py")
     suite("sound_sources.py")
+    suite("sound_layouts.py")
 
 
 def rate_filters():
@@ -753,6 +754,7 @@ def net_streams():
     suite("rtsp_control_urls.py")
     suite("rtsp_reorder_size.py")
     suite("rtsp_max_delay.py")
+    suite("rtsp_auth.py")
 
 
 def mkv_subtitles():
@@ -945,6 +947,7 @@ def raw_pixels():
     suite("raw_mono.py")
     suite("raw_mono_pnm.py")
     suite("raw_argb.py")
+    suite("raw_gbrp.py")
     suite("raw_rgb0.py")
     suite("raw_rgb48.py")
     suite("raw_rgba64.py")
