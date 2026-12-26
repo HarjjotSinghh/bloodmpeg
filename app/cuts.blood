@@ -139,7 +139,7 @@ priv fn cut_window(times_ms: [u64], o: Options, look: u64, idr: (u64) -> Result<
 /// Fails unless the packets are exactly the frames in that range and decode on their own: the
 /// first must be an IDR picture and the rest must follow it in decode order without a gap.
 /// `audio` keeps its original packets and clock, so the caller has to cut it to match.
-fn cut_copy(move movie: mp4read.Movie, o: Options) -> mp4read.Movie fails { Problem } {
+priv fn cut_copy(move movie: mp4read.Movie, o: Options) -> mp4read.Movie fails { Problem } {
     if o.start_ns == 0 && o.duration_ns == 0 { return move movie }
     let n = movie.packets.len()
     if movie.times_ms.len() != n { fail Problem { message: "need one time for each frame" } }
@@ -163,4 +163,110 @@ fn cut_copy(move movie: mp4read.Movie, o: Options) -> mp4read.Movie fails { Prob
     }
     for time in mut movie.times_ms { time -= w.from }
     move movie
+}
+
+/// The packets a cut keeps when it may start at the keyframe before its start.
+@derive(Copy)
+priv struct EditWindow {
+    /// The first packet, in decode order: an IDR picture, or the first packet of the source.
+    first: u64
+    /// One past the last packet.
+    end: u64
+    /// The time in milliseconds that becomes zero for the packets, the earlier of the cut start and the
+    /// first frame that shows.
+    base: u64
+    /// How long after `base` the cut starts. The frames before it are decoded and hidden.
+    lead: u64
+}
+
+/// Like `cut_window`, for a copy that starts at the keyframe before `-ss`, as FFmpeg's does. The
+/// packets run from the nearest IDR picture at or before the first packet that shows in the range up
+/// to the last that shows in it. Frames in between that show before the start are kept for decoding and
+/// hidden by an edit list. `idr` is asked about at most `look` packets before the first one that shows.
+///
+/// Fails when no IDR picture is that close, when frames of the keyframe show before it, or when a kept
+/// frame depends on a later one that shows after the end.
+priv fn cut_window_edit(times_ms: [u64], o: Options, look: u64, idr: (u64) -> Result<bool, Problem>) -> EditWindow
+    fails { Problem }
+{
+    if o.start_ns > LONGEST_NS || o.duration_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
+    let n = times_ms.len()
+    let from = cut_ms(o.start_ns)
+    let until = if o.duration_ns == 0 { 0xFFFFFFFFFFFFFFFFu64 } else { cut_ms(o.start_ns + o.duration_ns) }
+
+    let shown = n
+    let end: u64 = 0
+    for i in 0..n {
+        if times_ms[i] < from || times_ms[i] >= until { continue }
+        if shown == n { shown = i }
+        end = i + 1
+    }
+    if end == 0 { fail Problem { message: "no video frames in the requested range" } }
+
+    // Start at the nearest IDR picture. Without one, only the start of the source can begin a copy.
+    let first: u64 = 0
+    if shown > 0 {
+        let found = for i in 0..std.num.min(shown + 1, look) {
+            let k = shown - i
+            if idr_at(idr, k)? { first = k; break true }
+        } else { false }
+        if !found && shown + 1 > look {
+            fail Problem { message: "video copy cannot start at $from ms, no keyframe within $look frames before it, re-encode the video" }
+        }
+    }
+    let low = times_ms[first]
+    for i in first..end {
+        if times_ms[i] >= until {
+            fail Problem { message: "video copy cannot end at $until ms because kept frames depend on later ones, change -t or re-encode the video" }
+        }
+        low = std.num.min(low, times_ms[i])
+    }
+    if first > 0 && low < times_ms[first] {
+        fail Problem { message: "video copy cannot start at $from ms, the keyframe at ${times_ms[first]} ms has frames that show before it, re-encode the video" }
+    }
+    let base = std.num.min(from, low)
+    EditWindow { first, end, base, lead: from - base }
+}
+
+/// A movie cut by `cut_copy_edit`, and how long after the time zero of its times the cut starts.
+priv struct EditCut {
+    movie: mp4read.Movie
+    lead: u64
+}
+
+/// Keeps the H.264 packets shown from `start_ns` for `duration_ns` (zero means through the end), like
+/// `cut_copy`, but a start between keyframes keeps the packets from the keyframe before it. The times
+/// count from the first of those, and `lead` says how many milliseconds later the cut starts.
+priv fn cut_copy_edit(move movie: mp4read.Movie, o: Options) -> EditCut fails { Problem } {
+    if o.start_ns == 0 && o.duration_ns == 0 { return EditCut { movie: move movie, lead: 0 } }
+    let n = movie.packets.len()
+    if movie.times_ms.len() != n { fail Problem { message: "need one time for each frame" } }
+    let w = cut_window_edit(movie.times_ms, o, ANY_DISTANCE, { k =>
+        try { .Ok(cut_idr(movie, k)?) } catch { Problem { message } => .Err(Problem { message }) }
+    })?
+    let packets: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    for packet in move movie.packets {
+        if i >= w.first && i < w.end { packets.push(move packet) }
+        i += 1
+    }
+    movie.packets = move packets
+    movie.times_ms = [t - w.base for t in movie.times_ms[w.first..w.end]]
+    EditCut { movie: move movie, lead: w.lead }
+}
+
+/// `remux` of a cut from `cut_copy_edit`: the file starts at the keyframe before `-ss` when that is not
+/// a keyframe, with an edit list that hides what comes before it. Output that is not a plain file
+/// cannot say that, so it refuses.
+fn remux_edit(move movie: mp4read.Movie, o: Options, src: Geometry, audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, mp4write.Error, std.sys.IoError } {
+    let cut = cut_copy_edit(move movie, o)?
+    if cut.lead == 0 { return remux(cut.movie, o, src, audio)? }
+    if o.live() {
+        fail Problem { message: "video copy cannot start between keyframes for streamed output, start at a keyframe or write an MP4 file" }
+    }
+    let bytes: u64 = 0
+    for packet in cut.movie.packets { bytes += packet.len() }
+    packet_budget(bytes, audio)?
+    mp4write.mux_cut(src.w, src.h, cut.movie.config, cut.movie.packets, cut.movie.times_ms, cut.movie.frame_ns, cut.lead, audio)?
 }
