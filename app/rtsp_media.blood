@@ -1,0 +1,127 @@
+namespace app
+
+// Spool packets, not decoded media. FLV gives the copy engine a seekable
+// index. Keep the original clocks separately so milliseconds lose no samples.
+priv fn rtsp_config(t: rtsp.Track) -> Vec<u8> fails { Problem, flv.Error } {
+    if t.video {
+        let config = ts_in_config([t.sps.clone()], [t.pps.clone()], ts_in_sps(t.sps)?)?
+        return flv.config_tag(.Avc, config)?
+    }
+    let (rate, channels) = flv_aac(t.config)?
+    if rate != t.rate || channels != t.channels { fail rtsp_bad("AAC settings disagree with SDP clock or channels") }
+    flv.config_tag(.Aac, t.config)?
+}
+
+priv fn rtsp_store(mut t: rtsp.Track, data: [u8], fd: std.os.Fd, mut total: u64)
+    needs { std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
+    let frames = t.packet(data)?
+    for f in frames {
+        if t.times.len() >= 4000000 { fail rtsp_bad("too many frames") }
+        if t.times.is_empty() { std.sys.Fs.write_all(fd, rtsp_config(t)?)? }
+        let ticks = (f.ticks * 90000 + t.rate / 2) / t.rate
+        let ms = (ticks + 45) / 90
+        let tag = if t.video { flv.picture_tag(.Avc, f.key, ms, 0, f.data)? }
+            else { flv.sound_packet_tag(.Aac, t.rate, t.channels, ms, f.data)? }
+        total += tag.len()
+        if total > NET_MAX_INPUT { fail rtsp_bad("stream exceeds 16 GiB") }
+        std.sys.Fs.write_all(fd, tag)?
+        t.times.push(ticks)
+    }
+}
+
+priv fn rtsp_done(tracks: [rtsp.Track], limit: u64) -> bool {
+    for t in tracks {
+        if t.ended { continue }
+        if limit == 0 || t.times.is_empty() || t.times[t.times.len() - 1] < limit || !t.complete() { return false }
+    }
+    true
+}
+
+priv fn rtsp_record(mut link: rtsp_Link, mut desc: rtsp.Description, path: str, limit: u64)
+    needs { netio.Native, std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer carry_remove(path)
+    std.sys.Fs.write_all(fd, [70, 76, 86, 1, 5, 0, 0, 0, 9, 0, 0, 0, 0])?
+    let total: u64 = 0
+    let last = netio.clock_ms()
+    let beat = last + link.interval
+    while !rtsp_done(desc.tracks, limit) {
+        let now = netio.clock_ms()
+        if now >= last + link.wait { fail rtsp_bad("media timed out") }
+        if now >= beat {
+            if link.pending { fail rtsp_bad("keep-alive timed out") }
+            let method = link.heartbeat.clone()
+            let url = link.aggregate.clone()
+            rtsp_send(mut link, method, url, 0)?
+            link.pending = true
+            beat = now + link.interval
+        }
+        let deadline = std.num.min(beat, last + link.wait)
+        let .Some(item) = rtsp_next(mut link, deadline)? else {
+            if link.closed { break }
+            continue
+        }
+        if item.channel == rtsp.RESPONSE {
+            if !link.pending { fail rtsp_bad("unexpected RTSP response") }
+            item.expect(link.seq)?
+            link.pending = false
+            continue
+        }
+        let found = false
+        for t in mut desc.tracks {
+            if t.channel == item.channel {
+                rtsp_store(mut t, item.body, fd, mut total)?
+                last = netio.clock_ms()
+                found = true
+            } else if t.channel + 1 == item.channel {
+                t.report(item.body)?
+                found = true
+            }
+        }
+        if !found { fail rtsp_bad("unknown interleaved channel") }
+    }
+    for t in desc.tracks {
+        if !t.complete() { fail rtsp_bad("truncated RTP frame") }
+        if t.times.is_empty() { fail rtsp_bad("no RTP frames for SDP track") }
+    }
+}
+
+priv fn rtsp_capture(url: str, path: str, wait: u64, limit: u64) -> rtsp.Description
+    needs { netio.Native, std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
+    let target = rtsp.target(url)?
+    let address = try { netio.parse(target.tcp)? } catch { e => fail net_problem(e) }
+    if address.host.is_empty() { fail rtsp_bad("empty host") }
+    let socket = try { netio.open(address, false, wait)? } catch { e => fail net_problem(e) }
+    let link = rtsp_Link { socket, wait, room: Vec.zeroed_u8(65536), reader: rtsp.Reader.new(), aggregate: url.clone() }
+    defer link.socket.close()
+    let desc = rtsp_transfer(mut link, target, path, limit)?
+    errdefer carry_remove(path)
+    rtsp_finish(mut link)?
+    desc
+}
+
+priv fn rtsp_transfer(mut link: rtsp_Link, target: rtsp.Target, path: str, limit: u64) -> rtsp.Description
+    needs { netio.Native, std.sys.Fs } fails { rtsp.Error, flv.Error, Problem, std.sys.IoError } {
+    errdefer rtsp_abort(link)
+    let desc = rtsp_start(mut link, target)?
+    rtsp_record(mut link, mut desc, path, limit)?
+    desc
+}
+
+/// RTSP has no DTS. The copy engine derives it from the order of presentation.
+priv fn rtsp_index(desc: rtsp.Description, path: str) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let input = flv_input(path, true, true)?
+    for t in mut input.tracks {
+        for source in desc.tracks {
+            if (t.sort == 1) != source.video { continue }
+            if t.units.len() != source.times.len() { fail rtsp_bad("packet count changed in spool") }
+            t.timed = false
+            for i in 0..t.units.len() {
+                let stamp = source.times[i].to_i64()
+                t.units[i] = CarryUnit { pts: stamp, dts: stamp, ..t.units[i] }
+            }
+        }
+    }
+    input
+}
