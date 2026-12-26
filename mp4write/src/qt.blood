@@ -1,0 +1,267 @@
+namespace mp4write
+
+// QuickTime MOV output. The muxers of this package write ISO MP4 files. `to_quicktime` turns such a
+// file into the QuickTime flavour that FFmpeg writes for `.mov`: the `qt  ` brand, `mhlr` and `dhlr`
+// handlers with Pascal-string names, and AAC described by a version 1 sound entry with `wave` and
+// `chan`. The samples, the tables and the times stay as they are.
+
+/// Deepest nesting of boxes that is followed.
+const QT_DEPTH: u64 = 16
+
+/// One box of the input: where it starts, where its content starts, and where it ends.
+@derive(Copy)
+priv struct QtBox {
+    start: u64
+    body: u64
+    end: u64
+    kind: u64
+}
+
+/// Where a top-level box of the input went in the output.
+@derive(Copy)
+priv struct QtMove {
+    old_start: u64
+    old_end: u64
+    new_start: u64
+}
+
+/// A `stco` or `co64` box in the output, whose offsets still describe the input.
+@derive(Copy)
+priv struct QtPatch {
+    at: u64
+    long: bool
+}
+
+/// Rewrites a complete MP4 file made by `mux`, `audio_only`, `mux_hevc` or the copy functions of this
+/// package as a QuickTime file, and moves the chunk offsets with the boxes. The sample data and all
+/// times stay exact. Limits: a sound entry other than plain `mp4a` is kept as it is, boxes inside
+/// the movie box are rewritten only down to the sample tables, and a fragmented file is refused.
+pub fn to_quicktime(data: [u8]) -> Vec<u8> fails { Error } {
+    check(data.len() <= MAX_32, "file is too large")?
+    let o: Vec<u8> = Vec.with_capacity<u8>(data.len() + 4096)
+    let moves: Vec<QtMove> = []
+    let patches: Vec<QtPatch> = []
+    let found = false
+    let at: u64 = 0
+    while at < data.len() {
+        let b = qt_box(data, at, data.len())?
+        at = b.end
+        check(b.kind != qt_kind("moof") && b.kind != qt_kind("mvex"), "fragmented files cannot be written as MOV")?
+        let new_start = o.len()
+        if b.kind == qt_kind("ftyp") {
+            check(b.body + 4 > b.end || qt_be(data, b.body, 4) != qt_kind("qt  "), "already a QuickTime file")?
+            qt_brand(mut o)
+        } else if b.kind == qt_kind("moov") {
+            found = true
+            qt_copy(data, b, mut o, mut patches, 0)?
+        } else {
+            o.push_bytes(data[b.start..b.end])
+        }
+        moves.push(QtMove { old_start: b.start, old_end: b.end, new_start: new_start })
+    }
+    check(found, "no movie box")?
+    check(o.len() <= MAX_32, "file is too large")?
+    qt_patch(mut o, patches, moves)?
+    o
+}
+
+/// The big-endian number of `size` bytes at `at`. The caller has seen that they exist.
+priv fn qt_be(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size { v = v * 256 + d[at + i].to_u64() }
+    v
+}
+
+/// The number of a four-letter box name.
+priv fn qt_kind(name: str) -> u64 {
+    let bytes = std.bytes.of_str(name)
+    qt_be(bytes, 0, 4)
+}
+
+/// The box that starts at `at`, inside the first `limit` bytes.
+priv fn qt_box(d: [u8], at: u64, limit: u64) -> QtBox fails { Error } {
+    check(at + 8 <= limit, "box is cut short")?
+    let size = qt_be(d, at, 4)
+    let head: u64 = 8
+    if size == 1 {
+        check(at + 16 <= limit, "box is cut short")?
+        size = qt_be(d, at + 8, 8)
+        head = 16
+    } else if size == 0 {
+        size = limit - at
+    }
+    check(size >= head && size <= limit - at, "box runs past its parent")?
+    QtBox { start: at, body: at + head, end: at + size, kind: qt_be(d, at + 4, 4) }
+}
+
+/// The file type box: a QuickTime movie of the first version FFmpeg writes.
+priv fn qt_brand(mut o: Vec<u8>) {
+    let ftyp = open(mut o, "ftyp")
+    o.push_bytes(std.bytes.of_str("qt  "))
+    put(mut o, 512, 4)
+    o.push_bytes(std.bytes.of_str("qt  "))
+    close(mut o, ftyp)
+}
+
+/// Whether the box holds only other boxes that matter here.
+priv fn qt_is_container(kind: u64) -> bool {
+    for name in ["moov", "trak", "mdia", "minf", "stbl"] {
+        if kind == qt_kind(name) { return true }
+    }
+    false
+}
+
+/// Copies `b` into the output, rewriting what QuickTime says differently.
+priv fn qt_copy(d: [u8], b: QtBox, mut o: Vec<u8>, mut patches: Vec<QtPatch>, depth: u64) -> () fails { Error } {
+    check(depth < QT_DEPTH, "boxes are nested too deeply")?
+    if b.kind == qt_kind("hdlr") { qt_handler(d, b, mut o)?; return }
+    if b.kind == qt_kind("stsd") { qt_descriptions(d, b, mut o)?; return }
+    if b.kind == qt_kind("stco") || b.kind == qt_kind("co64") {
+        patches.push(QtPatch { at: o.len(), long: b.kind == qt_kind("co64") })
+        o.push_bytes(d[b.start..b.end])
+        return
+    }
+    if !qt_is_container(b.kind) {
+        o.push_bytes(d[b.start..b.end])
+        return
+    }
+    let at = o.len()
+    o.push_u32_be(0)
+    o.push_u32_be(b.kind.to_u32())
+    let child: u64 = b.body
+    while child < b.end {
+        let c = qt_box(d, child, b.end)?
+        child = c.end
+        // QuickTime has a second handler, for the data, in front of the data references.
+        if c.kind == qt_kind("dinf") { qt_data_handler(mut o) }
+        qt_copy(d, c, mut o, mut patches, depth + 1)?
+    }
+    check(o.len() - at <= MAX_32, "movie header is too large")?
+    close(mut o, at)
+}
+
+/// The `hdlr` box of a track the way QuickTime writes it, with a Pascal string for the name.
+priv fn qt_handler(d: [u8], b: QtBox, mut o: Vec<u8>) -> () fails { Error } {
+    check(b.body + 12 <= b.end, "handler box is cut short")?
+    let kind = qt_be(d, b.body + 8, 4)
+    let name = if kind == qt_kind("vide") { "VideoHandler" } else if kind == qt_kind("soun") { "SoundHandler" } else { "Handler" }
+    let at = open_full(mut o, "hdlr", 0, 0)
+    o.push_bytes(std.bytes.of_str("mhlr"))
+    o.push_bytes(d[b.body + 8..b.body + 12])
+    put(mut o, 0, 8)
+    put(mut o, 0, 4)
+    put(mut o, name.len(), 1)
+    o.push_bytes(std.bytes.of_str(name))
+    close(mut o, at)
+}
+
+/// The handler of the data references, which only QuickTime files have.
+priv fn qt_data_handler(mut o: Vec<u8>) {
+    let at = open_full(mut o, "hdlr", 0, 0)
+    o.push_bytes(std.bytes.of_str("dhlr"))
+    o.push_bytes(std.bytes.of_str("url "))
+    put(mut o, 0, 8)
+    put(mut o, 0, 4)
+    put(mut o, 11, 1)
+    o.push_bytes(std.bytes.of_str("DataHandler"))
+    close(mut o, at)
+}
+
+/// The `stsd` box, with each AAC description in the QuickTime form.
+priv fn qt_descriptions(d: [u8], b: QtBox, mut o: Vec<u8>) -> () fails { Error } {
+    check(b.body + 8 <= b.end, "sample description box is cut short")?
+    let at = o.len()
+    o.push_bytes(d[b.start..b.body + 8])
+    let entry: u64 = b.body + 8
+    while entry < b.end {
+        let e = qt_box(d, entry, b.end)?
+        entry = e.end
+        if e.kind == qt_kind("mp4a") && qt_is_plain_sound(d, e) {
+            qt_sound(d, e, mut o)?
+        } else {
+            o.push_bytes(d[e.start..e.end])
+        }
+    }
+    check(o.len() - at <= MAX_32, "movie header is too large")?
+    close(mut o, at)
+}
+
+/// Whether the entry is a version 0 sound description that holds an `esds` box.
+priv fn qt_is_plain_sound(d: [u8], e: QtBox) -> bool {
+    if e.body + 28 > e.end || qt_be(d, e.body + 8, 2) != 0 { return false }
+    qt_find(d, e.body + 28, e.end, "esds") is .Some(_)
+}
+
+/// The first box called `name` between `from` and `end`.
+priv fn qt_find(d: [u8], from: u64, end: u64, name: str) -> Option<QtBox> {
+    let at = from
+    while at < end {
+        let c = try { qt_box(d, at, end)? } catch { Error { .. } => return .None }
+        if c.kind == qt_kind(name) { return .Some(c) }
+        at = c.end
+    }
+    .None
+}
+
+/// A version 1 AAC description as FFmpeg writes it for QuickTime: sound fields that say 1024 samples
+/// in each packet, then `wave` with the `esds` box, and `chan` with the channel layout.
+priv fn qt_sound(d: [u8], e: QtBox, mut o: Vec<u8>) -> () fails { Error } {
+    let .Some(esds) = qt_find(d, e.body + 28, e.end, "esds") else { fail Error { reason: "AAC description has no esds box" } }
+    let channels = qt_be(d, e.body + 16, 2)
+    let entry = open(mut o, "mp4a")
+    o.push_bytes(d[e.body..e.body + 8])
+    // Version 1, no revision or vendor.
+    put(mut o, 1, 2)
+    put(mut o, 0, 6)
+    o.push_bytes(d[e.body + 16..e.body + 18])
+    put(mut o, 16, 2)
+    // Packets differ in size.
+    put(mut o, 0xFFFE, 2)
+    put(mut o, 0, 2)
+    o.push_bytes(d[e.body + 24..e.body + 28])
+    // Samples in a packet, then three fields that are zero or two for packets of changing size.
+    for v in [AAC_FRAME, 0, 0, 2] { put(mut o, v, 4) }
+    let wave = open(mut o, "wave")
+    let frma = open(mut o, "frma")
+    o.push_bytes(std.bytes.of_str("mp4a"))
+    close(mut o, frma)
+    put(mut o, 12, 4)
+    o.push_bytes(std.bytes.of_str("mp4a"))
+    put(mut o, 0, 4)
+    o.push_bytes(d[esds.start..esds.end])
+    // An empty box ends the list.
+    put(mut o, 0, 8)
+    close(mut o, wave)
+    let chan = open_full(mut o, "chan", 0, 0)
+    // Mono and stereo have their own tags, the others are discrete channels in order.
+    put(mut o, if channels == 1 { 0x640001 } else if channels == 2 { 0x650002 } else { 0x930000 + channels }, 4)
+    put(mut o, 0, 8)
+    close(mut o, chan)
+    close(mut o, entry)
+}
+
+/// Moves each chunk offset to where its bytes are now.
+priv fn qt_patch(mut o: Vec<u8>, patches: [QtPatch], moves: [QtMove]) -> () fails { Error } {
+    for p in patches {
+        let width: u64 = if p.long { 8 } else { 4 }
+        let size = qt_be(o, p.at, 4)
+        check(size >= 16, "chunk offset box is cut short")?
+        let count = qt_be(o, p.at + 12, 4)
+        check(count <= (size - 16) / width, "chunk offset box is cut short")?
+        for i in 0..count {
+            let at = p.at + 16 + i * width
+            let old = qt_be(o, at, width)
+            let moved = qt_moved(old, moves)?
+            check(p.long || moved <= MAX_32, "file is too large")?
+            if p.long { o.put_u64_be(at, moved) } else { o.put_u32_be(at, moved.to_u32()) }
+        }
+    }
+}
+
+/// Where the input byte `old` is in the output.
+priv fn qt_moved(old: u64, moves: [QtMove]) -> u64 fails { Error } {
+    for m in moves {
+        if old >= m.old_start && old < m.old_end { return old - m.old_start + m.new_start }
+    }
+    fail Error { reason: "chunk offset is outside the file" }
+}
