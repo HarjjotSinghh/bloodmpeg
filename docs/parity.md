@@ -26,7 +26,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 also go to MP4 |
 | WebM with VP9, AV1 and Opus | partial | `new_video.py`, `webm_audio.py` | Opt-in, needs codec libraries |
 | AVI input and output | partial | `avi.py` | Files of any size as input. Output holds H.264 or MJPEG, with B-frames, and PCM, MP3, AC-3 or AAC. H.264 output is limited to 256 MiB |
-| FLV input and output | partial | `flv.py` | H.264, HEVC, AAC and MP3, copied or converted, also through pipes. Output always holds video. No live output over the network |
+| FLV input and output | partial | `flv.py` | H.264, HEVC, AAC and MP3, copied or converted, also through pipes. Output always holds video. See RTMP for live publishing |
 | Ogg video input | partial | `ogv.py` | Theora in `.ogv` files, 4:2:0 with even sizes, with Vorbis sound. Up to 256 MiB. No copy and no output |
 | PNG, JPEG, BMP, PPM, PGM and PAM, single and numbered | partial | `images.py` | Any size, 16 bits and transparency between lossless pictures. Video and JPEG need even sizes from 16 to 4096. JPEG is within 0.75 dB of FFmpeg |
 | TIFF input | partial | `images.py` | Raw, PackBits, LZW and Deflate. No fax, JPEG, CMYK or float files |
@@ -47,7 +47,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | DASH input | partial | `dash.py` | One static period with MP4 segments and one stream of video, without encryption |
 | MPEG-TS over UDP, RTP and TCP | partial | `net_streams.py` | An output is made in full before it is sent. No RTCP |
 | RTMP | partial | `rtmp.py` | Publish and receive, including listen mode. Packet copy for AVC and HEVC, live H.264 encoding from indexed AVC MP4. Input uses a temporary FLV up to 16 GiB. No encrypted or tunnelled RTMP |
-| RTSP input | partial | `rtsp.py` | Interleaved TCP or unicast UDP with H.264 or single-layer HEVC and AAC. Local packet copy to MP4, MKV or MPEG-TS. HEVC needs stable parameter sets and an initial random-access picture. UDP requires ordered packets from the control peer on consecutive ports. No authentication or RTSP output |
+| RTSP input | partial | `rtsp.py` | Interleaved TCP or unicast UDP with H.264 or single-layer HEVC and AAC. Local packet copy to MP4, MKV or MPEG-TS. H.264 B-frame cuts from the start are tested over TCP to MP4 and MKV. HEVC needs stable parameter sets and an initial random-access picture. UDP requires ordered packets from the control peer on consecutive ports. No authentication or RTSP output |
 | SRT | missing | | |
 
 ## Video codecs
