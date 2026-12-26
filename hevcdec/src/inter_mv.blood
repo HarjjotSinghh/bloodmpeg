@@ -1,0 +1,418 @@
+namespace hevcdec
+
+// Motion vector prediction: merge candidates (clause 8.5.3.2.2 to 8.5.3.2.5), advanced motion vector
+// prediction (8.5.3.2.6, 8.5.3.2.7) and temporal prediction (8.5.3.2.8, 8.5.3.2.9).
+//
+// The motion of the prediction block being derived is `Dec.pu`: reference index of list 0 and 1 (-1
+// when unused) then the vector components of list 0 and 1. Candidates are rows of six such values in
+// `Dec.cand`. Small results travel through `Dec.geo`: indices 0 and 1 hold a motion vector.
+
+/// The candidate pairs of combined bi-predictive merge candidates (equation 8-176): the list 0 part
+/// comes from the first entry of a pair, the list 1 part from the second.
+const COMB_L0: [u8; 12] = [0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3]
+const COMB_L1: [u8; 12] = [1, 0, 2, 0, 2, 1, 3, 0, 3, 1, 3, 2]
+
+/// Wraps a vector component to 16 bits as the decoding process does for a predictor plus difference.
+fn wrap16(v: i64) -> i64 { ((v + 32768) & 65535) - 32768 }
+
+/// Scales a vector by the ratio of two picture distances (equations 8-179 to 8-183).
+fn scale_mv(mv: i64, td: i64, tb: i64) -> i64 {
+    let d = std.num.clamp(td, -128, 127)
+    let b = std.num.clamp(tb, -128, 127)
+    if d == 0 { return mv }
+    let ad = if d < 0 { -d } else { d }
+    let tx = (16384 + (ad >> 1)) / d
+    let dsf = std.num.clamp((b * tx + 32) >> 6, -4096, 4095)
+    let p = dsf * mv
+    let a = if p < 0 { -p } else { p }
+    let r = (a + 127) >> 8
+    std.num.clamp(if p < 0 { -r } else { r }, -32768, 32767)
+}
+
+/// The cell of luma sample (x, y) when it belongs to an inter block that is already decoded in this
+/// slice and tile, else -1.
+fn Dec.pb_cell(d: Dec, x: i64, y: i64) -> i64 {
+    if !d.avail(x, y) { return -1 }
+    let c = d.cell(x.to_u64(), y.to_u64())
+    if (d.flags[c] & F_INTER) == 0 { return -1 }
+    c.to_i64()
+}
+
+/// Stores the motion in `Dec.pu` for the prediction block at (x0, y0) of w x h samples, and marks
+/// its cells and the left and top edges of the block.
+fn Dec.write_pu(mut d: Dec, x0: u64, y0: u64, w: u64, h: u64) {
+    let cx = x0 >> 2
+    let cy = y0 >> 2
+    let nw = w >> 2
+    let nh = h >> 2
+    let r0 = d.pu[0]
+    let r1 = d.pu[1]
+    let s0: i64 = if r0 >= 0 { d.rl_slot[r0.to_u64()] } else { -1 }
+    let s1: i64 = if r1 >= 0 { d.rl_slot[16 + r1.to_u64()] } else { -1 }
+    let v0 = d.pu[2].to_i16()
+    let v1 = d.pu[3].to_i16()
+    let v2 = d.pu[4].to_i16()
+    let v3 = d.pu[5].to_i16()
+    let a0 = r0.to_i8()
+    let a1 = r1.to_i8()
+    let p0 = s0.to_i8()
+    let p1 = s1.to_i8()
+    for j in 0..nh {
+        let row = (cy + j) * d.cells_w + cx
+        for i in 0..nw {
+            let cell = row + i
+            d.rref[cell * 2] = a0
+            d.rref[cell * 2 + 1] = a1
+            d.rpic[cell * 2] = p0
+            d.rpic[cell * 2 + 1] = p1
+            d.mv[cell * 4] = v0
+            d.mv[cell * 4 + 1] = v1
+            d.mv[cell * 4 + 2] = v2
+            d.mv[cell * 4 + 3] = v3
+            let f: u8 = F_INTER
+            if i == 0 { f = f | F_PU_V }
+            if j == 0 { f = f | F_PU_H }
+            d.flags[cell] = d.flags[cell] | f
+        }
+    }
+}
+
+/// Whether the six values at candidate rows `a` and `b` are equal.
+fn Dec.cand_same(d: Dec, a: u64, b: u64) -> bool {
+    for k in 0..6 {
+        if d.cand[a * 6 + k] != d.cand[b * 6 + k] { return false }
+    }
+    true
+}
+
+/// Copies candidate row `src` to row `dst`.
+fn Dec.cand_copy(mut d: Dec, dst: u64, src: u64) {
+    for k in 0..6 { d.cand[dst * 6 + k] = d.cand[src * 6 + k] }
+}
+
+/// Loads the motion stored for `cell` into candidate row `row`.
+fn Dec.cand_load(mut d: Dec, row: u64, cell: u64) {
+    d.cand[row * 6] = d.rref[cell * 2].to_i64()
+    d.cand[row * 6 + 1] = d.rref[cell * 2 + 1].to_i64()
+    d.cand[row * 6 + 2] = d.mv[cell * 4].to_i64()
+    d.cand[row * 6 + 3] = d.mv[cell * 4 + 1].to_i64()
+    d.cand[row * 6 + 4] = d.mv[cell * 4 + 2].to_i64()
+    d.cand[row * 6 + 5] = d.mv[cell * 4 + 3].to_i64()
+}
+
+/// Whether a spatial merge neighbour at (xn, yn) can be used for the block at (xp, yp): it must be
+/// an available inter block outside the parallel merge region of the current block.
+fn Dec.merge_nb(d: Dec, xp: i64, yp: i64, xn: i64, yn: i64, lvl: i64) -> i64 {
+    if (xp >> lvl) == (xn >> lvl) && (yp >> lvl) == (yn >> lvl) { return -1 }
+    d.pb_cell(xn, yn)
+}
+
+/// The bottom-right or centre temporal candidate in the collocated picture: the vector for
+/// reference `ridx` of list `list`, put in `geo` 0 and 1. Returns false when there is none.
+fn Dec.col_mv(mut d: Dec, x: u64, y: u64, list: u64, ridx: u64) -> bool {
+    let cs = d.col_slot.to_u64()
+    let b = (y >> 4) * ((d.w + 15) / 16) + (x >> 4)
+    let f = d.dpb[cs].cflag[b]
+    if (f & 3) == 0 { return false }
+    let lc: u64 = if (f & 1) == 0 {
+        1
+    } else if (f & 2) == 0 {
+        0
+    } else if d.no_back {
+        list
+    } else if d.sl.col_l0 {
+        1
+    } else {
+        0
+    }
+    let col_lt = (f & (if lc == 0 { 4 } else { 8 })) != 0
+    let cur_lt = d.rl_lt[list * 16 + ridx] != 0
+    if col_lt != cur_lt { return false }
+    let mx = d.dpb[cs].cmv[b * 4 + lc * 2].to_i64()
+    let my = d.dpb[cs].cmv[b * 4 + lc * 2 + 1].to_i64()
+    let col_diff = d.dpb[cs].poc - d.dpb[cs].cpoc[b * 2 + lc]
+    let cur_diff = d.cur_poc - d.rl_poc[list * 16 + ridx]
+    if cur_lt || col_diff == cur_diff || col_diff == 0 {
+        d.geo[0] = mx
+        d.geo[1] = my
+    } else {
+        d.geo[0] = scale_mv(mx, col_diff, cur_diff)
+        d.geo[1] = scale_mv(my, col_diff, cur_diff)
+    }
+    true
+}
+
+/// Temporal motion vector prediction for the block at (xp, yp) of w x h samples. The vector goes to
+/// `geo` 0 and 1.
+fn Dec.tmvp(mut d: Dec, xp: u64, yp: u64, w: u64, h: u64, list: u64, ridx: u64) -> bool {
+    if !d.sl.temporal_mvp || d.col_slot < 0 { return false }
+    let xb = xp + w
+    let yb = yp + h
+    let l2 = d.sps.log2_ctb
+    if (yp >> l2) == (yb >> l2) && yb < d.h && xb < d.w {
+        if d.col_mv((xb >> 4) << 4, (yb >> 4) << 4, list, ridx) { return true }
+    }
+    d.col_mv(((xp + w / 2) >> 4) << 4, ((yp + h / 2) >> 4) << 4, list, ridx)
+}
+
+/// Adds candidate row `row` as entry `at` of the final list, which is rows 0 to 4.
+fn Dec.merge_add(mut d: Dec, at: u64, row: u64) { d.cand_copy(at, row) }
+
+/// Derives the motion of a merge-mode prediction block (clause 8.5.3.2.2). (xcb, ycb) and `ncb`
+/// are the coding block; (xp, yp), `w` and `h` the prediction block, `pidx` its index and `midx`
+/// the merge index. The result is in `Dec.pu`.
+fn Dec.merge(mut d: Dec, xcb: u64, ycb: u64, ncb: u64, xp0: u64, yp0: u64, w0: u64, h0: u64, pidx0: u64, midx: u64) {
+    let xp = xp0
+    let yp = yp0
+    let w = w0
+    let h = h0
+    let pidx = pidx0
+    let part = d.part
+    let lvl = d.pps.log2_par_mrg.to_i64()
+    if d.pps.log2_par_mrg > 2 && ncb == 8 {
+        xp = xcb
+        yp = ycb
+        w = ncb
+        h = ncb
+        pidx = 0
+        part = 0
+    }
+    let x = xp.to_i64()
+    let y = yp.to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let vertical = part == 2 || part == 6 || part == 7
+    let horizontal = part == 1 || part == 4 || part == 5
+    let ca1 = d.merge_nb(x, y, x - 1, y + hi - 1, lvl)
+    let cb1 = d.merge_nb(x, y, x + wi - 1, y - 1, lvl)
+    let cb0 = d.merge_nb(x, y, x + wi, y - 1, lvl)
+    let ca0 = d.merge_nb(x, y, x - 1, y + hi, lvl)
+    let cb2 = d.merge_nb(x, y, x - 1, y - 1, lvl)
+    if pidx == 1 && vertical { ca1 = -1 }
+    if pidx == 1 && horizontal { cb1 = -1 }
+    let cnt: u64 = 0
+    if ca1 >= 0 {
+        d.cand_load(8, ca1.to_u64())
+        d.merge_add(cnt, 8)
+        cnt += 1
+    }
+    if cb1 >= 0 {
+        d.cand_load(9, cb1.to_u64())
+        if !(ca1 >= 0 && d.cand_same(8, 9)) {
+            d.merge_add(cnt, 9)
+            cnt += 1
+        }
+    }
+    if cb0 >= 0 {
+        d.cand_load(10, cb0.to_u64())
+        if !(cb1 >= 0 && d.cand_same(9, 10)) {
+            d.merge_add(cnt, 10)
+            cnt += 1
+        }
+    }
+    if ca0 >= 0 {
+        d.cand_load(11, ca0.to_u64())
+        if !(ca1 >= 0 && d.cand_same(8, 11)) {
+            d.merge_add(cnt, 11)
+            cnt += 1
+        }
+    }
+    if cb2 >= 0 && cnt != 4 {
+        d.cand_load(12, cb2.to_u64())
+        if !(ca1 >= 0 && d.cand_same(8, 12)) && !(cb1 >= 0 && d.cand_same(9, 12)) {
+            d.merge_add(cnt, 12)
+            cnt += 1
+        }
+    }
+    let is_b = d.sl.kind == SLICE_B
+    let maxc = d.sl.max_merge
+    if cnt <= midx && d.sl.temporal_mvp {
+        let t0 = d.tmvp(xp, yp, w, h, 0, 0)
+        let m0x = d.geo[0]
+        let m0y = d.geo[1]
+        let t1 = false
+        let m1x: i64 = 0
+        let m1y: i64 = 0
+        if is_b {
+            t1 = d.tmvp(xp, yp, w, h, 1, 0)
+            m1x = d.geo[0]
+            m1y = d.geo[1]
+        }
+        if t0 || t1 {
+            d.cand[cnt * 6] = if t0 { 0 } else { -1 }
+            d.cand[cnt * 6 + 1] = if t1 { 0 } else { -1 }
+            d.cand[cnt * 6 + 2] = if t0 { m0x } else { 0 }
+            d.cand[cnt * 6 + 3] = if t0 { m0y } else { 0 }
+            d.cand[cnt * 6 + 4] = m1x
+            d.cand[cnt * 6 + 5] = m1y
+            cnt += 1
+        }
+    }
+    if cnt <= midx && is_b && cnt > 1 && cnt < maxc {
+        let orig = cnt
+        let comb: u64 = 0
+        while comb < orig * (orig - 1) && cnt < maxc && cnt <= midx {
+            let l0 = COMB_L0[comb].to_u64()
+            let l1 = COMB_L1[comb].to_u64()
+            let r0 = d.cand[l0 * 6]
+            let r1 = d.cand[l1 * 6 + 1]
+            if r0 >= 0 && r1 >= 0 {
+                let differ = d.rl_poc[r0.to_u64()] != d.rl_poc[16 + r1.to_u64()]
+                    || d.cand[l0 * 6 + 2] != d.cand[l1 * 6 + 4]
+                    || d.cand[l0 * 6 + 3] != d.cand[l1 * 6 + 5]
+                if differ {
+                    d.cand[cnt * 6] = r0
+                    d.cand[cnt * 6 + 1] = r1
+                    d.cand[cnt * 6 + 2] = d.cand[l0 * 6 + 2]
+                    d.cand[cnt * 6 + 3] = d.cand[l0 * 6 + 3]
+                    d.cand[cnt * 6 + 4] = d.cand[l1 * 6 + 4]
+                    d.cand[cnt * 6 + 5] = d.cand[l1 * 6 + 5]
+                    cnt += 1
+                }
+            }
+            comb += 1
+        }
+    }
+    if cnt <= midx {
+        let nref = if is_b { std.num.min(d.sl.nref0, d.sl.nref1) } else { d.sl.nref0 }
+        let zero: u64 = 0
+        while cnt <= midx {
+            let r = if zero < nref { zero.to_i64() } else { 0 }
+            d.cand[cnt * 6] = r
+            d.cand[cnt * 6 + 1] = if is_b { r } else { -1 }
+            for k in 2..6 { d.cand[cnt * 6 + k] = 0 }
+            cnt += 1
+            zero += 1
+        }
+    }
+    for k in 0..6 { d.pu[k] = d.cand[midx * 6 + k] }
+    if d.pu[0] >= 0 && d.pu[1] >= 0 && w0 + h0 == 12 {
+        d.pu[1] = -1
+        d.pu[4] = 0
+        d.pu[5] = 0
+    }
+}
+
+/// Sets `geo` 0 and 1 to the vector of neighbour `c` for list `list` or the other list when that
+/// refers to the same picture as the target (order count `tp`).
+fn Dec.nb_same(mut d: Dec, c: u64, list: u64, tp: i64) -> bool {
+    for t in 0..2 {
+        let l: u64 = if t == 0 { list } else { 1 - list }
+        let r = d.rref[c * 2 + l].to_i64()
+        if r >= 0 && d.rl_poc[l * 16 + r.to_u64()] == tp {
+            d.geo[0] = d.mv[c * 4 + l * 2].to_i64()
+            d.geo[1] = d.mv[c * 4 + l * 2 + 1].to_i64()
+            return true
+        }
+    }
+    false
+}
+
+/// Like `nb_same` but accepts any reference of the same kind (long-term or not) as the target and
+/// scales the vector by the picture distances when both are short-term.
+fn Dec.nb_scaled(mut d: Dec, c: u64, list: u64, tp: i64, tl: i64) -> bool {
+    for t in 0..2 {
+        let l: u64 = if t == 0 { list } else { 1 - list }
+        let r = d.rref[c * 2 + l].to_i64()
+        if r < 0 { continue }
+        let at = l * 16 + r.to_u64()
+        if d.rl_lt[at] != tl { continue }
+        let mx = d.mv[c * 4 + l * 2].to_i64()
+        let my = d.mv[c * 4 + l * 2 + 1].to_i64()
+        let td = d.cur_poc - d.rl_poc[at]
+        let tb = d.cur_poc - tp
+        if tl == 0 && td != tb {
+            d.geo[0] = scale_mv(mx, td, tb)
+            d.geo[1] = scale_mv(my, td, tb)
+        } else {
+            d.geo[0] = mx
+            d.geo[1] = my
+        }
+        return true
+    }
+    false
+}
+
+/// Luma motion vector prediction (clause 8.5.3.2.6) for reference `ridx` of list `list`: the
+/// predictor selected by `flag` goes to `geo` 0 and 1.
+fn Dec.amvp(mut d: Dec, xp: u64, yp: u64, w: u64, h: u64, list: u64, ridx: u64, flag: u64) {
+    let x = xp.to_i64()
+    let y = yp.to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let tp = d.rl_poc[list * 16 + ridx]
+    let tl = d.rl_lt[list * 16 + ridx]
+    let a0 = d.pb_cell(x - 1, y + hi)
+    let a1 = d.pb_cell(x - 1, y + hi - 1)
+    let scaled = a0 >= 0 || a1 >= 0
+    let have_a = false
+    if a0 >= 0 && d.nb_same(a0.to_u64(), list, tp) { have_a = true }
+    if !have_a && a1 >= 0 && d.nb_same(a1.to_u64(), list, tp) { have_a = true }
+    if !have_a && a0 >= 0 && d.nb_scaled(a0.to_u64(), list, tp, tl) { have_a = true }
+    if !have_a && a1 >= 0 && d.nb_scaled(a1.to_u64(), list, tp, tl) { have_a = true }
+    let ax: i64 = 0
+    let ay: i64 = 0
+    if have_a {
+        ax = d.geo[0]
+        ay = d.geo[1]
+    }
+    let b0 = d.pb_cell(x + wi, y - 1)
+    let b1 = d.pb_cell(x + wi - 1, y - 1)
+    let b2 = d.pb_cell(x - 1, y - 1)
+    let have_b = false
+    if b0 >= 0 && d.nb_same(b0.to_u64(), list, tp) { have_b = true }
+    if !have_b && b1 >= 0 && d.nb_same(b1.to_u64(), list, tp) { have_b = true }
+    if !have_b && b2 >= 0 && d.nb_same(b2.to_u64(), list, tp) { have_b = true }
+    let bx: i64 = 0
+    let by: i64 = 0
+    if have_b {
+        bx = d.geo[0]
+        by = d.geo[1]
+    }
+    if !scaled {
+        if have_b {
+            ax = bx
+            ay = by
+            have_a = true
+        }
+        have_b = false
+        if b0 >= 0 && d.nb_scaled(b0.to_u64(), list, tp, tl) { have_b = true }
+        if !have_b && b1 >= 0 && d.nb_scaled(b1.to_u64(), list, tp, tl) { have_b = true }
+        if !have_b && b2 >= 0 && d.nb_scaled(b2.to_u64(), list, tp, tl) { have_b = true }
+        if have_b {
+            bx = d.geo[0]
+            by = d.geo[1]
+        }
+    }
+    let n: u64 = 0
+    let m0x: i64 = 0
+    let m0y: i64 = 0
+    let m1x: i64 = 0
+    let m1y: i64 = 0
+    if have_a {
+        m0x = ax
+        m0y = ay
+        n = 1
+    }
+    if have_b && !(have_a && ax == bx && ay == by) {
+        if n == 0 {
+            m0x = bx
+            m0y = by
+        } else {
+            m1x = bx
+            m1y = by
+        }
+        n += 1
+    }
+    if n < 2 && d.tmvp(xp, yp, w, h, list, ridx) {
+        if n == 0 {
+            m0x = d.geo[0]
+            m0y = d.geo[1]
+        } else {
+            m1x = d.geo[0]
+            m1y = d.geo[1]
+        }
+    }
+    d.geo[0] = if flag == 0 { m0x } else { m1x }
+    d.geo[1] = if flag == 0 { m0y } else { m1y }
+}
