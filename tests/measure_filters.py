@@ -85,14 +85,29 @@ def freezes():
     print(f"PASS {len(cases)} reports of freezedetect", flush=True)
 
 
+def black_frames():
+    # B-frames that are used and unused, open groups of pictures, and pictures from no video file.
+    make("open.mp4", "testsrc2=s=160x120:r=25,drawbox=c=black:t=fill:enable='gt(t,0.4)'", "-bf", "3", "-b_strategy", "0",
+         "-x264-params", "open-gop=1:keyint=12:b-pyramid=normal")
+    cases = [("frame_plain", "dark.mp4", "blackframe"), ("frame_order", "half.mp4", "blackframe=80:40"),
+             ("frame_all", "open.mp4", "blackframe=amount=0"), ("frame_names", "open.mp4", "blackframe=amount=90:threshold=20"),
+             ("frame_chain", "open.mp4", "fps=10,hflip,blackframe=0")]
+    for name, path, spec in cases:
+        both(name, "blackframe", i(path), "-vf", spec)
+    both("frame_still", "blackframe", ["-loop", "1", "-t", "0.4", *i("logo.png")], "-vf", "blackframe=0")
+    both("frame_made", "blackframe", ["-f", "lavfi", "-t", "0.4", *i("color=black:s=64x48:r=25")], "-vf", "blackframe")
+    print(f"PASS {len(cases) + 2} reports of blackframe", flush=True)
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
              "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
-             "blackdetect=enable=1", "freezedetect=d=x", "freezedetect=n=2"]
+             "blackdetect=enable=1", "freezedetect=d=x", "freezedetect=n=2", "blackframe=amount=101",
+             "blackframe=threshold=256"]
     for spec in wrong:
         base.refuse(*i("a.mp4"), "-vf", spec, "bad.mkv", output="bad.mkv")
     print(f"PASS {len(wrong)} wrong options are refused", flush=True)
 
 
 if __name__ == "__main__":
-    graphs.main((crops, blacks, freezes, refusals))
+    graphs.main((crops, blacks, freezes, black_frames, refusals))
