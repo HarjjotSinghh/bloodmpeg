@@ -726,6 +726,7 @@ def dash():
 def net_streams():
     suite("net_streams.py")
     suite("rtmp.py")
+    suite("rtsp.py")
 
 
 def mkv_subtitles():
