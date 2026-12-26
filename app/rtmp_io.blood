@@ -1,0 +1,139 @@
+namespace app
+
+// One bidirectional TCP connection. Keep the protocol and the transport separate.
+priv struct rtmp_Link {
+    socket: netio.Socket
+    session: rtmp.Session
+    decoder: rtmp.Decoder
+    room: Vec<u8>
+    wait: u64
+    paced: bool
+    begun: Option<u64> = .None
+}
+
+priv fn rtmp_bad(reason: str) -> Problem { Problem { message: "RTMP: $reason" } }
+
+priv fn rtmp_write(s: netio.Socket, data: [u8], wait: u64) needs { netio.Native } fails { Problem } {
+    try { s.write(data, wait)? } catch { netio.Error { reason } => fail rtmp_bad(reason) }
+}
+
+/// Read exactly one handshake field without consuming the first chunk.
+priv fn rtmp_exact(s: netio.Socket, n: u64, wait: u64) -> Vec<u8> needs { netio.Native } fails { Problem } {
+    let b: Vec<u8> = []
+    let end = netio.clock_ms() + wait
+    while b.len() < n {
+        let now = netio.clock_ms()
+        if now >= end { fail rtmp_bad("handshake timed out") }
+        let room = Vec.zeroed_u8(n - b.len())
+        let .Some(got) = net_read(s, mut room, end - now)? else { fail rtmp_bad("handshake timed out or truncated") }
+        b.push_bytes(room[0..got])
+        if n == 1537 && b[0] != 3 { fail rtmp_bad("expected handshake version 3") }
+    }
+    b
+}
+
+priv fn rtmp_handshake(s: netio.Socket, server: bool, wait: u64) needs { netio.Native } fails { Problem, rtmp.Error } {
+    let hello = rtmp.hello(netio.clock_ms())
+    if !server { rtmp_write(s, hello, wait)? }
+    let reply = rtmp.echo(rtmp_exact(s, 1537, wait)?)?
+    if server { rtmp_write(s, hello, wait)? }
+    rtmp_write(s, reply, wait)?
+    rtmp.verify(hello, rtmp_exact(s, 1536, wait)?)?
+}
+
+priv fn rtmp_flush(mut link: rtmp_Link) needs { netio.Native } fails { Problem } {
+    if link.session.reply.is_empty() { return }
+    rtmp_write(link.socket, link.session.reply, link.wait)?
+    link.session.reply.clear()
+}
+
+/// Process one complete message, or one socket read. A zero wait polls during publication.
+priv fn rtmp_pump(mut link: rtmp_Link, wait: u64, mut tags: Vec<u8>) -> Option<u64>
+    needs { netio.Native } fails { Problem, rtmp.Error } {
+    if link.decoder.next()? is .Some(m) {
+        link.session.handle(m)?
+        rtmp_flush(mut link)?
+        if m.stream == link.session.stream && (m.kind == 8 || m.kind == 9 || m.kind == 18 || m.kind == 22) {
+            tags = rtmp.media(m)?
+            if m.kind != 18 { return .Some(m.ms) }
+        }
+        return .None
+    }
+    let got = try { link.socket.read(mut link.room, wait)? } catch { netio.Error { reason } => fail rtmp_bad(reason) }
+    match got {
+        .Bytes(n) => {
+            link.decoder.feed(link.room[0..n])?
+            link.session.count(n)?
+            rtmp_flush(mut link)?
+        }
+        .End => {
+            if link.decoder.partial() { fail rtmp_bad("truncated message") }
+            link.session.ended = true
+        }
+        .Late => { if wait > 0 { fail rtmp_bad("peer timed out") } }
+    }
+    .None
+}
+
+priv fn rtmp_open(url: str, server: bool, sending: bool, paced: bool, wait: u64) -> rtmp_Link
+    needs { netio.Native } fails { Problem, rtmp.Error } {
+    let target = rtmp.parse(url)?
+    let a = try { netio.parse(target.tcp)? } catch { e => fail net_problem(e) }
+    if a.host.is_empty() { fail rtmp_bad("missing host") }
+    a.listen = server
+    let s = try { netio.open(a, false, wait)? } catch { e => fail net_problem(e) }
+    errdefer s.close()
+    rtmp_handshake(s, server, wait)?
+    let link = rtmp_Link { socket: s.clone(), session: rtmp.start(target, server, sending)?, decoder: rtmp.Decoder.new(),
+        room: Vec.zeroed_u8(65536), wait, paced }
+    rtmp_flush(mut link)?
+    let end = netio.clock_ms() + wait
+    let tags: Vec<u8> = []
+    while !link.session.ready {
+        if link.session.ended { fail rtmp_bad("connection closed during setup") }
+        let now = netio.clock_ms()
+        if now >= end { fail rtmp_bad("stream setup timed out") }
+        let _ = rtmp_pump(mut link, end - now, mut tags)?
+    }
+    link
+}
+
+priv fn rtmp_send(mut link: rtmp_Link, tags: [u8], ms: u64) needs { netio.Native } fails { Problem, rtmp.Error } {
+    let begun = link.begun ?? netio.clock_ms()
+    link.begun = .Some(begun)
+    let discard: Vec<u8> = []
+    while true {
+        let _ = rtmp_pump(mut link, 0, mut discard)?
+        if link.session.ended { fail rtmp_bad("peer closed during publication") }
+        let elapsed = netio.clock_ms() - begun
+        if !link.paced || elapsed >= ms { break }
+        if ms - elapsed > 60000 { fail rtmp_bad("timestamp gap exceeds one minute") }
+        netio.pause_ms(std.num.min(ms - elapsed, 50))
+    }
+    rtmp_write(link.socket, rtmp.publish(tags, link.session.stream)?, link.wait)?
+}
+
+/// Record whole messages to a seekable FLV for the existing copy and conversion paths.
+priv fn rtmp_receive(mut link: rtmp_Link, path: str, limit: u64)
+    needs { std.sys.Fs, netio.Native } fails { Problem, rtmp.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer carry_remove(path)
+    std.sys.Fs.write_all(fd, [70, 76, 86, 1, 5, 0, 0, 0, 9, 0, 0, 0, 0])?
+    let total: u64 = 0
+    let start: Option<u64> = .None
+    while !link.session.ended {
+        let tags: Vec<u8> = []
+        let stamp = rtmp_pump(mut link, link.wait, mut tags)?
+        if tags.is_empty() { continue }
+        total += tags.len()
+        if total > NET_MAX_INPUT { fail rtmp_bad("stream exceeds 16 GiB") }
+        std.sys.Fs.write_all(fd, tags)?
+        if stamp is .Some(ms) {
+            let first = start ?? ms
+            start = .Some(first)
+            if limit > 0 && ms >= first + limit { break }
+        }
+    }
+    if start.is_none() { fail rtmp_bad("no media arrived") }
+}
