@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 bmpeg = str(Path(sys.argv[1]).resolve())
-formats = "rgb24 bgr24 rgba bgra gray yuv420p yuv422p yuv444p nv12".split()
+formats = "rgb24 bgr24 rgba bgra gray yuv420p yuv422p yuv444p nv12 nv21".split()
 cases = 0
 
 
@@ -75,7 +75,7 @@ def outputs():
     for name in formats:
         args = [*src, "-an", "-c:v", "rawvideo", *raw, "-pix_fmt", name]
         want = ff(*args, "-")
-        limit = 0 if name in ("yuv420p", "nv12") else 4
+        limit = 0 if name in ("yuv420p", "nv12", "nv21") else 4
         compare(run(bmpeg, *args, "pipe:1"), want, name, limit)
         run(bmpeg, *args, name + ".bin")
         compare(Path(name + ".bin").read_bytes(), want, name, limit)
@@ -197,6 +197,52 @@ def raw_reference(w, h, src, dst, data):
               "-pix_fmt", dst, "-f", "rawvideo", "-", data=data)
 
 
+def nv_fixture(w, h):
+    streams = {name: bytearray() for name in ("yuv420p", "nv12", "nv21")}
+    count = ((w + 1) // 2) * ((h + 1) // 2)
+    for frame in range(3):
+        y = bytes((i * 19 + frame) % 256 for i in range(w * h))
+        u = bytes((i * 37 + frame + 1) % 256 for i in range(count))
+        v = bytes(255 - x for x in u)
+        streams["yuv420p"].extend(y + u + v)
+        for name, first, second in [("nv12", u, v), ("nv21", v, u)]:
+            streams[name].extend(y + bytes(x for pair in zip(first, second) for x in pair))
+    return streams
+
+
+def nv_camera():
+    raw = ["-f", "rawvideo"]
+    for w, h in [(96, 64), (17, 12), (16, 13), (17, 13), (3, 3), (3, 2), (2, 3)]:
+        streams = nv_fixture(w, h)
+        frame = len(streams["nv21"]) // 3
+        for src, data in streams.items():
+            front = [*raw, "-s", f"{w}x{h}", "-pix_fmt", src, "-i"]
+            Path("camera.in").write_bytes(data)
+            for dst, expected in streams.items():
+                label = (w, h, src, dst)
+                back = ["-pix_fmt", dst, *raw]
+                ref = raw_reference(w, h, src, dst, data)
+                compare(ref, expected, ("NV oracle", label))
+                compare(run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data), ref, ("NV pipes", label))
+                run(bmpeg, "-y", *front, "camera.in", *back, "camera.out")
+                compare(Path("camera.out").read_bytes(), ref, ("NV file", label))
+                compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
+                        ref[:frame], ("NV first frame", label))
+        args = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", "nv21", "-i", "-", *raw, "-"]
+        data = streams["nv21"]
+        compare(run(bmpeg, *args, data=data), data, "implicit NV21 layout")
+        for length in (0, 1, frame - 1, frame + 1, len(data) - 1):
+            partial = data[:length]
+            ref = subprocess.run(["ffmpeg", "-v", "error", *args], input=partial, capture_output=True, timeout=45)
+            got = subprocess.run([bmpeg, *args], input=partial, capture_output=True, timeout=45)
+            check((got.returncode, got.stdout, bool(got.stderr)) ==
+                  (ref.returncode, ref.stdout, bool(ref.stderr)), ("short NV21", w, h, length, got.stderr))
+    Path("short.nv21").write_bytes(data[:frame-1])
+    run(bmpeg, *raw, "-s", "3x3", "-pix_fmt", "nv21", "-i", "short.nv21", "-pix_fmt", "nv12",
+        *raw, "short.nv12", bad=True)
+    check(not Path("short.nv12").exists(), "truncated NV21 left a file")
+
+
 def check_p010_loss(w, h, planar, expected, ref):
     # FFmpeg 9.1 zeroes the last U and V word of every chroma row when
     # packing 17x12, 17x13, 3x3 and 3x2. Odd height alone is unaffected.
@@ -316,6 +362,7 @@ with tempfile.TemporaryDirectory() as folder:
     inputs()
     ten_bit()
     p010()
+    nv_camera()
     image_outputs()
     image_inputs()
     graph()
