@@ -54,6 +54,14 @@ bmpeg -i archive.mkv -ss 90 -t 2 excerpt.y4m
 
 ### Everyday options and several outputs
 
+To split a file into separate video and audio files without re-encoding, use the tee muxer.
+
+```sh
+bmpeg -i clip.mp4 -map 0:v -map 0:a:0 -c copy -f tee '[select=v]video.mkv|[select=a:f=ipod]audio.m4a'
+```
+
+Outputs run in order. To continue after a local write error, put `onfail=ignore` inside that output's brackets. The default is `onfail=abort`. The command fails if all outputs fail. Invalid stream selections, input errors and overwrite checks still stop the command.
+
 ```sh
 bmpeg -y -i clip.mp4 -ss 1 -to 4 -s 640x360 small.mp4
 bmpeg -sseof -3 -i clip.mp4 ending.mp4

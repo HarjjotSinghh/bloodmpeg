@@ -898,6 +898,7 @@ def ffprobe_output():
 def sound_copies():
     suite("sound_copies.py")
     suite("packet_copy.py")
+    suite("tee.py")
 
 
 def joins():
