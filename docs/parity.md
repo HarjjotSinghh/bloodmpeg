@@ -47,10 +47,10 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping, scaling matrices, long-term references, order count types 0 to 2, frame number gaps and lossless 4:2:0 work. Damaged pictures are refused. About as fast as one-thread FFmpeg when using 4 threads. 2.5 to 3.3 times slower than FFmpeg on all threads at 720p and above |
+| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping, scaling matrices, long-term references, order count types 0 to 2, frame number gaps and lossless 4:2:0 work. Damaged pictures are refused. About as fast as one-thread FFmpeg when using 4 threads. 2.3 to 2.8 times slower than FFmpeg on all threads at 720p and 1080p |
 | H.264 decoding, interlaced (PAFF and MBAFF) | done | `h264_interlaced.py` | Field pairs, single fields and frames that mix both, also with 10 bits |
 | H.264 decoding, High 10, 4:2:2 and 4:4:4 | partial | `h264_interlaced.py` | Exact in Y4M output. Other outputs convert to 8-bit 4:2:0, which is close to swscale but not equal. No depth above 10 bits and no unequal luma and chroma depth |
-| H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | File size is about level with x264 at equal PSNR for the same preset name: 13% smaller to 7% larger on three 720p clips. The same CRF number does not give the same quality as x264. 2 to 10 times slower than x264 at 720p, and slower still on noisy video with ultrafast. 8-bit 4:2:0 progressive only |
+| H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | File size is about level with x264 at equal PSNR for the same preset name: 13% smaller to 7% larger on three 720p clips. The same CRF number does not give the same quality as x264. At 720p, x264 is 1.6 times faster with ultrafast, 4.3 times with veryfast and 1.7 times with medium, and slow is level. 8-bit 4:2:0 progressive only |
 | `-maxrate` and `-bufsize` | done | `h264_encode.py` | Native H.264 with CABAC |
 | Two passes with `-pass` and `-passlogfile` | done | `h264_encode.py` | Native H.264 with CABAC. The log is not x264's |
 | HEVC decoding, 8-bit 4:2:0 | done | `hevc_decode.py`, `hevc_inter.py` | Intra, P and B pictures |
@@ -63,8 +63,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | FFV1 | done | `e2e.py` video | |
 | Colour tags and ranges | partial | `colour_tags.py` | Matrix, primaries, transfer and range go from the input to H.264, HEVC, MPEG-4 and ProRes files, and pictures get FFmpeg's colours. `-color_range` converts the samples. `-colorspace` only names the matrix and is refused when the samples would need another. `-color_primaries` and `-color_trc` change nothing, as in FFmpeg |
 | MJPEG decoding and encoding | partial | `mjpeg.py` | In AVI, MOV and MKV, with progressive pictures, written in full range. Films made from it get limited range, where FFmpeg keeps full range. 4:2:2 and 4:4:4 chroma stays in Y4M and is averaged to 4:2:0 for encoders |
-| MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0 and 4:2:2 with D pictures, in elementary, program and transport streams and MKV. No scalable streams. AC-3 in program streams is refused. Slower than FFmpeg |
-| MPEG-4 Part 2 decoding | partial | `mpeg4.py` | Xvid and DivX in AVI, MP4 and MKV, with global motion, data partitions and short headers. Slower than FFmpeg |
+| MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0 and 4:2:2 with D pictures, in elementary, program and transport streams and MKV. No scalable streams. AC-3 in program streams is refused. A 720p clip decodes about 10% faster than with FFmpeg |
+| MPEG-4 Part 2 decoding | partial | `mpeg4.py` | Xvid and DivX in AVI, MP4 and MKV, with global motion, data partitions and short headers. A 720p clip decodes about 20% faster than with FFmpeg |
 | ProRes decoding | partial | `prores.py` | All 422 profiles and 4444 with alpha, 8-bit 4:2:0 for encoders or full depth in Y4M |
 | MPEG-1, MPEG-2 and MPEG-4 Part 2 encoding | partial | `mpeg2_encode.py`, `mpeg4_encode.py` | 8-bit 4:2:0 with B pictures, `-q:v`, `-b:v` and `-maxrate`. Progressive only, no quarter samples. Smaller files than FFmpeg at equal PSNR, but about 3 times slower |
 | ProRes encoding | partial | `prores_encode.py` | 422 Proxy, LT, Standard and HQ in MOV. No 4444. 10-bit only from ProRes or HEVC Main 10 without filters |
