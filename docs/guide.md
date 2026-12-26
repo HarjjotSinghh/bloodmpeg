@@ -367,7 +367,9 @@ For concatenated PAM images, use `-f image2pipe -c:v pam` before `-i` or before 
 
 For one-bit raw input, use `monow` if a zero bit means white or `monob` if it means black. Each row starts at the most significant bit of a new byte. Unfiltered raw copies keep padding bits. Use `-pix_fmt gray` or `-pix_fmt rgb24` for 8-bit output.
 
-The 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. You can also copy packed camera frames in `yuyv422`, `yvyu422` and `uyvy422`, swap their byte order or convert to and from planar `yuv422p`. An odd-width packed row still uses four bytes for its last pair. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
+Use `-pixel_format argb` or `-pixel_format abgr` before `-i` for alpha-first raw input. You can convert directly between these two formats and `rgba`, `bgra`, `rgb24` or `bgr24` with `-pix_fmt` and `-f rawvideo`. When both sides have alpha, bmpeg preserves it, including the colors of fully transparent pixels. Adding alpha to a three-channel input makes every pixel opaque. Alpha-first formats require an unfiltered raw input and output.
+
+The other 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. You can also copy packed camera frames in `yuyv422`, `yvyu422` and `uyvy422`, swap their byte order or convert to and from planar `yuv422p`. An odd-width packed row still uses four bytes for its last pair. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
 
 You can copy 10-bit raw frames or convert between planar `yuv420p10le` and interleaved `p010le` without losing samples. Both layouts convert to and from 8-bit `yuv420p`. You can also convert directly between `p010le` and `nv12`. These conversions keep the original dimensions and accept files or pipes. You can encode unfiltered packed 4:2:2 or 10-bit camera input to 8-bit H.264 in MP4 when both dimensions are even. Filters require 8-bit input.
 
@@ -397,6 +399,8 @@ Callers use `connect_timeout` in milliseconds. Listeners use `listen_timeout` in
 RTMP sends packets as they are read or encoded. Use `-re` for real-time pacing. Packet copy supports H.264 and HEVC. Live H.264 encoding needs an indexed H.264 MP4 source. RTMP input records a temporary FLV before conversion, up to 16 GiB. Set `-t` for a live source. Put `-listen 1` before the input or output URL to accept a connection. RTMPS is unavailable.
 
 An RTSP camera can advertise up to 16 payload types for each track in its session description. Bloodmpeg uses the first supported type in the advertised order. The camera must send that payload throughout the recording. Bloodmpeg can reassemble an AAC-hbr frame split across several RTP packets.
+
+Use `-user_agent "Camera Monitor/2.0"` before `-i` to identify the client to the RTSP server. The default is `bmpeg`. The value must contain a non-space character and fit in 1024 printable ASCII bytes. The same value is sent during setup, playback, keepalive and teardown.
 
 To request just the picture or sound, put `-allowed_media_types video` or `-allowed_media_types audio` before `-i`. Bloodmpeg skips RTSP SETUP for the other track. The default requests both, as do `audio+video` and `video+audio`.
 
