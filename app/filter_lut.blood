@@ -1,0 +1,108 @@
+namespace app
+
+// Filters that replace values through a table or a fixed-point rotation: lutyuv and hue.
+
+priv fn lut_clip(v: f64, low: f64, high: f64) -> f64 {
+    if v < low { low } else if v > high { high } else { v }
+}
+
+// The 256 entries of one plane. FFmpeg evaluates the expression once for every input value with
+// the variables below and truncates the result toward zero before clipping it to 0..255.
+priv fn lut_table(text: str, low: f64, high: f64, base: Vars) -> Vec<u8> fails { Problem } {
+    let table = Vec.with_capacity<u8>(256)
+    let vars = base.clone()
+    vars.set("minval", low)
+    vars.set("maxval", high)
+    for i in 0..256 {
+        let val = i.to_f64()
+        vars.set("val", val)
+        vars.set("clipval", lut_clip(val, low, high))
+        vars.set("negval", lut_clip(low + high - val, low, high))
+        let res = evaluate(text, vars)?
+        table.push(std.f64.trunc(lut_clip(res, 0.0, 255.0)).to_i64().to_u8())
+    }
+    table
+}
+
+/// `lutyuv=y:u:v`. Each option is an expression of val, clipval, negval, minval, maxval, w and h,
+/// plus clip() and gammaval(). The frame is taken as limited range, so luma runs 16 to 235 and
+/// chroma 16 to 240. FFmpeg turns a result that is not a number into 0 and this refuses it, as it
+/// does a division by zero. The `a` option is refused because yuv420p has no alpha plane.
+fn parse_lutyuv(text: str, src: Geometry) -> Step fails { Problem } {
+    let args = parse_args("lutyuv", text, ["y|c0", "u|c1", "v|c2", "a|c3"])?
+    if args.get("a") is .Some(_) { fail Problem { message: "lutyuv has no alpha plane on yuv420p frames" } }
+    let base = Vars.new()
+    base.set("w", src.w.to_f64())
+    base.set("h", src.h.to_f64())
+    let y = lut_table(args.text("y", "val"), 16.0, 235.0, base)?
+    let u = lut_table(args.text("u", "val"), 16.0, 240.0, base)?
+    let v = lut_table(args.text("v", "val"), 16.0, 240.0, base)?
+    Step { op: .Some(.Lut { y, u, v }), dst: src }
+}
+
+fn lut_frame(src: [u8], g: Geometry, y: [u8], u: [u8], v: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    let ysize = g.w * g.h
+    let csize = ysize / 4
+    for i in 0..ysize { out.push(y[src[i].to_u64()]) }
+    for i in 0..csize { out.push(u[src[ysize + i].to_u64()]) }
+    for i in 0..csize { out.push(v[src[ysize + csize + i].to_u64()]) }
+    out
+}
+
+// Round half to even, as C's rint and lrintf do in the default mode.
+fn hue_rint(x: f64) -> i64 {
+    let f = std.f64.floor(x)
+    let d = x - f
+    let base = f.to_i64()
+    if d > 0.5 || (d == 0.5 && base % 2 != 0) { base + 1 } else { base }
+}
+
+// Arithmetic shift right by 16 with rounding toward minus infinity.
+priv fn hue_shift(v: i64) -> i64 { if v >= 0 { v >> 16 } else { -((-v + 65535) >> 16) } }
+
+// The value of one option. A number outside `low` to `high` is clamped, as FFmpeg does for s and b.
+priv fn hue_value(args: Args, name: str, fallback: str, low: f64, high: f64) -> f64 fails { Problem } {
+    let vars = Vars.new()
+    vars.set("PI", std.f64.PI)
+    vars.set("E", 2.718281828459045)
+    vars.set("PHI", 1.618033988749895)
+    lut_clip(evaluate(args.text(name, fallback), vars)?, low, high)
+}
+
+/// `hue=h:s:H:b`. The angle `h` is in degrees, `H` in radians (not both); `s` and `b` are clamped
+/// to -10..10 as in FFmpeg. Values are constants or expressions without per-frame variables
+/// (FFmpeg's n, t and tb are refused).
+/// Chroma is rotated and scaled with 16-bit fixed-point arithmetic as FFmpeg does; brightness adds
+/// floor(b * 25.5) to luma.
+fn parse_hue(text: str, src: Geometry) -> Step fails { Problem } {
+    let args = parse_args("hue", text, ["h", "s", "H", "b"])?
+    if args.get("h") is .Some(_) && args.get("H") is .Some(_) {
+        fail Problem { message: "hue: h and H cannot be used together" }
+    }
+    let angle = if args.get("H") is .Some(_) { hue_value(args, "H", "0", -1000000.0, 1000000.0)? }
+        else { hue_value(args, "h", "0", -1000000.0, 1000000.0)? * std.f64.PI / 180.0 }
+    let sat = f32_round(hue_value(args, "s", "1", -10.0, 10.0)?)
+    let bright = hue_value(args, "b", "0", -10.0, 10.0)?
+    let c = hue_rint(std.f64.cos(angle) * 65536.0 * sat)
+    let s = hue_rint(std.f64.sin(angle) * 65536.0 * sat)
+    Step { op: .Some(.Hue { c, s, bright: std.f64.floor(bright * 25.5).to_i64() }), dst: src }
+}
+
+fn hue_frame(src: [u8], g: Geometry, c: i64, s: i64, bright: i64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    let ysize = g.w * g.h
+    let csize = ysize / 4
+    for i in 0..ysize { out.push(if bright == 0 { src[i] } else { clip8(src[i].to_i64() + bright) }) }
+    for i in 0..csize {
+        let u = src[ysize + i].to_i64() - 128
+        let v = src[ysize + csize + i].to_i64() - 128
+        out.push(clip8(hue_shift(c * u - s * v + 32768) + 128))
+    }
+    for i in 0..csize {
+        let u = src[ysize + i].to_i64() - 128
+        let v = src[ysize + csize + i].to_i64() - 128
+        out.push(clip8(hue_shift(c * v + s * u + 32768) + 128))
+    }
+    out
+}

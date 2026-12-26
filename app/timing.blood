@@ -1,0 +1,553 @@
+namespace app
+
+// Video filters that change when a frame is shown: fps, setpts, trim and fade.
+//
+// A `Retimer` holds the `-vf` chain split at every timing filter. The ordinary filters between
+// them stay a `Plan` each, so the picture work is the same code as without timing filters. Frames
+// move from stage to stage; a stage can drop a frame, pass it on or repeat it (fps), and fps keeps
+// one frame back until the next one shows how long it lasts. `Retimer.flush` releases it.
+//
+// Limits, all refused with a message rather than guessed:
+//  - Times are whole milliseconds, the tick of Matroska and of the MP4 files we write. FFmpeg keeps
+//    the input time base, so setpts can differ by one input tick when the input is MP4.
+//  - fps works up to 1000 frames per second and for times up to 10000 seconds. `start_time` and
+//    `eof_action` are refused.
+//  - trim takes `start`, `end`, `duration`, `start_frame` and `end_frame`, as plain decimal
+//    seconds. `start_pts` and `end_pts` count input ticks and are refused.
+//  - fade fades to or from black. Other colours are refused: FFmpeg converts the picture to RGB
+//    for them and the round trip cannot be reproduced bit for bit. `alpha` is refused.
+//  - setpts knows PTS, N, T, STARTPTS, STARTT, TB, FRAME_RATE and FR. The first frame's time is
+//    not subtracted from the others the way FFmpeg's demuxer does it, so inputs should start at 0.
+//  - At the end of the input fps follows FFmpeg 9: the last frame lasts as long as its container
+//    duration, or until the first frame a trim before it dropped, and one frame is always written.
+//  - Times after the chain must not decrease, and for MP4 must differ.
+//  - The chain works on one input. In `-filter_complex` these filters are refused.
+const TIMING_MS: i64 = 1000000
+const TIMING_LIMIT_NS: i64 = 10000000000000
+const TIMING_MAX_COPIES: i64 = 100000
+
+@derive(Copy)
+enum TimingKind { Pixels, Fps, SetPts, Trim, Fade }
+
+@derive(Copy)
+enum TimingRound { Zero, Inf, Down, Up, Near }
+
+@derive(Copy)
+struct TimingRate { num: u64, den: u64 }
+
+/// A picture with its start time in nanoseconds and its length in nanoseconds.
+struct TimingFrame { pixels: Vec<u8>, time: i64, span: u64 }
+
+fn timing_empty() -> TimingFrame { TimingFrame { pixels: [], time: 0, span: 0 } }
+
+/// One step of the chain. Which fields count depends on `kind`; the others keep their defaults.
+struct TimingStage {
+    kind: TimingKind
+    plan: Plan
+    geometry: Geometry
+    rate: TimingRate
+    round: TimingRound
+    next: i64
+    held: Option<TimingFrame>
+    expr: str
+    seen: bool
+    first: i64
+    count: i64
+    cut_start: i64
+    cut_end: i64
+    cut_duration: i64
+    cut_start_frame: i64
+    cut_end_frame: i64
+    eof: bool
+    stop: i64
+    fade_out: bool
+    fade_start_us: i64
+    fade_duration_us: i64
+    fade_start_frame: i64
+    fade_frames: i64
+    fade_step: i64
+    state: u64
+}
+
+struct Retimer { stages: Vec<TimingStage>, dst: Geometry, frame_ns: u64 }
+
+priv fn timing_blank(kind: TimingKind, move plan: Plan, geometry: Geometry, rate: TimingRate) -> TimingStage {
+    TimingStage {
+        kind, plan, geometry, rate, round: .Near, next: 0, held: .None, expr: "", seen: false, first: 0, count: 0,
+        cut_start: -1, cut_end: -1, cut_duration: 0, cut_start_frame: -1, cut_end_frame: -1, eof: false, stop: -1,
+        fade_out: false, fade_start_us: 0, fade_duration_us: 0, fade_start_frame: 0, fade_frames: 25, fade_step: 0, state: 0
+    }
+}
+
+priv fn timing_nothing() -> Plan { Plan { filters: Vec.new<Filter>(), dst: Geometry { w: 0, h: 0 } } }
+
+priv fn timing_is(name: str) -> bool {
+    name == "fps" || name == "setpts" || name == "trim" || name == "fade"
+}
+
+priv fn timing_copy(pixels: [u8]) -> Vec<u8> {
+    let copy = Vec.with_capacity<u8>(pixels.len())
+    copy.push_bytes(pixels)
+    copy
+}
+
+// Whole milliseconds, rounded to the nearest. Times are never negative when this is called.
+priv fn timing_ms(ns: i64) -> i64 { (ns + 500000) / TIMING_MS }
+
+priv fn timing_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+priv fn timing_ratio(num: u64, den: u64, text: str) -> TimingRate fails { Problem } {
+    if num == 0 || den == 0 || num > 1000000 || den > 1000000 || num > den * 1000 {
+        fail Problem { message: "frame rate '$text' must be above 0 and at most 1000" }
+    }
+    let g = timing_gcd(num, den)
+    TimingRate { num: num / g, den: den / g }
+}
+
+/// Reads a frame rate the way `fps` and `-r` take it: a whole or decimal number (`25`, `29.97`),
+/// a fraction (`30000/1001`) or one of FFmpeg's names (`ntsc`, `pal`, `film`, `ntsc-film`).
+/// Rates must be above 0 and at most 1000, with at most six digits in the numerator and the
+/// denominator, so every later calculation stays inside 64 bits.
+fn timing_rate(text: str) -> TimingRate fails { Problem } {
+    if text == "ntsc" || text == "qntsc" || text == "sntsc" { return timing_ratio(30000, 1001, text)? }
+    if text == "pal" || text == "qpal" || text == "spal" { return timing_ratio(25, 1, text)? }
+    if text == "film" { return timing_ratio(24, 1, text)? }
+    if text == "ntsc-film" { return timing_ratio(24000, 1001, text)? }
+    let slash = text.find("/") ?? text.len()
+    if slash < text.len() {
+        let top = timing_digits(text[0..slash].clone(), text)?
+        let bottom = timing_digits(text[slash + 1..text.len()].clone(), text)?
+        return timing_ratio(top, bottom, text)?
+    }
+    let dot = text.find(".") ?? text.len()
+    if dot == text.len() { return timing_ratio(timing_digits(text, text)?, 1, text)? }
+    let fraction: str = text[dot + 1..text.len()].clone()
+    if fraction.is_empty() || fraction.len() > 6 { fail Problem { message: "invalid frame rate '$text'" } }
+    let scale: u64 = 1
+    for _ in 0..fraction.len() { scale = scale * 10 }
+    let whole = timing_digits(text[0..dot].clone(), text)?
+    timing_ratio(whole * scale + timing_digits(fraction, text)?, scale, text)?
+}
+
+priv fn timing_digits(part: str, whole: str) -> u64 fails { Problem } {
+    if part.is_empty() || part.len() > 7 { fail Problem { message: "invalid frame rate '$whole'" } }
+    let value: u64 = 0
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b < 48 || b > 57 { fail Problem { message: "invalid frame rate '$whole'" } }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    value
+}
+
+/// Decimal seconds as microseconds: digits with at most six after the point.
+priv fn timing_us(text: str, what: str) -> i64 fails { Problem } {
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let digits: u64 = 0
+    let after = false
+    let seen = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 46 && !after { after = true; continue }
+        if b < 48 || b > 57 { fail Problem { message: "$what '$text' is not a time in decimal seconds" } }
+        seen = true
+        if after {
+            if digits >= 6 { fail Problem { message: "$what '$text' has more than six decimals" } }
+            frac = frac * 10 + (b - 48).to_i64()
+            digits += 1
+        } else {
+            whole = whole * 10 + (b - 48).to_i64()
+            if whole > 1000000000 { fail Problem { message: "$what '$text' is too large" } }
+        }
+    }
+    if !seen { fail Problem { message: "$what '$text' is not a time in decimal seconds" } }
+    while digits < 6 { frac = frac * 10; digits += 1 }
+    whole * 1000000 + frac
+}
+
+priv fn timing_count(text: str, what: str) -> i64 fails { Problem } {
+    let v = number(text)?
+    if v > 1000000000 { fail Problem { message: "$what '$text' is too large" } }
+    v.to_i64()
+}
+
+priv fn timing_parse_fps(text: str, geometry: Geometry) -> TimingStage fails { Problem } {
+    let a = parse_args("fps", text, ["fps", "start_time", "round", "eof_action"])?
+    if a.get("start_time") is .Some(_) { fail Problem { message: "fps does not support start_time" } }
+    let action = a.text("eof_action", "round")
+    if action != "round" { fail Problem { message: "fps supports only eof_action=round, not '$action'" } }
+    let rate = timing_rate(a.text("fps", "25"))?
+    let stage = timing_blank(.Fps, move timing_nothing(), geometry, rate)
+    let mode = a.text("round", "near")
+    stage.round = if mode == "near" { .Near } else if mode == "zero" { .Zero } else if mode == "inf" { .Inf }
+        else if mode == "down" { .Down } else if mode == "up" { .Up }
+        else { fail Problem { message: "unknown fps round '$mode'" } }
+    stage
+}
+
+priv fn timing_parse_trim(text: str, geometry: Geometry, rate: TimingRate) -> TimingStage fails { Problem } {
+    let a = parse_args("trim", text, ["start|starti", "end|endi", "start_pts", "end_pts", "duration|durationi", "start_frame", "end_frame"])?
+    if a.get("start_pts") is .Some(_) || a.get("end_pts") is .Some(_) {
+        fail Problem { message: "trim does not support start_pts or end_pts; use start, end or duration" }
+    }
+    let stage = timing_blank(.Trim, move timing_nothing(), geometry, rate)
+    if a.get("start") is .Some(v) { stage.cut_start = timing_rescale(timing_us(v, "trim start")?) }
+    if a.get("end") is .Some(v) { stage.cut_end = timing_rescale(timing_us(v, "trim end")?) }
+    if a.get("duration") is .Some(v) { stage.cut_duration = timing_rescale(timing_us(v, "trim duration")?) }
+    if a.get("start_frame") is .Some(v) { stage.cut_start_frame = timing_count(v, "trim start_frame")? }
+    if a.get("end_frame") is .Some(v) { stage.cut_end_frame = timing_count(v, "trim end_frame")? }
+    stage
+}
+
+// Microseconds to milliseconds, halves away from zero as FFmpeg's rescale does.
+priv fn timing_rescale(us: i64) -> i64 { (us + 500) / 1000 }
+
+priv fn timing_black(text: str) -> bool {
+    let name = text.clone()
+    if name.ends_with("@1") || name.ends_with("@1.0") || name.ends_with("@1.00") {
+        let at = name.find("@") ?? name.len()
+        name = name[0..at].clone()
+    }
+    name == "black" || name == "#000000" || name == "0x000000"
+}
+
+priv fn timing_parse_fade(text: str, geometry: Geometry, rate: TimingRate) -> TimingStage fails { Problem } {
+    let a = parse_args("fade", text, ["type|t", "start_frame|s", "nb_frames|n", "alpha", "start_time|st", "duration|d", "color|c"])?
+    let stage = timing_blank(.Fade, move timing_nothing(), geometry, rate)
+    let kind = a.text("type", "in")
+    if kind != "in" && kind != "out" { fail Problem { message: "fade type must be in or out, not '$kind'" } }
+    stage.fade_out = kind == "out"
+    if a.get("alpha") is .Some(v) && v != "0" { fail Problem { message: "fade does not support alpha" } }
+    if !timing_black(a.text("color", "black")) {
+        fail Problem { message: "fade supports only the colour black, not '${a.text("color", "")}'" }
+    }
+    if a.get("start_frame") is .Some(v) { stage.fade_start_frame = timing_count(v, "fade start_frame")? }
+    if a.get("nb_frames") is .Some(v) { stage.fade_frames = timing_count(v, "fade nb_frames")? }
+    if stage.fade_frames == 0 { fail Problem { message: "fade nb_frames must be at least 1" } }
+    if a.get("start_time") is .Some(v) { stage.fade_start_us = timing_us(v, "fade start_time")? }
+    if a.get("duration") is .Some(v) { stage.fade_duration_us = timing_us(v, "fade duration")? }
+    if stage.fade_duration_us != 0 { stage.fade_frames = 0 }
+    stage.fade_step = if stage.fade_frames > 0 { 65536 / stage.fade_frames } else { 0 }
+    stage
+}
+
+priv fn timing_name(item: str) -> str {
+    let eq = item.find("=") ?? item.len()
+    item[0..eq].clone()
+}
+
+/// Splits `spec` at its timing filters. Returns `.None` when it has none, and then nothing about
+/// the filter chain changes. `frame_ns` is the input's frame duration, the source of FRAME_RATE.
+fn timing_plan(spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails { Problem } {
+    if spec.is_empty() { return .None }
+    let items = split_top(spec, 44)?
+    let found = false
+    for i in 0..items.len() {
+        if timing_is(timing_name(items[i].clone())) { found = true }
+    }
+    if !found { return .None }
+    if items.len() > 16 { fail Problem { message: "at most 16 filters" } }
+    let probe = probe_rate(frame_ns)
+    let rate = TimingRate { num: if probe.num == 0 { 1 } else { probe.num }, den: probe.den }
+    let stages = Vec.new<TimingStage>()
+    let geometry = src
+    let pending = ""
+    let frame = frame_ns
+    for i in 0..items.len() {
+        let item: str = items[i].clone()
+        let name = timing_name(item)
+        if !timing_is(name) {
+            if !pending.is_empty() { pending.push(",") }
+            pending.push(item)
+            continue
+        }
+        if !pending.is_empty() {
+            let part = plan(pending, geometry)?
+            let next = part.dst
+            stages.push(timing_blank(.Pixels, move part, geometry, rate))
+            geometry = next
+            pending = ""
+        }
+        let eq = item.find("=") ?? item.len()
+        let text: str = if eq < item.len() { item[eq + 1..item.len()].clone() } else { "" }
+        if name == "fps" {
+            let stage = timing_parse_fps(text, geometry)?
+            rate = stage.rate
+            frame = (1000000000 * rate.den + rate.num / 2) / rate.num
+            stages.push(stage)
+        } else if name == "trim" { stages.push(timing_parse_trim(text, geometry, rate)?) }
+        else if name == "fade" { stages.push(timing_parse_fade(text, geometry, rate)?) }
+        else {
+            let stage = timing_blank(.SetPts, move timing_nothing(), geometry, rate)
+            stage.expr = if text.is_empty() { "PTS" } else { unescape(text) }
+            stages.push(stage)
+        }
+    }
+    if !pending.is_empty() {
+        let part = plan(pending, geometry)?
+        let next = part.dst
+        stages.push(timing_blank(.Pixels, move part, geometry, rate))
+        geometry = next
+    }
+    .Some(Retimer { stages, dst: geometry, frame_ns: frame })
+}
+
+// ---- fps ----
+
+// The slot a time falls in: time times rate, rounded as FFmpeg's `round` option says. A
+// nanosecond of slack makes inexact times, such as those of raw video, land where exact ones do.
+priv fn timing_slot(rate: TimingRate, round: TimingRound, ns: i64) -> i64 {
+    let d: u64 = 1000000000 * rate.den
+    let t: u64 = ns.to_u64() * rate.num
+    let tol = rate.num
+    match round {
+        .Down => ((t + tol) / d).to_i64(),
+        .Zero => ((t + tol) / d).to_i64(),
+        .Up => {
+            let x = if t > tol { t - tol } else { 0 }
+            ((x + d - 1) / d).to_i64()
+        },
+        .Inf => {
+            let x = if t > tol { t - tol } else { 0 }
+            ((x + d - 1) / d).to_i64()
+        },
+        .Near => {
+            let x = t + tol
+            ((x / d) + (if (x % d) * 2 >= d { 1 } else { 0 })).to_i64()
+        }
+    }
+}
+
+// Where slot `n` starts, in milliseconds rounded half away from zero.
+priv fn timing_slot_ns(rate: TimingRate, n: i64) -> i64 {
+    let ms = (2 * n.to_u64() * rate.den * 1000 + rate.num) / (2 * rate.num)
+    ms.to_i64() * TIMING_MS
+}
+
+priv fn timing_repeat(move frame: TimingFrame, st: TimingStage, count: i64, mut out: Vec<TimingFrame>) fails { Problem } {
+    if count > TIMING_MAX_COPIES { fail Problem { message: "fps would repeat one frame more than 100000 times" } }
+    let length = (1000000000 * st.rate.den + st.rate.num / 2) / st.rate.num
+    let TimingFrame { pixels, .. } = move frame
+    for k in 0..count {
+        let at = st.next + k
+        let copy = if k + 1 == count { std.mem.replace(mut pixels, []) } else { timing_copy(pixels) }
+        out.push(TimingFrame { pixels: move copy, time: timing_slot_ns(st.rate, at), span: length })
+    }
+}
+
+priv fn timing_fps(mut st: TimingStage, move frame: TimingFrame, mut out: Vec<TimingFrame>) fails { Problem } {
+    if frame.time < 0 || frame.time > TIMING_LIMIT_NS { fail Problem { message: "fps needs times from 0 to 10000 seconds" } }
+    let slot = timing_slot(st.rate, st.round, frame.time)
+    if !st.seen {
+        st.seen = true
+        st.next = slot
+        st.held = .Some(move frame)
+        return
+    }
+    let delta = slot - st.next
+    if delta < 1 {
+        st.held = .Some(move frame)
+        return
+    }
+    let old = st.held.take()
+    st.held = .Some(move frame)
+    if move old is .Some(previous) {
+        timing_repeat(move previous, st, delta, mut out)?
+        st.next += delta
+        st.count += delta
+    }
+}
+
+// The last frame lasts as long as the input says (its container duration), as in FFmpeg. When a
+// trim before this stage ended the stream, it lasts until the first frame the trim dropped (`stop`,
+// or -1 when there is none).
+// When no frame was written yet, the one held frame is written once, whatever its length.
+priv fn timing_fps_flush(mut st: TimingStage, stop: i64, mut out: Vec<TimingFrame>) fails { Problem } {
+    let old = st.held.take()
+    if move old is .Some(frame) {
+        let end = if stop >= 0 { stop } else { frame.time + frame.span.to_i64() }
+        if end > TIMING_LIMIT_NS { fail Problem { message: "fps needs times from 0 to 10000 seconds" } }
+        let delta = timing_slot(st.rate, st.round, end) - st.next
+        if delta < 1 && st.count == 0 { delta = 1 }
+        if delta >= 1 {
+            timing_repeat(move frame, st, delta, mut out)?
+            st.next += delta
+            st.count += delta
+        }
+    }
+}
+
+// ---- setpts ----
+
+priv fn timing_setpts(mut st: TimingStage, move frame: TimingFrame, mut out: Vec<TimingFrame>) fails { Problem } {
+    let ms = timing_ms(frame.time)
+    if !st.seen {
+        st.seen = true
+        st.first = ms
+    }
+    let vars = Vars.new()
+    let pts = ms.to_f64()
+    let rate = st.rate.num.to_f64() / st.rate.den.to_f64()
+    vars.set("PTS", pts)
+    vars.set("N", st.count.to_f64())
+    vars.set("T", pts * 0.001)
+    vars.set("STARTPTS", st.first.to_f64())
+    vars.set("STARTT", st.first.to_f64() * 0.001)
+    vars.set("TB", 0.001)
+    vars.set("FRAME_RATE", rate)
+    vars.set("FR", rate)
+    let value = evaluate(st.expr, vars)?
+    st.count += 1
+    if value < -9000000000000000.0 || value > 9000000000000000.0 { fail Problem { message: "setpts result is out of range" } }
+    let result = value.to_i64()
+    if result < 0 || result * TIMING_MS > TIMING_LIMIT_NS * 1000 {
+        fail Problem { message: "setpts gave the time ${result} ms, outside 0 to 10000000 seconds" }
+    }
+    let TimingFrame { pixels, span, .. } = move frame
+    out.push(TimingFrame { pixels: move pixels, time: result * TIMING_MS, span })
+}
+
+// ---- trim ----
+
+priv fn timing_trim(mut st: TimingStage, move frame: TimingFrame, mut out: Vec<TimingFrame>) {
+    if st.eof { return }
+    let ms = timing_ms(frame.time)
+    if st.cut_start_frame >= 0 || st.cut_start >= 0 {
+        let keep = (st.cut_start_frame >= 0 && st.count >= st.cut_start_frame) || (st.cut_start >= 0 && ms >= st.cut_start)
+        if !keep { st.count += 1; return }
+    }
+    if !st.seen {
+        st.seen = true
+        st.first = ms
+    }
+    if st.cut_end_frame >= 0 || st.cut_end >= 0 || st.cut_duration != 0 {
+        let keep = (st.cut_end_frame >= 0 && st.count < st.cut_end_frame) || (st.cut_end >= 0 && ms < st.cut_end)
+            || (st.cut_duration != 0 && ms - st.first < st.cut_duration)
+        if !keep {
+            st.eof = true
+            st.stop = frame.time
+            st.count += 1
+            return
+        }
+    }
+    st.count += 1
+    out.push(move frame)
+}
+
+// ---- fade ----
+
+// FFmpeg's fixed point blend towards black: luma 16, chroma 128, factor 0 to 65535.
+priv fn timing_blend(mut pixels: Vec<u8>, g: Geometry, factor: u64) {
+    let luma = g.w * g.h
+    let rest = 65536 - factor
+    for i in 0..luma {
+        pixels[i] = ((pixels[i].to_u64() * factor + 16 * rest + 32768) / 65536).to_u8()
+    }
+    for i in luma..pixels.len() {
+        pixels[i] = ((pixels[i].to_u64() * factor + 128 * rest + 32759) / 65536).to_u8()
+    }
+}
+
+priv fn timing_fade(mut st: TimingStage, move frame: TimingFrame, mut out: Vec<TimingFrame>) fails { Problem } {
+    let count = st.count
+    st.count += 1
+    let ts = timing_ms(frame.time).to_f64() * 0.001
+    let start = st.fade_start_us.to_f64() / 1000000.0
+    let factor: i64 = 0
+    if st.state == 0 && ts >= start && count >= st.fade_start_frame {
+        st.state = 1
+        if st.fade_start_us == 0 && st.fade_start_frame != 0 { st.fade_start_us = (ts * 1000000.0).to_i64() }
+        if st.fade_start_us != 0 && st.fade_start_frame == 0 { st.fade_start_frame = count }
+    }
+    if st.state == 1 {
+        let from = st.fade_start_us.to_f64() / 1000000.0
+        if st.fade_duration_us == 0 {
+            factor = (count - st.fade_start_frame) * st.fade_step
+            if count > st.fade_start_frame + st.fade_frames { st.state = 2 }
+        } else {
+            let length = st.fade_duration_us.to_f64() / 1000000.0
+            factor = ((ts - from) * 65535.0 / length).to_i64()
+            if ts > from + length { st.state = 2 }
+        }
+    }
+    if st.state == 2 { factor = 65535 }
+    factor = std.num.clamp(factor, 0, 65535)
+    if st.fade_out { factor = 65535 - factor }
+    let TimingFrame { pixels, time, span } = move frame
+    if pixels.len() != st.geometry.bytes() { fail Problem { message: "invalid frame length" } }
+    if factor < 65535 { timing_blend(mut pixels, st.geometry, factor.to_u64()) }
+    out.push(TimingFrame { pixels: move pixels, time, span })
+}
+
+// ---- the chain ----
+
+priv fn timing_step(mut st: TimingStage, move frame: TimingFrame, mut out: Vec<TimingFrame>) fails { Problem } {
+    match st.kind {
+        .Pixels => {
+            let TimingFrame { pixels, time, span } = move frame
+            out.push(TimingFrame { pixels: apply(move pixels, st.geometry, st.plan)?, time, span })
+        },
+        .Fps => timing_fps(mut st, move frame, mut out)?,
+        .SetPts => timing_setpts(mut st, move frame, mut out)?,
+        .Trim => timing_trim(mut st, move frame, mut out),
+        .Fade => timing_fade(mut st, move frame, mut out)?
+    }
+}
+
+/// Sends `frame` through the stages from `from` on. Returns the frames that come out of the last.
+fn Retimer.feed(mut r: Retimer, move frame: TimingFrame, from: u64) -> Vec<TimingFrame> fails { Problem } {
+    let batch = Vec.new<TimingFrame>()
+    batch.push(move frame)
+    for i in from..r.stages.len() {
+        let next = Vec.new<TimingFrame>()
+        for k in 0..batch.len() {
+            let item = std.mem.replace(mut batch[k], timing_empty())
+            timing_step(mut r.stages[i], move item, mut next)?
+        }
+        batch = move next
+    }
+    batch
+}
+
+// The time the closest trim before stage `at` stopped the stream, or -1 when a stage that
+// retimes frames lies between or no trim ended early.
+priv fn timing_stop(stages: Vec<TimingStage>, at: u64) -> i64 {
+    let j = at
+    while j > 0 {
+        j -= 1
+        match stages[j].kind {
+            .Trim => return stages[j].stop,
+            .Fps => return -1,
+            .SetPts => return -1,
+            _ => {}
+        }
+    }
+    -1
+}
+
+/// Releases the frames the stages held back, once the input has ended.
+fn Retimer.flush(mut r: Retimer) -> Vec<TimingFrame> fails { Problem } {
+    let result = Vec.new<TimingFrame>()
+    for i in 0..r.stages.len() {
+        if !(r.stages[i].kind is .Fps) { continue }
+        let held = Vec.new<TimingFrame>()
+        let stop = timing_stop(r.stages, i)
+        timing_fps_flush(mut r.stages[i], stop, mut held)?
+        for k in 0..held.len() {
+            let item = std.mem.replace(mut held[k], timing_empty())
+            let out = r.feed(move item, i + 1)?
+            for frame in mut out { result.push(std.mem.replace(mut frame, timing_empty())) }
+        }
+    }
+    result
+}

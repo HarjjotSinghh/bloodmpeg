@@ -1,0 +1,187 @@
+namespace app
+
+// Spatial filters that mix neighbouring pixels: unsharp and gblur.
+
+const SHARP_MAX_STEPS: u64 = 12
+const GBLUR_MAX_STEPS: u64 = 6
+
+priv fn sharp_copy(src: [u8], start: u64, size: u64) -> Vec<u8> {
+    Vec.from_fn<u8>(size, { i => src[start + i] })
+}
+
+// Weights of `steps` passes of [1, 2, 1] added up: the binomial row of 2 * steps + 1 taps.
+priv fn sharp_kernel(steps: u64) -> Vec<i64> {
+    let k = Vec.new<i64>()
+    k.push(1)
+    for _ in 0..steps {
+        let next = Vec.filled<i64>(k.len() + 2, 0)
+        for i in 0..k.len() {
+            next[i] = next[i] + k[i]
+            next[i + 1] = next[i + 1] + 2 * k[i]
+            next[i + 2] = next[i + 2] + k[i]
+        }
+        k = next
+    }
+    k
+}
+
+// Position on a line of `len` samples of tap `tap` in a window centred on `at`, with positions
+// past either end taken from the nearest sample.
+priv fn sharp_edge(at: u64, tap: u64, steps: u64, len: u64) -> u64 {
+    std.num.clamp(at.to_i64() + tap.to_i64() - steps.to_i64(), 0, len.to_i64() - 1).to_u64()
+}
+
+// Floor of v / 65536.
+priv fn sharp_shift(v: i64) -> i64 { if v >= 0 { v >> 16 } else { -((-v + 65535) >> 16) } }
+
+// FFmpeg adds the pixels in a (2 * steps_x + 1) by (2 * steps_y + 1) binomial window, scaled by
+// 4 ^ (steps_x + steps_y), with the plane edge repeated outward. The sharpened value is
+// src + ((src - blurred) * amount >> 16), where `amount` is the user's value times 65536.
+priv fn sharp_plane(plane: [u8], w: u64, h: u64, sx: u64, sy: u64, amount: i64) -> Vec<u8> {
+    if amount == 0 { return Vec.from_fn<u8>(plane.len(), { i => plane[i] }) }
+    let kx = sharp_kernel(sx)
+    let ky = sharp_kernel(sy)
+    let wide = Vec.with_capacity<i64>(plane.len())
+    for y in 0..h {
+        for x in 0..w {
+            let sum: i64 = 0
+            for t in 0..kx.len() { sum += kx[t] * plane[y * w + sharp_edge(x, t, sx, w)].to_i64() }
+            wide.push(sum)
+        }
+    }
+    let bits = ((sx + sy) * 2).to_i64()
+    let half: i64 = 1 << (bits - 1)
+    let out = Vec.with_capacity<u8>(plane.len())
+    for y in 0..h {
+        for x in 0..w {
+            let sum: i64 = 0
+            for t in 0..ky.len() { sum += ky[t] * wide[sharp_edge(y, t, sy, h) * w + x] }
+            let value = plane[y * w + x].to_i64()
+            let blurred = (sum + half) >> bits
+            out.push(clip8(value + sharp_shift((value - blurred) * amount)))
+        }
+    }
+    out
+}
+
+fn unsharp_frame(src: [u8], g: Geometry, lx: u64, ly: u64, la: i64, cx: u64, cy: u64, ca: i64) -> Vec<u8> {
+    let ysize = g.w * g.h
+    let csize = ysize / 4
+    let out = sharp_plane(sharp_copy(src, 0, ysize), g.w, g.h, lx / 2, ly / 2, la)
+    for plane in 0..2 {
+        let done = sharp_plane(sharp_copy(src, ysize + plane * csize, csize), g.w / 2, g.h / 2, cx / 2, cy / 2, ca)
+        for i in 0..csize { out.push(done[i]) }
+    }
+    out
+}
+
+priv fn sharp_option(args: Args, name: str, fallback: str, low: f64, high: f64) -> f64 fails { Problem } {
+    let v = evaluate(args.text(name, fallback), Vars.new())?
+    if v < low || v > high { fail Problem { message: "${args.filter} $name must be $low to $high" } }
+    v
+}
+
+priv fn sharp_size(args: Args, name: str) -> u64 fails { Problem } {
+    let v = sharp_option(args, name, "5", 3.0, 23.0)?
+    if v != std.f64.trunc(v) || whole(v) % 2 == 0 { fail Problem { message: "unsharp $name must be an odd whole number" } }
+    whole(v).to_u64()
+}
+
+priv fn sharp_limit(what: str, mx: u64, my: u64) fails { Problem } {
+    if mx / 2 + my / 2 > SHARP_MAX_STEPS {
+        fail Problem { message: "unsharp $what matrix size ${(mx / 2 + my / 2) * 2} is greater than 25" }
+    }
+}
+
+/// `unsharp=lx:ly:la:cx:cy:ca`. Sizes are odd, 3 to 23, and the two sizes of a plane together
+/// stay within FFmpeg's limit. Amounts run -2 to 5; the chroma amount is 0, which leaves chroma
+/// alone, unless given. The alpha options are checked and ignored, as FFmpeg ignores them without
+/// an alpha plane. Matches FFmpeg exactly.
+fn parse_unsharp(text: str, src: Geometry) -> Step fails { Problem } {
+    let args = parse_args("unsharp", text, ["luma_msize_x|lx", "luma_msize_y|ly", "luma_amount|la",
+        "chroma_msize_x|cx", "chroma_msize_y|cy", "chroma_amount|ca", "alpha_msize_x|ax",
+        "alpha_msize_y|ay", "alpha_amount|aa"])?
+    let lx = sharp_size(args, "luma_msize_x")?
+    let ly = sharp_size(args, "luma_msize_y")?
+    let cx = sharp_size(args, "chroma_msize_x")?
+    let cy = sharp_size(args, "chroma_msize_y")?
+    sharp_limit("luma", lx, ly)?
+    sharp_limit("chroma", cx, cy)?
+    sharp_size(args, "alpha_msize_x")?
+    sharp_size(args, "alpha_msize_y")?
+    sharp_option(args, "alpha_amount", "0", -2.0, 5.0)?
+    let la = f32_round(sharp_option(args, "luma_amount", "1", -2.0, 5.0)?)
+    let ca = f32_round(sharp_option(args, "chroma_amount", "0", -2.0, 5.0)?)
+    Step { op: .Some(.Unsharp { lx, ly, la: whole(la * 65536.0), cx, cy, ca: whole(ca * 65536.0) }), dst: src }
+}
+
+// The recursive Gaussian of FFmpeg's gblur: for each of `steps` rounds, a forward then a backward
+// first-order filter along the line, with the end samples boosted by `bscale`. FFmpeg keeps the line
+// in 32-bit floats and its compiler fuses each multiply with the add that follows, so the sum
+// buf + nu * buf is rounded to single precision once. A build without fused multiply-add can differ
+// by one level on rare pixels.
+priv fn gblur_line(mut buf: Vec<f64>, start: u64, step: u64, len: u64, nu: f64, bscale: f64, steps: u64) {
+    let last = start + (len - 1) * step
+    for _ in 0..steps {
+        buf[start] = f32_round(buf[start] * bscale)
+        for i in 1..len {
+            let at = start + i * step
+            buf[at] = f32_round(buf[at] + nu * buf[at - step])
+        }
+        buf[last] = f32_round(buf[last] * bscale)
+        let i = len - 1
+        while i > 0 {
+            let at = start + i * step
+            buf[at - step] = f32_round(buf[at - step] + nu * buf[at])
+            i -= 1
+        }
+    }
+}
+
+// (nu, boundary scale, normalisation) for `sigma` and `steps`.
+priv fn gblur_params(sigma: f64, steps: u64) -> (f64, f64, f64) {
+    if sigma <= 0.0 { return (0.0, 1.0, 1.0) }
+    let lambda = sigma * sigma / (2.0 * steps.to_f64())
+    let dnu = (1.0 + 2.0 * lambda - std.f64.sqrt(1.0 + 4.0 * lambda)) / (2.0 * lambda)
+    (f32_round(dnu), f32_round(1.0 / (1.0 - dnu)), f32_round(std.f64.pow(dnu / lambda, steps.to_f64())))
+}
+
+priv fn gblur_plane(plane: [u8], w: u64, h: u64, sigma: f64, steps: u64, sigma_v: f64) -> Vec<u8> {
+    let buf = Vec.from_fn<f64>(plane.len(), { i => plane[i].to_f64() })
+    let ph = gblur_params(sigma, steps)
+    let pv = gblur_params(sigma_v, steps)
+    if sigma > 0.0 { for y in 0..h { gblur_line(mut buf, y * w, 1, w, ph.0, ph.1, steps) } }
+    if sigma_v > 0.0 { for x in 0..w { gblur_line(mut buf, x, w, h, pv.0, pv.1, steps) } }
+    let post = f32_round((if sigma > 0.0 { ph.2 } else { 1.0 }) * (if sigma_v > 0.0 { pv.2 } else { 1.0 }))
+    let out = Vec.with_capacity<u8>(plane.len())
+    for i in 0..plane.len() { out.push(clip8(hue_rint(f32_round(buf[i] * post)))) }
+    out
+}
+
+fn gblur_frame(src: [u8], g: Geometry, sigma: f64, steps: u64, planes: u64, sigma_v: f64) -> Vec<u8> {
+    let ysize = g.w * g.h
+    let csize = ysize / 4
+    let out = Vec.with_capacity<u8>(src.len())
+    for plane in 0..3 {
+        let start = if plane == 0 { 0 } else { ysize + (plane - 1) * csize }
+        let size = if plane == 0 { ysize } else { csize }
+        let data = sharp_copy(src, start, size)
+        let on = (planes >> plane) % 2 == 1
+        let done = if !on { data } else if plane == 0 { gblur_plane(data, g.w, g.h, sigma, steps, sigma_v) }
+            else { gblur_plane(data, g.w / 2, g.h / 2, sigma, steps, sigma_v) }
+        for i in 0..size { out.push(done[i]) }
+    }
+    out
+}
+
+/// `gblur=sigma:steps:planes:sigmaV`. `sigma` is 0 to 1024, `steps` 1 to 6, `planes` a mask of 0 to
+/// 15 (bit 0 is Y, 1 is U, 2 is V; bit 3 is alpha and does nothing here) and `sigmaV` -1 to 1024,
+/// where -1 means `sigma`. Matches FFmpeg exactly.
+fn parse_gblur(text: str, src: Geometry) -> Step fails { Problem } {
+    let args = parse_args("gblur", text, ["sigma", "steps", "planes", "sigmaV"])?
+    let sigma = f32_round(sharp_option(args, "sigma", "0.5", 0.0, 1024.0)?)
+    let steps = whole(sharp_option(args, "steps", "1", 1.0, GBLUR_MAX_STEPS.to_f64())?).to_u64()
+    let planes = whole(sharp_option(args, "planes", "15", 0.0, 15.0)?).to_u64()
+    let v = f32_round(sharp_option(args, "sigmaV", "-1", -1.0, 1024.0)?)
+    Step { op: .Some(.Gblur { sigma, steps, planes, sigma_v: if v < 0.0 { sigma } else { v } }), dst: src }
+}
