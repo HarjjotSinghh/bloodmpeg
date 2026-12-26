@@ -1,0 +1,605 @@
+namespace app
+
+// Several video inputs in one filter graph. This file plans the graph and works out, from the
+// frame times alone, which input pictures make up every output picture. Nothing is decoded here,
+// so the whole schedule can be checked before the first frame is read.
+
+const MULTI_NONE: u64 = 18446744073709551615
+
+/// Most output pictures a plan may hold, the same limit as the encoder.
+const MULTI_FRAMES: u64 = 100000
+
+@derive(Copy)
+struct MultiAudio { rate: u64, channels: u64, samples: u64 }
+
+/// One input as the planner sees it: size, display times in milliseconds, and the audio format.
+struct MultiClip {
+    size: Geometry
+    times: Vec<u64>
+    frame_ns: u64
+    audio: Option<MultiAudio>
+}
+
+/// One output picture. `idx[k]` is the display number of the picture of input `k` that it shows,
+/// or MULTI_NONE when that input contributes nothing yet.
+struct Tick { t: u64, dur: u64, idx: Vec<u64> }
+
+/// The pictures one filter output makes. `end` is where the last picture stops.
+struct Line { ticks: Vec<Tick>, end: u64 }
+
+/// `Overlay.mode` is 0 for eof_action=repeat, 1 for endall (or shortest=1) and 2 for pass.
+@derive(Copy)
+enum MultiOp {
+    Source { clip: u64 },
+    Each { op: Filter, src: Geometry },
+    Overlay { x: i64, y: i64, mode: u64 },
+    HStack { shortest: bool },
+    VStack { shortest: bool },
+    Concat
+}
+
+/// Node `k` for `k` below the input count is the video of input `k`. Later nodes only read
+/// earlier ones, so evaluating them in order is enough.
+struct MultiNode { op: MultiOp, inputs: Vec<u64>, dst: Geometry, num: u64, den: u64 }
+
+/// `bounds` holds how long the pictures of every concat segment last. `audio_clips` names the input whose sound
+/// belongs to each segment, in order, when the graph also joins audio. `carry` is the input whose
+/// sound the output keeps when the graph does not make any, or MULTI_NONE.
+struct MultiPlan {
+    nodes: Vec<MultiNode>
+    root: u64
+    ticks: Vec<Tick>
+    dst: Geometry
+    frame_ns: u64
+    bounds: Vec<u64>
+    audio_clips: Vec<u64>
+    carry: u64
+}
+
+priv struct MultiPad { name: str, node: u64, audio: bool, used: bool }
+
+@derive(Copy)
+priv struct MultiLabel { clip: u64, audio: bool, valid: bool }
+
+priv struct MultiOptions { keys: Vec<str>, values: Vec<str> }
+
+@derive(Copy)
+priv struct MultiConcat { n: u64, v: u64, a: u64 }
+
+// `K`, `K:v` and `K:v:0` name the video of input K. `K:a` and `K:a:0` name its audio.
+priv fn multi_label(label: str, count: u64) -> MultiLabel fails { Problem } {
+    let none = MultiLabel { clip: 0, audio: false, valid: false }
+    let parts = label.split(":")
+    if parts.len() > 3 || parts[0].is_empty() { return none }
+    for i in 0..parts[0].len() {
+        let b = parts[0].byte(i)
+        if b < 48 || b > 57 { return none }
+    }
+    if parts[0].len() > 4 { return none }
+    let clip = number(parts[0])?
+    if clip >= count { return none }
+    if parts.len() == 3 && parts[2] != "0" { return none }
+    if parts.len() == 1 { return MultiLabel { clip, audio: false, valid: true } }
+    if parts[1] == "v" { return MultiLabel { clip, audio: false, valid: true } }
+    if parts[1] == "a" { return MultiLabel { clip, audio: true, valid: true } }
+    none
+}
+
+// Splits `name=a=1:b=2` or the positional `name=1:2`. `order` names the positional options.
+priv fn multi_options(text: str, name: str, order: [str]) -> MultiOptions fails { Problem } {
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    if text.len() > name.len() {
+        let body = text[name.len() + 1..text.len()].clone()
+        let parts = body.split(":")
+        for i in 0..parts.len() {
+            let fields = parts[i].split("=")
+            let key = ""
+            let value = ""
+            if fields.len() == 1 {
+                if i >= order.len() { fail Problem { message: "too many options in '$text'" } }
+                key = order[i].clone()
+                value = fields[0].clone()
+            } else if fields.len() == 2 {
+                key = fields[0].clone()
+                value = fields[1].clone()
+            } else {
+                fail Problem { message: "invalid filter '$text'" }
+            }
+            for seen in keys { if seen == key { fail Problem { message: "option '$key' is repeated in '$text'" } } }
+            keys.push(key)
+            values.push(value)
+        }
+    }
+    MultiOptions { keys, values }
+}
+
+priv fn multi_allow(o: MultiOptions, text: str, allowed: [str]) fails { Problem } {
+    for key in o.keys {
+        let known = false
+        for name in allowed { if name == key { known = true } }
+        if !known { fail Problem { message: "unsupported option '$key' in '$text'" } }
+    }
+}
+
+priv fn multi_get(o: MultiOptions, key: str) -> Option<str> {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key { return .Some(o.values[i].clone()) }
+    }
+    .None
+}
+
+priv fn multi_flag(o: MultiOptions, key: str, text: str) -> bool fails { Problem } {
+    if multi_get(o, key) is .Some(v) {
+        if v == "1" { return true }
+        if v != "0" { fail Problem { message: "option '$key' must be 0 or 1 in '$text'" } }
+    }
+    false
+}
+
+// `overlay=X:Y`, `overlay=x=X:y=Y:eof_action=ACTION:shortest=1`.
+priv fn multi_overlay(text: str) -> MultiOp fails { Problem } {
+    let o = multi_options(text, "overlay", ["x", "y", "eof_action"])?
+    multi_allow(o, text, ["x", "y", "eof_action", "shortest"])?
+    let x: i64 = 0
+    let y: i64 = 0
+    if multi_get(o, "x") is .Some(v) { x = graph_offset(v)? }
+    if multi_get(o, "y") is .Some(v) { y = graph_offset(v)? }
+    let mode: u64 = 0
+    let given = false
+    if multi_get(o, "eof_action") is .Some(v) {
+        given = true
+        if v == "repeat" { mode = 0 }
+        else if v == "endall" { mode = 1 }
+        else if v == "pass" { mode = 2 }
+        else { fail Problem { message: "unsupported eof_action '$v'" } }
+    }
+    if multi_flag(o, "shortest", text)? {
+        if given && mode != 1 { fail Problem { message: "shortest=1 conflicts with eof_action in '$text'" } }
+        mode = 1
+    }
+    .Overlay { x, y, mode }
+}
+
+priv fn multi_stack(text: str, name: str) -> (u64, bool) fails { Problem } {
+    let o = multi_options(text, name, ["inputs", "shortest"])?
+    multi_allow(o, text, ["inputs", "shortest"])?
+    let count: u64 = 2
+    if multi_get(o, "inputs") is .Some(v) { count = number(v)? }
+    if count < 2 || count > 16 { fail Problem { message: "$name needs a count between 2 and 16" } }
+    (count, multi_flag(o, "shortest", text)?)
+}
+
+priv fn multi_concat(text: str) -> MultiConcat fails { Problem } {
+    let o = multi_options(text, "concat", ["n", "v", "a"])?
+    multi_allow(o, text, ["n", "v", "a"])?
+    let n: u64 = 2
+    let v: u64 = 1
+    let a: u64 = 0
+    if multi_get(o, "n") is .Some(s) { n = number(s)? }
+    if multi_get(o, "v") is .Some(s) { v = number(s)? }
+    if multi_get(o, "a") is .Some(s) { a = number(s)? }
+    if n < 2 || n > 16 { fail Problem { message: "concat needs a count between 2 and 16" } }
+    if v != 1 || a > 1 { fail Problem { message: "concat supports v=1 and a=0 or a=1" } }
+    MultiConcat { n, v, a }
+}
+
+/// Input and output pad counts of a filter that joins inputs.
+priv fn multi_arity(text: str, name: str) -> (u64, u64) fails { Problem } {
+    if name == "overlay" {
+        let _ = multi_overlay(text)?
+        return (2, 1)
+    }
+    if name == "concat" {
+        let c = multi_concat(text)?
+        return (c.n * (c.v + c.a), c.v + c.a)
+    }
+    let (count, _) = multi_stack(text, name)?
+    (count, 1)
+}
+
+priv fn multi_merge(a: [u64], b: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.len())
+    for i in 0..a.len() { out.push(if a[i] != MULTI_NONE { a[i] } else { b[i] }) }
+    out
+}
+
+priv fn multi_empty() -> Line { Line { ticks: [], end: 0 } }
+
+// Every picture of one input, shown until the next one.
+priv fn multi_source(k: u64, clips: [MultiClip]) -> Line {
+    let n = clips[k].times.len()
+    let step = std.num.max(1, (clips[k].frame_ns + 500000) / 1000000)
+    let ticks: Vec<Tick> = []
+    for i in 0..n {
+        let idx = [MULTI_NONE for _ in 0..clips.len()]
+        idx[k] = i
+        let t = clips[k].times[i]
+        let dur = if i + 1 < n { clips[k].times[i + 1] - t } else { step }
+        ticks.push(Tick { t, dur, idx })
+    }
+    Line { ticks, end: clips[k].times[n - 1] + step }
+}
+
+priv fn multi_close(move ticks: Vec<Tick>) -> Line {
+    let last = ticks.len() - 1
+    let end = ticks[last].t + ticks[last].dur
+    Line { end, ticks }
+}
+
+/// Where FFmpeg puts the pictures of a filter that keeps the frame rate `num/den` of its main
+/// input: each time rounds to the nearest frame slot, a picture that lands on a taken slot moves
+/// to the next one, and a picture too far behind the previous one is dropped (MULTI_NONE).
+/// Times are milliseconds. The slot length is `den/num` seconds.
+fn multi_grid(times: [u64], num: u64, den: u64) -> Vec<u64> {
+    let result = Vec.with_capacity<u64>(times.len())
+    let d = (den * 1000).to_i64()
+    let rate = num.to_i64()
+    let n: i64 = 0
+    for time in times {
+        let stamp = (time * num).to_i64()
+        let delta0 = stamp - n * d
+        let delta = delta0 + d
+        if delta0 < 0 && delta > 0 {
+            stamp = n * d
+            delta0 = 0
+            delta = d
+        }
+        if 10 * delta < 0 - 6 * d {
+            result.push(MULTI_NONE)
+            continue
+        }
+        if 10 * delta > 6 * d { n = (2 * stamp + d) / (2 * d) }
+        result.push(((n * d + rate / 2) / rate).to_u64())
+        n += 1
+    }
+    result
+}
+
+priv fn multi_regrid(line: Line, num: u64, den: u64) -> Line fails { Problem } {
+    let times = [line.ticks[i].t for i in 0..line.ticks.len()]
+    let moved = multi_grid(times, num, den)
+    let ticks: Vec<Tick> = []
+    for i in 0..line.ticks.len() {
+        if moved[i] == MULTI_NONE { continue }
+        ticks.push(Tick { t: moved[i], dur: line.ticks[i].dur, idx: line.ticks[i].idx.clone() })
+    }
+    if ticks.is_empty() { fail Problem { message: "no video frames" } }
+    for i in 0..ticks.len() - 1 { ticks[i].dur = ticks[i + 1].t - ticks[i].t }
+    multi_close(move ticks)
+}
+
+// Main pictures, with the latest secondary picture at or before each one drawn on top.
+priv fn multi_overlay_line(main: Line, sec: Line, mode: u64) -> Line fails { Problem } {
+    let last_main = main.ticks[main.ticks.len() - 1].t
+    let last_sec = sec.ticks[sec.ticks.len() - 1].t
+    let ticks: Vec<Tick> = []
+    let j: u64 = 0
+    for i in 0..main.ticks.len() {
+        let t = main.ticks[i].t
+        if mode == 1 && t > last_sec { break }
+        while j < sec.ticks.len() && sec.ticks[j].t <= t { j += 1 }
+        let draw = j > 0 && !(mode == 2 && t > last_sec)
+        let idx = if draw { multi_merge(main.ticks[i].idx, sec.ticks[j - 1].idx) } else { main.ticks[i].idx.clone() }
+        ticks.push(Tick { t, dur: main.ticks[i].dur, idx })
+    }
+    // With repeat, a secondary input that outlives the main one keeps the last main picture.
+    if mode == 0 && last_sec > last_main {
+        let held = main.ticks[main.ticks.len() - 1].idx.clone()
+        for k in 0..sec.ticks.len() {
+            if sec.ticks[k].t <= last_main { continue }
+            ticks.push(Tick { t: sec.ticks[k].t, dur: sec.ticks[k].dur, idx: multi_merge(held, sec.ticks[k].idx) })
+        }
+    }
+    if ticks.is_empty() { fail Problem { message: "no video frames" } }
+    multi_close(move ticks)
+}
+
+// A picture whenever any input changes, once every input has one. Finished inputs keep their last
+// picture, unless `shortest` ends the output with the first input.
+priv fn multi_stack_line(lines: [Line], inputs: [u64], shortest: bool) -> Line fails { Problem } {
+    let start: u64 = 0
+    let stop: u64 = if shortest { MULTI_NONE } else { 0 }
+    let all: Vec<u64> = []
+    for k in inputs {
+        let n = lines[k].ticks.len()
+        start = std.num.max(start, lines[k].ticks[0].t)
+        let last = lines[k].ticks[n - 1].t
+        stop = if shortest { std.num.min(stop, last) } else { std.num.max(stop, last) }
+        for tick in lines[k].ticks { all.push(tick.t) }
+    }
+    all.sort_u64()
+    let times: Vec<u64> = []
+    for t in all {
+        if t < start || t > stop { continue }
+        if times.is_empty() || times[times.len() - 1] != t { times.push(t) }
+    }
+    if times.is_empty() { fail Problem { message: "stacked inputs share no video frames" } }
+    let width = lines[inputs[0]].ticks[0].idx.len()
+    let at = Vec.filled<u64>(inputs.len(), 0)
+    let ticks: Vec<Tick> = []
+    for t in times {
+        let idx = [MULTI_NONE for _ in 0..width]
+        let dur: u64 = 0
+        for lane in 0..inputs.len() {
+            let k = inputs[lane]
+            while at[lane] + 1 < lines[k].ticks.len() && lines[k].ticks[at[lane] + 1].t <= t { at[lane] += 1 }
+            idx = multi_merge(idx, lines[k].ticks[at[lane]].idx)
+            dur = std.num.max(dur, lines[k].ticks[at[lane]].dur)
+        }
+        ticks.push(Tick { t, dur, idx })
+    }
+    for i in 0..ticks.len() - 1 { ticks[i].dur = ticks[i + 1].t - ticks[i].t }
+    multi_close(move ticks)
+}
+
+// Segments one after another. A segment lasts until its pictures end or, when `audio_ms` is given,
+// until its sound ends, whichever is later. `bounds` receives how long the pictures of each segment
+// last: FFmpeg pads short sound up to that, but never pads sound that is longer.
+priv fn multi_concat_line(lines: [Line], inputs: [u64], audio_ms: [u64], mut bounds: Vec<u64>) -> Line {
+    let offset: u64 = 0
+    let ticks: Vec<Tick> = []
+    for s in 0..inputs.len() {
+        let k = inputs[s]
+        for tick in lines[k].ticks {
+            ticks.push(Tick { t: tick.t + offset, dur: tick.dur, idx: tick.idx.clone() })
+        }
+        let length = lines[k].end
+        if !audio_ms.is_empty() { length = std.num.max(length, audio_ms[s]) }
+        offset += length
+        bounds.push(lines[k].end)
+    }
+    Line { ticks, end: offset }
+}
+
+/// Where the sound of a concat segment ends, in milliseconds. FFmpeg measures it in whole pictures
+/// of the output frame rate (`frame_ns` long) and rounds halves up, so 1.3 seconds of sound at
+/// 25 frames per second ends at 1.32 seconds.
+priv fn multi_audio_ms(a: MultiAudio, frame_ns: u64) -> u64 {
+    let ns = a.samples * 1000000000 / a.rate
+    let pictures = (ns + frame_ns / 2) / frame_ns
+    (pictures * frame_ns + 500000) / 1000000
+}
+
+/// Plans `spec` over `clips`. `maps` are the `-map [label]` arguments. With `carry_audio` and no
+/// audio made by the graph, the output keeps the sound of the input with the most channels, the
+/// first one on a tie, like FFmpeg.
+fn multi_plan(spec: str, clips: [MultiClip], maps: [str], carry_audio: bool) -> MultiPlan fails { Problem } {
+    let count = clips.len()
+    if count < 2 || count > 16 { fail Problem { message: "expected 2 to 16 inputs, got $count" } }
+    for clip in clips {
+        if clip.times.is_empty() { fail Problem { message: "input has no video frames" } }
+    }
+    let parsed = graph_parse(spec, true)?
+    let nodes: Vec<MultiNode> = []
+    let lines: Vec<Line> = []
+    for k in 0..count {
+        let size = clips[k].size
+        let probe = probe_rate(clips[k].frame_ns)
+        nodes.push(MultiNode { op: .Source { clip: k }, inputs: [], dst: size, num: probe.num, den: probe.den })
+        lines.push(multi_source(k, clips))
+    }
+    let names: Vec<str> = []
+    for node in parsed {
+        for label in node.outputs {
+            if multi_label(label, count)?.valid { fail Problem { message: "output label [$label] names an input" } }
+            for other in names { if other == label { fail Problem { message: "link label [$label] is defined twice" } } }
+            names.push(label.clone())
+        }
+        for label in node.inputs {
+            if label == "[in" { fail Problem { message: "link labels are required with several inputs" } }
+        }
+    }
+
+    let pads: Vec<MultiPad> = []
+    let video_used = Vec.filled<bool>(count, false)
+    let audio_used = Vec.filled<bool>(count, false)
+    let bounds: Vec<u64> = []
+    let audio_clips: Vec<u64> = []
+    let joined = false
+    let done = Vec.filled<bool>(parsed.len(), false)
+    let left = parsed.len()
+    while left > 0 {
+        let before = left
+        for n in 0..parsed.len() {
+            if done[n] { continue }
+            let text = parsed[n].text.clone()
+            let name = graph_name(text)
+            // Slots hold node ids, or input numbers where `sound` is set.
+            let slots: Vec<u64> = []
+            let sound: Vec<bool> = []
+            let found: Vec<u64> = []
+            for label in parsed[n].inputs {
+                let l = multi_label(label, count)?
+                if l.valid {
+                    slots.push(l.clip)
+                    sound.push(l.audio)
+                    continue
+                }
+                for p in 0..pads.len() {
+                    if pads[p].name == label {
+                        if pads[p].audio { fail Problem { message: "the audio output [$label] cannot feed a filter" } }
+                        slots.push(pads[p].node)
+                        sound.push(false)
+                        found.push(p)
+                    }
+                }
+            }
+            if slots.len() != parsed[n].inputs.len() { continue }
+            for p in found {
+                if pads[p].used { fail Problem { message: "link label [${pads[p].name}] is used twice" } }
+                pads[p].used = true
+            }
+            let ids: Vec<u64> = []
+            for i in 0..slots.len() {
+                let label = parsed[n].inputs[i].clone()
+                if sound[i] {
+                    if name != "concat" { fail Problem { message: "audio link [$label] can only feed concat" } }
+                    if audio_used[slots[i]] { fail Problem { message: "link label [$label] is used twice" } }
+                    audio_used[slots[i]] = true
+                } else if slots[i] < count && multi_label(label, count)?.valid {
+                    if video_used[slots[i]] { fail Problem { message: "link label [$label] is used twice" } }
+                    video_used[slots[i]] = true
+                }
+                ids.push(slots[i])
+            }
+            let first = nodes[ids[0]].dst
+            let made: u64 = 0
+            if name == "concat" {
+                let c = multi_concat(text)?
+                if joined { fail Problem { message: "only one concat is supported" } }
+                joined = true
+                let segments: Vec<u64> = []
+                let audio_ms: Vec<u64> = []
+                let width = c.v + c.a
+                let lead = nodes[ids[0]]
+                let grid_ns = clips[0].frame_ns
+                if lead.den > 0 && lead.num > 0 { grid_ns = (lead.den * 1000000000 + lead.num / 2) / lead.num }
+                for s in 0..c.n {
+                    if sound[s * width] { fail Problem { message: "concat expects the video of a segment before its audio" } }
+                    segments.push(ids[s * width])
+                    if c.a == 1 {
+                        let at = s * width + 1
+                        if !sound[at] {
+                            fail Problem { message: "concat audio inputs must be input streams such as [${parsed[n].inputs[at]}:a]" }
+                        }
+                        let clip = ids[at]
+                        let .Some(audio) = clips[clip].audio else { fail Problem { message: "input $clip has no audio stream" } }
+                        if s > 0 {
+                            let before = clips[audio_clips[0]].audio ?? audio
+                            if before.rate != audio.rate || before.channels != audio.channels {
+                                fail Problem { message: "concat audio inputs must share one sample rate and channel count" }
+                            }
+                        }
+                        audio_clips.push(clip)
+                        audio_ms.push(multi_audio_ms(audio, grid_ns))
+                    }
+                    if nodes[segments[s]].dst.w != first.w || nodes[segments[s]].dst.h != first.h {
+                        fail Problem { message: "concat inputs must have the same size" }
+                    }
+                }
+                let line = multi_concat_line(lines, segments, audio_ms, mut bounds)
+                for s in segments { lines[s] = multi_empty() }
+                nodes.push(MultiNode { op: .Concat, inputs: segments, dst: first, num: 0, den: 0 })
+                lines.push(move line)
+                made = nodes.len() - 1
+            } else if name == "overlay" {
+                let op = multi_overlay(text)?
+                let .Overlay { mode, .. } = op else { fail Problem { message: "invalid overlay" } }
+                let line = multi_overlay_line(lines[ids[0]], lines[ids[1]], mode)?
+                let num = nodes[ids[0]].num
+                let den = nodes[ids[0]].den
+                if den > 0 { line = multi_regrid(line, num, den)? }
+                lines[ids[0]] = multi_empty()
+                lines[ids[1]] = multi_empty()
+                nodes.push(MultiNode { op, inputs: ids, dst: first, num, den })
+                lines.push(move line)
+                made = nodes.len() - 1
+            } else if name == "hstack" || name == "vstack" {
+                let across = name == "hstack"
+                let (_, shortest) = multi_stack(text, name)?
+                let w: u64 = 0
+                let h: u64 = 0
+                for k in ids {
+                    let g = nodes[k].dst
+                    if across && g.h != first.h { fail Problem { message: "hstack inputs must have the same height" } }
+                    if !across && g.w != first.w { fail Problem { message: "vstack inputs must have the same width" } }
+                    if across { w += g.w; h = g.h } else { w = g.w; h += g.h }
+                }
+                let dst = geometry(w, h)?
+                let line = multi_stack_line(lines, ids, shortest)?
+                for k in ids { lines[k] = multi_empty() }
+                let op: MultiOp = if across { .HStack { shortest } } else { .VStack { shortest } }
+                nodes.push(MultiNode { op, inputs: ids, dst, num: 0, den: 0 })
+                lines.push(move line)
+                made = nodes.len() - 1
+            } else {
+                let single = plan(text, first)?
+                let slot = ids[0]
+                let src = first
+                for op in single.filters {
+                    let line = std.mem.replace(mut lines[slot], multi_empty())
+                    let dst = single.dst
+                    nodes.push(MultiNode { op: .Each { op, src }, inputs: [slot], dst, num: nodes[slot].num, den: nodes[slot].den })
+                    lines.push(move line)
+                    slot = nodes.len() - 1
+                    src = dst
+                }
+                made = slot
+            }
+            if lines[made].ticks.len() > MULTI_FRAMES { fail Problem { message: "too many frames" } }
+            let outputs = parsed[n].outputs
+            pads.push(MultiPad { name: outputs[0].clone(), node: made, audio: false, used: false })
+            if name == "concat" && outputs.len() > 1 {
+                pads.push(MultiPad { name: outputs[1].clone(), node: MULTI_NONE, audio: true, used: false })
+            }
+            done[n] = true
+            left -= 1
+        }
+        if left == before {
+            for n in 0..parsed.len() {
+                if done[n] { continue }
+                for label in parsed[n].inputs {
+                    let known = multi_label(label, count)?.valid
+                    for name in names { if name == label { known = true } }
+                    if !known { fail Problem { message: "link label [$label] is not defined" } }
+                }
+            }
+            fail Problem { message: "filter graph has a cycle" }
+        }
+    }
+    for k in 0..count {
+        if !video_used[k] && !audio_used[k] { fail Problem { message: "input $k is not used by the graph" } }
+    }
+
+    // Outputs are the pads nothing reads. Labeled ones need a matching -map and the reverse.
+    let open: Vec<u64> = []
+    for p in 0..pads.len() { if !pads[p].used { open.push(p) } }
+    let mapped = Vec.filled<bool>(pads.len(), false)
+    if maps.is_empty() {
+        for p in open {
+            if !pads[p].name.starts_with("[") { fail Problem { message: "output label [${pads[p].name}] needs a matching -map" } }
+        }
+    } else {
+        for text in maps {
+            if text.len() < 3 || !text.starts_with("[") || !text.ends_with("]") {
+                fail Problem { message: "-map $text is not supported with several inputs, use an output label such as [v]" }
+            }
+            let label = text[1..text.len() - 1].clone()
+            let hit = false
+            for p in open {
+                if pads[p].name == label {
+                    if mapped[p] { fail Problem { message: "-map $text is repeated" } }
+                    mapped[p] = true
+                    hit = true
+                }
+            }
+            if !hit { fail Problem { message: "-map $text matches no filter output" } }
+        }
+        for p in open {
+            if !mapped[p] { fail Problem { message: "filter output [${pads[p].name}] is not mapped" } }
+        }
+    }
+    let root = MULTI_NONE
+    let videos: u64 = 0
+    let sounds: u64 = 0
+    for p in open {
+        if pads[p].audio { sounds += 1 } else { videos += 1; root = pads[p].node }
+    }
+    if videos != 1 { fail Problem { message: "filter graph must leave exactly one video output, got $videos" } }
+
+    let carry = MULTI_NONE
+    if sounds == 0 && carry_audio {
+        let best: u64 = 0
+        for k in 0..count {
+            if clips[k].audio is .Some(a) && a.channels > best { best = a.channels; carry = k }
+        }
+    }
+    let frame_ns = clips[0].frame_ns
+    if nodes[root].den > 0 && nodes[root].num > 0 {
+        frame_ns = (nodes[root].den * 1000000000 + nodes[root].num / 2) / nodes[root].num
+    }
+    let dst = nodes[root].dst
+    let Line { ticks, .. } = std.mem.replace(mut lines[root], multi_empty())
+    MultiPlan { nodes, root, ticks, dst, frame_ns, bounds, audio_clips, carry }
+}

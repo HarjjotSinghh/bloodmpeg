@@ -1,0 +1,254 @@
+namespace app
+
+// Runs a filter graph over several MP4 inputs: overlay, hstack, vstack and concat. The planner
+// decides which pictures make each output picture. This file opens the inputs, reads them in step,
+// draws the pictures and joins the sound. Inputs are read forward only, so memory does not grow
+// with their length.
+
+priv struct MultiArgs { paths: Vec<str>, graph: str, maps: Vec<str>, rest: Vec<str> }
+
+priv fn multi_has(text: str, needle: str) -> bool {
+    if needle.len() > text.len() { return false }
+    for i in 0..text.len() - needle.len() + 1 {
+        if text[i..i + needle.len()] == needle { return true }
+    }
+    false
+}
+
+// Options that do not take a value.
+priv fn multi_flag_key(key: str) -> bool { key == "-an" || key == "-vn" }
+
+/// True when `args` use video from a second input in a graph, which only this file can run.
+/// Graphs that mix sound with amix, and graphs that only read the first video, stay with the
+/// single-input code.
+fn multi_call(args: [str]) -> bool {
+    if args.len() < 3 { return false }
+    let end = args.len() - 1
+    let inputs: u64 = 0
+    let graph = ""
+    let i: u64 = 0
+    while i < end {
+        let key = args[i]
+        i += 1
+        if multi_flag_key(key) { continue }
+        if i >= end { break }
+        let value = args[i]
+        i += 1
+        if key == "-i" { inputs += 1 }
+        if key == "-filter_complex" { graph = value.clone() }
+    }
+    if inputs < 2 || graph.is_empty() { return false }
+    let labels: Vec<str> = []
+    let start = try { graph_labels(graph, 0, mut labels)? } catch { Problem { .. } => return false }
+    if graph[start..graph.len()].starts_with("amix") { return false }
+    if multi_has(graph, "concat") { return true }
+    for k in 1..AMIX_MAX {
+        if multi_has(graph, "[$k:v") || multi_has(graph, "[$k]") { return true }
+    }
+    false
+}
+
+priv fn multi_args(args: [str]) -> MultiArgs fails { Problem } {
+    let end = args.len() - 1
+    let out = MultiArgs { paths: [], graph: "", maps: [], rest: [] }
+    let i: u64 = 0
+    while i < end {
+        let key = args[i]
+        i += 1
+        if key == "-vn" { fail Problem { message: "-vn is not supported with several video inputs" } }
+        if multi_flag_key(key) { out.rest.push(key.clone()); continue }
+        if i == end || args[i].is_empty() { fail Problem { message: "missing value for $key" } }
+        let value = args[i]
+        i += 1
+        if key == "-i" {
+            if out.paths.len() >= AMIX_MAX { fail Problem { message: "too many inputs" } }
+            out.paths.push(value.clone())
+            if out.paths.len() == 1 { out.rest.push(key.clone()); out.rest.push(value.clone()) }
+        } else if key == "-filter_complex" {
+            if !out.graph.is_empty() { fail Problem { message: "repeated option -filter_complex" } }
+            out.graph = value.clone()
+        } else if key == "-map" {
+            out.maps.push(value.clone())
+        } else if key == "-ss" || key == "-t" || key == "-vf" || key == "-af" || key == "-ar" || key == "-ac" ||
+            key == "-hwaccel" || key == "-hls_time" {
+            fail Problem { message: "$key is not supported with several video inputs" }
+        } else if key == "-c" {
+            fail Problem { message: "-c is not supported with several video inputs, use -c:v or -c:a" }
+        } else {
+            out.rest.push(key.clone())
+            out.rest.push(value.clone())
+        }
+    }
+    out.rest.push(args[end].clone())
+    out
+}
+
+// Number of PCM frames decode_audio returns for the track.
+priv fn multi_samples(track: mp4read.Audio) -> u64 fails { Problem } {
+    let rate = track.rate
+    if rate == 0 { fail Problem { message: "invalid audio rate" } }
+    let samples = track.packets.len() * 1024
+    let start = track.delay_ns / 1000000000 * rate +
+        (track.delay_ns % 1000000000 * rate + 500000000) / 1000000000
+    let padding = (track.padding_ns * rate + 500000000) / 1000000000
+    if start + padding >= samples { fail Problem { message: "invalid AAC trim" } }
+    samples - padding - start
+}
+
+priv fn multi_pad(mut pcm: Vec<u8>, bytes: u64) {
+    if pcm.len() < bytes {
+        pcm.reserve(bytes - pcm.len())
+        while pcm.len() < bytes { pcm.push(0) }
+    }
+}
+
+// The sound of every segment, one after another. Sound shorter than the pictures of its segment is
+// padded with silence up to `bounds`, the length of those pictures. Longer sound stays as it is, so
+// the next segment starts right after it, while its pictures start on the output frame grid.
+// The last segment stays as long as it is.
+priv fn multi_sound(tracks: Vec<mp4read.Audio>, bounds: [u64], o: Options) -> mp4read.Audio fails { Problem } {
+    let out: Vec<u8> = []
+    let rate: u64 = 0
+    let channels: u64 = 0
+    for s in 0..tracks.len() {
+        let wav = try { decode_audio(tracks[s])? }
+            catch { Problem { message } => fail Problem { message }, e => fail Problem { message: "PCM conversion: $e" } }
+        let pcm = read_wav(wav)?
+        if s == 0 { rate = pcm.rate; channels = pcm.channels }
+        if pcm.rate != rate || pcm.channels != channels {
+            fail Problem { message: "concat audio inputs must share one sample rate and channel count" }
+        }
+        let frame = channels * 2
+        if out.len() + pcm.bytes.len() > LIMIT { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+        let start = out.len()
+        for b in pcm.bytes { out.push(b) }
+        if s + 1 < tracks.len() {
+            let target = start + (bounds[s] * rate + 500) / 1000 * frame
+            if target > LIMIT { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+            multi_pad(mut out, target)
+        }
+    }
+    encode_pcm(write_wav(out, rate, channels)?, o)?
+}
+
+// One picture of the output: evaluates the nodes in order, freeing each input once it is used.
+priv fn multi_frame(plan: MultiPlan, sizes: Vec<Geometry>, mut feeds: Vec<Feed>, tick: Tick) -> Vec<u8>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let frames: Vec<Vec<u8>> = []
+    for n in 0..plan.nodes.len() {
+        let node = plan.nodes[n]
+        let made: Vec<u8> = match node.op {
+            .Source { clip } => if tick.idx[clip] == MULTI_NONE { [] } else { feed_frame(mut feeds[clip], tick.idx[clip])? },
+            .Each { op, src } => {
+                let a = std.mem.replace(mut frames[node.inputs[0]], [])
+                if a.is_empty() { [] } else { transform(a, src, node.dst, op) }
+            },
+            .Overlay { x, y, .. } => {
+                let main = std.mem.replace(mut frames[node.inputs[0]], [])
+                let top = std.mem.replace(mut frames[node.inputs[1]], [])
+                if main.is_empty() || top.is_empty() { main } else {
+                    graph_draw(main, sizes[node.inputs[0]], top, sizes[node.inputs[1]], x, y)
+                }
+            },
+            .HStack { .. } => multi_join(frames, node, sizes, true)?,
+            .VStack { .. } => multi_join(frames, node, sizes, false)?,
+            .Concat => {
+                let found: Vec<u8> = []
+                for k in node.inputs {
+                    let f = std.mem.replace(mut frames[k], [])
+                    if !f.is_empty() && found.is_empty() { found = f }
+                }
+                found
+            },
+        }
+        // Stacked inputs were read in place, so free them here.
+        if node.op is .HStack { .. } || node.op is .VStack { .. } {
+            for k in node.inputs { frames[k] = [] }
+        }
+        frames.push(move made)
+    }
+    std.mem.replace(mut frames[plan.root], [])
+}
+
+priv fn multi_join(frames: Vec<Vec<u8>>, node: MultiNode, sizes: Vec<Geometry>, across: bool) -> Vec<u8> fails { Problem } {
+    for k in node.inputs {
+        if frames[k].is_empty() { fail Problem { message: "a stacked input has no picture yet" } }
+    }
+    let step = GraphStep { op: if across { .HStack } else { .VStack }, inputs: node.inputs.clone(), dst: node.dst }
+    graph_stack(frames, step, sizes, across)
+}
+
+/// Runs the graph of `args` and writes the output file.
+fn multi_run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, vtenc.Native } fails { Problem, std.sys.IoError } {
+    try { multi_work(args)? }
+    catch {
+        Problem { message } => fail Problem { message },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        avcenc.Error { reason } => fail Problem { message: "H.264 encoder: $reason" },
+        avcquant.Error { reason } => fail Problem { message: "H.264 encoder: $reason" },
+        vtenc.Error { reason } => fail Problem { message: "hardware encoder: $reason" },
+        mp4write.Error { reason } => fail Problem { message: "MP4 muxer: $reason" },
+        _ => fail Problem { message: "FFV1 encoding failed" }
+    }
+}
+
+priv fn multi_work(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, mp4write.Error, std.sys.IoError } {
+    let parsed = multi_args(args)?
+    if parsed.graph.is_empty() { fail Problem { message: "expected -filter_complex" } }
+    let o = options(parsed.rest)?
+    if o.to_pipe() || o.live() || o.audio_only || o.raw_output() || (o.format != "mp4" && o.format != "mkv") {
+        fail Problem { message: "several video inputs write MP4 or MKV files only" }
+    }
+    if o.video != "h264" && o.video != "ffv1" { fail Problem { message: "expected an H.264 or FFV1 encoder" } }
+    if o.hardware || o.edits_pcm() { fail Problem { message: "this option is not supported with several video inputs" } }
+    let output = o.output.clone()
+    if std.sys.Fs.exists(output)? { fail Problem { message: "output already exists: $output" } }
+
+    let count = parsed.paths.len()
+    let feeds: Vec<Feed> = []
+    let clips: Vec<MultiClip> = []
+    let tracks: Vec<Option<mp4read.Audio>> = []
+    for path in parsed.paths {
+        let feed = feed_open(path, LIMIT / count)?
+        let track = feed.index.audio.take()
+        let audio: Option<MultiAudio> = if track is .Some(a) {
+            .Some(MultiAudio { rate: a.rate, channels: a.channels, samples: multi_samples(a)? })
+        } else { .None }
+        clips.push(MultiClip { size: feed.size, times: feed.order.clone(), frame_ns: feed.index.frame_ns, audio })
+        tracks.push(move track)
+        feeds.push(move feed)
+    }
+    let plan = multi_plan(parsed.graph, clips, parsed.maps, !o.no_audio && parsed.maps.is_empty())?
+    if o.no_audio && !plan.audio_clips.is_empty() { fail Problem { message: "-an conflicts with a mapped audio output" } }
+    if o.audio == "copy" && !plan.audio_clips.is_empty() { fail Problem { message: "joined audio requires AAC encoding, not copy" } }
+
+    let audio: Option<mp4read.Audio> = .None
+    if !plan.audio_clips.is_empty() {
+        let used: Vec<mp4read.Audio> = []
+        for clip in plan.audio_clips {
+            let .Some(track) = std.mem.replace(mut tracks[clip], .None) else { fail Problem { message: "input $clip has no audio stream" } }
+            used.push(move track)
+        }
+        audio = .Some(multi_sound(used, plan.bounds, o)?)
+    } else if plan.carry != MULTI_NONE {
+        if std.mem.replace(mut tracks[plan.carry], .None) is .Some(track) {
+            audio = .Some(transcode_audio(move track, o)?)
+        }
+    }
+
+    let sizes = [plan.nodes[i].dst for i in 0..plan.nodes.len()]
+    let encoder = sink(o, plan.dst, plan.frame_ns, move audio)?
+    defer Sink.close(move encoder)
+    for i in 0..plan.ticks.len() {
+        let pixels = multi_frame(plan, sizes, mut feeds, plan.ticks[i])?
+        if pixels.len() != plan.dst.bytes() { fail Problem { message: "invalid frame length" } }
+        encoder.push(move pixels, plan.ticks[i].t * 1000000, plan.ticks[i].dur * 1000000)?
+    }
+    let result = encoder.finish()?
+    if !o.metadata.is_empty() { result = write_tags(move result, o.metadata)? }
+    let fd = std.sys.Fs.open(output, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, result)?
+    std.sys.Stdio.eprintln("wrote $output (${result.len()} bytes)")
+}
