@@ -142,11 +142,13 @@ for song in ("song.m4a", "song.wav"):
                 "128k", "-pix_fmt", "yuv420p", "-shortest"]
         run = bmpeg("-y", *line, "bm.mp4")
         ours = lengths("bm.mp4") if run.returncode == 0 else run.stderr
-        # FFmpeg sometimes encodes more pictures, up to 88 instead of 42 next to the WAV file: that depends on how its
-        # threads happen to run. The shortest of a few runs is the one that ends with the sound.
+        # FFmpeg sometimes encodes more pictures, up to 104 instead of 57: that depends on how its threads happen to
+        # run. Reading at the speed of the film (-re) keeps the picture and the sound together. The shortest of a few
+        # runs is the one that ends with the sound.
+        paced = ["-re", *line[:line.index("cover.png") + 1], "-re", *line[line.index("cover.png") + 1:]]
         theirs = None
         for _ in range(8):
-            ffmpeg(*line, "ff.mp4")
+            ffmpeg(*paced, "ff.mp4")
             theirs = min(theirs or lengths("ff.mp4"), lengths("ff.mp4"))
             if theirs[0][:2] == ours[0][:2]:
                 break
