@@ -68,6 +68,16 @@ struct Picture {
     chroma: [i64; 120]
     /// A level was too large for its code.
     clipped: bool
+    /// What each macroblock of the picture is, for the contexts of CABAC: its kind (CK_*), coded
+    /// block pattern, chroma prediction mode, which DC blocks had levels (bit 0 luma, 1 and 2
+    /// chroma) and the sizes of its motion vector differences, four to a macroblock.
+    kinds: Vec<u8>
+    cbps: Vec<u8>
+    cmodes: Vec<u8>
+    dcs: Vec<u8>
+    mvds: Vec<u8>
+    /// The last macroblock coded had a QP change that was not zero.
+    delta_nz: bool
 }
 
 fn Picture.new(cols: u64, rows: u64, qp: i64) -> Picture {
@@ -85,6 +95,8 @@ fn Picture.new(cols: u64, rows: u64, qp: i64) -> Picture {
         grid: Vec.filled(blocks, unused_pair()), column: Vec.filled(blocks, unused_pair()), poc: 0, poc0: 0, poc1: 0
         skipped: 0
         luma: [0; 256], luma_dc: [0; 16], chroma_dc: [0; 8], chroma: [0; 120], clipped: false
+        kinds: Vec.filled(cols * rows, CK_SKIP), cbps: Vec.filled(cols * rows, 0), cmodes: Vec.filled(cols * rows, 0)
+        dcs: Vec.filled(cols * rows, 0), mvds: Vec.filled(cols * rows * 4, 0), delta_nz: false
     }
     p.set_qp(qp)
     p
@@ -120,11 +132,12 @@ fn Picture.code(mut p: Picture, mut b: Bits, source: [u8], key: bool, qp: i64, l
     p.base = qp
     p.prev = qp
     p.skipped = 0
+    p.delta_nz = false
     for my in 0..p.rows {
         for mx in 0..p.cols { p.macroblock(mut b, source, mx, my, key)? }
         if b.pos > limit && my + 1 < p.rows { return my + 1 }
     }
-    if p.skipped > 0 { b.ue(p.skipped) }
+    if !b.cabac && p.skipped > 0 { b.ue(p.skipped) }
     p.rows
 }
 
@@ -170,6 +183,7 @@ fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u6
             // Without a residual the macroblock keeps the QP before it.
             p.set_qp(p.prev)
             p.record(mx, my, false, still)
+            p.skip_done(mut b, mx, my, 11)
             return
         }
         kind = .Inter
@@ -200,6 +214,7 @@ fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u6
             // Without a residual the macroblock keeps the QP before it.
             p.set_qp(p.prev)
             p.record(mx, my, false, still)
+            p.skip_done(mut b, mx, my, 11)
             return
         }
     } else {
@@ -209,27 +224,39 @@ fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u6
     }
     p.motion[index] = motion
 
+    let mark = b.mark()
+    p.clear_mvd(mx, my)
     if !key {
-        b.ue(p.skipped)
+        if b.cabac { p.c_skip_flag(mut b, mx, my, 11, 0) } else { b.ue(p.skipped) }
         p.skipped = 0
     }
     let extra: u64 = if key { 0 } else { 5 }
     if kind == .Inter {
-        b.ue(0) // P_L0_16x16
-        b.se(vector.x - pred.x)
-        b.se(vector.y - pred.y)
+        if b.cabac {
+            c_p_inter(mut b)
+            p.c_mvd(mut b, mx, my, 0, vector.x - pred.x)
+            p.c_mvd(mut b, mx, my, 1, vector.y - pred.y)
+        } else {
+            b.ue(0) // P_L0_16x16
+            b.se(vector.x - pred.x)
+            b.se(vector.y - pred.y)
+        }
     } else { p.write_intra(mut b, mx, my, extra, kind, large, pattern, chroma_mode) }
     p.body(mut b, mx, my, kind, pattern)?
 
     if p.clipped || b.pos - start > MAX_MB_BITS {
-        b.rewind(start)
+        b.restore(mark)
         p.prev = before
-        if !key { b.ue(skipped) }
-        b.ue(extra + 25)
+        if !key {
+            if b.cabac { p.c_skip_flag(mut b, mx, my, 11, 0) } else { b.ue(skipped) }
+        }
+        if b.cabac { p.c_intra_type(mut b, mx, my, extra, CK_PCM, 0, 0) } else { b.ue(extra + 25) }
         p.pcm(mut b, source, mx, my)
+        p.c_end(mut b, mx, my)
         return
     }
     p.record(mx, my, kind != .Inter, motion)
+    p.end_mb(mut b, mx, my, ck_of(kind), pattern, chroma_mode)
 }
 
 /// Intra_4x4 modes of a macroblock go back to DC, which is also what its neighbours predict from it.
@@ -274,6 +301,14 @@ fn Picture.intra_residual(mut p: Picture, source: [u8], mx: u64, my: u64, kind: 
 /// Writes the type of an intra macroblock, which counts from `extra` in the table of the slice
 /// type, then its prediction modes.
 fn Picture.write_intra(p: Picture, mut b: Bits, mx: u64, my: u64, extra: u64, kind: Kind, large: u64, pattern: u64, chroma_mode: u64) {
+    if b.cabac {
+        p.c_intra_type(mut b, mx, my, extra, if kind == .Large { CK_I16 } else { CK_NXN }, large, pattern)
+        if kind != .Large {
+            for i in 0..16 { p.c_mode(mut b, (my * 4 + by(i)) * p.cols * 4 + mx * 4 + bx(i)) }
+        }
+        p.c_chroma(mut b, mx, my, chroma_mode)
+        return
+    }
     if kind == .Large {
         b.ue(extra + 1 + large + 4 * (pattern / 16) + (if pattern % 16 != 0 { 12 } else { 0 }))
     } else {
@@ -285,6 +320,10 @@ fn Picture.write_intra(p: Picture, mut b: Bits, mx: u64, my: u64, extra: u64, ki
 
 /// Writes the coded block pattern, the QP change and the residual of a macroblock.
 fn Picture.body(mut p: Picture, mut b: Bits, mx: u64, my: u64, kind: Kind, pattern: u64) fails { Error } {
+    if b.cabac {
+        p.c_body(mut b, mx, my, kind, pattern)
+        return
+    }
     if kind != .Large {
         let table = if kind == .Inter { INTER_PATTERN } else { INTRA_PATTERN }
         let code: u64 = 0
@@ -301,6 +340,10 @@ fn Picture.body(mut p: Picture, mut b: Bits, mx: u64, my: u64, kind: Kind, patte
 /// Codes a macroblock as raw samples, which is exact and never too long.
 fn Picture.pcm(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64) {
     while b.pos % 8 != 0 { b.put(0, 1) }
+    p.note(mx, my, CK_PCM, 47, 0)
+    p.dcs[my * p.cols + mx] = 7
+    p.clear_mvd(mx, my)
+    p.delta_nz = false
     let w = p.cols * 16
     let area = w * p.rows * 16
     for c in 0..3 {
@@ -316,6 +359,7 @@ fn Picture.pcm(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64) {
         for i in 0..n * n { p.counts[c][(my * n + i / n) * p.cols * n + mx * n + i % n] = 16 }
     }
     b.pos += 384 * 8
+    if b.cabac { b.restart() }
     p.motion[my * p.cols + mx] = Motion { inter: false, x: 0, y: 0 }
     for i in 0..16 {
         let at = (my * 4 + i / 4) * p.cols * 4 + mx * 4 + i % 4
