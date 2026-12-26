@@ -1,4 +1,5 @@
 """Byte-exact camera layout tests for YVYU422 rawvideo."""
+from functools import lru_cache
 from pathlib import Path
 import subprocess
 import sys
@@ -43,6 +44,32 @@ def mismatch_422(got, want, w, h, layout):
     actual = got[offset] if offset < len(got) else "EOF"
     return (f"{layout} offset={offset} frame={frame} row={row} pair={pair} role={role} "
             f"expected={expected} actual={actual} padding_only={padding_only}")
+
+
+@lru_cache(maxsize=None)
+def neutral_padding(src, dst):
+    # FFmpeg's scalar packer writes 128 in the unused Y slot. Some SIMD
+    # packers repeat the last luma. Determine which with a separate 1x1
+    # frame, never from the image under test or from bmpeg's output.
+    def pixel(layout, pad):
+        return bytes({"yuv422p": (31, 67, 97), "yuyv422": (31, 67, pad, 97),
+                      "uyvy422": (67, 31, 97, pad), "yvyu422": (31, 97, pad, 67)}[layout])
+
+    got = run("ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", src,
+              "-video_size", "1x1", "-i", "-", "-pix_fmt", dst, "-f", "rawvideo", "-",
+              data=pixel(src, 199))
+    assert got in (pixel(dst, 31), pixel(dst, 128)), ("FFmpeg padding probe", src, dst, got)
+    return got == pixel(dst, 128)
+
+
+def ffmpeg_422_expected(expected, w, src, dst):
+    if w % 2 == 0 or src == dst or dst == "yuv422p" or not neutral_padding(src, dst):
+        return expected
+    stride = 2 * (w + 1)
+    offset = stride - (1 if dst == "uyvy422" else 2)
+    packed = bytearray(expected)
+    packed[offset::stride] = bytes([128]) * (len(packed) // stride)
+    return packed
 
 
 def fixtures(w, h, padded):
@@ -90,15 +117,16 @@ def verify(binary, folder):
                 back = ["-pix_fmt", dst, "-f", "rawvideo"]
                 expected = data if src == dst else canonical[dst]
                 reference = run("ffmpeg", "-v", "error", *front, "-", *back, "-", data=data)
-                assert reference == expected, (
-                    "FFmpeg byte order and padding", label, mismatch_422(reference, expected, w, h, dst))
+                oracle = ffmpeg_422_expected(expected, w, src, dst)
+                assert reference == oracle, (
+                    "FFmpeg byte order and padding", label, mismatch_422(reference, oracle, w, h, dst))
                 got = run(binary, *front, "pipe:0", *back, "pipe:1", data=data)
-                assert got == reference, ("pipe", label, mismatch_422(got, reference, w, h, dst))
+                assert got == expected, ("pipe", label, mismatch_422(got, expected, w, h, dst))
                 run(binary, "-y", *front, source, *back, output)
                 saved = output.read_bytes()
-                assert saved == reference, ("file", label, mismatch_422(saved, reference, w, h, dst))
+                assert saved == expected, ("file", label, mismatch_422(saved, expected, w, h, dst))
                 first = run(binary, *front, "-", "-frames:v", "1", *back, "-", data=data)
-                one = reference[:len(reference)//3]
+                one = expected[:len(expected)//3]
                 assert first == one, ("first frame", label, mismatch_422(first, one, w, h, dst))
                 cases += 4
     return cases

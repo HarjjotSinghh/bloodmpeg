@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from raw_yvyu import mismatch_422
+from raw_yvyu import ffmpeg_422_expected, mismatch_422
 
 bmpeg = str(Path(sys.argv[1]).resolve())
 formats = "rgb24 bgr24 rgba bgra gray yuv420p yuv422p yuv444p nv12 nv21".split()
@@ -492,7 +492,7 @@ def capture_422():
                 label = (w, h, src, dst)
                 back = ["-pix_fmt", dst, *raw]
                 ref = raw_reference(w, h, src, dst, data)
-                compare_422(ref, expected, ("FFmpeg 422", label), w, h, dst)
+                compare_422(ref, ffmpeg_422_expected(expected, w, src, dst), ("FFmpeg 422", label), w, h, dst)
                 got = run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data)
                 compare_422(got, expected, ("pipe 422", label), w, h, dst)
                 run(bmpeg, "-y", *front, "capture.in", *back, "capture.out")
