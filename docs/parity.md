@@ -48,7 +48,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MPEG-TS over UDP, RTP and TCP | partial | `net_streams.py` | An output is made in full before it is sent. No RTCP |
 | RTMP | partial | `rtmp.py` | Publish and receive, including listen mode. Packet copy for AVC and HEVC, live H.264 encoding from indexed AVC MP4. Input uses a temporary FLV up to 16 GiB. No encrypted or tunnelled RTMP |
 | RTSP input | partial | `rtsp.py` | Interleaved TCP or unicast UDP with H.264 or single-layer HEVC and AAC. Local packet copy to MP4, MKV or MPEG-TS. H.264 and HEVC B-frame cuts from the start are tested over TCP and UDP to MP4 and MKV. RTP omits decode timestamps, so reconstructed HEVC timing can differ from the original file or FFmpeg's RTSP client. HEVC needs stable parameter sets and an initial random-access picture. UDP accepts reordering and identical duplicates within a 32-packet window from the control peer on consecutive ports. Each track holds up to 512 KiB of queued data and waits up to 200 ms for a missing packet. No authentication or RTSP output |
-| SRT | partial | `srt_streams.py` | MPEG-TS caller output through optional system libsrt-gnutls 1.5 on x86-64 and arm64 Linux. Numeric addresses and localhost only. The complete file is prepared before sending. No receiving, listener mode or encryption |
+| SRT | partial | `srt_streams.py`, `srt_receive.py` | MPEG-TS caller input and output through optional system libsrt-gnutls 1.5 on x86-64 and arm64 Linux. Numeric addresses and localhost only. Input is saved before conversion and output is prepared before sending. No listener mode or encryption |
 
 ## Video codecs
 
