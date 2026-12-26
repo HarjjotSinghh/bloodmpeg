@@ -212,6 +212,39 @@ def chain_with_filters():
     return 4
 
 
+def silence_lines(stderr):
+    """The silence_start/silence_end lines of a stderr text, without the [filter @ address] tag."""
+    return [line.split("] ", 1)[1] for line in stderr.decode().splitlines() if "silence_" in line]
+
+
+def silence_cases():
+    """silencedetect prints the same event lines as FFmpeg: times, durations, mono and the end."""
+    stereo = work / "s44.wav"
+    tail = work / "tail.wav"
+    write_wav(tail, 1, 8000, tone(1, 8000, 1.0, 9)[:8000] + [0] * 4000)
+    cases = [
+        (stereo, "silencedetect", []),
+        (stereo, "silencedetect=n=-30dB:d=0.1", []),
+        (stereo, "silencedetect=noise=0.01:duration=0.05", []),
+        (stereo, "silencedetect=n=-40dB:d=0.1:mono=1", []),
+        (tail, "silencedetect=n=-50dB:d=0.1", []),
+        (tail, "volume=0.5,silencedetect=n=-40dB:d=0.2", []),
+        (stereo, "silencedetect=n=-30dB:d=0.1", ["-ss", "0.3"]),
+        (tail, "silencedetect=n=1:d=0.01", []),
+    ]
+    for source, spec, before in cases:
+        want = subprocess.run(["ffmpeg", "-nostdin", "-v", "info", "-y", *before, "-i", str(source), "-af", spec,
+                               str(work / "sd_ffmpeg.wav")], capture_output=True, timeout=120,
+                              stdin=subprocess.DEVNULL)
+        assert want.returncode == 0, (spec, want.stderr)
+        (work / "sd_bmpeg.wav").unlink(missing_ok=True)
+        got = bmpeg(*before, "-i", str(source), "-af", spec, str(work / "sd_bmpeg.wav"))
+        assert silence_lines(got.stderr) == silence_lines(want.stderr), (
+            spec, silence_lines(got.stderr), silence_lines(want.stderr))
+    print(f"ok {len(cases)} silencedetect report cases")
+    return len(cases)
+
+
 def flac_output():
     """The filtered samples survive a FLAC round trip and the channel count follows `pan`."""
     stereo = work / "s44.wav"
@@ -277,7 +310,7 @@ def main():
         write_wav(work / "neg.wav", 2, 8000, [rng.choice([-32768, -20001, -3, -2, -1, 0, 1, 2, 5, 17000, 32767])
                                               for _ in range(4000)] * 1)
         total = (exact_cases() + biquad_cases() + resample_cases() + chain_with_filters()
-                 + flac_output() + refusals())
+                 + silence_cases() + flac_output() + refusals())
         print(f"ok {total} cases")
 
 
