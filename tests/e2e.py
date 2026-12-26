@@ -730,6 +730,7 @@ def mkv_subtitles():
     suite("mkv_subtitles.py")
     suite("mkv_keep.py")
     suite("mkv_sound.py")
+    suite("sound_mux.py")
     suite("webm_sound.py")
     suite("subs_tracks.py")
     suite("mov_finish.py")
