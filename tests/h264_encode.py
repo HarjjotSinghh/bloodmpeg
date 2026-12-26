@@ -24,12 +24,14 @@ WIDTH, HEIGHT, FRAMES, RATE = 320, 180, 36, 25
 FACTORS = (17, 23, 29, 35)
 # B pictures between anchors in the measured streams.
 BFRAMES = "2"
+# The entropy coder of the measured streams. CABAC is what a Main profile encoder is judged on.
+CODER = "cabac"
 PRESETS = ("ultrafast", "veryfast", "medium")
 # bmpeg's mean rate difference from x264 at equal PSNR, in percent, may not exceed these. They
 # sit a little above what the encoder measures, so only a real regression crosses them.
-FLOORS = {"ultrafast": -10.0, "veryfast": 36.0, "medium": 56.0}
+FLOORS = {"ultrafast": -20.0, "veryfast": 18.0, "medium": 35.0}
 # The same for SSIM. SSIM is taken as -10 log10(1 - ssim) so that it spreads like PSNR.
-SSIM_FLOORS = {"ultrafast": -20.0, "veryfast": 34.0, "medium": 54.0}
+SSIM_FLOORS = {"ultrafast": -30.0, "veryfast": 16.0, "medium": 33.0}
 
 
 def run(*args, timeout=300, env=None):
@@ -129,7 +131,7 @@ def quality(stream, source):
 def encode_bmpeg(source, factor, stream, *extra):
     Path(stream).unlink(missing_ok=True)
     start = time.perf_counter()
-    bmpeg("-i", source, "-crf", factor, "-bframes", BFRAMES, *extra, "-f", "h264", stream)
+    bmpeg("-i", source, "-crf", factor, "-bframes", BFRAMES, "-coder", CODER, *extra, "-f", "h264", stream)
     return time.perf_counter() - start
 
 
@@ -269,7 +271,7 @@ def check_refusals(folder, clips):
     source = clips["motion"]
     for args in (("-crf", "52"), ("-crf", "23", "-qp", "20"), ("-crf", "23", "-b:v", "1M"),
                  ("-crf", "x"), ("-crf", "23", "-bframes", "4"), ("-crf", "23", "-bframes", "1", "-b:v", "1M"),
-                 ("-bframes", "1", "-qp", "0"), ("-crf", "23", "-bframes", "1", "-f", "mpegts")):
+                 ("-bframes", "1", "-qp", "0"), ("-crf", "23", "-coder", "arith"), ("-qp", "0", "-coder", "cabac"), ("-crf", "23", "-bframes", "1", "-f", "mpegts")):
         result = subprocess.run([binary, "-i", source, *args, folder / "refused.mp4"],
                                 capture_output=True, env={**os.environ, "PATH": "/nonexistent"})
         assert result.returncode != 0 and b"bmpeg:" in result.stderr, (args, result.stderr)
@@ -284,6 +286,13 @@ def main():
         check_decoding(folder, clips, "-crf", "23")
         for between in ("1", "3"):
             check_decoding(folder, clips, "-crf", "23", "-bframes", between, label=f"crf-b{between}")
+        # CABAC: pictures of every kind, a quantizer so low that macroblocks fall back to raw samples,
+        # a fixed quantizer with short GOPs, and a bitrate target.
+        check_decoding(folder, clips, "-crf", "23", "-coder", "cabac", label="cabac")
+        check_decoding(folder, clips, "-crf", "23", "-bframes", "2", "-coder", "cabac", label="cabac-b2")
+        check_decoding(folder, clips, "-crf", "3", "-bframes", "3", "-coder", "cabac", label="cabac-low")
+        check_decoding(folder, clips, "-qp", "30", "-g", "7", "-coder", "cabac", label="cabac-qp")
+        check_decoding(folder, clips, "-b:v", "300k", "-coder", "cabac", label="cabac-rate")
         table, seconds = measure(folder, clips)
         show(table, seconds)
         if not report_only:
