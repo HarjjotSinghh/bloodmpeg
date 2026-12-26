@@ -103,13 +103,25 @@ def still(out, size, *options, alpha=False, source="testsrc", number=0):
     t.ffmpeg("-f", "lavfi", "-i", look, "-pix_fmt", layout, "-c:v", "libwebp", *options, "-frames:v", "1", "-update", "1", out)
 
 
+def webp_rgb(path, size, alpha=False):
+    """Decode YUV and opacity independently of the host RGB rounding."""
+    w, h = map(int, size.split("x"))
+    native = t.planes(path, "rgba" if alpha else "rgb24")
+    if size == "1x2":
+        return native
+    raw = t.planes(path, "yuva420p" if alpha else "yuv420p")
+    expected = t.rgb601(raw, w, h, alpha)
+    t.check_rgb601(expected, native, alpha)
+    return expected
+
+
 def check_stills(work):
     """Lossy pictures with and without opacity: the samples are exact and the RGB is FFmpeg's."""
     src, png, y4m = work / "in.webp", work / "out.png", work / "out.y4m"
     for size, quality in itertools.product(("64x48", "61x48", "1x2", "130x90"), ("5", "75", "100")):
         still(src, size, "-quality", quality)
         t.bmpeg("-y", "-i", src, "-frames:v", "1", png)
-        worst, _ = t.difference(t.planes(png, "rgb24"), t.planes(src, "rgb24"))
+        worst, _ = t.difference(t.planes(png, "rgb24"), webp_rgb(src, size))
         # Version 9 of FFmpeg rounds the colours of tiny pictures in another way.
         assert worst <= (2 if size == "1x2" else 0), (size, quality, worst)
     # With an odd height FFmpeg blends the colours of rows, which bmpeg does not. One more row of the same
@@ -121,7 +133,9 @@ def check_stills(work):
         raw.write_bytes(samples[:w * h] + samples[w * (h - 1):w * h] + samples[w * h:])
         even = t.command("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h + 1}", "-i", raw,
                          "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
-        assert t.planes(png, "rgb24") == even[:w * h * 3], (w, h)
+        expected = t.rgb601(raw.read_bytes(), w, h + 1)
+        t.check_rgb601(expected, even)
+        assert t.planes(png, "rgb24") == expected[:w * h * 3], (w, h)
     still(src, "64x48")
     t.bmpeg("-y", "-i", src, y4m)
     assert y4m_body(y4m).split(b"FRAME\n", 1)[1][:64 * 48 * 3 // 2] == t.planes(src, "yuv420p")
@@ -175,7 +189,7 @@ def check_opacity(work):
         still(src, size, "-quality", "60", alpha=True)
         assert pieces(src)[0][0] == b"ALPH"
         t.bmpeg("-y", "-i", src, "-frames:v", "1", png)
-        assert t.planes(png, "rgba") == t.planes(src, "rgba"), size
+        assert t.planes(png, "rgba") == webp_rgb(src, size, True), size
     w, h = 61, 48
     plane = bytes((x * 7 + y * y + x * y // 3) & 255 for y in range(h) for x in range(w))
     samples = pieces(src)[1]
@@ -185,7 +199,7 @@ def check_opacity(work):
         t.bmpeg("-y", "-i", src, "-frames:v", "1", png)
         got = t.planes(png, "rgba")
         assert got[3::4] == plane, ("filter", kind)
-        assert got == t.planes(src, "rgba"), ("filter", kind)
+        assert got == webp_rgb(src, f"{w}x{h}", True), ("filter", kind)
 
 
 def check_uses(work):
