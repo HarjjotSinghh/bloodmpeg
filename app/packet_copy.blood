@@ -1,0 +1,151 @@
+namespace app
+
+// Direct copies only. Leave cuts, filters, additional inputs and metadata edits to
+// their regular paths. No file suffix can turn an encode request into a copy.
+priv fn pcopy_plain(job: SubsJob) -> bool {
+    if job.inputs.len() != 1 || job.audio != "copy" || job.no_audio || !job.inputs[0].before.is_empty() { return false }
+    if !job.codecs.is_empty() || !job.tags.is_empty() || !job.flags.is_empty() { return false }
+    if netinput.is_url(job.inputs[0].path) || netinput.is_url(job.output) || job.output.starts_with("-") { return false }
+    for m in job.maps { if m.input != 0 || m.sort == 17 { return false } }
+    let i: u64 = 0
+    while i < job.rest.len() {
+        let key = job.rest[i]
+        i += 1
+        if key == "-vn" { continue }
+        if key != "-c" && key != "-c:v" && key != "-c:a" { return false }
+        if i == job.rest.len() || job.rest[i] != "copy" { return false }
+        i += 1
+    }
+    true
+}
+
+/// Choose one sound using the same ranking and audio-relative numbers as the film copy.
+priv fn pcopy_pick(tracks: [CarryTrack], maps: [CarryMap]) -> u64 fails { Problem } {
+    let picked = carry_pick(tracks, maps, false, true)?
+    let audio = [i for i in picked if tracks[i].sort == 2]
+    if audio.is_empty() { fail Problem { message: "no audio track" } }
+    if audio.len() != 1 { fail Problem { message: "select one audio track with -map 0:a:N" } }
+    audio[0]
+}
+
+priv fn pcopy_extract(job: SubsJob, o: Options) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let ts = carry_is_ts(o.input)
+    let mkv = o.input.ends_with(".mkv")
+    if !ts && !mkv { return false }
+    let ext = ""
+    for name in ["ac3", "mp3", "wav", "ogg", "opus", "m4a", "aac"] {
+        if o.output.ends_with(".$name") { ext = name.clone() }
+    }
+    if ext.is_empty() || mkv && (ext == "m4a" || ext == "aac" || ext == "mp3") { return false }
+    let maps: Vec<CarryMap> = []
+    for m in job.maps {
+        if m.sort != 2 && !job.no_video { return false }
+        maps.push(CarryMap { sort: m.sort, number: m.number, optional: m.optional })
+    }
+    carry_free(o)?
+    if ts {
+        let input = carry_from_ts(o.input)?
+        let i = pcopy_pick(input.tracks, maps)?
+        let t = input.tracks[i]
+        if ext == "m4a" && t.kind == .Aac {
+            let chosen = [CarryMap { sort: 2, number: .Some(pcopy_rank(input.tracks, i)), optional: false }]
+            let p = carry_plan(mut input, chosen, true, o)?
+            carry_to_mp4(p, input.from, o.output, false)?
+        } else { pcopy_ts(input.from, t, ext, o.output)? }
+    } else {
+        let m = mkv_open(o.input)?
+        let tracks = [carry_mkv_track(m, i) for i in 0..m.tracks.len()]
+        let i = pcopy_pick(tracks, maps)?
+        let t = m.tracks[i]
+        let data = if ext == "ac3" && t.codec == "A_AC3" { mkv_raw_file(m, i)? }
+            else if ext == "wav" && (t.codec == "A_PCM/INT/LIT" || t.codec == "A_PCM/FLOAT/IEEE") {
+                smux_wav(smux_pcm(t.codec, t.bit_depth, t.rate, t.channels, mkv_raw_file(m, i)?)?)?
+            } else if (ext == "opus" || ext == "ogg") && t.codec == MKV_OPUS { pcopy_opus(m, i)? }
+            else if ext == "ogg" && t.codec == "A_VORBIS" { pcopy_ogg(m, i)? }
+            else { fail Problem { message: "cannot copy ${t.codec} into .$ext" } }
+        cli_write_file(o.output, data)?
+    }
+    true
+}
+
+priv fn pcopy_rank(tracks: [CarryTrack], i: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..i { if tracks[k].sort == tracks[i].sort { n += 1 } }
+    n
+}
+
+/// The TS index strips ADTS headers. Rebuild them with the AAC packet writer.
+priv fn pcopy_ts(from: CarryFrom, t: CarryTrack, ext: str, path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let aac = ext == "aac" && t.kind == .Aac
+    let mp3 = ext == "mp3" && t.kind == .Mpeg && t.layer == 3
+    if !aac && !mp3 && !(ext == "ac3" && t.kind == .Ac3) { fail Problem { message: "cannot copy ${t.codec} into .$ext" } }
+    if t.units.is_empty() { fail Problem { message: "empty audio track" } }
+    let r = CarryReader.new(from)?
+    if aac {
+        let info = mp4read.Audio {
+            config: t.config.clone(), rate: t.rate, channels: t.channels, packets: [], delay_ns: 0, padding_ns: 0,
+            times_ms: [carry_ms(u.pts - t.units[0].pts) for u in t.units]
+        }
+        try {
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            errdefer carry_remove(path)
+            let sink = mp4write.AdtsSink.start(move fd, info)?
+            try { for u in t.units { sink.push(r.read(from, t, u)?)? } }
+            catch { e => { mp4write.AdtsSink.abort(move sink); fail e } }
+            let _ = mp4write.AdtsSink.finish(move sink)?
+        } catch { mp4read.Error { reason, .. } => fail Problem { message: "ADTS: $reason" }, _ => ? }
+        return
+    }
+    let tag: Vec<u8> = []
+    if mp3 {
+        // The Info tag comes first. Scan once for its CRC, then write the
+        // indexed packets in order, without keeping the track in memory.
+        let size: u64 = 0
+        let crc: u64 = 0
+        for u in t.units {
+            let packet = r.read(from, t, u)?
+            size += packet.len()
+            if size > LIMIT { fail Problem { message: "MP3 track exceeds 256 MiB" } }
+            crc = pcopy_crc(crc, packet)
+        }
+        let first = r.read(from, t, t.units[0])?
+        tag = pcopy_info(first, size, crc, t.units.len(), 0, 0)?
+    }
+    let sink = CarrySink.open(path, false)?
+    errdefer carry_remove(path)
+    defer CarrySink.close(move sink)
+    sink.push(tag)?
+    for u in t.units { sink.push(r.read(from, t, u)?)? }
+    sink.flush()?
+}
+
+priv fn pcopy_call(args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let .Some(job) = subs_job(args)? else { return false }
+    if !pcopy_plain(job) { return false }
+    let o = Options { input: job.inputs[0].path.clone(), output: job.output.clone() }
+    if !pcopy_extract(job, o)? { return false }
+    carry_said(o)?
+    true
+}
+
+/// The first packet can start before zero. OpusHead gives the exact pre-skip,
+/// while Matroska reports the start and end of packets in whole milliseconds.
+priv fn pcopy_opus(m: mkvread.Mkv, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = m.tracks[i]
+    let packets = mkv_all_packets(m, i)?
+    if t.private.len() < 19 || packets.is_empty() { fail Problem { message: "invalid Opus track" } }
+    let skip = t.private[10].to_u64() + t.private[11].to_u64() * 256
+    let base = (mkv_ms(t.frames[0].time_ns) + mkv_ms(t.delay_ns)) * 48
+    let positions: Vec<u64> = []
+    try {
+        for k in 0..packets.len() {
+            let f = t.frames[k]
+            let length = if f.duration_ns == 0 { opus.pcopy_samples(packets[k])? } else { mkv_ms(f.duration_ns) * 48 }
+            let end = mkv_ms(f.time_ns) * 48 + length + skip
+            if end <= base { fail Problem { message: "invalid Opus packet timestamp" } }
+            positions.push(end - base)
+        }
+        opus.pcopy_pages(t.private, packets, positions)?
+    } catch { opus.Error { reason } => fail Problem { message: "Opus: $reason" }, _ => ? }
+}
