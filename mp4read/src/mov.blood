@@ -14,15 +14,6 @@ pub struct Pcm {
     pub samples: Vec<u8>
 }
 
-/// How the samples of one entry are stored.
-@derive(Copy)
-priv struct PcmFormat {
-    /// 1 to 4 bytes in each sample.
-    bytes: u64
-    big: bool
-    signed: bool
-}
-
 /// Whether an entry type is one of the uncompressed sound types that a QuickTime file may hold.
 priv fn pcm_kind(kind: u64) -> bool {
     kind == tag("sowt") || kind == tag("twos") || kind == tag("raw ") || kind == tag("in24") || kind == tag("in32")
@@ -68,8 +59,9 @@ priv fn whole_rate(v: u64) -> u64 {
     if shift >= 52 { mantissa << (shift - 52) } else { mantissa >> (52 - shift) }
 }
 
-/// The sample rate, channel count and storage of the single entry of a sound track.
-priv fn pcm_format(d: [u8], entry: Atom, scale: u64) -> (u64, u64, PcmFormat) fails { Error } {
+/// The sample rate, channel count and storage of an uncompressed sound entry of any layout. More than
+/// 64 channels are refused, and rates over 768000.
+priv fn pcm_layout(d: [u8], entry: Atom, scale: u64) -> (u64, u64, TrackPcm) fails { Error } {
     let at = entry.at
     let version = field(d, entry, 8, 2)?
     if version > 2 { fail Error { at, reason: "unknown audio description" } }
@@ -89,10 +81,11 @@ priv fn pcm_format(d: [u8], entry: Atom, scale: u64) -> (u64, u64, PcmFormat) fa
         channels = field(d, entry, 16, 2)?
         bits = field(d, entry, 18, 2)?
     }
-    if rate == 0 || rate > 192000 { fail Error { at, reason: "bad audio sample rate" } }
-    if channels == 0 || channels > 2 { fail Error { at, reason: "unsupported audio channels" } }
-    let format = PcmFormat { bytes: bits / 8, big: false, signed: true }
+    if rate == 0 || rate > 768000 { fail Error { at, reason: "bad audio sample rate" } }
+    if channels == 0 || channels > 64 { fail Error { at, reason: "unsupported audio channels" } }
+    let format = TrackPcm { bytes: bits / 8, big: false, signed: true, float: false }
     let unsupported = Error { at, reason: "unsupported audio format" }
+    let from: u64 = if version == 0 { 28 } else if version == 1 { 44 } else { 64 }
     if kind == tag("sowt") {
         // FFmpeg writes signed 8-bit sound as sowt as well.
         if bits != 8 && bits != 16 { fail unsupported }
@@ -102,19 +95,29 @@ priv fn pcm_format(d: [u8], entry: Atom, scale: u64) -> (u64, u64, PcmFormat) fa
     } else if kind == tag("raw ") {
         if bits != 8 { fail unsupported }
         format.signed = false
-    } else if kind == tag("in24") || kind == tag("in32") {
+    } else if kind == tag("in24") || kind == tag("in32") || kind == tag("fl32") || kind == tag("fl64") {
         // FFmpeg writes 16 in the header of these and the real width in the name. Big-endian is
         // QuickTime's default and an enda box inside a wave box can say otherwise.
-        format.bytes = if kind == tag("in24") { 3 } else { 4 }
-        let from: u64 = if version == 0 { 28 } else if version == 1 { 44 } else { 64 }
+        format.bytes = if kind == tag("in24") { 3 } else if kind == tag("fl64") { 8 } else { 4 }
+        format.float = kind == tag("fl32") || kind == tag("fl64")
         let little = child_in(d, entry, from, "enda", 0)?
         format.big = if little is .Some(enda) { field(d, enda, 0, 2)? == 0 } else { true }
     } else if kind == tag("lpcm") {
         // Bit 0 says floating point, 1 big-endian and 2 signed.
-        if version != 2 || (flags & 1) != 0 || bits == 0 || bits > 32 || bits % 8 != 0 { fail unsupported }
+        format.float = (flags & 1) != 0
+        if version != 2 || bits == 0 || bits % 8 != 0 { fail unsupported }
+        if format.float { if bits != 32 && bits != 64 { fail unsupported } } else if bits > 32 { fail unsupported }
         format.big = (flags & 2) != 0
-        format.signed = (flags & 4) != 0
+        format.signed = format.float || (flags & 4) != 0
         if !format.signed && format.bytes != 1 { fail unsupported }
+    } else if kind == tag("ipcm") || kind == tag("fpcm") {
+        let .Some(set) = child_in(d, entry, 28, "pcmC", 0)? else { fail unsupported }
+        let width = field(d, set, 5, 1)?
+        format.float = kind == tag("fpcm")
+        format.big = (field(d, set, 4, 1)? & 1) == 0
+        format.bytes = width / 8
+        if format.float { if width != 32 && width != 64 { fail unsupported } }
+        else if width != 16 && width != 24 && width != 32 { fail unsupported }
     } else {
         fail unsupported
     }
@@ -194,7 +197,7 @@ priv fn pcm_spans(d: [u8], stbl: Atom, source: Source, mut left: u64) -> Vec<Spa
 
 /// One sample of `bytes` bytes at `at`, shifted so that the lowest value is zero, which is how a
 /// signed sample comes and an unsigned one is already.
-priv fn raw_sample(d: [u8], at: u64, format: PcmFormat) -> u64 {
+priv fn raw_sample(d: [u8], at: u64, format: TrackPcm) -> u64 {
     let v: u64 = 0
     for i in 0..format.bytes {
         let b = if format.big { d[at + i] } else { d[at + format.bytes - 1 - i] }
@@ -210,7 +213,7 @@ priv fn to_16(v: u64, bytes: u64) -> u64 {
 }
 
 /// Makes 16-bit little-endian samples out of what the spans hold.
-priv fn convert_pcm(d: [u8], spans: [Span], format: PcmFormat) -> Vec<u8> {
+priv fn convert_pcm(d: [u8], spans: [Span], format: TrackPcm) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(0)
     let unit = format.bytes
     for s in spans {
@@ -244,7 +247,10 @@ pub fn extract_pcm(data: [u8]) -> Pcm fails { Error } {
     let mdia = need(data, track, "mdia")?
     let stbl = need(data, need(data, mdia, "minf")?, "stbl")?
     let entry = description(data, stbl)?
-    let (rate, channels, format) = pcm_format(data, entry, timescale(data, need(data, mdia, "mdhd")?)?)?
+    let (rate, channels, format) = pcm_layout(data, entry, timescale(data, need(data, mdia, "mdhd")?)?)?
+    if rate > 192000 { fail Error { at: entry.at, reason: "bad audio sample rate" } }
+    if channels > 2 { fail Error { at: entry.at, reason: "unsupported audio channels" } }
+    if format.float { fail Error { at: entry.at, reason: "unsupported audio format" } }
     let edit = read_edit(data, track, source.scale, timescale(data, need(data, mdia, "mdhd")?)?)?
     if edit.wait != 0 { fail Error { at: edit.at, reason: "audio starts late" } }
     if edit.start != 0 { fail Error { at: edit.at, reason: "edit cuts off audio packets" } }

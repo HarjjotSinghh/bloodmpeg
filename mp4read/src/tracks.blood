@@ -1,0 +1,630 @@
+namespace mp4read
+
+// Every picture and sound track of a file as it is, for copying: no codec is decoded, times stay in
+// ticks of the track's own clock, and the media data stays on disk.
+
+/// Samples in one track. A sample of uncompressed sound is a piece of up to `TRACK_PIECE` moments.
+const MAX_TRACK_SAMPLES: u64 = 4000000
+/// Tracks in one file, of any kind.
+const MAX_TRACKS: u64 = 256
+/// Moments of uncompressed sound that are handled together, as FFmpeg reads them.
+const TRACK_PIECE: u64 = 1024
+/// Bytes in the ilst box, which may hold pictures.
+const MAX_TRACK_TAGS: u64 = 64 * 1024 * 1024
+
+/// How uncompressed sound is stored.
+@derive(Copy, Eq, Show)
+pub struct TrackPcm {
+    /// Bytes in the sample of one channel, 1 to 8.
+    pub bytes: u64
+    pub big: bool
+    pub signed: bool
+    pub float: bool
+}
+
+/// One picture or sound track.
+pub struct TrackInfo {
+    /// Whether this is sound. If not it is video.
+    pub sound: bool
+    /// Ticks per second of all times here.
+    pub scale: u64
+    /// The code of the mdhd box as it is.
+    pub language: u64
+    /// The name in the hdlr box.
+    pub name: Vec<u8>
+    /// The whole sample entry with its header.
+    pub entry: Vec<u8>
+    /// The four characters of the entry's type.
+    pub kind: Vec<u8>
+    /// The payload of the box that sets up the decoder: avcC, hvcC, av1C, vpcC, esds, dac3, dec3, dOps,
+    /// dfLa or alac. Empty when the entry has none.
+    pub setup: Vec<u8>
+    /// The type of that box.
+    pub setup_kind: Vec<u8>
+    /// Samples per second and channels, from the entry. Zero for video.
+    pub rate: u64
+    pub channels: u64
+    /// Set for uncompressed sound.
+    pub pcm: Option<TrackPcm>
+    /// Which speakers the channels belong to, with the bits of a WAVE file. Zero when the file does not
+    /// say it in a way that is known here.
+    pub mask: u64
+    /// The 36 bytes of the display matrix.
+    pub matrix: Vec<u8>
+    /// The size at which the track is shown, in 16.16 fixed point.
+    pub shown_width: u64
+    pub shown_height: u64
+    /// Whether a player turns this track on by itself.
+    pub enabled: bool
+    /// Where each sample is in the file, in decode order.
+    pub spans: Vec<Span>
+    /// How long each sample lasts.
+    pub deltas: Vec<u64>
+    /// How far each sample is shown after it is decoded. Empty when no sample moves.
+    pub shifts: Vec<i64>
+    /// Whether each sample is a sync sample. Empty when all are.
+    pub keys: Vec<bool>
+    /// Ticks of nothing before the track plays.
+    pub wait: u64
+    /// The tick that plays first, counted from the decode time of the first sample.
+    pub start: u64
+    /// Ticks that play, or zero for all of them.
+    pub length: u64
+}
+
+/// A chapter mark.
+pub struct TrackChapter {
+    /// In units of 100 ns.
+    pub at: u64
+    pub title: Vec<u8>
+}
+
+/// One entry of the file's tag list.
+pub struct TrackTag {
+    /// The four bytes of its type.
+    pub kind: Vec<u8>
+    /// Whether the value is text. If not it is a number or a picture as its box holds it.
+    pub text: bool
+    /// The type that the data box gives: 13 is JPEG and 14 PNG.
+    pub form: u64
+    pub value: Vec<u8>
+}
+
+/// What a file holds, without the media data.
+pub struct TrackFile {
+    pub tracks: Vec<TrackInfo>
+    pub tags: Vec<TrackTag>
+    pub chapters: Vec<TrackChapter>
+    /// Whether the file is a QuickTime file.
+    pub quicktime: bool
+    pub len: u64
+    priv path: str
+    priv seen: Option<std.sys.Stat>
+    /// The media data, when it is not in a file.
+    priv held: Vec<u8>
+}
+
+/// Reads the tables of an MP4 or MOV file of any length, plain or fragmented.
+///
+/// Every video and sound track is returned, whatever its codec. Other tracks are left out. The moov
+/// box may take 64 MiB, and a track 4,000,000 samples. A track needs one sample description, and its
+/// edit list may hold one empty edit and one edit at normal speed. No two samples may share bytes.
+pub fn open_tracks(path: str) -> TrackFile needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let seen = std.sys.Fs.stat_fd(fd)?
+    if !(seen.kind is .File) { fail Error { at: 0, reason: "not a regular file" } }
+    if seen.len < 8 { fail Error { at: 0, reason: "not an MP4 file" } }
+    let place = track_scan(fd, seen.len)?
+    let base = place.moov.at
+    let size = place.moov.end - base
+    if size > MAX_MOOV { fail Error { at: base, reason: "moov box is too large" } }
+    let d = read_exact(fd, base, size)?
+    let moov = Atom { kind: place.moov.kind, at: 0, start: place.moov.start - base, end: size }
+    let fragmented = try { find(d, moov, 0, "mvex")?.is_some() } catch { e => fail in_file(e, base) }
+    let zero: u64 = 0
+    let (d, moov, base) = if fragmented {
+        let (made, table, _) = frag_index(fd, seen.len, d, moov, place.moov)?
+        (made, table, zero)
+    } else {
+        (d, moov, base)
+    }
+    let file = try { track_all(d, moov, seen.len, place.quicktime)? } catch { e => fail in_file(e, base) }
+    let TrackParts { tracks, tags, chapters } = move file
+    TrackFile { tracks, tags, chapters, quicktime: place.quicktime, len: seen.len, path: path.clone(), seen: .Some(seen), held: [] }
+}
+
+/// Sound that does not come from an MP4 or MOV file, held in memory. The spans of `info` count from
+/// the start of `bytes`, and one that ends outside is refused.
+pub fn track_held(move info: TrackInfo, move bytes: Vec<u8>) -> TrackFile fails { Error } {
+    for s in info.spans {
+        if s.at > bytes.len() || s.size > bytes.len() - s.at { fail Error { at: s.at, reason: "frame outside the media data" } }
+    }
+    let len = bytes.len()
+    TrackFile { tracks: [move info], tags: [], chapters: [], quicktime: false, len, path: "", seen: .None, held: move bytes }
+}
+
+/// Reads `size` bytes at `at`, up to 64 MiB. The file is opened for it, and refused when it was replaced
+/// or written to since `open_tracks`.
+pub fn TrackFile.bytes(f: TrackFile, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if size > MAX_UNIT { fail Error { at, reason: "frame is too large" } }
+    if at > f.len || size > f.len - at { fail Error { at, reason: "frame outside the media data" } }
+    let .Some(seen) = f.seen else { return std.slice.to_vec(f.held[at..at + size]) }
+    let fd = open_file(f.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let now = std.sys.Fs.stat_fd(fd)?
+    if now.file_id() != seen.file_id() || now.len != seen.len || now.modified != seen.modified {
+        fail Error { at: 0, reason: "file changed after it was opened" }
+    }
+    read_exact(fd, at, size)?
+}
+
+/// Reads one sample, up to 64 MiB.
+pub fn TrackFile.sample(f: TrackFile, track: u64, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if track >= f.tracks.len() || i >= f.tracks[track].spans.len() { fail Error { at: 0, reason: "no such packet" } }
+    let s = f.tracks[track].spans[i]
+    f.bytes(s.at, s.size)?
+}
+
+/// The moov box and the kind of file.
+priv struct TrackPlace {
+    moov: Atom
+    quicktime: bool
+}
+
+/// Finds the moov box by the headers of the top-level boxes. Old QuickTime files have no ftyp box.
+priv fn track_scan(fd: std.os.Fd, len: u64) -> TrackPlace needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let moov: Option<Atom> = .None
+    let quicktime = true
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < len {
+        if count == MAX_FRAG_BOXES { fail Error { at, reason: "too many boxes" } }
+        // FFmpeg takes a file whose last bytes are too few for a box.
+        if len - at < 8 && moov.is_some() { break }
+        let a = frag_box(fd, at, len)?
+        if count == 0 && !track_first(a.kind) { fail Error { at: 0, reason: "not an MP4 file" } }
+        if a.kind == tag("ftyp") && a.end - a.start >= 4 {
+            let brand = read_exact(fd, a.start, 4)?
+            quicktime = std.bytes.eq(brand, std.bytes.of_str("qt  "))
+        } else if a.kind == tag("moov") {
+            if moov.is_some() { fail Error { at, reason: "more than one moov box" } }
+            moov = .Some(a)
+        } else if a.kind == tag("moof") && moov.is_some() {
+            // The fragments are read later.
+            break
+        }
+        at = a.end
+        count += 1
+    }
+    let .Some(found) = moov else { fail Error { at: 0, reason: "no moov box" } }
+    TrackPlace { moov: found, quicktime }
+}
+
+/// Whether a file may start with this box.
+priv fn track_first(kind: u64) -> bool {
+    for name in ["ftyp", "moov", "mdat", "wide", "free", "skip", "pnot"] {
+        if kind == tag(name) { return true }
+    }
+    false
+}
+
+/// What the moov box says.
+priv struct TrackParts {
+    tracks: Vec<TrackInfo>
+    tags: Vec<TrackTag>
+    chapters: Vec<TrackChapter>
+}
+
+priv fn track_all(d: [u8], moov: Atom, len: u64, quicktime: bool) -> TrackParts fails { Error } {
+    let movie_scale = timescale(d, need(d, moov, "mvhd")?)?
+    let tracks: Vec<TrackInfo> = []
+    // No sample may use bytes that another one has, so this counts down what is left of the file.
+    let left = len
+    let count: u64 = 0
+    let at = moov.start
+    while moov.end - at >= 8 {
+        let a = atom(d, at, moov)?
+        at = a.end
+        if a.kind != tag("trak") { continue }
+        count += 1
+        if count > MAX_TRACKS { fail Error { at: a.at, reason: "too many tracks" } }
+        let kind = handler(d, a)?
+        if kind != tag("vide") && kind != tag("soun") { continue }
+        tracks.push(track_read(d, a, kind == tag("soun"), movie_scale, len, mut left)?)
+    }
+    let tags: Vec<TrackTag> = []
+    let chapters: Vec<TrackChapter> = []
+    // Damaged tags do not keep the pictures and the sound from being copied.
+    if track_child(d, moov, 0, "udta") is .Some(udta) {
+        track_chapters(d, udta, mut chapters)
+        track_strings(d, udta, mut tags)
+        if track_child(d, udta, 0, "meta") is .Some(meta) { track_items(d, meta, mut tags) }
+    }
+    TrackParts { tracks, tags, chapters }
+}
+
+priv fn track_read(d: [u8], trak: Atom, sound: bool, movie_scale: u64, len: u64, mut left: u64) -> TrackInfo
+    fails { Error }
+{
+    let mdia = need(d, trak, "mdia")?
+    let mdhd = need(d, mdia, "mdhd")?
+    let scale = timescale(d, mdhd)?
+    let language = field(d, mdhd, if wide(d, mdhd)? { 32 } else { 20 }, 2)?
+    let stbl = need(d, need(d, mdia, "minf")?, "stbl")?
+    let entry = description(d, stbl)?
+    let tkhd = need(d, trak, "tkhd")?
+    let flags = field(d, tkhd, 1, 3)?
+    let from: u64 = if wide(d, tkhd)? { 52 } else { 40 }
+    let _ = field(d, tkhd, from, 44)?
+    let t = TrackInfo {
+        sound,
+        scale,
+        language,
+        name: track_name(d, need(d, mdia, "hdlr")?)?,
+        entry: std.slice.to_vec(d[entry.at..entry.end]),
+        kind: std.slice.to_vec(d[entry.at + 4..entry.at + 8]),
+        setup: [],
+        setup_kind: [],
+        rate: 0,
+        channels: 0,
+        pcm: .None,
+        mask: 0,
+        matrix: std.slice.to_vec(d[tkhd.start + from..tkhd.start + from + 36]),
+        shown_width: field(d, tkhd, from + 36, 4)?,
+        shown_height: field(d, tkhd, from + 40, 4)?,
+        enabled: flags & 1 != 0,
+        spans: [],
+        deltas: [],
+        shifts: [],
+        keys: [],
+        wait: 0,
+        start: 0,
+        length: 0,
+    }
+    let children = if sound { track_sound(d, stbl, entry, scale, mut t)? } else { 78 }
+    if children > entry.end - entry.start { fail Error { at: entry.at, reason: "short box" } }
+    track_setup(d, entry, children, 0, mut t)?
+    if sound { t.mask = track_speakers(d, entry, children, t.channels) }
+    track_spans(d, stbl, len, mut t, mut left)?
+    track_times(d, stbl, mut t)?
+    let edit = read_edit(d, trak, movie_scale, scale)?
+    t.wait = edit.wait
+    t.start = edit.start
+    if edit.length > MAX_TICKS / 1024 { fail Error { at: edit.at, reason: "edit is too long" } }
+    t.length = track_scaled(edit.length, movie_scale, scale)
+    t
+}
+
+/// `ticks` of the clock `from` on the clock `to`, rounded to the nearest. Whole seconds go first so
+/// that nothing overflows.
+priv fn track_scaled(ticks: u64, from: u64, to: u64) -> u64 {
+    ticks / from * to + (ticks % from * to + from / 2) / from
+}
+
+/// The handler's name, which QuickTime writes with its length in front and MP4 with a zero at the end.
+priv fn track_name(d: [u8], hdlr: Atom) -> Vec<u8> fails { Error } {
+    let _ = field(d, hdlr, 0, 24)?
+    let from = hdlr.start + 24
+    let end = hdlr.end
+    if from < end && field(d, hdlr, 4, 4)? != 0 && d[from].to_u64() <= end - from - 1 {
+        end = from + 1 + d[from].to_u64()
+        from += 1
+    }
+    let name: Vec<u8> = []
+    for i in from..end {
+        if d[i] == 0 || name.len() == 255 { break }
+        name.push(d[i])
+    }
+    name
+}
+
+/// Reads the fixed part of a sound entry. The result is where its boxes start.
+priv fn track_sound(d: [u8], stbl: Atom, entry: Atom, scale: u64, mut t: TrackInfo) -> u64 fails { Error } {
+    let version = field(d, entry, 8, 2)?
+    // The ISO version of the table has version 1 entries without QuickTime's fields.
+    if field(d, need(d, stbl, "stsd")?, 0, 1)? != 0 { version = 0 }
+    if version > 2 { fail Error { at: entry.at, reason: "unknown audio description" } }
+    let children: u64 = if version == 0 { 28 } else if version == 1 { 44 } else { 64 }
+    if pcm_kind(entry.kind) || entry.kind == tag("ipcm") || entry.kind == tag("fpcm") {
+        let (rate, channels, format) = pcm_layout(d, entry, scale)?
+        t.rate = rate
+        t.channels = channels
+        t.pcm = .Some(format)
+    } else if version == 2 {
+        t.rate = whole_rate(field(d, entry, 32, 8)?)
+        t.channels = field(d, entry, 40, 4)?
+    } else {
+        t.rate = field(d, entry, 24, 2)?
+        t.channels = field(d, entry, 16, 2)?
+    }
+    children
+}
+
+/// Finds the box that sets up the decoder among the boxes that start `from` bytes in, or in a wave box.
+priv fn track_setup(d: [u8], parent: Atom, from: u64, depth: u64, mut t: TrackInfo) fails { Error } {
+    let at = parent.start + from
+    while parent.end - at >= 8 {
+        let room = Atom { kind: 0, at, start: at, end: parent.end }
+        if field(d, room, 0, 4)? == 0 { break }
+        let a = atom(d, at, parent)?
+        at = a.end
+        if a.kind == tag("wave") && depth == 0 { track_setup(d, a, 0, 1, mut t)? }
+        if t.setup_kind.len() > 0 { continue }
+        for name in ["avcC", "hvcC", "av1C", "vpcC", "esds", "dac3", "dec3", "dOps", "dfLa", "alac"] {
+            if a.kind == tag(name) {
+                t.setup = std.slice.to_vec(d[a.start..a.end])
+                t.setup_kind = std.slice.to_vec(std.bytes.of_str(name))
+            }
+        }
+    }
+}
+
+/// The type that the esds box gives: 0x40 is AAC, 0x69 and 0x6B are MP3. Zero when there is none.
+pub fn TrackInfo.object_type(t: TrackInfo) -> u64 {
+    let d = t.setup
+    if !std.bytes.eq(t.setup_kind, std.bytes.of_str("esds")) { return 0 }
+    let at: u64 = 4
+    // The descriptor of the stream holds the one of the decoder.
+    for kind in [3u8, 4] {
+        if at >= d.len() || d[at] != kind { return 0 }
+        at += 1
+        // Up to four bytes of size, all but the last with the top bit set.
+        for _ in 0..4 {
+            if at >= d.len() { return 0 }
+            at += 1
+            if d[at - 1] < 128 { break }
+        }
+        if kind == 3 {
+            if d.len() - at < 3 { return 0 }
+            let flags = d[at + 2]
+            at += 3
+            if flags & 128 != 0 { at += 2 }
+            if flags & 64 != 0 {
+                if at >= d.len() { return 0 }
+                at += 1 + d[at].to_u64()
+            }
+            if flags & 32 != 0 { at += 2 }
+        }
+    }
+    if at < d.len() { d[at].to_u64() } else { 0 }
+}
+
+/// The places of speakers in a chnl box, in the order of the bits of a WAVE mask.
+pub const TRACK_SPEAKERS: [u8; 11] = [0, 1, 2, 3, 8, 9, 6, 7, 10, 4, 5]
+
+/// The speakers from a chan or a chnl box as bits of a WAVE mask, or zero.
+priv fn track_speakers(d: [u8], entry: Atom, children: u64, channels: u64) -> u64 {
+    let mask: u64 = 0
+    if track_child(d, entry, children, "chan") is .Some(chan) {
+        if chan.end - chan.start < 12 { return 0 }
+        let layout = track_be(d, chan.start + 4, 4)
+        mask = match layout {
+            0x640001 => 4,
+            0x650002 => 3,
+            0x10000 => track_be(d, chan.start + 8, 4),
+            _ => 0,
+        }
+    } else if track_child(d, entry, children, "chnl") is .Some(chnl) {
+        let at = chnl.start + 4
+        // Version 0 with a list of the channels, or with a number for a common layout.
+        if chnl.end - at < 2 || d[chnl.start] != 0 || d[at] & 1 == 0 { return 0 }
+        if d[at + 1] == 1 { mask = 4 }
+        if d[at + 1] == 2 { mask = 3 }
+        if d[at + 1] == 0 && chnl.end - at >= 2 + channels {
+            let last: u64 = 0
+            for i in 0..channels {
+                let bit: u64 = 0
+                for k in 0..TRACK_SPEAKERS.len() { if TRACK_SPEAKERS[k] == d[at + 2 + i] { bit = 1 << k } }
+                // A WAVE mask cannot say another order.
+                if bit <= last { return 0 }
+                last = bit
+                mask = mask | bit
+            }
+        }
+    }
+    let count: u64 = 0
+    for k in 0..32 { count += (mask >> k) & 1 }
+    if count == channels { mask } else { 0 }
+}
+
+/// Where the samples are. Uncompressed sound counts each moment as a sample, so there the chunks are
+/// cut into pieces.
+priv fn track_spans(d: [u8], stbl: Atom, len: u64, mut t: TrackInfo, mut left: u64) fails { Error } {
+    let stsz = need(d, stbl, "stsz")?
+    let same = field(d, stsz, 4, 4)?
+    let samples = field(d, stsz, 8, 4)?
+    let unit: u64 = if t.pcm is .Some(format) { format.bytes * t.channels } else { 0 }
+    if unit == 0 && samples > MAX_TRACK_SAMPLES { fail Error { at: stsz.at, reason: "too many frames" } }
+    if unit == 0 || same == 0 { let _ = rows(d, stsz, 12, if same == 0 { 4 } else { 0 })? }
+
+    let short = find(d, stbl, 0, "stco")?
+    let long = find(d, stbl, 0, "co64")?
+    if short.is_some() && long.is_some() { fail Error { at: stbl.at, reason: "both stco and co64" } }
+    let width: u64 = if long.is_some() { 8 } else { 4 }
+    let .Some(offsets) = (if long.is_some() { long } else { short }) else { fail Error { at: stbl.at, reason: "no chunk offsets" } }
+    let chunks = rows(d, offsets, 8, width)?
+    let stsc = need(d, stbl, "stsc")?
+    let runs = rows(d, stsc, 8, 12)?
+    if samples == 0 { return }
+    if runs == 0 || field(d, stsc, 8, 4)? != 1 { fail Error { at: stsc.at, reason: "bad chunk map" } }
+
+    let done: u64 = 0
+    let run: u64 = 0
+    for c in 0..chunks {
+        if done == samples { break }
+        if run + 1 < runs && field(d, stsc, 20 + run * 12, 4)? == c + 1 { run += 1 }
+        let count = field(d, stsc, 12 + run * 12, 4)?
+        if count == 0 || field(d, stsc, 16 + run * 12, 4)? != 1 { fail Error { at: stsc.at, reason: "bad chunk map" } }
+        if count > samples - done { fail Error { at: stsc.at, reason: "chunks hold too many frames" } }
+        let at = field(d, offsets, 8 + c * width, width)?
+        if at > len { fail Error { at: offsets.at, reason: "chunk outside the media data" } }
+        let k: u64 = 0
+        while k < count {
+            let moments = if unit == 0 { 1 } else { std.num.min(TRACK_PIECE, count - k) }
+            let size = if unit != 0 { moments * unit } else if same != 0 { same } else { field(d, stsz, 12 + (done + k) * 4, 4)? }
+            if size > len - at { fail Error { at: offsets.at, reason: "frame outside the media data" } }
+            if size > left { fail Error { at: offsets.at, reason: "frames overlap" } }
+            if t.spans.len() == MAX_TRACK_SAMPLES { fail Error { at: stsz.at, reason: "too many frames" } }
+            left -= size
+            t.spans.push(Span { at, size })
+            at += size
+            k += moments
+        }
+        done += count
+    }
+    if done != samples { fail Error { at: stsc.at, reason: "chunks hold too few frames" } }
+}
+
+/// The durations, the shifts and the sync samples.
+priv fn track_times(d: [u8], stbl: Atom, mut t: TrackInfo) fails { Error } {
+    let stts = need(d, stbl, "stts")?
+    let n = t.spans.len()
+    if t.pcm is .Some(format) {
+        // One moment of sound is one sample, and lasts one tick when the clock is the sample rate.
+        if t.scale != t.rate { fail Error { at: stts.at, reason: "audio clock is not its sample rate" } }
+        for i in 0..rows(d, stts, 8, 8)? {
+            if field(d, stts, 12 + i * 8, 4)? != 1 { fail Error { at: stts.at, reason: "gap in uncompressed audio" } }
+        }
+        t.deltas = [s.size / (format.bytes * t.channels) for s in t.spans]
+        return
+    }
+    let total: u64 = 0
+    for i in 0..rows(d, stts, 8, 8)? {
+        let count = field(d, stts, 8 + i * 8, 4)?
+        let delta = field(d, stts, 12 + i * 8, 4)?
+        if count > n - t.deltas.len() { fail Error { at: stts.at, reason: "more times than frames" } }
+        if delta > MAX_DELTA { fail Error { at: stts.at, reason: "bad frame duration" } }
+        for k in 0..count { t.deltas.push(delta) }
+        total += count * delta
+        if total > MAX_TICKS / 1024 { fail Error { at: stts.at, reason: "track is too long" } }
+    }
+    if t.deltas.len() != n { fail Error { at: stts.at, reason: "fewer times than frames" } }
+    if find(d, stbl, 0, "ctts")? is .Some(ctts) { track_shifts(d, ctts, mut t)? }
+    if find(d, stbl, 0, "stss")? is .Some(stss) {
+        t.keys = Vec.with_capacity<bool>(n)
+        for i in 0..n { t.keys.push(false) }
+        let last: u64 = 0
+        for i in 0..rows(d, stss, 8, 4)? {
+            let number = field(d, stss, 8 + i * 4, 4)?
+            if number <= last || number > n { fail Error { at: stss.at, reason: "bad key frame table" } }
+            t.keys[number - 1] = true
+            last = number
+        }
+    }
+}
+
+priv fn track_shifts(d: [u8], ctts: Atom, mut t: TrackInfo) fails { Error } {
+    let n = t.spans.len()
+    let count = field(d, ctts, 4, 4)?
+    if ctts.end - ctts.start != 8 + count * 8 { fail Error { at: ctts.at, reason: "bad table size" } }
+    let moved = false
+    for i in 0..count {
+        let run = field(d, ctts, 8 + i * 8, 4)?
+        let shift = field(d, ctts, 12 + i * 8, 4)?
+        if run > n - t.shifts.len() { fail Error { at: ctts.at, reason: "more offsets than frames" } }
+        // Version 0 has no sign, but QuickTime and FFmpeg write negative numbers there as well.
+        let v = shift.to_i64()
+        if shift > MAX_DELTA { v -= 0x100000000 }
+        if v != 0 { moved = true }
+        for k in 0..run { t.shifts.push(v) }
+    }
+    if t.shifts.len() != n { fail Error { at: ctts.at, reason: "fewer offsets than frames" } }
+    if !moved { t.shifts = [] }
+}
+
+/// When each sample is shown, in ticks from the decode time of the first one.
+pub fn TrackInfo.shown(t: TrackInfo) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(t.deltas.len())
+    let at: i64 = 0
+    for i in 0..t.deltas.len() {
+        out.push(if t.shifts.len() > 0 { at + t.shifts[i] } else { at })
+        at += t.deltas[i].to_i64()
+    }
+    out
+}
+
+/// Whether sample `i` is a sync sample.
+pub fn TrackInfo.is_key(t: TrackInfo, i: u64) -> bool { t.keys.len() == 0 || t.keys[i] }
+
+/// The first box of this name, or none if there is none before the first damaged one.
+priv fn track_child(d: [u8], parent: Atom, skip: u64, name: str) -> Option<Atom> {
+    if parent.end - parent.start < skip { return .None }
+    let at = parent.start + skip
+    while parent.end - at >= 8 {
+        let a = try { atom(d, at, parent)? } catch { Error { .. } => return .None }
+        if a.kind == tag(name) { return .Some(a) }
+        at = a.end
+    }
+    .None
+}
+
+/// A big-endian number whose bytes are known to be there.
+priv fn track_be(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + size { v = (v << 8) | d[i].to_u64() }
+    v
+}
+
+/// Nero's list of chapters.
+priv fn track_chapters(d: [u8], udta: Atom, mut out: Vec<TrackChapter>) {
+    let .Some(chpl) = track_child(d, udta, 0, "chpl") else { return }
+    if chpl.end - chpl.start < 9 { return }
+    let version = d[chpl.start]
+    let at = chpl.start + (if version == 0 { 4u64 } else { 8 })
+    let count = d[at].to_u64()
+    at += 1
+    for i in 0..count {
+        if chpl.end - at < 9 { return }
+        let when = track_be(d, at, 8)
+        let size = d[at + 8].to_u64()
+        at += 9
+        if size > chpl.end - at || when > MAX_TICKS { return }
+        out.push(TrackChapter { at: when, title: std.slice.to_vec(d[at..at + size]) })
+        at += size
+    }
+}
+
+/// QuickTime's text entries: a type that starts with the copyright sign, a length and a language.
+priv fn track_strings(d: [u8], udta: Atom, mut out: Vec<TrackTag>) {
+    let at = udta.start
+    while udta.end - at >= 8 {
+        let a = try { atom(d, at, udta)? } catch { Error { .. } => return }
+        at = a.end
+        if d[a.at + 4] != 0xA9 || a.end - a.start < 4 { continue }
+        let size = d[a.start].to_u64() * 256 + d[a.start + 1].to_u64()
+        if size > a.end - a.start - 4 { continue }
+        out.push(TrackTag {
+            kind: std.slice.to_vec(d[a.at + 4..a.at + 8]),
+            text: true,
+            form: 1,
+            value: std.slice.to_vec(d[a.start + 4..a.start + 4 + size]),
+        })
+    }
+}
+
+/// The entries of an ilst box. One with several pictures gives several tags.
+priv fn track_items(d: [u8], meta: Atom, mut out: Vec<TrackTag>) {
+    // QuickTime's meta box has no version in front of its boxes.
+    let plain = meta.end - meta.start >= 8 && std.bytes.eq(d[meta.start + 4..meta.start + 8], std.bytes.of_str("hdlr"))
+    let .Some(ilst) = track_child(d, meta, if plain { 0 } else { 4 }, "ilst") else { return }
+    if ilst.end - ilst.start > MAX_TRACK_TAGS { return }
+    let at = ilst.start
+    while ilst.end - at >= 8 {
+        let item = try { atom(d, at, ilst)? } catch { Error { .. } => return }
+        at = item.end
+        let p = item.start
+        while item.end - p >= 8 {
+            let a = try { atom(d, p, item)? } catch { Error { .. } => break }
+            p = a.end
+            if a.kind != tag("data") || a.end - a.start < 8 { continue }
+            let form = track_be(d, a.start + 1, 3)
+            out.push(TrackTag {
+                kind: std.slice.to_vec(d[item.at + 4..item.at + 8]),
+                text: form == 1,
+                form,
+                value: std.slice.to_vec(d[a.start + 8..a.end]),
+            })
+        }
+    }
+}

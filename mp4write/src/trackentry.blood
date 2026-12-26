@@ -1,0 +1,274 @@
+namespace mp4write
+
+// Sample descriptions for copies: the one of the source with the boxes that mean something in the
+// other file, or a new one where MP4 and QuickTime say the same thing in different ways.
+
+/// Boxes that a copied picture description keeps besides the one that sets up the decoder.
+const ENTRY_LOOKS: [str; 10] = ["colr", "pasp", "clap", "mdcv", "clli", "st3d", "sv3d", "dvcC", "dvvC", "fiel"]
+
+priv fn entry_is(kind: [u8], name: str) -> bool { std.bytes.eq(kind, std.bytes.of_str(name)) }
+
+priv fn entry_in(kind: [u8], names: [str]) -> bool {
+    for name in names { if entry_is(kind, name) { return true } }
+    false
+}
+
+/// The sample description of `t` for a file of the kind that `quicktime` says. `from_quicktime` is the
+/// kind it came from.
+///
+/// Fails when the file cannot hold the codec, or when it is not one that is copied: then the samples
+/// may be encrypted, or need something this does not know about.
+fn copy_entry(t: mp4read.TrackInfo, from_quicktime: bool, quicktime: bool) -> Vec<u8> fails { Error } {
+    if t.sound { sound_copy(t, from_quicktime, quicktime)? } else { picture_copy(t, quicktime)? }
+}
+
+priv fn entry_refuse(t: mp4read.TrackInfo, quicktime: bool) -> Error {
+    let name = std.text.from_utf8_lossy(t.kind)
+    Error { reason: "cannot copy $name ${if t.sound { "audio" } else { "video" }} into ${if quicktime { "a MOV" } else { "an MP4" }} file" }
+}
+
+priv fn picture_copy(t: mp4read.TrackInfo, quicktime: bool) -> Vec<u8> fails { Error } {
+    let both = entry_in(t.kind, ["avc1", "avc3", "hvc1", "hev1", "mp4v"])
+    let known = if quicktime {
+        both || entry_in(t.kind, ["apch", "apcn", "apcs", "apco", "ap4h", "ap4x", "jpeg", "png ", "mjpa"])
+    } else {
+        both || entry_in(t.kind, ["av01", "vp09"])
+    }
+    if !known { fail entry_refuse(t, quicktime) }
+    if t.setup.len() == 0 && (both || !quicktime) { fail Error { reason: "video description has no decoder configuration" } }
+    let d = t.entry
+    let o: Vec<u8> = []
+    let entry = open(mut o, "    ")
+    for i in 0..4 { o[entry + 4 + i] = t.kind[i] }
+    // The fixed part. QuickTime's version, vendor and quality are zero in MP4.
+    let start = entry_body(d)
+    o.push_bytes(d[start..start + 78])
+    if !quicktime { for i in 8..24 { o[entry + 8 + i] = 0 } }
+    entry_boxes(d, start + 78, { kind, box =>
+        if entry_is(kind, "colr") {
+            put_colour(mut o, box[8..], quicktime)
+        } else if entry_in(kind, ENTRY_LOOKS) || std.bytes.eq(kind, t.setup_kind) {
+            o.push_bytes(box)
+        }
+    })
+    close(mut o, entry)
+    o
+}
+
+/// Where the fields behind the header of a box start.
+priv fn entry_body(d: [u8]) -> u64 { if d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 1 { 16 } else { 8 } }
+
+/// Hands each box from `from` on to `take`, up to the first damaged one. QuickTime may end the list with
+/// zeros.
+priv fn entry_boxes(d: [u8], from: u64, take: ([u8], [u8]) -> ()) {
+    let at = from
+    while at + 8 <= d.len() {
+        let size = qt_be(d, at, 4)
+        if size < 8 || size > d.len() - at { return }
+        take(d[at + 4..at + 8], d[at..at + size])
+        at += size
+    }
+}
+
+/// The colour box. QuickTime names the kind nclc and MP4 nclx, which also says whether the full range is
+/// used. Colour profiles are the same in both.
+priv fn put_colour(mut o: Vec<u8>, body: [u8], quicktime: bool) {
+    if body.len() < 4 { return }
+    let numbers = entry_is(body[..4], "nclx") || entry_is(body[..4], "nclc")
+    if numbers && body.len() < 10 { return }
+    let colr = open(mut o, "colr")
+    if numbers {
+        o.push_bytes(std.bytes.of_str(if quicktime { "nclc" } else { "nclx" }))
+        o.push_bytes(body[4..10])
+        if !quicktime { o.push(if body.len() > 10 && entry_is(body[..4], "nclx") { body[10] & 128 } else { 0 }) }
+    } else {
+        o.push_bytes(body)
+    }
+    close(mut o, colr)
+}
+
+priv fn sound_copy(t: mp4read.TrackInfo, from_quicktime: bool, quicktime: bool) -> Vec<u8> fails { Error } {
+    if t.channels == 0 || t.channels > 0xFFFF { fail Error { reason: "bad audio channels" } }
+    if t.pcm is .Some(format) { return pcm_copy(t, format, quicktime)? }
+    let object = t.object_type()
+    let kind = std.text.from_utf8_lossy(t.kind)
+    let mpeg = kind == ".mp3" || kind == "mp4a" && (object == 0x69 || object == 0x6B)
+    if mpeg {
+        if !quicktime { return plain_sound("mp4a", "esds", t, mp3_setup(t)) }
+        return packed_sound(".mp3", t, [])
+    }
+    if quicktime && (kind == "Opus" || kind == "fLaC") { fail Error { reason: "${if kind == "Opus" { "Opus" } else { "FLAC" }} audio does not go into a MOV file, write an MP4 file" } }
+    if !entry_in(t.kind, ["mp4a", "ac-3", "ec-3", "alac", "Opus", "fLaC"]) { fail entry_refuse(t, quicktime) }
+    if t.setup.len() == 0 { fail Error { reason: "audio description has no decoder configuration" } }
+    let setup = std.text.from_utf8_lossy(t.setup_kind)
+    if !quicktime { return plain_sound(kind, setup, t, t.setup) }
+    // A file from QuickTime may have fields that only its codec knows, so nothing is changed there.
+    if from_quicktime { return t.entry.clone() }
+    let boxes: Vec<u8> = []
+    if kind == "mp4a" {
+        put(mut boxes, 12, 4)
+        boxes.push_bytes(std.bytes.of_str("mp4a"))
+        put(mut boxes, 0, 4)
+    }
+    let box = open(mut boxes, setup)
+    boxes.push_bytes(t.setup)
+    close(mut boxes, box)
+    packed_sound(kind, t, boxes)
+}
+
+/// The fixed part of a sound description of version 0 or 1.
+priv fn sound_fields(mut o: Vec<u8>, t: mp4read.TrackInfo, version: u64, packed: bool) {
+    put(mut o, 0, 6)
+    put(mut o, 1, 2)
+    put(mut o, version, 2)
+    put(mut o, 0, 6)
+    put(mut o, t.channels, 2)
+    put(mut o, 16, 2)
+    // Packets differ in size.
+    put(mut o, if packed { 0xFFFE } else { 0 }, 2)
+    put(mut o, 0, 2)
+    // A 16.16 number. Rates that do not fit are found in the decoder configuration.
+    put(mut o, if t.rate < 65536 { t.rate << 16 } else { 0 }, 4)
+}
+
+/// A description with one box, as MP4 has it.
+priv fn plain_sound(kind: str, setup_kind: str, t: mp4read.TrackInfo, setup: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let entry = open(mut o, kind)
+    sound_fields(mut o, t, 0, false)
+    let box = open(mut o, setup_kind)
+    o.push_bytes(setup)
+    close(mut o, box)
+    close(mut o, entry)
+    o
+}
+
+/// A version 1 description as FFmpeg writes it for QuickTime, with `boxes` in a wave box.
+priv fn packed_sound(kind: str, t: mp4read.TrackInfo, boxes: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let entry = open(mut o, kind)
+    sound_fields(mut o, t, 1, true)
+    // Samples in a packet, then three fields that are zero or two for packets of changing size.
+    let moments = if t.deltas.len() > 0 { t.deltas[0] } else { 0 }
+    for v in [moments, 0, 0, 2] { put(mut o, v, 4) }
+    if boxes.len() > 0 {
+        let wave = open(mut o, "wave")
+        let frma = open(mut o, "frma")
+        o.push_bytes(std.bytes.of_str(kind))
+        close(mut o, frma)
+        o.push_bytes(boxes)
+        // An empty box ends the list.
+        put(mut o, 0, 8)
+        close(mut o, wave)
+    }
+    put_speakers(mut o, t)
+    close(mut o, entry)
+    o
+}
+
+/// The channel layout as QuickTime has it: a tag for mono and stereo, bits for other known ones, and
+/// otherwise channels without a place.
+priv fn put_speakers(mut o: Vec<u8>, t: mp4read.TrackInfo) {
+    let chan = open_full(mut o, "chan", 0, 0)
+    let bits = t.channels > 2 && t.mask != 0
+    put(mut o, if t.channels == 1 { 0x640001 } else if t.channels == 2 { 0x650002 } else if bits { 0x10000 } else { 0x930000 + t.channels }, 4)
+    put(mut o, if bits { t.mask } else { 0 }, 4)
+    put(mut o, 0, 4)
+    close(mut o, chan)
+}
+
+/// The payload of an esds box for MP3, which has no configuration of its own.
+priv fn mp3_setup(t: mp4read.TrackInfo) -> Vec<u8> {
+    let total: u64 = 0
+    let moments: u64 = 0
+    for s in t.spans { total += s.size }
+    for d in t.deltas { moments += d }
+    let average = if moments == 0 { 0 } else { std.num.min(total * 8 / (moments / t.scale + 1), MAX_32) }
+    let o: Vec<u8> = []
+    put(mut o, 0, 4)
+    put_descriptor(mut o, 3, 3 + 5 + 13 + 5 + 1)
+    put(mut o, 0, 3)
+    put_descriptor(mut o, 4, 13)
+    // MPEG-1 or MPEG-2 audio, an audio stream, no buffer size.
+    put(mut o, if t.rate > 24000 { 0x6B } else { 0x69 }, 1)
+    put(mut o, 0x15, 1)
+    put(mut o, 0, 3)
+    put(mut o, average, 4)
+    put(mut o, average, 4)
+    put_descriptor(mut o, 6, 1)
+    put(mut o, 2, 1)
+    o
+}
+
+/// Uncompressed sound. MP4 has ipcm and fpcm, and QuickTime sowt and twos for 16 bits in one or two
+/// channels, raw for unsigned bytes and lpcm for everything else.
+priv fn pcm_copy(t: mp4read.TrackInfo, format: mp4read.TrackPcm, quicktime: bool) -> Vec<u8> fails { Error } {
+    let o: Vec<u8> = []
+    if !quicktime {
+        if format.bytes < 2 { fail Error { reason: "8-bit PCM audio does not go into an MP4 file" } }
+        let entry = open(mut o, if format.float { "fpcm" } else { "ipcm" })
+        sound_fields(mut o, t, 0, false)
+        if t.channels <= 2 || t.mask != 0 { put_places(mut o, t) }
+        let set = open_full(mut o, "pcmC", 0, 0)
+        put(mut o, if format.big { 0 } else { 1 }, 1)
+        put(mut o, format.bytes * 8, 1)
+        close(mut o, set)
+        close(mut o, entry)
+        return o
+    }
+    if format.bytes <= 2 && t.channels <= 2 && t.rate < 65536 {
+        let entry = open(mut o, if !format.signed { "raw " } else if format.big { "twos" } else { "sowt" })
+        sound_fields(mut o, t, 0, false)
+        o.put_u16_be(entry + 8 + 18, (format.bytes * 8).to_u16())
+        put_speakers(mut o, t)
+        close(mut o, entry)
+        return o
+    }
+    let entry = open(mut o, "lpcm")
+    put(mut o, 0, 6)
+    put(mut o, 1, 2)
+    put(mut o, 2, 2)
+    put(mut o, 0, 6)
+    // These are the same in every version 2 description.
+    put(mut o, 3, 2)
+    put(mut o, 16, 2)
+    put(mut o, 0xFFFE, 2)
+    put(mut o, 0, 2)
+    put(mut o, 0x10000, 4)
+    put(mut o, 72, 4)
+    put_double(mut o, t.rate)
+    put(mut o, t.channels, 4)
+    put(mut o, 0x7F000000, 4)
+    put(mut o, format.bytes * 8, 4)
+    // Bit 0 says floating point, 1 big-endian, 2 signed and 3 without gaps.
+    put(mut o, (if format.float { 1u64 } else { 0 }) | (if format.big { 2u64 } else { 0 }) | (if format.signed && !format.float { 4u64 } else { 0 }) | 8, 4)
+    put(mut o, format.bytes * t.channels, 4)
+    put(mut o, 1, 4)
+    put_speakers(mut o, t)
+    close(mut o, entry)
+    o
+}
+
+/// A whole number below 2^32 as the eight bytes of a double.
+priv fn put_double(mut o: Vec<u8>, value: u64) {
+    let top: u64 = 0
+    for k in 0..32 { if (value >> k) & 1 == 1 { top = k } }
+    let rest = (value - (1 << top)) << (52 - top)
+    put(mut o, if value == 0 { 0 } else { (1023 + top) << 52 | rest }, 8)
+}
+
+/// The channel layout as MP4 has it for uncompressed sound.
+priv fn put_places(mut o: Vec<u8>, t: mp4read.TrackInfo) {
+    let chnl = open_full(mut o, "chnl", 0, 0)
+    // The channels are what follows, not objects.
+    put(mut o, 1, 1)
+    if t.channels <= 2 {
+        put(mut o, t.channels, 1)
+        // No channel of the layout is left out.
+        put(mut o, 0, 8)
+    } else {
+        put(mut o, 0, 1)
+        for k in 0..mp4read.TRACK_SPEAKERS.len() { if (t.mask >> k) & 1 == 1 { o.push(mp4read.TRACK_SPEAKERS[k]) } }
+    }
+    close(mut o, chnl)
+}
