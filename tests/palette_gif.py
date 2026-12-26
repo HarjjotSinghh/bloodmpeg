@@ -4,6 +4,7 @@ Usage: python3 tests/palette_gif.py out/bmpeg [CHECK]
 Needs ffmpeg. FFmpeg makes the clips and, from the same clips, the palettes and pictures to compare with.
 """
 import math
+import sys
 
 import old_tools as t
 
@@ -16,6 +17,26 @@ def clip(work, size="96x64", seconds="0.8"):
     if not out.exists():
         t.ffmpeg(*t.picture(size, "25", seconds), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", out)
     return out
+
+
+def palette_source(src):
+    """Give FFmpeg the same RGB samples before quantization on every CPU.
+
+    A one-level shift before palettegen can change every subsequent dither
+    choice. Keep the actual H.264 input to bmpeg and compare palettes exactly.
+    """
+    pixels = t.rgb601(t.planes(src, "yuv420p"), 96, 64)
+    native = t.planes(src, "rgb24")
+    t.check_rgb601(pixels, native)
+    if pixels == native:
+        return src
+    raw = src.with_suffix(".rgb")
+    raw.write_bytes(pixels)
+    movie = src.with_suffix(".nut")
+    t.ffmpeg("-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "96x64", "-framerate", "25",
+             "-i", raw, "-c:v", "copy", movie)
+    assert t.planes(movie, "rgb24") == pixels
+    return movie
 
 
 def rgba(path):
@@ -42,9 +63,10 @@ def psnr(a, b):
 def check_palettes(work):
     """The palette picture is the one of FFmpeg, colour by colour."""
     src, got, want = clip(work), work / "got.png", work / "want.png"
+    ref = palette_source(src)
     for options in ["", "=max_colors=16", "=max_colors=256:reserve_transparent=0", "=stats_mode=diff", "=max_colors=2:reserve_transparent=0",
                     "=transparency_color=red:max_colors=40", "=max_colors=5:stats_mode=diff"]:
-        t.ffmpeg("-i", src, "-vf", f"palettegen{options}", "-frames:v", "1", want)
+        t.ffmpeg("-i", ref, "-vf", f"palettegen{options}", "-frames:v", "1", want)
         t.bmpeg("-y", "-i", src, "-vf", f"palettegen{options}", got)
         assert sheets(got) == sheets(want), options
 
@@ -52,11 +74,12 @@ def check_palettes(work):
 def check_dithers(work):
     """Every way to spread the error gives the pictures of FFmpeg from the same palette file."""
     src, sheet, got, want = clip(work), work / "sheet.png", work / "got.gif", work / "want.gif"
-    t.ffmpeg("-i", src, "-vf", "palettegen=max_colors=24", "-frames:v", "1", sheet)
+    ref = palette_source(src)
+    t.ffmpeg("-i", ref, "-vf", "palettegen=max_colors=24", "-frames:v", "1", sheet)
     for options in ["", "=none", "=bayer", "=bayer:bayer_scale=0", "=dither=bayer:bayer_scale=5", "=floyd_steinberg", "=sierra2", "=sierra2_4a",
                     "=heckbert", "=sierra3", "=burkes", "=atkinson", "=diff_mode=rectangle", "=dither=none:diff_mode=rectangle"]:
         graph = f"paletteuse{options}".replace("=none", "=dither=none").replace("=dither=dither", "=dither")
-        t.ffmpeg("-i", src, "-i", sheet, "-filter_complex", graph, want)
+        t.ffmpeg("-i", ref, "-i", sheet, "-filter_complex", graph, want)
         t.bmpeg("-y", "-i", src, "-i", sheet, "-filter_complex", graph, got)
         assert rgba(got) == rgba(want), graph
         assert times(got) == times(want), (graph, times(got), times(want))
@@ -65,10 +88,11 @@ def check_dithers(work):
 def check_recipe(work):
     """The usual one-line recipe, as -vf and as -filter_complex, exact as long as nothing is scaled."""
     src, got, want = clip(work), work / "got.gif", work / "want.gif"
+    ref = palette_source(src)
     for flag, graph in [("-vf", RECIPE), ("-vf", "fps=10," + RECIPE), ("-filter_complex", "[0:v]fps=10," + RECIPE),
                         ("-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:diff_mode=rectangle"),
                         ("-vf", "split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1")]:
-        t.ffmpeg("-i", src, flag, graph, want)
+        t.ffmpeg("-i", ref, flag, graph, want)
         t.bmpeg("-y", "-i", src, flag, graph, got)
         assert rgba(got) == rgba(want), graph
         assert times(got) == times(want), (graph, times(got), times(want))
@@ -110,12 +134,30 @@ def check_loops(work):
 
 def check_transparent(work):
     """Pixels below the alpha limit use the transparent entry."""
+    # The original 188 RGBA entries share only 15 RGB colours. Also give each
+    # column its own red value so differing opacities never tie in RGB space.
+    transparent(work, "r(X,Y)", tied=True)
+    transparent(work, "bitand(r(X,Y),192)+X", tied=False)
+
+
+def transparent(work, red, tied):
     src, sheet, got, want = work / "a.png", work / "sheet.png", work / "got.gif", work / "want.gif"
-    t.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x48,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='X*4'", "-frames:v", "1", src)
+    expr = f"testsrc2=size=64x48,format=rgba,geq=r='{red}':g='g(X,Y)':b='b(X,Y)':a='X*4'"
+    t.ffmpeg("-f", "lavfi", "-i", expr, "-frames:v", "1", src)
     for name in ["palettegen", "palettegen=max_colors=8"]:
         t.ffmpeg("-i", src, "-vf", name, "-frames:v", "1", want.with_suffix(".png"))
         t.bmpeg("-y", "-i", src, "-vf", name, "-update", "1", sheet)
-        assert sheets(sheet) == sheets(want.with_suffix(".png")), name
+        if tied and name == "palettegen=max_colors=8":
+            # Equal RGB entries have unequal weights. Their sort order can
+            # change the median cut on macOS. Keep every byte of the Linux
+            # FFmpeg 9.1 reference, including padding and the transparent slot.
+            colors = bytes.fromhex("003230ff 2839cbff 33092cff 3f3f00ff 91ff8eff 9a4000ff fd737bff")
+            expected = colors + colors[-4:] * 248 + bytes.fromhex("00ff0000")
+            assert rgba(sheet) == expected, name
+            if sys.platform != "darwin":
+                assert rgba(want.with_suffix(".png")) == expected, name
+        else:
+            assert sheets(sheet) == sheets(want.with_suffix(".png")), (name, red)
         for limit in [0, 128, 255]:
             graph = f"paletteuse=alpha_threshold={limit}"
             t.ffmpeg("-i", src, "-i", sheet, "-filter_complex", graph, want)
@@ -126,7 +168,8 @@ def check_transparent(work):
 def check_pictures(work):
     """A picture of paletteuse can go to PNG and on through other filters."""
     src, got, want = clip(work), work / "got.png", work / "want.png"
-    t.ffmpeg("-i", src, "-vf", RECIPE, "-frames:v", "1", want)
+    ref = palette_source(src)
+    t.ffmpeg("-i", ref, "-vf", RECIPE, "-frames:v", "1", want)
     t.bmpeg("-y", "-i", src, "-vf", RECIPE, "-frames:v", "1", got)
     assert t.planes(got, "rgb24") == t.planes(want, "rgb24")
     t.bmpeg("-y", "-i", src, "-vf", RECIPE + ",hflip", work / "flip.mp4")
