@@ -1,0 +1,72 @@
+"""Compare what the measuring filters report with FFmpeg.
+
+Usage: python3 tests/measure_filters.py /absolute/path/to/bmpeg
+Every line must be equal from the first letter to the last, apart from the part in brackets in
+front, and the pictures must pass through unchanged.
+"""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import graphs
+from graphs import base, i
+
+
+def written(name):
+    """The output both programs write. The reports do not depend on it."""
+    return ["-an", "-c:v", "ffv1", "-pix_fmt", "yuv420p", f"{name}.mkv"]
+
+
+def make(path, graph, *options, seconds=3):
+    """A fixture: the pictures of `graph` in H.264."""
+    base.ffmpeg("-f", "lavfi", "-i", graph, "-t", str(seconds), "-c:v", "libx264", "-pix_fmt", "yuv420p", *options, path)
+
+
+def report(text, name):
+    """What `name` printed, without the brackets in front."""
+    lines = text.decode(errors="replace").splitlines()
+    return [line.split("] ", 1)[1] for line in lines if re.match(rf"\[(Parsed_)?{name}(_\d+)?( @ \w+)?\] ", line)]
+
+
+def both(label, filter_, inputs, option, spec, few=1):
+    """Runs one command with both programs and compares the reports and the pictures."""
+    ref = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", *inputs, option, spec, *written(f"ref_{label}")],
+                         check=True, capture_output=True, timeout=300).stderr
+    got = base.bmpeg(*inputs, option, spec, *written(f"out_{label}"))
+    assert got.returncode == 0, (label, got.stderr[-600:])
+    ours, theirs = report(got.stderr, filter_), report(ref, filter_)
+    assert len(theirs) >= few, (label, "FFmpeg reported", theirs)
+    for a, b in zip(ours, theirs):
+        assert a == b, (label, "ours", a, "FFmpeg", b)
+    assert len(ours) == len(theirs), (label, len(ours), "lines, FFmpeg", len(theirs), ours[-1:], theirs[-1:])
+    base.same_video(label, f"out_{label}.mkv", f"ref_{label}.mkv")
+
+
+def crops():
+    make("boxed.mp4", "testsrc2=s=176x112:r=25,pad=240:180:30:36,fade=in:d=0.6")
+    make("black.mp4", "color=black:s=64x48:r=25", seconds=1)
+    make("grow.mp4", "color=black:s=160x120:r=10[b];color=white:s=40x30:r=10[w];[b][w]overlay=x=60-n*3:y=45-n")
+    cases = [("crop_plain", "boxed.mp4", "cropdetect"), ("crop_named", "boxed.mp4", "cropdetect=limit=24:round=2:reset=0"),
+             ("crop_order", "boxed.mp4", "cropdetect=0.1:4:5:0"), ("crop_odd", "boxed.mp4", "cropdetect=limit=24/255:round=3:skip=10"),
+             ("crop_count", "boxed.mp4", "cropdetect=reset_count=7:max_outliers=3"), ("crop_black", "black.mp4", "cropdetect"),
+             ("crop_grow", "grow.mp4", "cropdetect=round=0"), ("crop_reset", "grow.mp4", "cropdetect=24:2:1"),
+             ("crop_when", "boxed.mp4", "cropdetect=enable='between(t,1,2)'"), ("crop_high", "boxed.mp4", "cropdetect=limit=200"),
+             ("crop_chain", "boxed.mp4", "fps=10,hflip,cropdetect=round=8,select='not(mod(n,3))+gt(n,27)'")]
+    for name, path, spec in cases:
+        both(name, "cropdetect", i(path), "-vf", spec)
+    both("crop_graph", "cropdetect", i("boxed.mp4"), "-filter_complex", "[0:v]split[a][b];[b]cropdetect[c];[a][c]hstack")
+    print(f"PASS {len(cases) + 1} reports of cropdetect", flush=True)
+
+
+def refusals():
+    wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
+             "cropdetect=round=-1", "cropdetect=limit=x"]
+    for spec in wrong:
+        base.refuse(*i("a.mp4"), "-vf", spec, "bad.mkv", output="bad.mkv")
+    print(f"PASS {len(wrong)} wrong options are refused", flush=True)
+
+
+if __name__ == "__main__":
+    graphs.main((crops, refusals))
