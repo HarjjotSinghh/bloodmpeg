@@ -87,11 +87,28 @@ for ext in ("mp3", "wav", "flac", "m4a"):
     cases.append((ext, "tone." + ext, ext, ["-segment_time", "1"]))
 for style in ("csv", "flat", "ffconcat", "m3u8"):
     cases.append((style, "film.mp4", "mp4", ["-segment_time", "1", "-segment_start_number", "5"]))
+    cases.append(("rolling-" + style, "film.mp4", "mp4", [
+        "-segment_time", "1", "-segment_start_number", "5", "-segment_wrap", "3",
+        "-segment_list_size", "2", "-segment_list_entry_prefix", "clips/",
+    ]))
+cases.extend([
+    ("wrap", "film.mp4", "mp4", ["-segment_time", "1", "-segment_wrap", "2"]),
+    ("one", "tone.wav", "wav", ["-segment_time", "1", "-segment_wrap", "1"]),
+    ("disabled", "film.mp4", "mp4", ["-segment_time", "1", "-segment_wrap", "0"]),
+])
+# Until the first eviction the playlist starts at zero. After that it
+# counts from the initial filename across every wrap.
+for wrap, size in [(3, 6), (0, 4), (2, 1), (0, 2), (2, 0)]:
+    cases.append((f"sequence-{wrap}-{size}", "film.mp4", "mp4", [
+        "-segment_time", "1", "-segment_start_number", "5",
+        "-segment_wrap", str(wrap), "-segment_list_size", str(size),
+    ]))
 cases.append(("encode", "film.mp4", "mp4", ["-segment_time", "1"]))
 failed = []
 for label, source, ext, opts in cases:
     try:
-        case(label, source, ext, *opts, style=label if label in ("csv", "flat", "ffconcat", "m3u8") else None,
+        style = "m3u8" if label.startswith("sequence-") else label.removeprefix("rolling-")
+        case(label, source, ext, *opts, style=style if style in ("csv", "flat", "ffconcat", "m3u8") else None,
              encode=label == "encode")
     except (AssertionError, subprocess.CalledProcessError) as e:
         print(label, str(e)[:600], flush=True)
@@ -106,9 +123,15 @@ assert Path("out001.mp4").stat().st_size > 4
 run(*base, "bad.mp4", error="pattern")
 for value in ("0", "-1"):
     run(*base, "-segment_time", value, "bad%d.mp4", error="")
-run(*base, "-segment_wrap", "2", "bad%d.mp4", error="-segment_wrap")
+for option in ("-segment_wrap", "-segment_list_size"):
+    for value in ("-1", "2147483648"):
+        run(*base, option, value, "bad%d.mp4", error=option)
+Path("ring1.mp4").write_bytes(b"keep")
+run(*base, "-segment_time", "1", "-segment_wrap", "2", "ring%d.mp4", error="already exists")
+assert Path("ring1.mp4").read_bytes() == b"keep"
+run(*base, "-segment_wrap", "1", "-segment_list", "bad0.mp4", "bad%d.mp4", error="also an output")
 Path("broken.mp4").write_bytes(b"broken")
 run("-i", "broken.mp4", "-f", "segment", "bad%d.mp4", error="")
 assert not list(Path(".").glob("bad*"))
 assert not failed, failed
-print(f"{len(cases)} segment comparisons and 7 output/refusal checks passed")
+print(f"{len(cases)} segment comparisons and 12 output/refusal checks passed")
