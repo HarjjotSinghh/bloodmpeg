@@ -1,0 +1,168 @@
+namespace rtmp
+
+// RTMP version 3. One peer may interleave 64 chunk streams. Limit an individual
+// message to 8 MiB and unfinished payloads across all streams to 16 MiB.
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+const MAX_SIZE: u64 = 8388608
+const EXTENDED: u64 = 0xffffff
+pub const SEND_SIZE: u64 = 4096
+
+fn check(ok: bool, reason: str) fails { Error } {
+    if !ok { fail Error { reason: reason.clone() } }
+}
+
+fn number(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | d[at + i].to_u64() }
+    v
+}
+
+fn put(mut out: Vec<u8>, v: u64, n: u64) {
+    for i in 0..n { out.push((v >> (8 * (n - 1 - i)) & 255).to_u8()) }
+}
+
+pub struct Message {
+    pub kind: u64
+    pub stream: u64
+    pub ms: u64
+    pub body: Vec<u8>
+}
+
+/// Start each message with a full header. Only the stream id is little endian.
+pub fn chunk(kind: u64, stream: u64, ms: u64, data: [u8], size: u64) -> Vec<u8> fails { Error } {
+    check(size >= 128 && size <= EXTENDED, "bad send chunk size")?
+    check(data.len() <= MAX_SIZE, "message exceeds 8 MiB")?
+    check(ms <= 0xffffffff && stream <= 0xffffffff && kind <= 255, "invalid message header")?
+    let channel: u8 = if kind <= 6 { 2 } else if kind == 8 { 4 } else if kind == 9 { 6 } else if kind == 18 { 5 } else { 3 }
+    let out: Vec<u8> = [channel]
+    put(mut out, std.num.min(ms, EXTENDED), 3)
+    put(mut out, data.len(), 3)
+    out.push(kind.to_u8())
+    for i in 0..4u64 { out.push((stream >> (i * 8) & 255).to_u8()) }
+    let at: u64 = 0
+    while true {
+        if at > 0 { out.push(0xc0 | channel) }
+        if ms >= EXTENDED { put(mut out, ms, 4) }
+        let end = std.num.min(data.len(), at + size)
+        out.push_bytes(data[at..end])
+        at = end
+        if at == data.len() { break }
+    }
+    out
+}
+
+@derive(Copy)
+struct Header {
+    ms: u64 = 0
+    delta: u64 = 0
+    size: u64 = 0
+    stream: u64 = 0
+    kind: u64 = 0
+    extended: bool = false
+}
+
+struct Channel { id: u64, head: Header, data: Vec<u8> }
+
+pub struct Decoder {
+    buf: Vec<u8>
+    at: u64
+    channels: Vec<Channel>
+    held: u64
+    size: u64
+}
+
+pub fn Decoder.new() -> Decoder { Decoder { buf: [], at: 0, channels: [], held: 0, size: 128 } }
+
+pub fn Decoder.partial(d: Decoder) -> bool { d.at != d.buf.len() || d.held != 0 }
+
+pub fn Decoder.feed(mut d: Decoder, data: [u8]) fails { Error } {
+    if d.at != 0 {
+        d.buf = d.buf[d.at..d.buf.len()].to_vec()
+        d.at = 0
+    }
+    check(d.buf.len() + data.len() <= MAX_SIZE + 131072, "too much unread data")?
+    d.buf.push_bytes(data)
+}
+
+/// A zero byte count means the header or payload needs another read.
+priv fn header(b: [u8], at: u64, fmt: u8, previous: Header, continuing: bool) -> (u64, Header) fails { Error } {
+    let n: u64 = if fmt == 0 { 11 } else if fmt == 1 { 7 } else if fmt == 2 { 3 } else { 0 }
+    check(!continuing || fmt == 3, "interrupted message")?
+    if b.len() < at + n { return (0, previous) }
+    let h = previous
+    if fmt == 0 {
+        h.stream = 0
+        for i in 0..4u64 { h.stream |= b[at + 7 + i].to_u64() << (i * 8) }
+    }
+    if fmt <= 1 {
+        h.size = number(b, at + 3, 3)
+        check(h.size <= MAX_SIZE, "message exceeds 8 MiB")?
+        h.kind = b[at + 6].to_u64()
+    }
+    let stamp: u64 = 0
+    if fmt < 3 {
+        stamp = number(b, at, 3)
+        h.extended = stamp == EXTENDED
+    }
+    let end = at + n
+    if h.extended {
+        if b.len() < end + 4 { return (0, previous) }
+        stamp = number(b, end, 4)
+        end += 4
+    }
+    if fmt < 3 { h.delta = stamp }
+    if !continuing { h.ms = if fmt == 0 { stamp } else { (h.ms + h.delta) & 0xffffffff } }
+    (end, h)
+}
+
+/// Drain complete chunks, applying size changes before looking at the next header.
+pub fn Decoder.next(mut d: Decoder) -> Option<Message> fails { Error } {
+    while d.at < d.buf.len() {
+        let first = d.buf[d.at]
+        let fmt = first >> 6
+        let id = (first & 63).to_u64()
+        let at = d.at + 1
+        if id < 2 {
+            if d.buf.len() < at + id + 1 { return .None }
+            let high = if id == 1 { d.buf[at + 1].to_u64() * 256 } else { 0 }
+            at += id + 1
+            id = 64 + high + d.buf[d.at + 1].to_u64()
+        }
+        let i: u64 = 0
+        while i < d.channels.len() && d.channels[i].id != id { i += 1 }
+        if i == d.channels.len() {
+            check(fmt == 0, "missing first chunk header")?
+            check(i < 64, "too many chunk streams")?
+            d.channels.push(Channel { id, head: Header {}, data: [] })
+        }
+        let used = d.channels[i].data.len()
+        let (start, h) = header(d.buf, at, fmt, d.channels[i].head, used != 0)?
+        if start == 0 { return .None }
+        let take = std.num.min(d.size, h.size - used)
+        if d.buf.len() < start + take { return .None }
+        d.held += take
+        check(d.held <= 2 * MAX_SIZE, "too much unfinished data")?
+        d.channels[i].head = h
+        d.channels[i].data.push_bytes(d.buf[start..start + take])
+        d.at = start + take
+        if used + take < h.size { continue }
+        d.held -= h.size
+        let body = std.mem.take(mut d.channels[i].data)
+        if h.kind == 1 || h.kind == 2 {
+            check(body.len() == 4, "bad chunk control")?
+            let value = number(body, 0, 4)
+            if h.kind == 1 {
+                check(value > 0 && value <= EXTENDED, "bad chunk size")?
+                d.size = value
+            } else {
+                for c in mut d.channels {
+                    if c.id == value { d.held -= c.data.len(); c.data.clear() }
+                }
+            }
+        }
+        return .Some(Message { kind: h.kind, stream: h.stream, ms: h.ms, body })
+    }
+    .None
+}
