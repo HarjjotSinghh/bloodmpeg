@@ -241,6 +241,8 @@ bmpeg -i film.mp4 -stream_loop -1 -i music.mp3 -map 0:v -map 1:a -c:v copy -shor
 
 Names in the list are relative to the list. Without `-safe 0` they may hold only letters, digits, `_`, `-`, `.` and `/`. The files need the same picture size, codec and codec settings. `duration` sets how long a file lasts. For MP4 and MOV, put `inpoint 1.5` and `outpoint 4` after a file name to choose a time range. A copy can start at an earlier keyframe. For a slideshow, use PNG or JPEG files of the same size and pixel format, specify a duration after each picture, and repeat the last file to hold it for its full duration. URLs are refused. bmpeg writes the joined tracks to a temporary file next to the output and removes it afterwards. Sound that is not copied is decoded file by file, so nothing is heard where two files meet. `-stream_loop -1` needs `-t` or `-shortest`.
 
+To extract the second audio track without decoding, use `bmpeg -i in.mkv -vn -map 0:a:1 -c:a copy out.ac3` for AC-3. Copy AAC from an audio-only transport stream to M4A or AAC the same way.
+
 Copy the video and convert the audio with `bmpeg -i in.mkv -c:v copy -c:a aac out.mp4`. To extract sound from a transport stream, use `bmpeg -i in.ts -vn out.wav`. Matroska output uses AAC by default. Choose `-c:a libvorbis` for Vorbis. The audio track limit is 256 MiB.
 
 Cut a film or a recording into numbered pieces:
