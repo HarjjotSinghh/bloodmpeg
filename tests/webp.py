@@ -4,6 +4,7 @@ Usage: python3 tests/webp.py out/bmpeg [CHECK]
 Needs ffmpeg with libwebp. FFmpeg makes the inputs, reads the still pictures back, and writes the files
 whose size bmpeg has to match. Animations are taken apart here, so that every part is checked by itself.
 """
+import math
 import struct
 
 import old_tools as t
@@ -195,6 +196,93 @@ def check_round_trip(work):
     assert t.planes(png, "rgba") == t.planes(src, "rgba")
 
 
+def closeness(path, want):
+    """PSNR of the 4:2:0 samples of a file against `want`, in dB."""
+    got = t.planes(path, "yuv420p")
+    assert len(got) == len(want), (path, len(got), len(want))
+    error = sum((a - b) ** 2 for a, b in zip(got, want)) / len(want)
+    return 99.0 if error == 0 else 10 * math.log10(255 * 255 / error)
+
+
+def check_lossy(work):
+    """With loss, size and closeness are near those of libwebp at the same quality."""
+    src, got, want = work / "in.mp4", work / "got.webp", work / "want.webp"
+    for source in ("testsrc2=size=320x240", "mandelbrot=size=258x176:start_scale=0.4",
+                   "testsrc2=size=160x128,noise=alls=25:all_seed=3", "gradients=size=320x200:seed=4:n=4"):
+        # H.264 of high quality, so that both coders start from the same 4:2:0 samples.
+        t.ffmpeg("-y", "-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "6", src)
+        exact = t.planes(src, "yuv420p")
+        last = 0
+        for quality in (10, 50, 75, 95):
+            t.ffmpeg("-y", "-i", src, "-c:v", "libwebp", "-quality", quality, want)
+            t.bmpeg("-y", "-i", src, "-c:v", "libwebp", "-quality", quality, got)
+            a, b = got.stat().st_size, want.stat().st_size
+            ours, theirs = closeness(got, exact), closeness(want, exact)
+            print(f"     {source.split('=')[0]} q{quality}: {a} bytes {ours:.2f} dB, libwebp {b} bytes {theirs:.2f} dB")
+            # A smooth picture may lose more, if it is smaller for it: flat blocks give up their last coefficients.
+            lost = 2.5 if a < b * 0.85 else 0.7
+            assert a < b * 1.15 + 60 and ours > theirs - lost, (source, quality, a, b, ours, theirs)
+            assert a > last, (source, quality)
+            last = a
+
+
+def check_lossy_alpha(work):
+    """The transparency of a lossy picture is kept exactly, and invisible pixels cost almost nothing."""
+    src, got, want = work / "in.png", work / "got.webp", work / "want.webp"
+    t.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
+             "a='clip(255*(70-hypot(X-80,Y-60))/20,0,255)'", "-frames:v", "1", src)
+    t.ffmpeg("-i", src, "-c:v", "libwebp", want)
+    t.bmpeg("-i", src, "-c:v", "libwebp", got)
+    names = [name for name, _ in chunks(got.read_bytes())]
+    assert names == [b"VP8X", b"ALPH", b"VP8 "], names
+    a, b = t.planes(got, "rgba"), t.planes(src, "rgba")
+    assert a[3::4] == b[3::4], "alpha"
+    seen = [abs(x - y) for i, (x, y) in enumerate(zip(a, b)) if b[i | 3] == 255]
+    assert sum(seen) / len(seen) < 8, sum(seen) / len(seen)
+    assert got.stat().st_size < want.stat().st_size * 1.2, (got.stat().st_size, want.stat().st_size)
+
+
+def check_lossy_efforts(work):
+    """Every -compression_level gives a good picture, and the highest is no larger than the lowest."""
+    src, got, sizes = clip(work, "160x120"), work / "got.webp", []
+    exact = t.planes(src, "yuv420p")[:160 * 120 * 3 // 2]
+    for level in range(7):
+        t.bmpeg("-y", "-i", src, "-frames:v", "1", "-compression_level", level, "-q:v", "80", got)
+        assert closeness(got, exact) > 30, level
+        sizes.append(got.stat().st_size)
+    assert sizes[6] <= sizes[0], sizes
+
+
+def check_lossy_animation(work):
+    """A video becomes a lossy animation without any option, close to every frame."""
+    out, want, still = work / "out.webp", work / "want.webp", work / "still.webp"
+    quiet, size = work / "quiet.mp4", 160 * 120 * 4
+    t.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=0.8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", quiet)
+    for src in (clip(work, "160x120"), quiet):
+        t.bmpeg("-y", "-i", src, "-loop", "0", out)
+        t.ffmpeg("-y", "-i", src, "-c:v", "libwebp_anim", "-loop", "0", want)
+        movie, frames = Movie(out, work), t.planes(src, "rgba")
+        assert (movie.wide, movie.high, movie.loops) == (160, 120, 0) and sum(movie.times) == 800, movie.times
+        assert any(name == b"VP8 " for _, body in chunks(out.read_bytes())[2:] for name, _ in inner(body[16:]))
+        assert len(movie.pictures) == 8, len(movie.pictures)
+
+        def far(pictures):
+            return [sum(abs(a - b) for a, b in zip(p, frames[i * size:(i + 1) * size])) / size for i, p in enumerate(pictures)]
+
+        ours, theirs = far(movie.pictures), far(Movie(want, work).pictures)
+        assert max(ours) < 4 and all(a < b for a, b in zip(ours, theirs)), (ours, theirs)
+        # libwebp_anim codes from RGB with much more loss, so in a noisy film its size is no measure. The
+        # same frames as single libwebp pictures start from the same samples as ours.
+        limit = want.stat().st_size * 1.15
+        if src != quiet:
+            limit = 0
+            for i in range(8):
+                t.ffmpeg("-y", "-i", src, "-vf", f"select=eq(n\\,{i})", "-frames:v", "1", "-c:v", "libwebp", still)
+                limit += still.stat().st_size * 1.15
+        print(f"     {src.stem}: {out.stat().st_size} bytes, libwebp_anim {want.stat().st_size}, limit {limit:.0f}")
+        assert out.stat().st_size < limit, src.stem
+
+
 def check_refusals(work):
     src, out = clip(work), work / "out.webp"
     for options, word in ((["-lossless", "2"], "-lossless"), (["-lossless", "1", "-quality", "101"], "-quality"), (["-lossless", "1", "-q:v", "101"], "-q:v"),
@@ -210,4 +298,4 @@ def check_refusals(work):
 
 if __name__ == "__main__":
     t.main([check_pictures, check_efforts, check_numbered, check_animation, check_changes, check_alpha, check_graph, check_round_trip,
-            check_refusals], __doc__)
+            check_lossy, check_lossy_alpha, check_lossy_efforts, check_lossy_animation, check_refusals], __doc__)
