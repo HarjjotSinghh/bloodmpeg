@@ -52,7 +52,7 @@ def video():
     assert len(timestamps) == 75
     for index, (source, spec, reference, width, height) in enumerate([
         ("test input.y4m", "hflip", "hflip", 160, 96),
-        ("reference.mkv", "crop=128:80:8:4,vflip,scale=256:160",
+        ("reference.mkv", "crop=128:80:8:4,vflip,scale=256:160:flags=neighbor",
          "crop=128:80:8:4,vflip,scale=256:160:flags=neighbor", 256, 160),
         ("0.mkv", "hflip", "hflip", 160, 96),
         ("reference.mkv", "gray", "lutyuv=u=128:v=128", 160, 96),
