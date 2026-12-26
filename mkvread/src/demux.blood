@@ -1,0 +1,600 @@
+/// A general Matroska reader for files as people have them: any number of tracks of any codec, with
+/// SimpleBlock or BlockGroup, EBML, Xiph or fixed lacing, clusters of unknown size, no Cues, and
+/// header-stripping compression. The packets stay on disk; `open_mkv` notes where each one is.
+///
+/// Refused: encryption, zlib or other compression than header stripping, a track time scale other
+/// than 1, negative timestamps, laced blocks whose frames have no known duration, more than one
+/// segment, and a segment that is cut short.
+namespace mkvread
+
+/// Frames in all tracks together.
+const MAX_FRAMES: u64 = 2000000
+/// Track entries.
+const MAX_TRACKS: u64 = 64
+/// Bytes read to learn the frame sizes of a laced block.
+const MAX_LACE_HEAD: u64 = 1024 * 1024
+/// Largest time scale: a tick of one second.
+const MAX_SCALE: u64 = 1000000000
+/// Nanoseconds that a timestamp may reach.
+const MAX_TIME_NS: u64 = 4611686018427387904
+/// Bytes in a CodecPrivate or header-stripping element.
+const MAX_PRIVATE: u64 = 1024 * 1024
+
+/// Where one frame is in the file and what the file says about it.
+@derive(Copy)
+pub struct MkvFrame {
+    pub at: u64
+    /// Bytes on disk. A track with header stripping has `MkvTrack.strip` in front of them.
+    pub size: u64
+    pub time_ns: u64
+    /// Zero when the file does not say.
+    pub duration_ns: u64
+    pub key: bool
+    /// Time at the end of the frame that is not to be played (DiscardPadding).
+    pub discard_ns: u64
+}
+
+pub struct MkvTrack {
+    pub number: u64
+    /// 1 video, 2 audio, 17 subtitles.
+    pub kind: u64
+    /// The CodecID, such as `V_MPEG4/ISO/AVC`.
+    pub codec: str
+    /// CodecPrivate, empty when the track has none.
+    pub private: Vec<u8>
+    pub width: u64
+    pub height: u64
+    /// SamplingFrequency in whole hertz, or 8000 when the track does not say.
+    pub rate: u64
+    /// OutputSamplingFrequency in whole hertz, or `rate`.
+    pub out_rate: u64
+    pub channels: u64
+    pub bit_depth: u64
+    pub default_ns: u64
+    pub delay_ns: u64
+    pub preroll_ns: u64
+    /// Bytes that the file leaves out in front of every frame.
+    pub strip: Vec<u8>
+    /// In file order.
+    pub frames: Vec<MkvFrame>
+}
+
+/// A Matroska file that stays on disk.
+pub struct Mkv {
+    /// Nanoseconds in one tick of the timestamps.
+    pub scale_ns: u64
+    pub tracks: Vec<MkvTrack>
+    priv path: str
+    /// The file as it was when it was opened.
+    priv seen: std.sys.Stat
+}
+
+/// What is known while the file is scanned.
+priv struct Scan {
+    tracks: Vec<MkvTrack>
+    scale_ns: u64
+    info: bool
+    clusters: bool
+    count: u64
+    frames: u64
+}
+
+/// The value of a float element in whole units, or 0 when it is negative, not whole or too large.
+priv fn whole_float(d: [u8], e: Element) -> u64 fails { Error } {
+    let bits = uint(d, e)?
+    let size = e.end - e.start
+    let exp: u64 = 0
+    let mant: u64 = 0
+    let bias: u64 = 0
+    if size == 8 {
+        if bits >> 63 != 0 { return 0 }
+        exp = (bits >> 52) & 0x7FF
+        mant = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+        bias = 1075
+    } else if size == 4 {
+        if bits >> 31 != 0 { return 0 }
+        exp = (bits >> 23) & 0xFF
+        mant = (bits & 0x7FFFFF) | 0x800000
+        bias = 150
+    } else {
+        fail Error { at: e.at, reason: "bad float size" }
+    }
+    // The value is `mant` times 2 to the power of `exp - bias`.
+    if exp + 64 < bias || exp == 0 { return 0 }
+    if exp >= bias {
+        if exp - bias > 10 { return 0 }
+        return mant << (exp - bias)
+    }
+    let shift = bias - exp
+    if shift >= 64 { return 0 }
+    if mant & ((1 << shift) - 1) != 0 { return 0 }
+    mant >> shift
+}
+
+/// A track's frames are never held in a header buffer.
+priv fn no_frames() -> Vec<MkvFrame> { [] }
+
+/// What the ContentEncodings of a track say: the bytes that header stripping leaves out.
+priv fn read_encodings(d: [u8], encodings: Element) -> Vec<u8> fails { Error } {
+    let strip: Vec<u8> = []
+    let seen = false
+    let at = encodings.start
+    while at < encodings.end {
+        let e = child(d, at, encodings.end)?
+        if e.id == 0x6240 {
+            if seen { fail Error { at, reason: "more than one content encoding" } }
+            seen = true
+            let scope: u64 = 1
+            let kind: u64 = 0
+            let algo: u64 = 0
+            let settings: Option<Element> = .None
+            let p = e.start
+            while p < e.end {
+                let f = child(d, p, e.end)?
+                if f.id == 0x5032 {
+                    scope = uint(d, f)?
+                } else if f.id == 0x5033 {
+                    kind = uint(d, f)?
+                } else if f.id == 0x5034 {
+                    let q = f.start
+                    // ContentCompAlgo defaults to zlib.
+                    algo = 0
+                    while q < f.end {
+                        let g = child(d, q, f.end)?
+                        if g.id == 0x4254 {
+                            algo = uint(d, g)?
+                        } else if g.id == 0x4255 {
+                            settings = .Some(g)
+                        }
+                        q = g.end
+                    }
+                }
+                p = f.end
+            }
+            if kind != 0 { fail Error { at, reason: "encrypted track" } }
+            if algo != 3 { fail Error { at, reason: "track compression other than header stripping" } }
+            if scope != 1 { fail Error { at, reason: "unsupported content encoding scope" } }
+            if settings is .Some(s) {
+                if s.end - s.start > MAX_PRIVATE { fail Error { at, reason: "header stripping bytes are too long" } }
+                strip = std.slice.to_vec(d[s.start..s.end])
+            }
+        } else if e.id != VOID && e.id != 0xBF {
+            fail Error { at, reason: "unsupported element in content encodings" }
+        }
+        at = e.end
+    }
+    strip
+}
+
+priv fn read_codec_name(d: [u8], e: Element) -> str {
+    let end = e.end
+    while end > e.start && d[end - 1] == 0 { end -= 1 }
+    std.text.from_utf8_slice(d[e.start..end]) ?? ""
+}
+
+/// One TrackEntry.
+priv fn read_mkv_track(d: [u8], entry: Element) -> MkvTrack fails { Error } {
+    let t = MkvTrack {
+        number: 0, kind: 0, codec: "", private: [], width: 0, height: 0, rate: 8000, out_rate: 0,
+        channels: 1, bit_depth: 0, default_ns: 0, delay_ns: 0, preroll_ns: 0, strip: [], frames: no_frames(),
+    }
+    let at = entry.start
+    while at < entry.end {
+        let e = child(d, at, entry.end)?
+        if e.id == 0xD7 {
+            t.number = uint(d, e)?
+        } else if e.id == 0x83 {
+            t.kind = uint(d, e)?
+        } else if e.id == 0x86 {
+            t.codec = read_codec_name(d, e)
+        } else if e.id == 0x63A2 {
+            if e.end - e.start > MAX_PRIVATE { fail Error { at, reason: "codec configuration is too large" } }
+            t.private = std.slice.to_vec(d[e.start..e.end])
+        } else if e.id == 0x23E383 {
+            t.default_ns = uint(d, e)?
+        } else if e.id == 0x56AA {
+            t.delay_ns = uint(d, e)?
+        } else if e.id == 0x56BB {
+            t.preroll_ns = uint(d, e)?
+        } else if e.id == 0x6D80 {
+            t.strip = read_encodings(d, e)?
+        } else if e.id == 0x23314F && !float_is(d, e, 1)? {
+            fail Error { at, reason: "track has its own time scale" }
+        } else if e.id == 0xE0 {
+            let v = e.start
+            while v < e.end {
+                let f = child(d, v, e.end)?
+                if f.id == 0xB0 {
+                    t.width = uint(d, f)?
+                } else if f.id == 0xBA {
+                    t.height = uint(d, f)?
+                }
+                v = f.end
+            }
+        } else if e.id == 0xE1 {
+            let v = e.start
+            while v < e.end {
+                let f = child(d, v, e.end)?
+                if f.id == 0xB5 {
+                    t.rate = whole_float(d, f)?
+                } else if f.id == 0x78B5 {
+                    t.out_rate = whole_float(d, f)?
+                } else if f.id == 0x9F {
+                    t.channels = uint(d, f)?
+                } else if f.id == 0x6264 {
+                    t.bit_depth = uint(d, f)?
+                }
+                v = f.end
+            }
+        }
+        at = e.end
+    }
+    if t.number == 0 { fail Error { at: entry.at, reason: "no track number" } }
+    if t.out_rate == 0 { t.out_rate = t.rate }
+    if t.kind == 1 && (t.width == 0 || t.height == 0 || t.width > MAX_SIDE || t.height > MAX_SIDE) {
+        fail Error { at: entry.at, reason: "bad video size" }
+    }
+    t
+}
+
+priv fn read_mkv_tracks(d: [u8], tracks: Element) -> Vec<MkvTrack> fails { Error } {
+    let out: Vec<MkvTrack> = []
+    let at = tracks.start
+    while at < tracks.end {
+        let e = child(d, at, tracks.end)?
+        if e.id == 0xAE {
+            if out.len() >= MAX_TRACKS { fail Error { at, reason: "too many tracks" } }
+            let t = read_mkv_track(d, e)?
+            for i in 0..out.len() {
+                if out[i].number == t.number { fail Error { at, reason: "two tracks share a number" } }
+            }
+            out.push(t)
+        }
+        at = e.end
+    }
+    if out.is_empty() { fail Error { at: tracks.at, reason: "no track" } }
+    out
+}
+
+/// The timestamp scale in an Info element.
+priv fn read_scale(d: [u8], info: Element) -> u64 fails { Error } {
+    let scale: u64 = 1000000
+    let at = info.start
+    while at < info.end {
+        let e = child(d, at, info.end)?
+        if e.id == 0x2AD7B1 { scale = uint(d, e)? }
+        at = e.end
+    }
+    if scale == 0 || scale > MAX_SCALE { fail Error { at: info.at, reason: "unsupported timestamp scale" } }
+    scale
+}
+
+/// A Vec index of the track with this number.
+priv fn find_track(tracks: Vec<MkvTrack>, number: u64) -> Option<u64> {
+    for i in 0..tracks.len() {
+        if tracks[i].number == number { return .Some(i) }
+    }
+    .None
+}
+
+/// The frame sizes of a laced block whose lace header starts at `p` in `d`, and where its first
+/// frame starts. `end` is where the block ends and `d` may stop sooner.
+priv fn lace_sizes(d: [u8], p: u64, end: u64, mode: u64, at: u64) -> (Vec<u64>, u64) fails { Error } {
+    let limit = std.num.min(end, d.len())
+    if p >= limit { fail Error { at, reason: "truncated lace header" } }
+    let count = d[p].to_u64() + 1
+    let q = p + 1
+    let sizes: Vec<u64> = []
+    let used: u64 = 0
+    if mode == 2 {
+        // Fixed-size lacing.
+        let total = end - q
+        if total % count != 0 { fail Error { at, reason: "laced frames differ in size" } }
+        for _ in 0..count { sizes.push(total / count) }
+        return (sizes, q)
+    }
+    if mode == 1 {
+        for _ in 0..count - 1 {
+            let size: u64 = 0
+            let more = true
+            while more {
+                if q >= limit { fail Error { at, reason: "truncated lace header" } }
+                let b = d[q].to_u64()
+                q += 1
+                size += b
+                more = b == 255
+            }
+            sizes.push(size)
+            used += size
+        }
+    } else {
+        if count > 1 {
+            let first = vint(d, q, limit)?
+            q = first.next
+            sizes.push(first.value)
+            used = first.value
+            let prev = first.value
+            for _ in 1..count - 1 {
+                let v = vint(d, q, limit)?
+                let len = v.next - q
+                q = v.next
+                // A signed number with its length bias.
+                let bias = (1 << (7 * len - 1)) - 1
+                if v.value >= bias {
+                    prev += v.value - bias
+                } else {
+                    if bias - v.value > prev { fail Error { at, reason: "negative frame size in lace" } }
+                    prev -= bias - v.value
+                }
+                sizes.push(prev)
+                used += prev
+            }
+        }
+    }
+    if q > end || used > end - q { fail Error { at, reason: "laced frames run past the block" } }
+    sizes.push(end - q - used)
+    (sizes, q)
+}
+
+/// Adds the frames of a Block or SimpleBlock `e` found at `at`, of which `d` holds the first bytes.
+/// `refs` is the number of ReferenceBlocks of its group, and `simple` says that the flags give the
+/// keyframe bit instead.
+priv fn add_block(fd: std.os.Fd, at: u64, e: Element, d: Vec<u8>, base: Option<u64>, simple: bool, refs: u64,
+    duration_ns: Option<u64>, padding_ns: u64, mut s: Scan) -> ()
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let .Some(ticks) = base else { fail Error { at, reason: "block before cluster time" } }
+    s.clusters = true
+    let track = try { vint(d, e.start, e.end)? } catch { why => fail in_file(why, at) }
+    let p = track.next
+    let .Some(ti) = find_track(s.tracks, track.value) else { fail Error { at, reason: "block of an unknown track" } }
+    if e.end - p < 4 { fail Error { at, reason: "empty block" } }
+    if p + 3 > d.len() { fail Error { at, reason: "truncated block header" } }
+    let flags = d[p + 2].to_u64()
+    let lacing = (flags >> 1) & 3
+    // The offset from the cluster time is a signed 16-bit number.
+    let ahead = ticks + d[p].to_u64() * 256 + d[p + 1].to_u64()
+    let back: u64 = if d[p] >= 0x80 { 65536 } else { 0 }
+    if ahead < back { fail Error { at, reason: "negative timestamp" } }
+    let tick = ahead - back
+    if tick > MAX_TIME_NS / s.scale_ns { fail Error { at, reason: "timestamp too large" } }
+    let time_ns = tick * s.scale_ns
+    let key = if simple { flags & 0x80 != 0 } else { refs == 0 }
+
+    let sizes: Vec<u64> = []
+    let first = p + 3
+    if lacing == 0 {
+        sizes.push(e.end - first)
+    } else {
+        let head = read_exact(fd, at, std.num.min(e.end, MAX_LACE_HEAD))?
+        let (laced, start) = try { lace_sizes(head, first, e.end, lacing, at)? } catch { why => fail in_file(why, at) }
+        sizes = laced
+        first = start
+    }
+    let n = sizes.len()
+    if s.frames > MAX_FRAMES - n { fail Error { at, reason: "too many frames" } }
+    s.frames += n
+
+    let each: u64 = 0
+    if duration_ns is .Some(total) {
+        each = total / n
+    } else {
+        each = s.tracks[ti].default_ns
+    }
+    if n > 1 && each == 0 { fail Error { at, reason: "laced frames without a duration" } }
+    let place = at + first
+    for i in 0..n {
+        let size = sizes[i]
+        let frame = MkvFrame {
+            // FFmpeg drops the fraction of a tick from the offset of each laced frame.
+            at: place, size, time_ns: time_ns + i * each / s.scale_ns * s.scale_ns, duration_ns: each, key,
+            discard_ns: if i + 1 == n { padding_ns } else { 0 },
+        }
+        s.tracks[ti].frames.push(frame)
+        place += size
+    }
+}
+
+/// A BlockGroup found at `from`.
+priv fn scan_group(fd: std.os.Fd, from: u64, group: Element, base: Option<u64>, mut s: Scan) -> ()
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let block: Option<u64> = .None
+    let duration: Option<u64> = .None
+    let padding: u64 = 0
+    let refs: u64 = 0
+    let end = from + group.end
+    let at = from + group.start
+    while at < end {
+        let (e, d) = peek(fd, at, end)?
+        if e.unknown { fail Error { at, reason: "unexpected unknown size" } }
+        count_element(at, mut s.count)?
+        if e.id == 0xA1 {
+            if block.is_some() { fail Error { at, reason: "second block in a group" } }
+            block = .Some(at)
+        } else if e.id == 0x9B {
+            let ticks = try { uint(d, e)? } catch { why => fail in_file(why, at) }
+            if ticks > MAX_TIME_NS / s.scale_ns { fail Error { at, reason: "duration too large" } }
+            duration = .Some(ticks * s.scale_ns)
+        } else if e.id == 0xFB {
+            refs += 1
+        } else if e.id == 0x75A2 {
+            // A signed number. Negative padding would cut the start of the packet.
+            if e.end > e.start && d[e.start] >= 0x80 { fail Error { at, reason: "negative audio padding" } }
+            padding = try { uint(d, e)? } catch { why => fail in_file(why, at) }
+        } else if e.id == 0xAF {
+            fail Error { at, reason: "encrypted block" }
+        }
+        at += e.end
+    }
+    let .Some(b) = block else { fail Error { at: from, reason: "no block in a group" } }
+    let (e, d) = peek(fd, b, end)?
+    add_block(fd, b, e, d, base, false, refs, duration, padding, mut s)?
+}
+
+/// A cluster that `peek` found at `from`. Returns where it ends in the file.
+priv fn scan_cluster(fd: std.os.Fd, from: u64, cluster: Element, mut s: Scan) -> u64
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let base: Option<u64> = .None
+    let end = from + cluster.end
+    let at = from + cluster.start
+    while at < end {
+        let (e, d) = peek(fd, at, end)?
+        // A cluster of unknown size ends at the next top-level element; those ids take 4 bytes.
+        if cluster.unknown && e.id >= 0x10000000 { return at }
+        if e.unknown { fail Error { at, reason: "unexpected unknown size" } }
+        count_element(at, mut s.count)?
+        if e.id == 0xE7 {
+            let t = try { uint(d, e)? } catch { why => fail in_file(why, at) }
+            if t > MAX_TIME_NS { fail Error { at, reason: "timestamp too large" } }
+            base = .Some(t)
+        } else if e.id == 0xAF {
+            fail Error { at, reason: "encrypted block" }
+        } else if e.id == 0xA0 {
+            scan_group(fd, at, e, base, mut s)?
+        } else if e.id == 0xA3 {
+            add_block(fd, at, e, d, base, true, 0, .None, 0, mut s)?
+        }
+        at += e.end
+    }
+    end
+}
+
+/// Opens any Matroska file that this reader supports, without reading its packets.
+///
+/// A header element may take 16 MiB, there may be two million frames in all, and a packet may take
+/// 256 MiB. The file is scanned once from front to back; Cues and SeekHead are not used.
+pub fn open_mkv(path: str) -> Mkv needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let seen = std.sys.Fs.stat_fd(fd)?
+    if !(seen.kind is .File) { fail Error { at: 0, reason: "not a regular file" } }
+    let len = seen.len
+    let s = Scan { tracks: [], scale_ns: 1000000, info: false, clusters: false, count: 0, frames: 0 }
+
+    let (head, _) = peek(fd, 0, len)?
+    if head.unknown { fail Error { at: 0, reason: "unexpected unknown size" } }
+    if head.id != EBML { fail Error { at: 0, reason: "not an EBML file" } }
+    check_header(read_header(fd, 0, head)?, head)?
+
+    let top = head.end
+    let (segment, _) = peek(fd, top, len)?
+    while segment.id == VOID && !segment.unknown {
+        count_element(top, mut s.count)?
+        top += segment.end
+        let (following, _) = peek(fd, top, len)?
+        segment = following
+    }
+    if segment.id != SEGMENT { fail Error { at: top, reason: "no segment" } }
+    let end = top + segment.end
+    if end != len { fail Error { at: end, reason: "data after the segment" } }
+
+    let at = top + segment.start
+    while at < end {
+        let (e, _) = peek(fd, at, end)?
+        if e.unknown && e.id != CLUSTER { fail Error { at, reason: "unexpected unknown size" } }
+        count_element(at, mut s.count)?
+        let next = at + e.end
+        if e.id == INFO {
+            if s.clusters { fail Error { at, reason: "info after clusters" } }
+            let d = read_header(fd, at, e)?
+            s.scale_ns = try { read_scale(d, e)? } catch { why => fail in_file(why, at) }
+            s.info = true
+        } else if e.id == TRACKS {
+            if !s.tracks.is_empty() { fail Error { at, reason: "second track list" } }
+            let d = read_header(fd, at, e)?
+            s.tracks = try { read_mkv_tracks(d, e)? } catch { why => fail in_file(why, at) }
+        } else if e.id == CLUSTER {
+            if s.tracks.is_empty() { fail Error { at, reason: "cluster before tracks" } }
+            next = scan_cluster(fd, at, e, mut s)?
+        }
+        at = next
+    }
+    if s.tracks.is_empty() { fail Error { at: top, reason: "no tracks" } }
+    let Scan { tracks, scale_ns, .. } = move s
+    Mkv { scale_ns, tracks, path: path.clone(), seen }
+}
+
+/// Frames that the file holds for the track at position `t` of `Mkv.tracks`, as they were stored.
+priv fn open_checked(m: Mkv) -> std.os.Fd needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_file(m.path)?
+    let now = try { std.sys.Fs.stat_fd(fd)? } catch { why => { std.sys.Fs.close_quiet(move fd); fail why } }
+    let seen = m.seen
+    if now.file_id() != seen.file_id() || now.len != seen.len || now.modified != seen.modified {
+        std.sys.Fs.close_quiet(move fd)
+        fail Error { at: 0, reason: "file changed after it was opened" }
+    }
+    fd
+}
+
+/// Reads frame `i` of track `t` (a position in `Mkv.tracks`) as a decoder wants it, with any
+/// stripped header put back. It opens the file again each time and refuses one that was replaced or
+/// written to since `open_mkv`.
+pub fn Mkv.packet(m: Mkv, t: u64, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if t >= m.tracks.len() || i >= m.tracks[t].frames.len() { fail Error { at: 0, reason: "no such packet" } }
+    let fd = open_checked(m)?
+    defer std.sys.Fs.close_quiet(move fd)
+    packet_from(fd, m.tracks[t], i)?
+}
+
+priv fn packet_from(fd: std.os.Fd, t: MkvTrack, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let f = t.frames[i]
+    let body = read_exact(fd, f.at, f.size)?
+    if t.strip.is_empty() { return body }
+    let out = std.bytes.Bytes.with_capacity(t.strip.len() + body.len())
+    out.push_bytes(t.strip)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Every packet of track `t` in file order. The caller keeps the total within memory.
+pub fn Mkv.packets(m: Mkv, t: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if t >= m.tracks.len() { fail Error { at: 0, reason: "no such track" } }
+    let fd = open_checked(m)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out: Vec<Vec<u8>> = []
+    for i in 0..m.tracks[t].frames.len() {
+        out.push(packet_from(fd, m.tracks[t], i)?)
+    }
+    out
+}
+
+/// Bytes of packet `i` of track `t` once any stripped header is put back.
+pub fn Mkv.packet_len(m: Mkv, t: u64, i: u64) -> u64 {
+    m.tracks[t].frames[i].size + m.tracks[t].strip.len()
+}
+
+/// The CodecID of every track, in track order, from the track list alone. The file is not scanned
+/// any further, so this is quick for any size of file. Fails like `open_mkv` when the front of the
+/// file is not Matroska.
+pub fn peek_codecs(path: str) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let len = std.sys.Fs.stat_fd(fd)?.len
+    let (head, _) = peek(fd, 0, len)?
+    if head.unknown || head.id != EBML { fail Error { at: 0, reason: "not an EBML file" } }
+    let top = head.end
+    let (segment, _) = peek(fd, top, len)?
+    while segment.id == VOID && !segment.unknown {
+        top += segment.end
+        let (following, _) = peek(fd, top, len)?
+        segment = following
+    }
+    if segment.id != SEGMENT { fail Error { at: top, reason: "no segment" } }
+    let end = std.num.min(len, if segment.unknown { len } else { top + segment.end })
+    let at = top + segment.start
+    let scanned: u64 = 0
+    while at < end && scanned < 4096 {
+        let (e, _) = peek(fd, at, end)?
+        if e.unknown || e.id == CLUSTER { break }
+        if e.id == TRACKS {
+            let d = read_header(fd, at, e)?
+            let tracks = try { read_mkv_tracks(d, e)? } catch { why => fail in_file(why, at) }
+            return [t.codec.clone() for t in tracks]
+        }
+        at += e.end
+        scanned += 1
+    }
+    fail Error { at, reason: "no tracks" }
+}
