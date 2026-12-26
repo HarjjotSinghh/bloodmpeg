@@ -146,6 +146,7 @@ def films():
 def graph():
     every("PCM from a sound source graph", exact, [
         ("noise_graph", [], ("-filter_complex", "anoisesrc=s=42:r=48000:d=0.125:n=17[a]", "-map", "[a]")),
+        ("noise_pink_graph", [], ("-filter_complex", "anoisesrc=c=pink:s=42:d=0.125:n=17[a]", "-map", "[a]")),
     ])
     every("graphs with sound sources", film, [
         ("eval_graph", [], ("-filter_complex", "testsrc2=s=160x96:d=1[v];aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1[a]",
