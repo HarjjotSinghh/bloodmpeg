@@ -63,6 +63,14 @@ bmpeg -i song.wav -af silencedetect=n=-50dB:d=0.5 -f null -
 bmpeg -v quiet -show_streams -show_format -of json clip.mp4
 ```
 
+```sh
+bmpeg -progress pipe:1 -benchmark -i clip.mp4 -c:v libx264 -force_key_frames 'expr:gte(t,n_forced*2)' keyed.mp4
+bmpeg -i clip.mp4 -map 0:m:language:eng -c copy english.mp4
+bmpeg -i clip.mp4 -vn -q:a 2 sound.mp3
+```
+
+The first command forces a keyframe every two seconds. Use `-force_key_frames 0,1.5,3` for specific times. The final progress report covers one output file. It goes to standard output with `pipe:1`, standard error with `pipe:2` or a new file by name. The benchmark reports elapsed time and, on Linux, process CPU time. For MP3, `-q:a` selects variable bitrate from 0 (highest quality) to 9. Leave out `-b:a` when using it.
+
 Time options before `-i` cut that input, and after the inputs they cut the output, as in FFmpeg. An existing output file is an error unless you give `-y`. Options between two outputs belong to the second one. The filters run again for each output. When packets are copied, `-frames:v` and `-shortest` work only from MP4 or MOV to MP4 without a cut. WebM output takes them only with `-an`.
 
 Options that ask for what bmpeg does anyway, such as `-strict experimental`, `-avoid_negative_ts auto`, `-map_metadata 0` or `-tune film`, are accepted and change nothing. `-x264-params` and `-x265-params` take the settings that have an option here, such as `keyint`, `bframes`, `crf` and `vbv-maxrate`. Anything else is refused by name, so no setting is ignored in silence.
