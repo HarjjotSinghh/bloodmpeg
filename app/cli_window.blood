@@ -1,0 +1,297 @@
+namespace app
+
+// Where `-ss`, `-t` and `-to` stand decides what they cut. Before `-i` they cut that input. After
+// the inputs they cut the output, which matters when a filter changes the time of the pictures or
+// needs the sound before the cut.
+
+/// The time options read at one position.
+struct CliSpan {
+    start: u64 = 0
+    length: u64 = 0
+    until: u64 = 0
+    has_start: bool = false
+    has_length: bool = false
+    has_until: bool = false
+}
+
+/// The sound's own window and filters, when they differ from the picture's.
+struct CliSound { start: u64, length: u64, af: str }
+
+/// Takes `-ss`, `-t` and `-to`. False when `key` is something else or was given before.
+fn cli_time(mut span: CliSpan, key: str, value: str) -> bool fails { Problem } {
+    if key == "-ss" && !span.has_start {
+        span.start = time_ns(value)?
+        span.has_start = true
+        return true
+    }
+    if key == "-t" && !span.has_length {
+        span.length = time_ns(value)?
+        span.has_length = true
+        if span.length == 0 { fail Problem { message: "duration must be positive" } }
+        return true
+    }
+    if key == "-to" && !span.has_until {
+        span.until = time_ns(value)?
+        span.has_until = true
+        return true
+    }
+    false
+}
+
+/// Turns `-to` into a duration. `-t` wins over it, as in FFmpeg.
+fn CliSpan.settled(s: CliSpan) -> CliSpan fails { Problem } {
+    if !s.has_until || s.has_length { return s }
+    if s.until <= s.start { fail Problem { message: "-to must be after -ss" } }
+    CliSpan { length: s.until - s.start, has_length: true, ..s }
+}
+
+/// The part of the input that is left when the output window `out` cuts the input window `s`.
+fn CliSpan.within(s: CliSpan, out: CliSpan) -> CliSpan fails { Problem } {
+    let start = s.start + out.start
+    let length = out.length
+    if s.has_length {
+        if out.start >= s.length { fail Problem { message: "-ss is past the end of the input's -t" } }
+        let left = s.length - out.start
+        length = if out.has_length { std.num.min(length, left) } else { left }
+    }
+    CliSpan { start, length, has_start: s.has_start || out.has_start, has_length: s.has_length || out.has_length }
+}
+
+fn CliSpan.cuts(s: CliSpan) -> bool { s.start != 0 || s.length != 0 }
+
+priv fn cli_filter_name(item: str) -> str {
+    let eq = item.find("=") ?? item.len()
+    item[0..eq].clone()
+}
+
+/// Whether every filter of `-vf` gives each picture the time it came with, so that cutting before
+/// the filters is the same as cutting after them.
+fn cli_keeps_time(spec: str) -> bool fails { Problem } {
+    if spec.is_empty() { return true }
+    let plain = ["hflip", "vflip", "gray", "negate", "crop", "scale", "pad", "transpose", "drawbox", "format", "eq", "hue",
+        "boxblur", "gblur", "unsharp", "lutyuv"]
+    for item in split_top(spec, 44)? {
+        let name = cli_filter_name(item)
+        let known = false
+        for p in plain { if p == name { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+/// The same question for `-af`: these filters work on each sample alone.
+fn cli_keeps_samples(af: str) -> bool fails { Problem } {
+    if af.is_empty() { return true }
+    for item in split_top(af, 44)? {
+        let name = cli_filter_name(item)
+        if name != "volume" && name != "pan" && name != "aresample" { return false }
+    }
+    true
+}
+
+/// Nanoseconds as decimal seconds.
+fn cli_seconds(ns: u64) -> str {
+    let digits = "${ns % SECOND_NS}"
+    while digits.len() < 9 { digits = "0$digits" }
+    "${ns / SECOND_NS}.$digits"
+}
+
+// `af` followed by the output window, for filters that must hear the sound before the cut.
+priv fn cli_cut_after(af: str, out: CliSpan) -> str {
+    let cut = "atrim=start=${cli_seconds(out.start)}"
+    if out.has_length { cut = "$cut:end=${cli_seconds(out.start + out.length)}" }
+    "$af,$cut,asetpts=PTS-STARTPTS"
+}
+
+/// Applies the windows `spans` of the inputs and `out` of the output. `sound` is the input whose
+/// sound is used and `silent` says there is no picture.
+fn cli_window(mut o: Options, spans: [CliSpan], out: CliSpan, sound: u64, silent: bool) fails { Problem } {
+    let audio = spans[sound].within(out)?
+    let af = o.af.clone()
+    if out.cuts() && !cli_keeps_samples(o.af)? {
+        audio = spans[sound].clone()
+        af = cli_cut_after(o.af, out)
+    }
+    if silent {
+        o.start_ns = audio.start
+        o.duration_ns = audio.length
+        o.af = af
+        return
+    }
+    let video = spans[0].within(out)?
+    if out.cuts() && o.video != "copy" && !cli_keeps_time(o.spec)? {
+        // A looped picture has no end of its own, so its input stays cut to what is needed.
+        if o.img.looped { o.late_length = out.length }
+        else {
+            video = spans[0].clone()
+            o.late_start = out.start
+            o.late_length = out.length
+        }
+    }
+    o.start_ns = video.start
+    o.duration_ns = video.length
+    if audio.start != video.start || audio.length != video.length || af != o.af {
+        o.sound = .Some(CliSound { start: audio.start, length: audio.length, af })
+    }
+}
+
+/// The options as the sound of a video file sees them. Calling it twice changes nothing.
+fn cli_sound(o: Options) -> Options {
+    let .Some(s) = o.sound else { return o.clone() }
+    let own = o.clone()
+    own.start_ns = s.start
+    own.duration_ns = s.length
+    own.af = s.af.clone()
+    own.sound = .None
+    move own
+}
+
+/// Reads `-s`: WIDTHxHEIGHT or one of FFmpeg's size names. The scale filter checks the numbers.
+fn cli_size(text: str) -> (u64, u64) fails { Problem } {
+    let names: Vec<(str, u64, u64)> = [("sqcif", 128, 96), ("qcif", 176, 144), ("cif", 352, 288), ("4cif", 704, 576),
+        ("qqvga", 160, 120), ("qvga", 320, 240), ("vga", 640, 480), ("svga", 800, 600), ("xga", 1024, 768),
+        ("ntsc", 720, 480), ("pal", 720, 576), ("hd480", 852, 480), ("hd720", 1280, 720), ("hd1080", 1920, 1080),
+        ("2k", 2048, 1080), ("uhd2160", 3840, 2160), ("4k", 4096, 2160)]
+    for n in names { if n.0 == text { return (n.1, n.2) } }
+    let parts = text.split("x")
+    if parts.len() != 2 { fail Problem { message: "expected -s WIDTHxHEIGHT, got $text" } }
+    let w = number(parts[0])?
+    let h = number(parts[1])?
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { fail Problem { message: "invalid size $text" } }
+    (w, h)
+}
+
+/// Checks `-pix_fmt` against what the output holds anyway. bmpeg works in 8-bit 4:2:0 and does not
+/// convert to other layouts.
+fn cli_pix_fmt(o: Options, name: str) fails { Problem } {
+    if o.video == "copy" || cli_only_sound(o) { return }
+    let kind = image_format(o.format)
+    if kind == "" && o.format == "image2" { kind = image_format(o.output) }
+    let held = if kind == "" { "yuv420p" } else if kind == "jpeg" { "yuvj420p" } else if kind == "bmp" { "bgr24" }
+        else if kind == "gif" { "pal8" } else { "rgb24" }
+    if name != held { fail Problem { message: "this output supports only -pix_fmt $held" } }
+}
+
+/// Whether the output has no picture, as far as the format and `-vn` tell.
+fn cli_only_sound(o: Options) -> bool {
+    if o.audio_only { return true }
+    for name in ["wav", "flac", "m4a", "adts", "mp3", "opus", "ogg"] { if o.format == name { return true } }
+    false
+}
+
+/// Whether `-frames:v` or `-shortest` may end the output before the input does.
+fn Options.ends_early(o: Options) -> bool {
+    !cli_only_sound(o) && o.video != "image" && (o.shortest || o.img.frames != 0)
+}
+
+/// Refuses `-frames:v` and `-shortest` where the packets go straight from one file to the other.
+fn cli_no_early_end(o: Options) fails { Problem } {
+    if o.ends_early() { fail Problem { message: "-frames:v and -shortest need encoding here, not copy" } }
+}
+
+/// Checks `-frames:v` and `-shortest` once the format and codecs are known.
+fn cli_check_end(o: Options) fails { Problem } {
+    if !o.ends_early() { return }
+    if o.format == "webm" && !o.no_audio { fail Problem { message: "-frames:v and -shortest require -an for WebM" } }
+    if o.video == "copy" && (!mov_family(o.input) || o.format == "mkv" || o.raw_output() || o.trim()) {
+        cli_no_early_end(o)?
+    }
+}
+
+/// How long a track sounds.
+fn cli_track_ns(track: mp4read.Audio) -> u64 {
+    if track.rate == 0 { return 0 }
+    let all = samples_to_ns(track.packets.len() * AAC_SAMPLES, track.rate)
+    let silent = track.delay_ns + track.padding_ns
+    if silent > all { 0 } else { all - silent }
+}
+
+/// The track cut at `end`, or unchanged when it is not longer.
+fn cli_track_until(move track: mp4read.Audio, end: u64) -> mp4read.Audio fails { Problem } {
+    if end == 0 || cli_track_ns(track) <= end { return move track }
+    trim_track(track, 0, end)?
+}
+
+/// Where the output ends besides its input: the `-ss` and `-t` after the filters, `-frames:v`, and
+/// the end of the sound for `-shortest`.
+struct CliEnd {
+    start: u64 = 0
+    stop: u64 = 0
+    frames: u64 = 0
+    /// Whether the sound is cut to the pictures at the end.
+    cut_sound: bool = false
+    kept: u64 = 0
+    /// The end of the last picture.
+    shown: u64 = 0
+}
+
+fn cli_end(o: Options, audio: Option<mp4read.Audio>) -> CliEnd {
+    let pictures = o.video == "image"
+    let end = CliEnd { start: o.late_start, stop: if o.late_length == 0 { 0 } else { o.late_start + o.late_length },
+        frames: if pictures { 0 } else { o.img.frames }, cut_sound: o.ends_early() }
+    if o.shortest && audio is .Some(track) {
+        // An output needs one picture, so the shortest sound still ends after the first.
+        let sound = o.late_start + std.num.max(1, cli_track_ns(track))
+        end.stop = if end.stop == 0 { sound } else { std.num.min(end.stop, sound) }
+    }
+    end
+}
+
+/// The output time and span of a picture, or None when it is outside the output.
+fn CliEnd.place(mut e: CliEnd, stamp: u64, span: u64) -> Option<(u64, u64)> {
+    if stamp < e.start || (e.stop != 0 && stamp >= e.stop) || (e.frames != 0 && e.kept == e.frames) { return .None }
+    e.kept += 1
+    let width = if e.stop == 0 { span } else { std.num.min(span, e.stop - stamp) }
+    e.shown = std.num.max(e.shown, stamp - e.start + width)
+    .Some((stamp - e.start, width))
+}
+
+/// Whether no later picture can be part of the output. Pictures come in display order.
+fn CliEnd.done(e: CliEnd, stamp: u64) -> bool {
+    (e.stop != 0 && stamp >= e.stop) || (e.frames != 0 && e.kept == e.frames)
+}
+
+/// Cuts copied pictures for `-frames:v` and `-shortest`, and the sound to them. `-frames:v` keeps
+/// the first packets of the file. `-shortest` keeps the longest run of packets that shows only
+/// pictures from before the end of the sound, and that no later packet has to fill a gap in.
+fn cli_copy_end(mut movie: mp4read.Movie, mut audio: Option<mp4read.Audio>, o: Options) fails { Problem } {
+    if !o.ends_early() || movie.packets.is_empty() { return }
+    let count = movie.packets.len()
+    if o.img.frames != 0 { count = std.num.min(count, o.img.frames) }
+    if o.shortest && audio is .Some(track) {
+        let limit = cut_ms(cli_track_ns(track))
+        count = std.num.min(count, cli_whole_run(movie.times_ms, limit))
+    }
+    movie.packets.truncate(count)
+    movie.times_ms.truncate(count)
+    let last: u64 = 0
+    for t in movie.times_ms { last = std.num.max(last, t) }
+    let end = last * 1000000 + movie.frame_ns
+    if audio.take() is .Some(track) { audio = .Some(cli_track_until(move track, end)?) }
+}
+
+/// The most packets from the start of `times`, in decoding order, that are all shown before
+/// `limit` and before every packet left out. At least one.
+fn cli_whole_run(times: [u64], limit: u64) -> u64 {
+    let after: Vec<u64> = Vec.from_fn<u64>(times.len() + 1, { _ => 18446744073709551615 })
+    let i = times.len()
+    while i > 0 {
+        i -= 1
+        after[i] = std.num.min(after[i + 1], times[i])
+    }
+    let best: u64 = 1
+    let latest: u64 = 0
+    for k in 0..times.len() {
+        latest = std.num.max(latest, times[k])
+        if latest >= limit { break }
+        if latest < after[k + 1] { best = k + 1 }
+    }
+    best
+}
+
+/// Ends the sound with the pictures when `-frames:v` or `-shortest` cut them.
+fn cli_cut_sound(mut audio: Option<mp4read.Audio>, end: CliEnd) fails { Problem } {
+    if end.kept == 0 { fail Problem { message: "no video frames in range" } }
+    if !end.cut_sound { return }
+    if audio.take() is .Some(track) { audio = .Some(cli_track_until(move track, end.shown)?) }
+}
