@@ -1,4 +1,4 @@
-"""Check HE-AAC and HE-AAC v2 decoding against FFmpeg's decoder.
+"""Check HE-AAC and HE-AAC v2 decoding and stream copy against FFmpeg.
 
 Usage: python3 tests/he_aac.py out/bmpeg
 
@@ -13,6 +13,7 @@ The sound is noise with loud, sudden changes. Never play it.
 """
 import array
 import copy
+import json
 import math
 import os
 import random
@@ -614,11 +615,42 @@ def boxed(source, target, config):
     return target
 
 
+def copy_info(path):
+    """The output clock, AAC configuration and exact packet payloads and times."""
+    fields = ("stream=codec_name,profile,sample_rate,channels,channel_layout,time_base,start_pts,"
+              "duration_ts,extradata_hash:packet=pts,dts,duration,data_hash")
+    data = json.loads(command("ffprobe", "-v", "error", "-show_entries", fields,
+                              "-show_data_hash", "sha256", "-of", "json", path))
+    stream, = data["streams"]
+    return stream, data["packets"]
+
+
+def copy_sound(work, source, name, extra=()):
+    """Check both kinds of audio file against FFmpeg, including the clock in the media header."""
+    for ext in ("m4a", "mp4"):
+        mine, other = Path(work, "mine." + ext), Path(work, "other." + ext)
+        args = ["-i", source, "-c:a", "copy", *extra]
+        ffmpeg(*args, other)
+        bmpeg(*args, mine)
+        a, packets = copy_info(mine)
+        b, reference = copy_info(other)
+        assert a == b, (name, ext, a, b)
+        assert len(packets) == len(reference) > 0, (name, ext, len(packets), len(reference))
+        for i, (got, want) in enumerate(zip(packets, reference)):
+            assert got == want, (name, ext, i, got, want)
+        # The decoder must still find the same SBR and stereo information.
+        pcm = ["-f", "s16le", "-"]
+        assert ffmpeg("-xerror", "-i", mine, *pcm) == ffmpeg("-xerror", "-i", other, *pcm), (name, ext)
+    return 2
+
+
 def mp4(work):
     """The ways in which an MP4 file says that it holds HE-AAC, or does not say it."""
     count = 0
     for rate, channels, seed in ((22050, 2, 4000), (24000, 1, 4001)):
         source = make(work, rate, channels, seed, stereo=Stereo(4100) if channels == 1 else None)
+        count += copy_sound(work, source, ("ADTS", channels))
+        count += copy_sound(work, source, ("tagged ADTS", channels), ["-metadata", "title=HE-AAC"])
         low, high = bits(RATES.index(rate), 4), bits(RATES.index(2 * rate), 4)
         lc = bits(2, 5) + low + bits(channels, 4) + "000"
         note = bits(0x2B7, 11) + bits(5, 5)
@@ -634,6 +666,12 @@ def mp4(work):
         }
         for name, (config, out, heard) in ways.items():
             path = boxed(source, Path(work, "he.m4a"), config)
+            if name == "note":
+                mp4_source = Path(work, "he.mp4")
+                mp4_source.write_bytes(path.read_bytes())
+                count += copy_sound(work, mp4_source, (name, channels))
+            elif name in ("silent", "type 5", "type 29"):
+                count += copy_sound(work, path, (name, channels))
             compare(work, path, f"MP4, {channels} channels, {name}", form=(heard, out))
             count += 1
         path = boxed(source, Path(work, "he.m4a"), ways["type 5"][0])
@@ -688,6 +726,8 @@ def main():
         for rate, seed in ((22050, 2200), (24000, 2201)):
             compare(work, surround(work, rate, seed), f"5.1 at {rate} Hz", form=(6, 2 * rate))
             count += 1
+        count += copy_sound(work, surround(work, 24000, 2201), "ADTS 5.1")
+        count += copy_sound(work, make(work, 48000, 2, 802), "ADTS 96 kHz")
         source = gaps(work, 22050, 2, 2300)
         compare(work, source, "packets without replication", form=(2, 44100))
         compare(work, source, "cut", ["-ss", "0.31", "-t", "0.6"], form=(2, 44100))
