@@ -41,3 +41,110 @@ fn annexb_starts(data: [u8]) -> Vec<u64> fails { Problem } {
     ts_in_need(!starts.is_empty(), "no H.264 pictures")?
     starts
 }
+
+/// State of H.264 section 8.2.1. Each IDR begins an independent set of order counts.
+priv struct AnnexbOrder {
+    epoch: u64 = 0
+    high: i64 = 0
+    low: i64 = 0
+    number: u64 = 0
+    offset: u64 = 0
+}
+
+/// Type 1 counts completed cycles of reference pictures and then the steps
+/// of the current cycle. Damaged counts outside 32 bits wrap as in the decoder.
+@overflow(wrap)
+priv fn annexb_expected(c: avchead.Config, number: u64, reference: bool) -> i64 {
+    let count = c.poc_cycle.len()
+    let n = if !reference && number > 0 { number - 1 } else { number }
+    let value = if reference { 0i64 } else { c.poc_non_ref }
+    if count > 0 && n > 0 {
+        let cycle: i64 = 0
+        for step in c.poc_cycle { cycle += step }
+        value += (n / count).to_i64() * cycle
+        for j in 0..(n % count) { value += c.poc_cycle[j] }
+    }
+    value.to_i32().to_i64()
+}
+
+priv fn annexb_count(mut state: AnnexbOrder, c: avchead.Config, s: avchead.Slice) -> i64 {
+    if s.idr { state = AnnexbOrder { epoch: state.epoch + 1 } }
+    let top: i64 = 0
+    let bottom: i64 = 0
+    if c.poc_type == 0 {
+        let low = s.poc_lsb.to_i64()
+        let wrap = c.max_poc_lsb.to_i64()
+        let high = state.high
+        if state.low - low >= wrap / 2 { high += wrap }
+        else if low - state.low > wrap / 2 { high -= wrap }
+        if s.is_ref { state.high = high; state.low = low }
+        top = high + low
+        bottom = top + s.poc_delta[0]
+    } else {
+        if s.frame_num < state.number { state.offset += c.max_frame_num }
+        state.number = s.frame_num
+        let n = state.offset + s.frame_num
+        if c.poc_type == 1 {
+            top = annexb_expected(c, n, s.is_ref) + s.poc_delta[0]
+            bottom = top + c.poc_bottom + s.poc_delta[1]
+        } else {
+            top = 2 * n.to_i64() - (if s.is_ref { 0i64 } else { 1i64 })
+            bottom = top
+        }
+    }
+    let count = if s.field { if s.bottom { bottom } else { top } } else { std.num.min(top, bottom) }
+    for mark in s.marks {
+        if mark.op == 5 {
+            state = AnnexbOrder { epoch: state.epoch + 1, low: if s.bottom { 0 } else { top - count } }
+            return 0
+        }
+    }
+    count
+}
+
+/// Convert the epoch and signed order count of each packet into its display index.
+fn annexb_ranks(keys: [u64]) -> Vec<u64> fails { Problem } {
+    let sorted = keys.to_vec()
+    sorted.sort_u64()
+    let places: Map<u64, u64> = Map.new()
+    for i in 0..sorted.len() { places.insert(sorted[i], i) }
+    ts_in_need(places.len() == keys.len(), "duplicate H.264 picture order count")?
+    let ranks: Vec<u64> = Vec.with_capacity(keys.len())
+    for k in keys { ranks.push(places.get(k) ?? 0) }
+    ranks
+}
+
+/// Accept one frame or a complementary pair of fields per sample. Parameter
+/// sets repeated at a later keyframe remain in that sample for the decoder.
+priv fn annexb_packets(data: [u8], starts: [u64], config: [u8], mut packets: Vec<Vec<u8>>) -> Vec<u64>
+    fails { Problem, avchead.Error } {
+    let c = avchead.parse(config)?
+    let state = AnnexbOrder {}
+    let keys: Vec<u64> = []
+    let i: u64 = 0
+    while i < starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { data.len() }
+        let (packet, idr) = ts_in_avcc_unit(data[starts[i]..end])?
+        ts_in_need(i > 0 || idr, "H.264 input must start with an IDR picture")?
+        i += 1
+        if avchead.follow(c, packet)? is .Some(next) { c = next }
+        if avchead.starts_field(c, packet) && i < starts.len() {
+            let stop = if i + 1 < starts.len() { starts[i + 1] } else { data.len() }
+            let (second, _) = ts_in_avcc_unit(data[starts[i]..stop])?
+            if avchead.completes(c, packet, second) {
+                packet.push_bytes(second)
+                i += 1
+            }
+        }
+        let pictures = avchead.pictures(c, packet)?
+        let count = annexb_count(mut state, c, pictures[0][0])
+        if pictures.len() == 2 {
+            let other = annexb_count(mut state, c, pictures[1][0])
+            count = std.num.min(count, other)
+        }
+        ts_in_need(count >= -2147483648 && count <= 2147483647, "H.264 picture order count out of range")?
+        keys.push((state.epoch << 32) | (count + 2147483648).to_u64())
+        packets.push(move packet)
+    }
+    annexb_ranks(keys)?
+}
