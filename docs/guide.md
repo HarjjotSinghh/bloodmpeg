@@ -275,7 +275,7 @@ bmpeg -i one.wav -i two.wav -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1[a]" -m
 bmpeg -i talk.mp4 -i music.wav -filter_complex "[1:a]volume=0.2[m];[0:a][m]amix=inputs=2[a]" -map "[a]" talk.m4a
 ```
 
-Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. The sound sources `sine`, `anullsrc`, `aevalsrc` and `anoisesrc` work in the same two places. For repeatable mono noise, give `anoisesrc` an explicit seed from 0 to 4294967295. White noise is the default. Use `color=pink` for pink noise. The default rate is 48000 Hz and the amplitude ranges from 0 to 1. bmpeg writes their sound to a temporary WAV file next to the output and removes it afterwards. A source without `d` needs `-t`, `-to` or `-shortest`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
+Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. The sound sources `sine`, `anullsrc`, `aevalsrc` and `anoisesrc` work in the same two places. For silence, `anullsrc` accepts 1 to 65535 samples per frame with `n` or `nb_samples`. Omit the duration or use `d=-1us` for an unlimited source and set a job limit. bmpeg refuses zero-duration silence. For repeatable mono noise, give `anoisesrc` an explicit seed from 0 to 4294967295. White noise is the default. For other noise colors, use `color=pink`, `color=brown`, `color=blue` or `color=violet`. The default rate is 48000 Hz and the amplitude ranges from 0 to 1. bmpeg writes their sound to a temporary WAV file next to the output and removes it afterwards. A source without `d` needs `-t`, `-to` or `-shortest`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 To convert to limited range, use `-vf scale=out_range=tv -pix_fmt yuv420p`. The scaler reads the input range from stream metadata and preceding filters. Use `in_range=pc` to override missing or incorrect metadata for full-range samples.
 
@@ -365,9 +365,31 @@ For binary PBM (P4) input, use `-c:v pbm` or let bmpeg detect the format. Each r
 
 For concatenated PAM images, use `-f image2pipe -c:v pam` before `-i` or before the output name. Direct PAM copies preserve alpha and 16-bit samples. Keep the same dimensions, channel count and bit depth throughout. Each header can be up to 64 KiB and a complete picture up to 256 MiB.
 
-For one-bit raw input, use `monow` if a zero bit means white or `monob` if it means black. Each row starts at the most significant bit of a new byte. Unfiltered raw copies keep padding bits. Use `-pix_fmt gray` or `-pix_fmt rgb24` for 8-bit output.
+For a stream of 16-bit PPM or PAM pictures, use `-pix_fmt` to choose the output byte order and channel order. Use RGB48 or BGR48 for three channels. For PAM with a fourth alpha channel, use RGBA64 or BGRA64. Keep the source channel count and omit filters, scaling, time cuts and frame rate changes. Use `-frames:v` to limit the picture count.
+
+```sh
+bmpeg -f image2pipe -c:v pam -i pipe:0 -frames:v 2 -pix_fmt bgra64le -f rawvideo out.raw
+```
+
+For one-bit raw input, use `monow` if a zero bit means white or `monob` if it means black. Each row starts at the most significant bit of a new byte. Unfiltered raw copies keep padding bits. For 8-bit output, use `-pix_fmt` with `gray`, `rgb24`, `bgr24`, `rgba` or `bgra`. Expansion ignores row padding and sets alpha to fully opaque. For a stream of pictures at the original rate, use `-c:v pgm -f image2pipe` for grayscale or `-c:v ppm -f image2pipe` for RGB.
 
 Use `-pixel_format argb` or `-pixel_format abgr` before `-i` for alpha-first raw input. You can convert directly between these two formats and `rgba`, `bgra`, `rgb24` or `bgr24` with `-pix_fmt` and `-f rawvideo`. When both sides have alpha, bmpeg preserves it, including the colors of fully transparent pixels. Adding alpha to a three-channel input makes every pixel opaque. Alpha-first formats require an unfiltered raw input and output.
+
+For packed RGB with a spare byte, select `rgb0`, `bgr0`, `0rgb` or `0bgr`. Copies keep the spare byte. When converting to a layout with alpha, bmpeg makes these pixels opaque.
+
+For plain 8-bit grayscale, use `-pixel_format gray` before the raw input. Unfiltered `rgb24`, `bgr24`, `rgba` and `bgra` output at the original rate repeats each gray value across the color channels. Alpha is fully opaque.
+
+For 8-bit grayscale with alpha, use `-pixel_format ya8` before the raw input. Each pixel stores a gray byte followed by an alpha byte. Rawvideo output preserves both bytes by default. Use `-pix_fmt gray` to drop alpha. To expand gray into all three color channels, choose `rgba` or `bgra` to retain alpha, or `rgb24` or `bgr24` to discard it. To write these samples as PAM images, use `-c:v pam -f image2pipe`. An 8-bit grayscale-alpha PAM stream also accepts `-pix_fmt ya8` for raw output.
+
+For 16-bit grayscale, use `gray16le` or `gray16be` to copy raw samples or change their byte order. For a 16-bit grayscale PGM or PAM stream, put `-pix_fmt gray16le` or `-pix_fmt gray16be` after the input. For grayscale with alpha, use `ya16le` or `ya16be` with rawvideo or 16-bit grayscale-alpha PAM input. Both samples are preserved even at zero alpha. Use rawvideo output without filters or resizing.
+
+To write 16-bit raw frames as a stream of pictures, use `-c:v pam -f image2pipe`. For grayscale without alpha you can also use `-c:v pgm`, and for RGB without alpha you can use `-c:v ppm`. These writers store each sample in big-endian order.
+
+For 16 bits per channel, choose `rgb48le`, `rgb48be`, `bgr48le` or `bgr48be`. Each pixel occupies six bytes. For eight-byte pixels with a 16-bit alpha channel, use `rgba64le`, `rgba64be`, `bgra64le` or `bgra64be`. You can swap red and blue, change byte order or do both in one pass. The conversion preserves alpha and the color of transparent pixels. Keep the dimensions, channel count, bit depth and frame rate unchanged and omit filters.
+
+```sh
+bmpeg -f rawvideo -pixel_format rgb48le -video_size 1920x1080 -i camera.raw -pix_fmt bgr48be -f rawvideo out.raw
+```
 
 The other 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. You can also copy packed camera frames in `yuyv422`, `yvyu422` and `uyvy422`, swap their byte order or convert to and from planar `yuv422p`. An odd-width packed row still uses four bytes for its last pair. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
 
@@ -400,11 +422,13 @@ RTMP sends packets as they are read or encoded. Use `-re` for real-time pacing. 
 
 An RTSP camera can advertise up to 16 payload types for each track in its session description. Bloodmpeg uses the first supported type in the advertised order. The camera must send that payload throughout the recording. Bloodmpeg can reassemble an AAC-hbr frame split across several RTP packets.
 
+Use `-rtsp_transport udp+tcp` or `-rtsp_transport tcp+udp` before `-i` to try UDP first. To try TCP first, use `-rtsp_flags prefer_tcp` alone or with either combination. If the camera returns 461 (Unsupported Transport) on the first SETUP, Bloodmpeg tries the other allowed transport once. A single explicit `-rtsp_transport tcp` or `-rtsp_transport udp` limits the session to that transport. Other errors stop the recording.
+
 Use `-user_agent "Camera Monitor/2.0"` before `-i` to identify the client to the RTSP server. The default is `bmpeg`. The value must contain a non-space character and fit in 1024 printable ASCII bytes. The same value is sent during setup, playback, keepalive and teardown.
 
 To request just the picture or sound, put `-allowed_media_types video` or `-allowed_media_types audio` before `-i`. Bloodmpeg skips RTSP SETUP for the other track. The default requests both, as do `audio+video` and `video+audio`.
 
-For a camera that sends H.264 or HEVC with AAC over RTSP, use `bmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/movie -t 5 -c copy out.mp4`. The input is recorded to a temporary file before conversion. Use a local output file. TCP is the default. For unicast UDP use `-rtsp_transport udp` before `-i`. The camera must send each track from the same host as the control connection, using consecutive RTP and RTCP ports. For UDP, bmpeg can put packets back in order and ignore identical duplicates. Each track can hold 32 waiting packets up to 512 KiB in total. Recording stops if a gap lasts 200 ms or a duplicate carries different data. Login and publishing are unavailable.
+For a camera that sends H.264 or HEVC with AAC over RTSP, use `bmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/movie -t 5 -c copy out.mp4`. The input is recorded to a temporary file before conversion. Use a local output file. TCP is the default. For unicast UDP use `-rtsp_transport udp` before `-i`. The camera must send each track from the same host as the control connection, using consecutive RTP and RTCP ports. For UDP, bmpeg can put packets back in order and ignore identical duplicates. Use `-reorder_queue_size N` before `-i` to set the UDP window in packets. Values 0 and 1 disable reordering. Values 2 through 32 include the next expected packet. The default (`-1`) allows 32 packets. Each track can hold up to 512 KiB in total. Use `-max_delay` before `-i` to set the UDP gap timeout in microseconds. The default (`-1`) is 200000 microseconds. Values from 1 to 200000 set a custom timeout. Zero disables reordering. Recording stops on an expired gap or a conflicting duplicate. Login and publishing are unavailable.
 
 ### Use the Mac's video hardware
 
