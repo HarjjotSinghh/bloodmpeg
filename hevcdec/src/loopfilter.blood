@@ -1,5 +1,217 @@
 namespace hevcdec
 
-/// Applies the in-loop filters to the decoded picture.
+fn ab(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+/// Applies the in-loop filters to the decoded picture: deblocking, then sample adaptive offset.
 fn Dec.filter(mut d: Dec) {
+    d.deblock()
+}
+
+// Deblocking parameters of one coding tree block, in `Dec.deblock`.
+const DB_OFF: u64 = 0
+const DB_BETA: u64 = 1
+const DB_TC: u64 = 2
+const DB_ACROSS: u64 = 3
+
+/// Fills four values per coding tree block from the slice that holds it: whether deblocking is off,
+/// the beta and tc offsets (already doubled) and whether filtering may cross the slice's left and
+/// top boundary. Returns the table and whether any block is filtered at all.
+fn Dec.deblock_params(d: Dec) -> Vec<i64> {
+    let per: Vec<i64> = Vec.filled<i64>(d.slices.len() * 4, 0)
+    for i in 0..d.slices.len() {
+        per[i * 4 + DB_OFF] = if d.slices[i].deblock_disabled { 1 } else { 0 }
+        per[i * 4 + DB_BETA] = d.slices[i].beta_div2 * 2
+        per[i * 4 + DB_TC] = d.slices[i].tc_div2 * 2
+        per[i * 4 + DB_ACROSS] = if d.slices[i].across_slices { 1 } else { 0 }
+    }
+    let n = d.ctbs_w * d.ctbs_h
+    let out: Vec<i64> = Vec.filled<i64>(n * 4, 0)
+    for i in 0..n {
+        let s = d.ctb_slice[i] - 1
+        for k in 0..4 { out[i * 4 + k] = per[s * 4 + k] }
+    }
+    out
+}
+
+/// Deblocks the whole picture: every vertical edge first, then every horizontal edge. Edges lie on
+/// an 8 sample grid and every transform block edge counts as boundary strength 2 in an intra picture.
+fn Dec.deblock(mut d: Dec) {
+    let par = d.deblock_params()
+    let off = true
+    for i in 0..d.ctbs_w * d.ctbs_h {
+        if par[i * 4 + DB_OFF] == 0 { off = false }
+    }
+    if off { return }
+    d.deblock_dir(par, true)
+    d.deblock_dir(par, false)
+}
+
+/// Filters the vertical or horizontal edges. Each edge is visited in segments of four luma samples
+/// and is addressed by the cell on its right or lower side.
+fn Dec.deblock_dir(mut d: Dec, par: [i64], vertical: bool) {
+    let cw = d.cells_w
+    let edge = if vertical { F_EDGE_V } else { F_EDGE_H }
+    let outer = if vertical { d.cells_h } else { d.cells_h / 2 }
+    let inner = if vertical { cw / 2 } else { cw }
+    for a in 0..outer {
+        for b in 0..inner {
+            let cx = if vertical { b * 2 } else { b }
+            let cy = if vertical { a } else { a * 2 }
+            if (vertical && cx == 0) || (!vertical && cy == 0) { continue }
+            let q = cy * cw + cx
+            if (d.flags[q] & edge) == 0 { continue }
+            d.deblock_segment(par, cx, cy, q, vertical)
+        }
+    }
+}
+
+/// Filters the four luma samples (and when the edge is on the chroma grid, two chroma samples of
+/// each chroma plane) of one edge segment.
+fn Dec.deblock_segment(mut d: Dec, par: [i64], cx: u64, cy: u64, q: u64, vertical: bool) {
+    let cw = d.cells_w
+    let p = if vertical { q - 1 } else { q - cw }
+    let x = cx << 2
+    let y = cy << 2
+    let l = d.sps.log2_ctb
+    let qc = (y >> l) * d.ctbs_w + (x >> l)
+    if par[qc * 4 + DB_OFF] != 0 { return }
+    let pc = if vertical { (y >> l) * d.ctbs_w + ((x - 1) >> l) } else { ((y - 1) >> l) * d.ctbs_w + (x >> l) }
+    if pc != qc {
+        if d.ctb_addr[pc] != d.ctb_addr[qc] && par[qc * 4 + DB_ACROSS] == 0 { return }
+        if d.tile_of[pc] != d.tile_of[qc] && !d.pps.across_tiles { return }
+    }
+    let qpq = d.qpy[q].to_i64()
+    let qpp = d.qpy[p].to_i64()
+    let avg = (qpq + qpp + 1) >> 1
+    let skip_p = (d.flags[p] & F_NOFILTER) != 0
+    let skip_q = (d.flags[q] & F_NOFILTER) != 0
+    let tc_off = par[qc * 4 + DB_TC]
+    let beta = BETA[std.num.clamp(avg + par[qc * 4 + DB_BETA], 0, 51).to_u64()].to_i64()
+    let tc = TC[std.num.clamp(avg + 2 + tc_off, 0, 53).to_u64()].to_i64()
+    let w = d.w
+    let across = if vertical { 1 } else { w }
+    let along = if vertical { w } else { 1 }
+    d.luma_edge(y * w + x, across, along, beta, tc, skip_p, skip_q)
+    let on_grid = if vertical { (cx & 3) == 0 } else { (cy & 3) == 0 }
+    if !on_grid { return }
+    let cwid = d.cw
+    let cpos = (y >> 1) * cwid + (x >> 1)
+    let cacross = if vertical { 1 } else { cwid }
+    let calong = if vertical { cwid } else { 1 }
+    for c in 1..3 {
+        let shift = if c == 1 { d.pps.cb_offset } else { d.pps.cr_offset }
+        let qpc = chroma_qp(avg + shift)
+        let ctc = TC[std.num.clamp(qpc + 2 + tc_off, 0, 53).to_u64()].to_i64()
+        d.chroma_edge(d.base(c) + cpos, cacross, calong, ctc, skip_p, skip_q)
+    }
+}
+
+@inline
+fn Dec.sp(d: Dec, base: u64, across: u64, i: u64) -> i64 { d.planes[base - (i + 1) * across].to_i64() }
+
+@inline
+fn Dec.sq(d: Dec, base: u64, across: u64, i: u64) -> i64 { d.planes[base + i * across].to_i64() }
+
+/// Second difference on the P side of a line: how far the samples are from a straight ramp.
+fn Dec.curve_p(d: Dec, base: u64, across: u64) -> i64 {
+    ab(d.sp(base, across, 2) - 2 * d.sp(base, across, 1) + d.sp(base, across, 0))
+}
+
+fn Dec.curve_q(d: Dec, base: u64, across: u64) -> i64 {
+    ab(d.sq(base, across, 2) - 2 * d.sq(base, across, 1) + d.sq(base, across, 0))
+}
+
+/// Whether one line of an edge may use the strong filter.
+fn Dec.strong_line(d: Dec, base: u64, across: u64, dpq: i64, beta: i64, tc: i64) -> bool {
+    2 * dpq < (beta >> 2)
+        && ab(d.sp(base, across, 3) - d.sp(base, across, 0)) + ab(d.sq(base, across, 0) - d.sq(base, across, 3)) < (beta >> 3)
+        && ab(d.sp(base, across, 0) - d.sq(base, across, 0)) < ((5 * tc + 1) >> 1)
+}
+
+/// Filters four lines across one luma edge. `pos` is the first Q sample, `across` steps over the
+/// edge and `along` steps to the next line. Blocks that must not be filtered keep their samples.
+fn Dec.luma_edge(mut d: Dec, pos: u64, across: u64, along: u64, beta: i64, tc: i64, skip_p: bool, skip_q: bool) {
+    if beta == 0 { return }
+    let b3 = pos + 3 * along
+    let dp0 = d.curve_p(pos, across)
+    let dp3 = d.curve_p(b3, across)
+    let dq0 = d.curve_q(pos, across)
+    let dq3 = d.curve_q(b3, across)
+    if dp0 + dq0 + dp3 + dq3 >= beta { return }
+    let strong = d.strong_line(pos, across, dp0 + dq0, beta, tc) && d.strong_line(b3, across, dp3 + dq3, beta, tc)
+    let side = (beta + (beta >> 1)) >> 3
+    let ep = dp0 + dp3 < side
+    let eq = dq0 + dq3 < side
+    for k in 0..4 {
+        let base = pos + k * along
+        if strong {
+            d.strong_filter(base, across, tc, skip_p, skip_q)
+        } else {
+            d.weak_filter(base, across, tc, ep, eq, skip_p, skip_q)
+        }
+    }
+}
+
+fn Dec.strong_filter(mut d: Dec, base: u64, across: u64, tc: i64, skip_p: bool, skip_q: bool) {
+    let p0 = d.sp(base, across, 0)
+    let p1 = d.sp(base, across, 1)
+    let p2 = d.sp(base, across, 2)
+    let p3 = d.sp(base, across, 3)
+    let q0 = d.sq(base, across, 0)
+    let q1 = d.sq(base, across, 1)
+    let q2 = d.sq(base, across, 2)
+    let q3 = d.sq(base, across, 3)
+    let t2 = 2 * tc
+    if !skip_p {
+        d.planes[base - across] = std.num.clamp((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0 - t2, p0 + t2).to_u8()
+        d.planes[base - 2 * across] = std.num.clamp((p2 + p1 + p0 + q0 + 2) >> 2, p1 - t2, p1 + t2).to_u8()
+        d.planes[base - 3 * across] = std.num.clamp((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2 - t2, p2 + t2).to_u8()
+    }
+    if !skip_q {
+        d.planes[base] = std.num.clamp((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0 - t2, q0 + t2).to_u8()
+        d.planes[base + across] = std.num.clamp((p0 + q0 + q1 + q2 + 2) >> 2, q1 - t2, q1 + t2).to_u8()
+        d.planes[base + 2 * across] = std.num.clamp((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2 - t2, q2 + t2).to_u8()
+    }
+}
+
+fn Dec.weak_filter(mut d: Dec, base: u64, across: u64, tc: i64, ep: bool, eq: bool, skip_p: bool, skip_q: bool) {
+    let p0 = d.sp(base, across, 0)
+    let p1 = d.sp(base, across, 1)
+    let p2 = d.sp(base, across, 2)
+    let q0 = d.sq(base, across, 0)
+    let q1 = d.sq(base, across, 1)
+    let q2 = d.sq(base, across, 2)
+    let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4
+    if ab(delta) >= tc * 10 { return }
+    let dl = std.num.clamp(delta, -tc, tc)
+    let half = tc >> 1
+    if !skip_p {
+        d.planes[base - across] = std.num.clamp(p0 + dl, 0, 255).to_u8()
+        if ep {
+            let dp = std.num.clamp((((p2 + p0 + 1) >> 1) - p1 + dl) >> 1, -half, half)
+            d.planes[base - 2 * across] = std.num.clamp(p1 + dp, 0, 255).to_u8()
+        }
+    }
+    if !skip_q {
+        d.planes[base] = std.num.clamp(q0 - dl, 0, 255).to_u8()
+        if eq {
+            let dq = std.num.clamp((((q2 + q0 + 1) >> 1) - q1 - dl) >> 1, -half, half)
+            d.planes[base + across] = std.num.clamp(q1 + dq, 0, 255).to_u8()
+        }
+    }
+}
+
+/// Filters the two chroma lines that belong to one luma edge segment.
+fn Dec.chroma_edge(mut d: Dec, pos: u64, across: u64, along: u64, tc: i64, skip_p: bool, skip_q: bool) {
+    if tc == 0 { return }
+    for k in 0..2 {
+        let base = pos + k * along
+        let p0 = d.sp(base, across, 0)
+        let p1 = d.sp(base, across, 1)
+        let q0 = d.sq(base, across, 0)
+        let q1 = d.sq(base, across, 1)
+        let delta = std.num.clamp((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, -tc, tc)
+        if !skip_p { d.planes[base - across] = std.num.clamp(p0 + delta, 0, 255).to_u8() }
+        if !skip_q { d.planes[base] = std.num.clamp(q0 - delta, 0, 255).to_u8() }
+    }
 }

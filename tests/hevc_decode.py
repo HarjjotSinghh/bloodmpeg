@@ -114,6 +114,11 @@ def matrix():
     for ctu in [16, 32, 64]:
         for size in ["64x64", "72x40", "200x120"]:
             check(f"ctu{ctu}_{size}", size, 2, f"ctu={ctu}:qp=28:min-cu-size=8")
+    for preset in ["ultrafast", "veryfast", "medium", "slow"]:
+        for qp in [22, 34, 45]:
+            check(f"deblock_{preset}_qp{qp}", "96x64", 2, f"preset={preset}:qp={qp}:ctu=32:no-sao=1")
+    for ctu in [16, 64]:
+        check(f"deblock_ctu{ctu}", "200x120", 2, f"ctu={ctu}:qp=32:min-cu-size=8:no-sao=1")
     for flag in ["no-deblock=1", "no-sao=1", "no-deblock=1:no-sao=1", "deblock=-3,-3", "deblock=3,3"]:
         check(f"loop_{flag}", "96x64", 2, f"{flag}:qp=30:ctu=32")
     check("sign_hiding_off", "96x64", 2, "no-signhide=1:qp=24")
