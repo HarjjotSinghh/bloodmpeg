@@ -5,6 +5,7 @@ call FFmpeg or any other program.
 """
 import json
 import os
+import platform
 import re
 import resource
 import signal
@@ -125,6 +126,44 @@ def same_frames(got, want, name, times=True):
 def planes(path, pixels, *flags):
     """All decoded samples in the layout `pixels`, with every coded picture once."""
     return ffmpeg(*flags, "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", pixels, "-f", "rawvideo", "-")
+
+
+def rgb601(yuv, w, h, alpha=False):
+    """BT.601 limited-range 4:2:0 with FFmpeg's x86 integer rounding.
+
+    The SIMD path truncates each contribution before adding them. Derive
+    the source from FFmpeg's decoded planes, never from the program under test.
+    Check the result against the SIMD path on x86 and the C path elsewhere.
+    """
+    area, stride = w * h, (w + 1) // 2
+    quarter = stride * ((h + 1) // 2)
+    size = area + 2 * quarter + (area if alpha else 0)
+    assert yuv and len(yuv) % size == 0
+    out = bytearray()
+    for start in range(0, len(yuv), size):
+        for i in range(area):
+            at = start + area + (i // w // 2) * stride + (i % w // 2)
+            y = ((yuv[start + i] - 16) * 9539) >> 13
+            u, v = yuv[at] - 128, yuv[at + quarter] - 128
+            r = y + ((13075 * v) >> 13)
+            g = y + ((-3209 * u) >> 13) + ((-6660 * v) >> 13)
+            b = y + ((16525 * u) >> 13)
+            out.extend(max(0, min(255, channel)) for channel in (r, g, b))
+            if alpha:
+                out.append(yuv[start + area + 2 * quarter + i])
+    return bytes(out)
+
+
+def check_rgb601(expected, native, alpha=False):
+    """Bound the reference conversion separately from the exact codec check."""
+    assert len(expected) == len(native) > 0
+    if alpha:
+        assert expected[3::4] == native[3::4]
+    if platform.machine() in ("x86_64", "AMD64"):
+        assert expected == native, difference(expected, native)
+    else:
+        worst, _ = difference(expected, native)
+        assert worst <= 3, worst
 
 
 def header(path):
