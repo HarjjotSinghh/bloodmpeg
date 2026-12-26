@@ -14,8 +14,7 @@ fn num(b: [u8], pos: u64, n: u64) -> u64 {
 
 pub fn Track.complete(t: Track) -> bool { t.fragment.is_empty() && t.picture.is_empty() }
 
-/// Keep one access unit in decode order. The RTP clock is presentation time.
-priv fn nal(mut t: Track, data: [u8]) fails { Error } {
+priv fn avc_nal(mut t: Track, data: [u8]) fails { Error } {
     check(!data.is_empty() && data[0] & 128 == 0, "invalid H.264 NAL")?
     let kind = data[0] & 31
     check(kind >= 1 && kind <= 23, "unsupported H.264 NAL")?
@@ -29,27 +28,81 @@ priv fn nal(mut t: Track, data: [u8]) fails { Error } {
             t.pps = data.to_vec()
         }
     }
-    check(t.picture.len() + 4 + data.len() <= MAX_FRAME, "RTP picture exceeds 8 MiB")?
-    t.picture.push_u32_be(data.len().to_u32())
-    t.picture.push_bytes(data)
     if kind <= 5 { t.slice_seen = true }
     if kind == 5 { t.key = true }
 }
 
-priv fn video(mut t: Track, data: [u8], marker: bool) -> Vec<Frame> fails { Error } {
+priv fn hevc_set(mut old: Vec<u8>, data: [u8]) fails { Error } {
+    check(data.len() <= 65535 && (old.is_empty() || std.bytes.eq(data, old)), "oversized or changed HEVC parameter set")?
+    if old.is_empty() { old.push_bytes(data) }
+}
+
+priv fn hevc_nal(mut t: Track, data: [u8]) fails { Error } {
+    let kind = hevc_type(data)?
+    check(kind < 48, "unsupported HEVC NAL")?
+    if kind == 32 { hevc_set(mut t.vps, data)? }
+    if kind == 33 { hevc_set(mut t.sps, data)? }
+    if kind == 34 { hevc_set(mut t.pps, data)? }
+    if kind < 32 { t.slice_seen = true }
+    if kind >= 16 && kind <= 23 { t.key = true }
+}
+
+/// Keep one access unit in decode order. The RTP clock is presentation time.
+priv fn nal(mut t: Track, data: [u8]) fails { Error } {
+    if t.hevc { hevc_nal(mut t, data)? } else { avc_nal(mut t, data)? }
+    check(t.picture.len() + 4 + data.len() <= MAX_FRAME, "RTP picture exceeds 8 MiB")?
+    t.picture.push_u32_be(data.len().to_u32())
+    t.picture.push_bytes(data)
+}
+
+priv fn aggregate(mut t: Track, data: [u8], start: u64) fails { Error } {
+    let at = start
+    let count: u64 = 0
+    while at < data.len() {
+        check(at + 2 <= data.len(), "short RTP aggregation packet")?
+        let n = num(data, at, 2)
+        at += 2
+        check(n > 0 && at + n <= data.len(), "bad aggregated NAL size")?
+        nal(mut t, data[at..at + n])?
+        at += n
+        count += 1
+    }
+    check(count > 0 && (!t.hevc || count >= 2), "too few aggregated NALs")?
+}
+
+// The HEVC FU header replaces the six type bits. The layer and
+// temporal identifier must stay the same across the entire NAL.
+priv fn hevc_payload(mut t: Track, data: [u8]) fails { Error } {
+    let kind = hevc_type(data)?
+    check(kind == 49 || t.fragment.is_empty(), "interrupted HEVC FU")?
+    if kind == 48 {
+        aggregate(mut t, data, 2)?
+    } else if kind == 49 {
+        let flags = data[2]
+        check(data.len() > 3 && flags & 63 < 48, "short or malformed HEVC FU")?
+        let start = flags & 128 != 0
+        let end = flags & 64 != 0
+        check(start == t.fragment.is_empty() && !(start && end), "bad HEVC FU order")?
+        let header = (flags & 63) << 1
+        if start {
+            t.fragment.push(header)
+            t.fragment.push(data[1])
+        }
+        check(t.fragment[0] == header && t.fragment[1] == data[1], "changed HEVC FU header")?
+        check(t.fragment.len() + data.len() - 3 <= MAX_FRAME, "HEVC FU exceeds 8 MiB")?
+        t.fragment.push_bytes(data[3..data.len()])
+        if end {
+            let full = std.mem.take(mut t.fragment)
+            nal(mut t, full)?
+        }
+    } else { nal(mut t, data)? }
+}
+
+priv fn avc_payload(mut t: Track, data: [u8]) fails { Error } {
     let kind = data[0] & 31
     check(kind == 28 || t.fragment.is_empty(), "interrupted FU-A")?
     if kind == 24 {
-        let at: u64 = 1
-        check(data.len() > 1, "empty STAP-A")?
-        while at < data.len() {
-            check(at + 2 <= data.len(), "short STAP-A")?
-            let n = num(data, at, 2)
-            at += 2
-            check(n > 0 && at + n <= data.len(), "bad STAP-A size")?
-            nal(mut t, data[at..at + n])?
-            at += n
-        }
+        aggregate(mut t, data, 1)?
     } else if kind == 28 {
         check(data.len() > 2 && data[1] & 32 == 0, "short or malformed FU-A")?
         let start = data[1] & 128 != 0
@@ -64,10 +117,14 @@ priv fn video(mut t: Track, data: [u8], marker: bool) -> Vec<Frame> fails { Erro
             nal(mut t, full)?
         }
     } else { nal(mut t, data)? }
+}
+
+priv fn video(mut t: Track, data: [u8], marker: bool) -> Vec<Frame> fails { Error } {
+    if t.hevc { hevc_payload(mut t, data)? } else { avc_payload(mut t, data)? }
     if !marker { return [] }
-    check(t.fragment.is_empty(), "unfinished FU-A")?
+    check(t.fragment.is_empty(), "unfinished video fragment")?
     if !t.slice_seen { t.picture.clear(); return [] }
-    check(!t.sps.is_empty() && !t.pps.is_empty(), "missing H.264 parameter sets")?
+    check(!t.sps.is_empty() && !t.pps.is_empty() && (!t.hevc || !t.vps.is_empty()), "missing video parameter sets")?
     let key = t.key
     t.key = false
     t.slice_seen = false
