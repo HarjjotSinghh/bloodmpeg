@@ -70,7 +70,10 @@ mkdir -p "$w/roundtrip"
 for n in mkvread mkvwrite mp4read; do
     mkdir -p "$w/$n/src"
     cp "$here/../$n/package.blood" "$w/$n/"
-    cp "$here/../$n/src/$n.blood" "$w/$n/src/"
+    # Every source file of the module, because mp4read has more than one. The tests stay out.
+    for src in "$here/../$n/src/"*.blood; do
+        case $src in *_tests.blood) ;; *) cp "$src" "$w/$n/src/" ;; esac
+    done
 done
 cp "$here/../package.lock" "$w/"
 cp "$here/tests/roundtrip.blood" "$w/roundtrip/"
