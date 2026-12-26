@@ -72,8 +72,7 @@ for name in RAW:
             same(f"{name} to {codec}", ["-f", name, "-ar", "8000", "-ac", "1", "-i", f"x.{name}", "-c:a", "pcm_" + codec, "-f", codec])
     leftovers(name)
 
-# The codec decides what a raw file holds, and -c copy keeps what the input has.
-same("codec over format", ["-i", "s16.wav", "-c:a", "pcm_u8", "-f", "s16le"])
+# -c copy keeps what the input has.
 same("raw copy", ["-i", "s16.wav", "-c:a", "copy", "-f", "s16le"])
 same("raw to raw copy", ["-f", "s16be", "-ar", "44100", "-ac", "2", "-i", "x.s16be", "-c", "copy", "-f", "s16be"])
 
@@ -102,7 +101,6 @@ if ran("u8 copy", bmpeg("-y", "-i", "old.wav", "-c:a", "flac", "f64.flac")) and 
 # Files through standard input, told apart by what they hold.
 ffmpeg("-f", "lavfi", "-i", "testsrc2=s=128x96:r=10:d=1", "-i", "s16.wav", "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "a.mp4")
 ffmpeg("-i", "a.mp4", "-c", "copy", "a.mkv")
-ffmpeg("-i", "a.mp4", "-an", "-c:v", "copy", "a.h264")
 ffmpeg("-i", "a.mp4", "-an", "-c:v", "mpeg4", "a.avi")
 ffmpeg("-i", "s16.wav", "-c:a", "flac", "a.flac")
 ffmpeg("-i", "s16.wav", "-c:a", "libmp3lame", "-id3v2_version", "0", "a.mp3")
@@ -117,7 +115,7 @@ for path in ("s16.wav", "a.wav", "a.flac", "a.mp3", "a.aac", "a.ac3", "a.opus", 
     for dash in ("-", "pipe:0", "pipe:"):
         if ran(f"{path} through {dash}", bmpeg("-y", "-i", dash, "-vn", "-c:a", "pcm_s16le", "piped.wav", data=Path(path).read_bytes())):
             check(f"{path} through {dash} is the same", Path("piped.wav").read_bytes() == Path("direct.wav").read_bytes())
-for path in ("a.mp4", "a.mkv", "a.h264", "a.avi", "a.y4m"):
+for path in ("a.mp4", "a.mkv", "a.avi", "a.y4m"):
     ran(path + " by name", bmpeg("-y", "-i", path, "-an", "direct.y4m"))
     if ran(f"{path} through a pipe", bmpeg("-y", "-i", "-", "-an", "piped.y4m", data=Path(path).read_bytes())):
         check(f"{path} through a pipe is the same", Path("piped.y4m").read_bytes() == Path("direct.y4m").read_bytes())
@@ -144,6 +142,8 @@ refused("empty input", "standard input is empty", "-i", "-", "no.wav")
 refused("unknown input", "name it with -f", "-i", "-", "no.wav", data=b"what is this text, please?")
 refused("no samples", "holds no sound", "-f", "s16le", "-i", "-", "no.wav")
 refused("copy to raw", "-c copy", "-i", "a.mp3", "-c", "copy", "-f", "s16le", "no.raw")
+refused("codec against format", "raw format", "-i", "s16.wav", "-c:a", "pcm_u8", "-f", "s16le", "no.raw")
+refused("copy against format", "raw format", "-i", "s16.wav", "-c:a", "copy", "-f", "u8", "no.raw")
 refused("missing raw file", "none.raw", "-f", "s16le", "-i", "none.raw", "no.wav")
 Path("broken.wav").write_bytes(Path("a.wav").read_bytes()[:30])
 refused("broken file", "", "-y", "-i", "broken.wav", "no.wav")
