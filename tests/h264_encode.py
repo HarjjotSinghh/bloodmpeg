@@ -23,13 +23,13 @@ report_only = "--report" in sys.argv
 WIDTH, HEIGHT, FRAMES, RATE = 320, 180, 36, 25
 FACTORS = (17, 23, 29, 35)
 # B pictures between anchors in the measured streams.
-BFRAMES = os.environ.get("BF", "2")
+BFRAMES = "2"
 PRESETS = ("ultrafast", "veryfast", "medium")
 # bmpeg's mean rate difference from x264 at equal PSNR, in percent, may not exceed these. They
 # sit a little above what the encoder measures, so only a real regression crosses them.
-FLOORS = {"ultrafast": -8.0, "veryfast": 39.0, "medium": 60.0}
+FLOORS = {"ultrafast": -10.0, "veryfast": 36.0, "medium": 56.0}
 # The same for SSIM. SSIM is taken as -10 log10(1 - ssim) so that it spreads like PSNR.
-SSIM_FLOORS = {"ultrafast": -8.0, "veryfast": 39.0, "medium": 60.0}
+SSIM_FLOORS = {"ultrafast": -20.0, "veryfast": 34.0, "medium": 54.0}
 
 
 def run(*args, timeout=300, env=None):
