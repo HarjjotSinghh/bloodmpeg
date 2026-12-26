@@ -409,3 +409,207 @@ test "RTSP User-Agent rejects empty, oversized and non-printable fields" {
         assert try { let _ = UserAgent.parse(value)?; false } catch { Error { .. } => true }
     }
 }
+
+test "only dual transports permit one retry of the first selected SETUP" {
+    let refused = Item { channel: RESPONSE, head: "RTSP/1.0 461 Unsupported Transport\r\nCSeq: 3", body: [] }
+    let accepted = Item { channel: RESPONSE, head: "RTSP/1.0 200 OK\r\nCSeq: 3", body: [] }
+    for mode in [Transport.PreferTcp, Transport.PreferUdp] {
+        assert refused.retry_setup(3, mode, 0)?
+        assert !accepted.retry_setup(3, mode, 0)?
+        assert try { let _ = refused.retry_setup(3, mode, 1)?; false } catch { Error { reason } => reason.contains("461") }
+        assert try { let _ = refused.retry_setup(4, mode, 0)?; false } catch { Error { reason } => reason.contains("CSeq") }
+    }
+    for mode in [Transport.Tcp, Transport.Udp] {
+        assert try { let _ = refused.retry_setup(3, mode, 0)?; false } catch { Error { reason } => reason.contains("461") }
+    }
+    assert try { refused.expect(3)?; false } catch { Error { reason } => reason.contains("461") }
+}
+
+test "RTSP refusal must be an exact 461 status on a control response" {
+    let rtp = Item { channel: 0, head: "RTSP/1.0 461 Unsupported Transport\r\nCSeq: 3", body: [] }
+    for mode in [Transport.PreferTcp, Transport.PreferUdp] {
+        for status in ["400", "401", "404", "454", "4610", "500"] {
+            let item = Item { channel: RESPONSE, head: "RTSP/1.0 $status 461 Unsupported Transport\r\nCSeq: 3", body: [] }
+            assert try { let _ = item.retry_setup(3, mode, 0)?; false } catch { Error { .. } => true }
+        }
+        assert try { let _ = rtp.retry_setup(3, mode, 0)?; false } catch { Error { .. } => true }
+    }
+}
+
+test "UDP reorder size is a bounded decimal input option with a default sentinel" {
+    let automatic = ReorderSize.parse("-1")?
+    let normal = sample()?
+    assert automatic.packets == normal.reorder_size.packets && automatic.packets == 32
+    for value in ["", "-2", "-0", "+1", " 2", "2 ", "2.5", "0x10", "33", "18446744073709551616"] {
+        assert try { let _ = ReorderSize.parse(value)?; false }
+            catch { Error { reason } => reason.contains("-reorder_queue_size") }
+    }
+}
+
+test "UDP zero and one drain immediately and retain replay and source checks" {
+    for value in ["0", "1"] {
+        let t = sample()?
+        t.reorder_size = ReorderSize.parse(value)?
+        t.queue(udp_slice(65535, 0), 0)?
+        assert udp_tick(mut t, 0, false)? == 0
+        t.queue(udp_slice(0, 40), 1)?
+        assert udp_tick(mut t, 1, false)? == 40
+        t.queue(udp_slice(65535, 0), 2)?
+        assert t.receive(2, false)?.is_none()
+        assert try { t.queue(udp_slice(65535, 1), 3)?; false } catch { Error { reason } => reason.contains("duplicate") }
+        let other = udp_slice(1, 80)
+        other[11] = 6
+        assert try { t.queue(other, 4)?; false } catch { Error { reason } => reason.contains("source") }
+        assert try { t.queue(udp_slice(2, 120), 5)?; false } catch { Error { reason } => reason.contains("sequence gap") }
+    }
+}
+
+test "UDP startup drains at the small window limit, including a reversed wrap" {
+    let t = sample()?
+    t.reorder_size = ReorderSize.parse("2")?
+    t.queue(udp_slice(0, 40), 0)?
+    assert t.receive(0, false)?.is_none()
+    t.queue(udp_slice(65535, 0), 1)?
+    assert udp_tick(mut t, 1, false)? == 0
+    assert udp_tick(mut t, 1, false)? == 40
+    t.queue(udp_slice(2, 120), 2)?
+    assert t.receive(2, false)?.is_none()
+    assert try { t.queue(udp_slice(3, 160), 3)?; false } catch { Error { reason } => reason.contains("sequence gap") }
+    t.queue(udp_slice(1, 80), 4)?
+    assert udp_tick(mut t, 4, false)? == 80
+    assert udp_tick(mut t, 4, false)? == 120
+}
+
+test "UDP size three limits the initial span and keeps the loss deadline" {
+    let t = sample()?
+    t.reorder_size = ReorderSize.parse("3")?
+    t.queue(udp_slice(10, 0), 0)?
+    assert try { t.queue(udp_slice(13, 120), 1)?; false } catch { Error { reason } => reason.contains("sequence gap") }
+    t.queue(udp_slice(12, 80), 2)?
+    assert t.receive(3, false)?.is_none()
+    t.queue(udp_slice(11, 40), 4)?
+    for i in 0..3 { assert udp_tick(mut t, 4, false)? == i * 40 }
+    t.queue(udp_slice(15, 200), 10)?
+    t.queue(udp_slice(15, 200), 200)?
+    assert t.receive(209, false)?.is_none()
+    assert try { let _ = t.receive(210, false)?; false } catch { Error { reason } => reason.contains("sequence gap") }
+}
+
+test "explicit UDP maximum retains the four packet or 40 ms startup bound" {
+    let t = sample()?
+    t.reorder_size = ReorderSize.parse("32")?
+    for i in 0..4 { t.queue(udp_slice(i, i * 40), 0)? }
+    assert udp_tick(mut t, 0, false)? == 0
+    let sparse = sample()?
+    sparse.reorder_size = ReorderSize.parse("2")?
+    sparse.queue(udp_slice(1, 0), 0)?
+    assert sparse.receive(39, false)?.is_none()
+    assert udp_tick(mut sparse, 40, false)? == 0
+}
+
+test "UDP max delay accepts bounded decimal microseconds and the default sentinel" {
+    let normal = sample()?
+    let automatic = MaxDelay.parse("-1")?
+    assert normal.max_delay.us == 200000 && automatic.us == normal.max_delay.us
+    for value in ["", "-2", "-0", "+1", " 1", "1 ", "1.5", "2ms", "200001", "18446744073709551616"] {
+        assert try { let _ = MaxDelay.parse(value)?; false }
+            catch { Error { reason } => reason.contains("-max_delay") }
+    }
+}
+
+test "UDP zero delay overrides a large queue but keeps replay protection" {
+    let t = sample()?
+    t.reorder_size = ReorderSize.parse("32")?
+    t.max_delay = MaxDelay.parse("0")?
+    t.queue_us(udp_slice(65535, 0), 10)?
+    assert t.receive_us(10, false)?.is_some()
+    t.queue_us(udp_slice(65535, 0), 11)?
+    assert t.receive_us(11, false)?.is_none()
+    assert try { t.queue_us(udp_slice(65535, 1), 12)?; false } catch { Error { reason } => reason.contains("duplicate") }
+    assert try { t.queue_us(udp_slice(1, 80), 13)?; false } catch { Error { reason } => reason.contains("sequence gap") }
+    t.queue_us(udp_slice(0, 40), 14)?
+    assert t.receive_us(14, false)?.is_some()
+}
+
+test "UDP startup uses the smaller of max delay and 40000 microseconds" {
+    for value in ["1", "999", "1001", "40000", "200000", "-1"] {
+        let t = sample()?
+        t.max_delay = MaxDelay.parse(value)?
+        let delay = std.num.min(t.max_delay.us, 40000)
+        let start = std.u64.MAX - delay
+        t.queue_us(udp_slice(1, 0), start)?
+        assert t.receive_us(start, false)?.is_none()
+        assert t.receive_us(std.u64.MAX - 1, false)?.is_none()
+        assert (t.reorder_wait_us(std.u64.MAX - 1) ?? 0) == 1
+        assert t.receive_us(std.u64.MAX, false)?.is_some()
+        assert t.reorder_wait_us(std.u64.MAX).is_none()
+    }
+}
+
+test "UDP gap deadline follows the oldest blocked arrival across wrap and partial repair" {
+    let t = sample()?
+    t.max_delay = MaxDelay.parse("1001")?
+    t.queue_us(udp_slice(65533, 0), 0)?
+    assert t.receive_us(0, true)?.is_some()
+    t.queue_us(udp_slice(0, 120), 10)?
+    t.queue_us(udp_slice(1, 160), 300)?
+    t.queue_us(udp_slice(65534, 40), 400)?
+    assert t.receive_us(400, false)?.is_some()
+    t.queue_us(udp_slice(0, 120), 1010)?
+    t.queue_us(udp_slice(65534, 40), 1010)?
+    assert t.receive_us(1010, false)?.is_none()
+    assert (t.reorder_wait_us(1010) ?? 0) == 1
+    assert try { let _ = t.receive_us(1011, false)?; false } catch { Error { reason } => reason.contains("sequence gap") }
+}
+
+test "UDP repair one microsecond before expiry can drain after the deadline" {
+    let t = sample()?
+    t.max_delay = MaxDelay.parse("999")?
+    t.queue_us(udp_slice(1, 0), 0)?
+    assert t.receive_us(0, true)?.is_some()
+    t.queue_us(udp_slice(3, 80), 100)?
+    t.queue_us(udp_slice(2, 40), 1098)?
+    assert t.receive_us(1100, false)?.is_some()
+    assert t.receive_us(1100, false)?.is_some()
+    t.queue_us(udp_slice(5, 160), 1200)?
+    assert (t.reorder_wait_us(1200) ?? 0) == 999
+    t.queue_us(udp_slice(4, 120), 2199)?
+    assert try { let _ = t.receive_us(2199, false)?; false } catch { Error { reason } => reason.contains("sequence gap") }
+}
+
+test "RTSP requires exactly one matching CSeq on success and refusal" {
+    for status in ["200 OK", "461 Unsupported Transport"] {
+        for headers in ["Server: camera", "CSeq:", "CSeq: 3, 4", "CSeq: +3", "CSeq: 3x",
+                        "CSeq: 3\r\ncSeQ: 4", "CSEQ: 4\r\nCSeq: 3", "cseq: 3\r\nServer: camera\r\nCSEQ: 3",
+                        "CSeq: 3\r\nCSeq : 4", "CSeq: 3\r\n 4", "CSeq: 3\r\n cseq: 4"] {
+            let item = Item { channel: RESPONSE, head: "RTSP/1.0 $status\r\n$headers", body: [] }
+            assert try { item.expect(3)?; false } catch { Error { reason } => reason.contains("CSeq") }
+            for mode in [Transport.PreferTcp, Transport.PreferUdp] {
+                assert try { let _ = item.retry_setup(3, mode, 0)?; false } catch { Error { reason } => reason.contains("CSeq") }
+            }
+        }
+    }
+}
+
+test "RTSP rejects malformed status lines before accepting a reply or switching transports" {
+    for first in ["RTSP/1.1 461 Unsupported", "RTSP/1.0 461", "RTSP/1.0 200", "RTSP/1.0  461 Unsupported",
+                  "RTSP/1.0 461\tUnsupported", "RTSP/1.0 46 Missing", "RTSP/1.0 4610 Extra",
+                  "RTSP/1.0 46x Invalid", "RTSP/1.0 200 OK\nCSeq: 3", "RTSP/1.0 461 Bad\rReason"] {
+        let item = Item { channel: RESPONSE, head: "$first\r\nCSeq: 3", body: [] }
+        assert try { item.expect(3)?; false } catch { Error { reason } => reason.contains("status") }
+        for mode in [Transport.PreferTcp, Transport.PreferUdp] {
+            assert try { let _ = item.retry_setup(3, mode, 0)?; false } catch { Error { reason } => reason.contains("status") }
+        }
+    }
+}
+
+test "RTSP isolates the status and mixed-case CSeq from other headers and the body" {
+    let reader = Reader.new()
+    reader.feed(std.bytes.of_str("RTSP/1.0 461 Unsupported: transport\r\nX-CSeq: 7\r\ncSeQ:\t3 \t\r\nContent-Length: 7\r\n\r\nCSeq: 9"))?
+    let .Some(item) = reader.next()? else { fail Error { reason: "missing refusal" } }
+    assert item.retry_setup(3, .PreferTcp, 0)?
+    assert item.retry_setup(3, .PreferUdp, 0)?
+    let ok = Item { channel: RESPONSE, head: "RTSP/1.0 200 OK\r\nCSEQ:3\r\nServer: camera", body: [] }
+    ok.expect(3)?
+    assert !ok.retry_setup(3, .PreferUdp, 0)?
+}

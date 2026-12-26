@@ -4,6 +4,40 @@ namespace rtsp
 // recent packets so a different payload cannot masquerade as a duplicate.
 const UDP_PACKETS: u64 = 32
 const UDP_BYTES: u64 = 524288
+const UDP_DELAY_US: u64 = 200000
+
+/// Effective per-track window, including the next in-order datagram.
+/// Zero and one both allow only that packet and have no startup delay.
+@derive(Copy)
+pub struct ReorderSize { packets: u64 = UDP_PACKETS }
+
+pub fn ReorderSize.parse(value: str) -> ReorderSize fails { Error } {
+    if value == "-1" { return ReorderSize {} }
+    let size = udp_decimal(value, UDP_PACKETS, "expected -reorder_queue_size -1 or 0 to $UDP_PACKETS")?
+    ReorderSize { packets: std.num.max(1, size) }
+}
+
+@derive(Copy)
+pub struct MaxDelay { us: u64 = UDP_DELAY_US }
+
+pub fn MaxDelay.parse(value: str) -> MaxDelay fails { Error } {
+    if value == "-1" { return MaxDelay {} }
+    let us = udp_decimal(value, UDP_DELAY_US, "expected -max_delay -1 or 0 to $UDP_DELAY_US microseconds")?
+    MaxDelay { us }
+}
+
+// Both limits are small enough to reject overflow before the next digit.
+priv fn udp_decimal(value: str, limit: u64, reason: str) -> u64 fails { Error } {
+    check(!value.is_empty(), reason)?
+    let size: u64 = 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        check(c >= 48 && c <= 57, reason)?
+        size = size * 10 + (c - 48).to_u64()
+        check(size <= limit, reason)?
+    }
+    size
+}
 
 struct Arrival { seq: u64, at: u64, data: Vec<u8> }
 
@@ -19,44 +53,83 @@ priv fn udp_duplicate(window: [Arrival], seq: u64, data: [u8]) -> bool fails { E
     false
 }
 
+priv fn udp_window(t: Track) -> u64 {
+    if t.max_delay.us == 0 { return 1 }
+    t.reorder_size.packets
+}
+
+// Keep the millisecond API for existing callers. New capture code uses
+// monotonic microseconds for both admission and draining.
+priv fn udp_us(ms: u64) -> u64 {
+    if ms > std.u64.MAX / 1000 { return std.u64.MAX }
+    ms * 1000
+}
+
+pub fn Track.queue(mut t: Track, data: [u8], now: u64) fails { Error } {
+    t.queue_us(data, udp_us(now))?
+}
+
+pub fn Track.receive(mut t: Track, now: u64, finish: bool) -> Option<Vec<Frame>> fails { Error } {
+    t.receive_us(udp_us(now), finish)?
+}
+
 /// Validate the header before admitting a datagram. Only the ordered
 /// decoder may advance the sequence, clock and fragment state.
-pub fn Track.queue(mut t: Track, data: [u8], now: u64) fails { Error } {
+pub fn Track.queue_us(mut t: Track, data: [u8], now: u64) fails { Error } {
     let _ = rtp_bounds(t, data)?
     let source = num(data, 8, 4)
     if t.next.is_some() || !t.waiting.is_empty() { check(source == t.source, "RTP source changed")? }
     let seq = num(data, 2, 2)
     if udp_duplicate(t.waiting, seq, data)? || udp_duplicate(t.recent, seq, data)? { return }
+    let window = udp_window(t)
     if t.next is .Some(expected) {
-        check(udp_distance(expected, seq) < UDP_PACKETS, "RTP sequence gap")?
+        check(udp_distance(expected, seq) < window, "RTP sequence gap")?
     } else {
         // The first packet may itself have overtaken an earlier one.
         for p in t.waiting {
-            check(udp_distance(p.seq, seq) < UDP_PACKETS || udp_distance(seq, p.seq) < UDP_PACKETS, "RTP sequence gap")?
+            check(udp_distance(p.seq, seq) < window || udp_distance(seq, p.seq) < window, "RTP sequence gap")?
         }
     }
-    check(t.waiting.len() < UDP_PACKETS, "RTP packet limit")?
+    check(t.waiting.len() < window, "RTP packet limit")?
     check(data.len() <= 65535 && t.waiting_bytes + data.len() <= UDP_BYTES, "RTP byte limit")?
     t.source = source
     t.waiting.push(Arrival { seq, at: now, data: data.to_vec() })
     t.waiting_bytes += data.len()
 }
 
+// Removal preserves arrival order. Neither duplicates nor new packets
+// behind the gap change its age. Subtraction avoids absolute time overflow.
+priv fn udp_remaining(t: Track, now: u64) -> u64 {
+    let age = now - std.num.min(now, t.waiting[0].at)
+    let limit = if t.next.is_none() { std.num.min(40000, t.max_delay.us) } else { t.max_delay.us }
+    limit - std.num.min(limit, age)
+}
+
+/// After draining, bound the next idle poll by this track's remaining wait.
+pub fn Track.reorder_wait_us(t: Track, now: u64) -> Option<u64> {
+    if t.waiting.is_empty() { return .None }
+    .Some(udp_remaining(t, now))
+}
+
 /// Drain until None after each arrival and during idle polls. An empty
 /// frame list means an in-order fragment advanced the stream. Wait up to
-/// 40 ms or four packets at startup, then at most 200 ms per hole.
-pub fn Track.receive(mut t: Track, now: u64, finish: bool) -> Option<Vec<Frame>> fails { Error } {
+/// 40 ms or four packets at startup (fewer for a smaller window), then
+/// at most 200 ms per hole. Replay history is independent of this window.
+pub fn Track.receive_us(mut t: Track, now: u64, finish: bool) -> Option<Vec<Frame>> fails { Error } {
     if t.waiting.is_empty() { return .None }
-    let age = now - std.num.min(now, t.waiting[0].at)
     let want = t.next ?? t.waiting[0].seq
     if t.next.is_none() {
-        if !finish && age < 40 && t.waiting.len() < 4 { return .None }
+        let window = udp_window(t)
+        if !finish && udp_remaining(t, now) > 0 && t.waiting.len() < std.num.min(4, window) { return .None }
         for p in t.waiting {
-            if udp_distance(p.seq, want) < UDP_PACKETS { want = p.seq }
+            if udp_distance(p.seq, want) < window { want = p.seq }
         }
     }
     for i in 0..t.waiting.len() {
         if t.waiting[i].seq != want { continue }
+        // If the repair is already queued, judge its arrival, not the
+        // time at which the caller finally got to drain it.
+        if i > 0 { check(udp_remaining(t, t.waiting[i].at) > 0, "RTP sequence gap")? }
         let p = t.waiting.remove(i) ?? fail Error { reason: "missing queued RTP packet" }
         t.waiting_bytes -= p.data.len()
         let frames = t.packet(p.data)?
@@ -68,8 +141,6 @@ pub fn Track.receive(mut t: Track, now: u64, finish: bool) -> Option<Vec<Frame>>
         t.recent.push(move p)
         return .Some(move frames)
     }
-    // Removing packets preserves arrival order. The oldest blocked packet
-    // sets the deadline, even if later packets or retransmits keep arriving.
-    check(!finish && age < 200, "RTP sequence gap")?
+    check(!finish && udp_remaining(t, now) > 0, "RTP sequence gap")?
     .None
 }
