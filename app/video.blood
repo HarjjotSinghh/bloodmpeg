@@ -27,11 +27,18 @@ linear struct Sink {
     packets: Vec<Vec<u8>> = []
     times: Vec<u64> = []
     used: u64 = 0
+    retime: Option<Retimer> = .None
+    last_ms: u64 = 0
+    emitted: u64 = 0
+    last_span: u64 = 0
 }
 
 fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Audio>) -> Sink
     needs { vtenc.Native } fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error } {
-    let pipeline = plan(o.spec, src)?
+    let retime = timing_plan(o.spec, src, frame_ns)?
+    if retime.is_some() && !o.graph.is_empty() { fail Problem { message: "fps, setpts, trim and fade work only in -vf" } }
+    let pipeline = if retime is .Some(r) { Plan { filters: Vec.new<Filter>(), dst: r.dst } } else { plan(o.spec, src)? }
+    let source = if retime is .Some(r) { r.dst } else { src }
     let graph: Option<Graph> = .None
     if !o.graph.is_empty() {
         let parsed = graph_plan(o.graph, src)?
@@ -40,9 +47,10 @@ fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Aud
     }
     let g = pipeline.dst
     if frame_ns == 0 { fail Problem { message: "zero frame duration" } }
+    let out_ns = if retime is .Some(r) { r.frame_ns } else { frame_ns }
     let gop = o.gop
     if gop == 0 && o.segment > 0 {
-        gop = std.num.max(1, std.num.min(255, (o.segment * 1000000000 + frame_ns / 2) / frame_ns))
+        gop = std.num.max(1, std.num.min(255, (o.segment * 1000000000 + out_ns / 2) / out_ns))
     }
     let encoder: Option<Encoder> = .None
     if o.video == "ffv1" {
@@ -54,18 +62,18 @@ fn sink(o: Options, src: Geometry, frame_ns: u64, move audio: Option<mp4read.Aud
             encoder = .Some(.Lossless(avcenc.Encoder.new(g.w, g.h)?))
         } else {
             let e = if o.vb == 0 { avcquant.Encoder.new(g.w, g.h, qp)? }
-                else { avcquant.Encoder.with_bitrate(g.w, g.h, o.vb, frame_ns)? }
+                else { avcquant.Encoder.with_bitrate(g.w, g.h, o.vb, out_ns)? }
             if gop > 0 { e.set_gop(gop)? }
             encoder = .Some(.Quantized(move e))
         }
     }
     let hardware: Option<vtenc.Encoder> = if o.video == "h264_videotoolbox" {
         let rate = if o.vb == 0 { 4000000u64 } else { o.vb }
-        .Some(vtenc.Encoder.new(g.w, g.h, rate, frame_ns, if gop == 0 { 120 } else { gop })?)
+        .Some(vtenc.Encoder.new(g.w, g.h, rate, out_ns, if gop == 0 { 120 } else { gop })?)
     } else { .None }
     let stop = if o.duration_ns > 0 { o.start_ns + o.duration_ns } else { 0 }
-    Sink { graph: move graph, raw: o.raw_output(), start: o.start_ns, stop, pipeline, src, frame_ns, hardware: move hardware, encoder: move encoder, audio: move audio,
-           stream: Stream.new(o), live: o.live() }
+    Sink { graph: move graph, raw: o.raw_output(), start: o.start_ns, stop, pipeline, src: source, frame_ns: out_ns, hardware: move hardware, encoder: move encoder, audio: move audio,
+           stream: Stream.new(o), live: o.live(), retime: move retime }
 }
 
 fn Sink.close(move s: Sink) needs { std.sys.Fs, vtenc.Native } {
@@ -118,6 +126,39 @@ fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64, duration: u64)
     let stamp = time - s.start
     let span = if s.stop != 0 { std.num.min(duration, s.stop - time) } else { duration }
     s.written += 1
+    if s.retime.take() is .Some(r) {
+        let frames = r.feed(TimingFrame { pixels: move pixels, time: stamp.to_i64(), span }, 0)?
+        s.retime = .Some(move r)
+        s.emit_all(move frames)?
+        return
+    }
+    s.emit(move pixels, stamp, span)?
+}
+
+// Writes the frames a retimer released, each at its own time.
+priv fn Sink.emit_all(mut s: Sink, move frames: Vec<TimingFrame>)
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, std.sys.IoError } {
+    for k in 0..frames.len() {
+        let TimingFrame { pixels, time, span } = std.mem.replace(mut frames[k], timing_empty())
+        s.emit(move pixels, time.to_u64(), span)?
+    }
+}
+
+// Filters, encodes and stores one frame that starts `stamp` nanoseconds into the output.
+priv fn Sink.emit(mut s: Sink, move pixels: Vec<u8>, stamp: u64, span: u64)
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, std.sys.IoError } {
+    let ms = (stamp + 500000) / 1000000
+    if s.retime.is_some() {
+        if s.last_ms > ms { fail Problem { message: "the filters made the frame times go backwards" } }
+        if s.last_ms == ms && s.emitted > 0 && !s.raw && !(s.encoder is .Some(.Ffv1(_))) {
+            fail Problem { message: "the filters gave two frames the same time, which MP4 cannot hold" }
+        }
+        s.last_ms = ms
+        s.last_span = span
+        s.emitted += 1
+    }
     if !s.live && s.times.len() >= 100000 { fail Problem { message: "too many frames" } }
     let filtered = if s.graph is .Some(graph) { graph_apply(move pixels, graph)? }
         else { apply(move pixels, s.src, s.pipeline)? }
@@ -143,7 +184,7 @@ fn Sink.push(mut s: Sink, move pixels: Vec<u8>, time: u64, duration: u64)
     s.used += packet.len()
     if s.used > LIMIT { fail Problem { message: "encoded packets exceed 256 MiB" } }
     s.packets.push(move packet)
-    s.times.push((stamp + 500000) / 1000000)
+    s.times.push(ms)
 }
 
 priv fn packet_budget(bytes: u64, audio: Option<mp4read.Audio>) fails { Problem } {
@@ -155,8 +196,14 @@ priv fn packet_budget(bytes: u64, audio: Option<mp4read.Audio>) fails { Problem 
 }
 
 fn Sink.finish(mut s: Sink) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, mp4write.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, mp4write.Error, std.sys.IoError } {
     if s.written == 0 { fail Problem { message: "no video frames in range" } }
+    if s.retime.take() is .Some(r) {
+        let frames = r.flush()?
+        s.emit_all(move frames)?
+        if s.last_span > 0 { s.frame_ns = s.last_span }
+    }
     if s.raw { return std.mem.replace(mut s.raw_bytes, []) }
     if s.live { s.stream.finish(s.audio)?; return [] }
     if s.times.is_empty() { fail Problem { message: "no video frames" } }
