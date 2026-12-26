@@ -16,6 +16,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from packet_copy import compare as compare_copy
+
 binary = Path(sys.argv[1]).resolve()
 
 
@@ -464,6 +466,29 @@ SOUNDS = (("opus", ["-c:a", "libopus", "-b:a", "64k", "-ar", "48000"], "opus", 3
           ("flac", ["-c:a", "flac", "-ar", "44100"], "flac", 0))
 
 
+def extracted(src, index, out, ref):
+    assert payload(ref, "a:0") == payload(out, "a:0"), out
+    if not out.endswith(".opus"):
+        assert samples(out) == samples(src, index), out
+        return
+    # These two-second fixtures end half a millisecond later in FFmpeg's Ogg
+    # muxer. Check the full reference and every sample of the original track.
+    compare_copy(out, ref)
+    original = ffmpeg("-i", src, "-map", f"0:a:{index}", "-f", "s16le", "-")
+    actual = ffmpeg("-i", out, "-f", "s16le", "-")
+    channels = streams(out)[0]["channels"]
+    assert actual.startswith(original) and len(actual) - len(original) == 24 * channels * 2, out
+
+
+def movie_copy(src, target, *maps):
+    args = ("-i", src, *maps, "-c", "copy")
+    ref = "ref-" + target
+    ffmpeg(*args, ref)
+    convert(*args, target)
+    compare_copy(target, ref)
+    assert pixels(target) == pixels(ref), target
+
+
 def audio_codecs():
     for name, encoder, extension, tolerance in SOUNDS:
         fixture = f"{name}.mkv"
@@ -481,9 +506,7 @@ def audio_codecs():
         # The track copied out as a file of its own.
         ffmpeg("-i", fixture, "-vn", "-c:a", "copy", f"{name}-ref.{extension}")
         convert("-i", fixture, "-vn", "-c:a", "copy", f"{name}-out.{extension}")
-        assert payload(f"{name}-ref.{extension}", "a:0") == payload(f"{name}-out.{extension}", "a:0"), name
-        # FFmpeg's own Ogg file starts a millisecond late and plays 48 samples more than the track.
-        assert samples(f"{name}-out.{extension}") == samples(fixture), name
+        extracted(fixture, 0, f"{name}-out.{extension}", f"{name}-ref.{extension}")
         # Decoded to PCM, and to the codecs bmpeg can encode.
         ffmpeg("-i", fixture, "-vn", "-f", "s16le", f"{name}-ref.pcm")
         convert("-i", fixture, "-vn", f"{name}.wav")
@@ -491,9 +514,9 @@ def audio_codecs():
         convert("-i", fixture, "-vn", "-c:a", "flac", f"{name}-flac.flac")
         assert len(command("ffprobe", "-v", "error", "-show_entries", "stream=sample_rate", "-of", "csv=p=0",
                            f"{name}-flac.flac")) > 0, name
-        # Copies that cannot be copies are refused: PCM is not the track, and MP4 holds AAC here.
+        movie_copy(fixture, f"{name}.mp4")
+        # Neither a PCM file nor the AAC-only audio output can hold these tracks.
         convert("-i", fixture, "-vn", "-c:a", "copy", "wrong.wav", reject=True)
-        convert("-i", fixture, "-c", "copy", f"{name}.mp4", reject=True)
         convert("-i", fixture, "-vn", "-c:a", "copy", "wrong.m4a", reject=True)
     print("PASS Opus, MP3 and FLAC in Matroska: copy, extraction and decoding")
 
@@ -524,15 +547,15 @@ def several():
     for index, extension in ((0, "opus"), (1, "mp3"), (2, "flac")):
         ffmpeg("-i", "multi.mkv", "-map", f"0:a:{index}", "-c:a", "copy", f"pick-ref.{extension}")
         convert("-i", "multi.mkv", "-map", f"0:a:{index}", "-c:a", "copy", f"pick.{extension}")
-        assert payload(f"pick-ref.{extension}", "a:0") == payload(f"pick.{extension}", "a:0"), index
-        assert samples(f"pick.{extension}", 0) == samples("multi.mkv", index), index
+        extracted("multi.mkv", index, f"pick.{extension}", f"pick-ref.{extension}")
     ffmpeg("-i", "multi.mkv", "-map", "0:a:2", "-f", "s16le", "pick.pcm")
     convert("-i", "multi.mkv", "-map", "0:a:2", "pick.wav")
     assert Path("pick.wav").read_bytes()[44:] == Path("pick.pcm").read_bytes()
-    # Streams that do not exist, the same stream twice, and several streams where one fits.
+    movie_copy("multi.mkv", "multi.mp4", "-map", "0:v", "-map", "0:a:0", "-map", "0:a:1")
+    # Streams that do not exist, or the same stream twice.
     convert("-i", "multi.mkv", "-map", "0:v", "-map", "0:a:3", "-c", "copy", "no.mkv", reject=True)
     convert("-i", "multi.mkv", "-map", "0:v", "-map", "0:a:1", "-map", "0:a:1", "-c", "copy", "twice.mkv", reject=True)
-    convert("-i", "multi.mkv", "-map", "0:v", "-map", "0:a:0", "-map", "0:a:1", "-c", "copy", "no.mp4", reject=True)
+    convert("-i", "multi.mkv", "-map", "0:v", "-map", "0:a:0", "-map", "0:a:3", "-c", "copy", "no.mp4", reject=True)
     convert("-i", "multi.mkv", "-map", "0:a", "-map", "0:a:1", "-c", "copy", "no.mkv", reject=True)
     print("PASS several audio tracks picked by -map")
 

@@ -51,6 +51,8 @@ def compare(got, ref):
             assert padding(pa) == padding(pb), (i, "padding", padding(pa), padding(pb))
             for k, (x, y) in enumerate(zip(pa, pb)):
                 assert x["data_hash"] == y["data_hash"], (i, k, "payload", x["size"], y["size"])
+                if a["codec_name"] == "mp3" and str(ref).endswith((".mp4", ".mov")):
+                    assert a["time_base"] == b["time_base"] and x["pts"] == y["pts"], (i, k, x["pts"], y["pts"])
                 for key in ("pts_time", "dts_time"):
                     if key in y:
                         assert abs(float(x[key]) - float(y[key])) <= 0.001, (i, k, key, x[key], y[key])
@@ -130,6 +132,10 @@ def cases():
             else:
                 yield copy, src, ext, "-c copy"
                 yield copy, src, ext, "-map 0:a:0 -map 0:v:0 -c:a copy -c:v copy"
+    for rate in ("22050", "32000", "44100"):
+        src = f"mp3-{rate}.mkv"
+        ff(*picture, *tone, *video, "-ar", rate, "-c:a", "libmp3lame", src)
+        yield copy, src, "mp4", "-c copy"
     yield copy, "multi.mkv", "mp4", "-map 0:v -map 0:a:1 -c copy"
     yield copy, "libopus.mkv", "mkv", "-c copy"
     # Replace DefaultDuration with a same-sized EBML Void. The padded
@@ -161,6 +167,7 @@ def main():
         raise SystemExit(f"{failed} cases failed")
 
 
-with tempfile.TemporaryDirectory(prefix="bmpeg-packet-copy-") as tmp:
-    os.chdir(tmp)
-    main()
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="bmpeg-packet-copy-") as tmp:
+        os.chdir(tmp)
+        main()
