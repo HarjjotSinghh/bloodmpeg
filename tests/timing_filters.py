@@ -194,6 +194,46 @@ def refusals():
     print("PASS unsupported options, colours, bad numbers and filter_complex use are refused")
 
 
+RATES = ["10", "25", "50", "30000/1001", "29.97", "ntsc", "film"]
+
+
+def rate_option():
+    """`-r RATE` after `-i` is a final `fps=RATE` filter.
+
+    FFmpeg 9.1 does not build output -r that way: it syncs frames in the encoder, which hands out
+    the same timestamps but may repeat a different source frame, and it pads the end with repeats of
+    the last frame. So the pictures are compared with `-vf fps=RATE`, and the timestamps with
+    FFmpeg's own -r up to the padding."""
+    done = 0
+    for name, stamps in INPUTS.items():
+        source = variable_mkv(f"{name}.mkv", stamps)
+        for rate, extra in [(r, None) for r in RATES] + [("10", "hflip"), ("25", "trim=start=0.2")]:
+            args = ["-vf", extra] if extra else []
+            spec = f"{extra},fps={rate}" if extra else f"fps={rate}"
+            want = reference(source, spec, "rate-want.mkv")
+            target = work / "rate-got.mkv"
+            target.unlink(missing_ok=True)
+            bmpeg("-i", str(source), *args, "-r", rate, str(target))
+            assert times_ms(target) == times_ms(want), (name, rate, extra, "times")
+            assert pixels(target) == pixels(want), (name, rate, extra, "pixels")
+            if not extra:
+                theirs = work / "rate-ffmpeg.mkv"
+                ffmpeg("-i", str(source), "-r", rate, "-c:v", "ffv1", "-pix_fmt", "yuv420p", str(theirs))
+                got, other = times_ms(target), times_ms(theirs)
+                assert other[:len(got)] == got, (name, rate, "FFmpeg -r times", got, other)
+            done += 1
+    print(f"PASS {done} uses of -r give the fps filter's frames, and FFmpeg's -r timestamps up to its end padding")
+    source = variable_mkv("variable.mkv", VARIABLE)
+    out = work / "rate-refused.mkv"
+    for args in [["-r", "0"], ["-r", "abc"], ["-r", "5000"], ["-r", "10", "-r", "20"], ["-r", "10", "-c:v", "copy"],
+                 ["-r", "10", "-filter_complex", "[0:v]hflip[out]", "-map", "[out]"]]:
+        out.unlink(missing_ok=True)
+        bmpeg("-i", str(source), *args, str(out), reject=True)
+    out.unlink(missing_ok=True)
+    bmpeg("-r", "10", "-i", str(source), str(out), reject=True)
+    print("PASS bad -r values, repeats, input -r and clashes with copy or graphs are refused")
+
+
 def damaged():
     source = variable_mkv("variable.mkv", VARIABLE)
     data = source.read_bytes()
@@ -225,5 +265,5 @@ def audio_untouched():
     print("PASS sound packets and times are untouched by retiming filters")
 
 
-for suite in (mkv_cases, mp4_cases, reordered_input, audio_untouched, refusals, damaged):
+for suite in (mkv_cases, mp4_cases, reordered_input, audio_untouched, refusals, rate_option, damaged):
     suite()
