@@ -5,6 +5,7 @@ Every fixture is built here with FFmpeg. Packets are compared by presentation ti
 the millisecond Matroska stores), size, SHA-256 of the data and key flag; pictures and samples by
 decoding with FFmpeg.
 """
+import array
 import hashlib
 import json
 import os
@@ -48,13 +49,22 @@ def streams(path):
     return json.loads(data)["streams"]
 
 
-def pixels(path):
-    return hashlib.sha256(ffmpeg("-i", str(path), "-map", "0:v:0", "-fps_mode", "passthrough",
-                                 "-f", "rawvideo", "-")).hexdigest()
+def pixels(path, filters="null"):
+    return hashlib.sha256(ffmpeg("-i", str(path), "-map", "0:v:0", "-vf", filters, "-fps_mode",
+                                 "passthrough", "-f", "rawvideo", "-")).hexdigest()
 
 
 def samples(path, index=0):
     return hashlib.sha256(ffmpeg("-i", str(path), "-map", f"0:a:{index}", "-f", "s16le", "-")).hexdigest()
+
+
+def close_pcm(ours, theirs, label, tolerance=3):
+    """Same length, and no sample further from FFmpeg's than `tolerance`: the AAC decoders round
+    their floating-point results differently."""
+    a, b = array.array("h", ours), array.array("h", theirs)
+    assert len(a) == len(b), (label, len(a), len(b))
+    worst = max((abs(x - y) for x, y in zip(a, b)), default=0)
+    assert worst <= tolerance, (label, worst)
 
 
 def same_packets(a, b, selector, label, tolerance=0):
@@ -289,11 +299,66 @@ def layouts():
     print("PASS H.264 and AAC in six layouts: unknown sizes, no cues, BlockGroups, Xiph and EBML lacing, header stripping")
 
 
+def decode():
+    """Decoding the H.264 of a Matroska file: filters, FFV1, re-encoding, audio extraction, --probe."""
+    convert("-i", "fixture.mkv", "-vf", "hflip", "flipped.mkv")
+    assert [s["codec_name"] for s in streams("flipped.mkv")][:1] == ["ffv1"]
+    assert pixels("flipped.mkv") == pixels("fixture.mkv", "hflip")
+    convert("-i", "fixture.mkv", "-vf", "crop=96:64:8:4,vflip", "-c:v", "h264", "-qp", "0", "cropped.mp4")
+    assert streams("cropped.mp4")[0]["codec_name"] == "h264"
+    assert pixels("cropped.mp4") == pixels("fixture.mkv", "crop=96:64:8:4,vflip")
+    # H.264 and AAC written again, into Matroska.
+    convert("-i", "fixture.mkv", "-c:v", "h264", "-qp", "0", "-c:a", "aac", "encoded.mkv")
+    kinds = [s["codec_name"] for s in streams("encoded.mkv")]
+    assert kinds == ["h264", "aac"], kinds
+    assert pixels("encoded.mkv") == pixels("fixture.mkv")
+    wanted = len(ffmpeg("-i", "fixture.mkv", "-map", "0:a", "-f", "s16le", "-"))
+    got = len(ffmpeg("-i", "encoded.mkv", "-map", "0:a", "-f", "s16le", "-"))
+    assert abs(got - wanted) <= 4 * 2048, (got, wanted)
+    # Audio out of the file.
+    convert("-i", "fixture.mkv", "audio.wav")
+    close_pcm(ffmpeg("-i", "audio.wav", "-f", "s16le", "-"),
+              ffmpeg("-i", "fixture.mkv", "-map", "0:a", "-f", "s16le", "-"), "audio.wav")
+    convert("-i", "fixture.mkv", "-vn", "audio.m4a")
+    assert samples("audio.m4a") == samples("fixture.mkv")
+    # --probe says what ffprobe says.
+    for source in ("fixture.mkv", "layout-all.mkv"):
+        document = json.loads(convert("--probe", source).stdout)
+        reference = json.loads(command("ffprobe", "-v", "error", "-show_streams", "-of", "json", source))
+        assert len(document["streams"]) == len(reference["streams"]) == 2, source
+        for ours, theirs in zip(document["streams"], reference["streams"]):
+            for key in ("index", "codec_name", "codec_type", "profile", "level", "width", "height",
+                        "pix_fmt", "r_frame_rate", "sample_rate", "channels", "channel_layout"):
+                if key in theirs and theirs[key] != "0/0":
+                    assert str(ours.get(key)) == str(theirs[key]), (source, key, ours.get(key), theirs[key])
+    print("PASS H.264 from Matroska: filters, FFV1, MP4 and Matroska output, audio extraction and --probe")
+
+
+def refusals():
+    """Files that must be refused with a message, and no output file left behind."""
+    data = Path("fixture.mkv").read_bytes()
+    Path("junk.mkv").write_bytes(b"\x1a\x45\xdf\xa3" + bytes(range(256)) * 8)
+    Path("empty.mkv").write_bytes(b"")
+    Path("short.mkv").write_bytes(data[:40])
+    for name in ("junk.mkv", "empty.mkv", "short.mkv"):
+        for output in ("refused.mp4", "refused.mkv"):
+            convert("-i", name, "-c", "copy", output, reject=True)
+            assert not Path(output).exists(), (name, output)
+        convert("--probe", name, reject=True)
+    # Data that ends in the middle of a frame is not a whole file.
+    Path("cut.mkv").write_bytes(data[:len(data) * 3 // 5])
+    convert("-i", "cut.mkv", "-c", "copy", "refused.mp4", reject=True)
+    assert not Path("refused.mp4").exists()
+    print("PASS damaged Matroska files are refused without leaving output")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp)
         h264_aac()
         layouts()
+        decode()
+        refusals()
 
 
 main()
