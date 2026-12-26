@@ -16,10 +16,17 @@ priv fn audio_input(data: [u8], path: str) -> mp4read.Audio fails { Problem } {
 }
 
 priv fn decode_audio(track: mp4read.Audio) -> Vec<u8> fails { Problem, sound.Error } {
+    decode_audio_as(track, false)?
+}
+
+/// Decodes the track to a WAV file. With `float` the samples are 32-bit floats that keep what
+/// overshoots full scale, and the track must have more than two channels: a mix of them is made
+/// from these, as FFmpeg makes it, and clips only afterwards.
+priv fn decode_audio_as(track: mp4read.Audio, float: bool) -> Vec<u8> fails { Problem, sound.Error } {
     let channels = track.channels
     let rate = track.rate
-    if channels < 1 || channels > 2 || rate == 0 || rate > 96000 {
-        fail Problem { message: "AAC decoding requires mono or stereo AAC-LC" }
+    if aac.channel_mask(channels) == 0 || rate == 0 || rate > 96000 {
+        fail Problem { message: "AAC decoding requires AAC-LC of 1 to 6 or 8 channels" }
     }
     // Decode the priming packets too. They seed the filterbank for the first audible frame.
     let samples = track.packets.len() * 1024
@@ -28,7 +35,8 @@ priv fn decode_audio(track: mp4read.Audio) -> Vec<u8> fails { Problem, sound.Err
     let padding = (track.padding_ns * rate + 500000000) / 1000000000
     if start + padding >= samples { fail Problem { message: "invalid AAC trim" } }
     let end = samples - padding
-    let size = (end - start) * channels * 2
+    let width = if float { 4 } else { 2 }
+    let size = (end - start) * channels * width
     if size > LIMIT - 44 { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
     let pcm = Vec.with_capacity<u8>(size)
     let decoder = try { aac.Decoder.new(rate, channels)? }
@@ -40,14 +48,29 @@ priv fn decode_audio(track: mp4read.Audio) -> Vec<u8> fails { Problem, sound.Err
         if time > expected + 1 || expected > time + 1 {
             fail Problem { message: "discontinuous AAC timestamps at packet $i" }
         }
+        let base = i * 1024
+        if float {
+            let frame = try { decoder.decode_float(track.packets[i])? }
+                catch { aac.Error { reason } => fail Problem { message: "AAC packet $i: $reason" } }
+            if base + 1024 <= start || base >= end { continue }
+            if frame.len() != 1024 * channels { fail Problem { message: "invalid AAC frame length" } }
+            let lo = (std.num.max(start, base) - base) * channels
+            let hi = (std.num.min(end, base + 1024) - base) * channels
+            for j in lo..hi { pcm.push_u32_le(sound.float_bits(frame[j])) }
+            continue
+        }
         let frame = try { decoder.decode(track.packets[i])? }
             catch { aac.Error { reason } => fail Problem { message: "AAC packet $i: $reason" } }
-        let base = i * 1024
         if base + 1024 <= start || base >= end { continue }
+        if frame.len() != 1024 * channels { fail Problem { message: "invalid AAC frame length" } }
         let lo = (std.num.max(start, base) - base) * channels
         let hi = (std.num.min(end, base + 1024) - base) * channels
-        if frame.len() != 1024 * channels { fail Problem { message: "invalid AAC frame length" } }
         for j in lo..hi { pcm.push_u16_le(frame[j].to_u16()) }
+    }
+    if channels > 2 {
+        let coding = if float { sound.Coding.Float32 } else { sound.Coding.Int16 }
+        let wide = sound.Wide { rate, channels, mask: aac.channel_mask(channels), coding, bytes: pcm }
+        return sound.wide_to_wav(wide)?
     }
     sound.pcm_to_wav(pcm, rate.to_u32(), channels.to_u8())?
 }
@@ -61,13 +84,31 @@ priv fn encode_pcm(wav: [u8], o: Options) -> mp4read.Audio fails { Problem } {
 
 /// Decodes AAC, trimming it first, and applies the sample edits.
 priv fn track_to_wav(track: mp4read.Audio, o: Options) -> Vec<u8> fails { Problem } {
+    // More than two channels are decoded to floats when -ac mixes them, and mixed from those.
+    let mixing = track.channels > 2 && o.edits_pcm()
+    if mixing && o.ac != 1 && o.ac != 2 {
+        fail Problem { message: "more than two channels need -ac 1 or -ac 2 with -af and -ar" }
+    }
     let wav = try {
-        if o.trim() { decode_audio(trim_track(track, o.start_ns, o.duration_ns)?)? } else { decode_audio(track)? }
+        if o.trim() { decode_audio_as(trim_track(track, o.start_ns, o.duration_ns)?, mixing)? } else { decode_audio_as(track, mixing)? }
     } catch {
         Problem { message } => fail Problem { message },
         e => fail Problem { message: "PCM conversion: $e" }
     }
+    if mixing { wav = mix_decoded(move wav, o)? }
     edit_wav(move wav, o)?
+}
+
+/// Sound of more than two channels from AAC, ready for the code that edits 16-bit mono or stereo
+/// samples. With no option that edits samples it stays as it is. -ac 1 or 2 mixes it down with
+/// FFmpeg's default matrix, and any other edit has to ask for that.
+priv fn mix_decoded(move wav: Vec<u8>, o: Options) -> Vec<u8> fails { Problem } {
+    if !o.edits_pcm() { return move wav }
+    if o.ac != 1 && o.ac != 2 {
+        fail Problem { message: "more than two channels need -ac 1 or -ac 2 with -af and -ar" }
+    }
+    try { sound.wide_to_wav(sound.wide_from_wav(wav)?.mixdown(o.ac, .Int16)?)? }
+    catch { e => fail Problem { message: "audio conversion failed ($e)" } }
 }
 
 /// Applies every audio option to one track, so call it once per track. Trimming alone keeps the
@@ -86,7 +127,7 @@ priv fn transcode_audio(move track: mp4read.Audio, o: Options) -> mp4read.Audio 
 /// Reads any supported input as WAV, with every audio option applied once.
 priv fn edited_wav(data: [u8], path: str, o: Options) -> Vec<u8> fails { Problem } {
     if !path.ends_with(".wav") && !path.ends_with(".flac") { return track_to_wav(audio_input(data, path)?, o)? }
-    if af_narrow(data, path.ends_with(".flac"))? is .Some(narrow) {
+    if af_narrow(data, path.ends_with(".flac"), o)? is .Some(narrow) {
         return edit_wav(trim_wav(narrow, o.start_ns, o.duration_ns)?, o)?
     }
     if path.ends_with(".wav") { return edit_wav(trim_wav(data, o.start_ns, o.duration_ns)?, o)? }
@@ -114,7 +155,14 @@ priv fn audio_output(data: [u8], o: Options) -> Vec<u8> fails { Problem } {
         }
         if af_direct(data, o)? is .Some(out) { return move out }
         let wav = edited_wav(data, o.input, o)?
-        if o.format == "flac" { return sound.to_flac(wav)? }
+        if o.format == "flac" {
+            // Decoded AAC of more than two channels is a wide WAV file.
+            if !o.input.ends_with(".wav") && !o.input.ends_with(".flac") {
+                let wide = sound.wide_from_wav(wav)?
+                if wide.channels > 2 { return sound.wide_to_flac(wide)? }
+            }
+            return sound.to_flac(wav)?
+        }
         move wav
     } catch {
         Problem { message } => fail Problem { message },

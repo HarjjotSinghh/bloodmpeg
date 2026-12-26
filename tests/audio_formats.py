@@ -158,6 +158,97 @@ def flac_case(work, source, extra=()):
     same(flac_samples(mine, 0), flac_samples(other, 0), (source, "flac", extra))
 
 
+# Layouts of 1 to 8 channels, as FFmpeg names them, and the channel count of each.
+LAYOUTS = (("2.1", 3), ("3.0", 3), ("4.0", 4), ("quad", 4), ("5.0", 5), ("5.0(side)", 5), ("5.1", 6),
+           ("5.1(side)", 6), ("6.1", 7), ("7.1", 8), ("mono", 1), ("stereo", 2))
+
+# How far a mixed sample may be from FFmpeg's, on a scale where full scale is 2^31 for integers and
+# 1 for floats: two 16-bit steps for 16-bit output (libswresample rounds its gains to 15 bits there),
+# two 24-bit steps for 24 and 32-bit output (it mixes those in floats). Measured worst cases are 2
+# steps of 16 bits, 1 of 24 bits, 1.2 of 24 bits and 5e-7.
+MIX_TOLERANCE = {"pcm_s16le": 2 << 16, "pcm_s24le": 2 << 8, "pcm_s32le": 2 << 8, "pcm_f32le": 1e-6}
+
+
+def samples_of(data, codec):
+    """The samples of raw data as numbers, scaled so that full scale is 2^31 for integers."""
+    if codec == "pcm_s16le":
+        return [v << 16 for v in struct.unpack(f"<{len(data) // 2}h", data)]
+    if codec == "pcm_s24le":
+        return [int.from_bytes(data[i:i + 3], "little", signed=True) << 8 for i in range(0, len(data), 3)]
+    if codec == "pcm_s32le":
+        return list(struct.unpack(f"<{len(data) // 4}i", data))
+    return list(struct.unpack(f"<{len(data) // 4}f", data))
+
+
+def mix_case(work, source, codec, channels):
+    """-ac mixes with FFmpeg's matrix: same format fields and length, samples within a stated tolerance."""
+    mine, other = str(Path(work, "mixm.wav")), str(Path(work, "mixo.wav"))
+    for p in (mine, other):
+        Path(p).unlink(missing_ok=True)
+    args = ["-c:a", codec] if codec else []
+    bmpeg("-i", source, "-ac", str(channels), *args, mine)
+    ffmpeg("-i", source, "-ac", str(channels), *args, other)
+    fm, dm = wav_parts(mine)
+    fo, do = wav_parts(other)
+    assert fm[:6] == fo[:6], (source, codec, channels, fm, fo)
+    assert len(dm) == len(do), (source, codec, channels, len(dm), len(do))
+    out = codec or "pcm_s16le"
+    a, b = samples_of(dm, out), samples_of(do, out)
+    worst = max(abs(x - y) for x, y in zip(a, b))
+    limit = MIX_TOLERANCE[out]
+    if os.environ.get("BMPEG_MEASURE"):
+        print("measure", os.path.basename(source), codec, channels, worst)
+    assert worst <= limit, (source, codec, channels, worst, limit)
+
+
+def mix_inputs(work):
+    """A short WAV for each layout and coding, made by FFmpeg from raw samples."""
+    made = []
+    for layout, channels in LAYOUTS:
+        ints = noise_ints(1500, channels, 31 + channels)
+        raw = Path(work, f"mix{channels}.s32")
+        raw.write_bytes(struct.pack(f"<{len(ints)}i", *ints))
+        fl = [x * 0.6 for x in noise_floats(1500, channels, 41 + channels)]
+        rawf = Path(work, f"mix{channels}.f32")
+        rawf.write_bytes(struct.pack(f"<{len(fl)}f", *fl))
+        for name, codec, src, fmt in (("s16", "pcm_s16le", raw, "s32le"), ("s24", "pcm_s24le", raw, "s32le"),
+                                      ("s32", "pcm_s32le", raw, "s32le"), ("f32", "pcm_f32le", rawf, "f32le")):
+            path = str(Path(work, f"mix-{layout.replace('(', '').replace(')', '')}-{name}.wav"))
+            ffmpeg("-f", fmt, "-ar", "48000", "-channel_layout", layout, "-i", str(src), "-c:a", codec, path)
+            made.append((layout, channels, name, path))
+    return made
+
+
+# How far decoded AAC of more than two channels may be from FFmpeg's, in 16-bit steps. FFmpeg
+# decodes to floats and converts, bmpeg rounds each sample once, so ties go the same way and the
+# difference is the decoders' own, at most one step, mixed down or not: bmpeg decodes to floats
+# when it mixes, as FFmpeg does, so a decode that overshoots full scale clips only after the mix.
+AAC_TOLERANCE = {None: 1, 2: 1, 1: 1}
+
+
+def aac_case(work, source, layout, mixdown=None):
+    """AAC of a layout decoded to WAV, or mixed down with -ac, against FFmpeg's decode."""
+    name = layout.replace("(", "").replace(")", "")
+    track = str(Path(work, f"aac-{name}.m4a"))
+    if not Path(track).exists():
+        ffmpeg("-i", source, "-c:a", "aac", "-b:a", "320k", track)
+    mine, other = str(Path(work, "aacm.wav")), str(Path(work, "aaco.wav"))
+    for p in (mine, other):
+        Path(p).unlink(missing_ok=True)
+    extra = ["-ac", str(mixdown)] if mixdown else []
+    bmpeg("-i", track, *extra, mine)
+    ffmpeg("-i", track, *extra, other)
+    fm, dm = wav_parts(mine)
+    fo, do = wav_parts(other)
+    assert fm[:6] == fo[:6], (layout, mixdown, fm, fo)
+    assert len(dm) == len(do), (layout, mixdown, len(dm), len(do))
+    a, b = struct.unpack(f"<{len(dm) // 2}h", dm), struct.unpack(f"<{len(do) // 2}h", do)
+    worst = max(abs(x - y) for x, y in zip(a, b))
+    if os.environ.get("BMPEG_MEASURE"):
+        print("measure aac", layout, mixdown, worst)
+    assert worst <= AAC_TOLERANCE[mixdown], (layout, mixdown, worst)
+
+
 def main():
     with tempfile.TemporaryDirectory() as work:
         inputs = make_inputs(work)
@@ -185,6 +276,26 @@ def main():
         cut.write_bytes(Path(wide).read_bytes()[:200])
         bmpeg("-i", str(cut), str(Path(work, "o4.wav")), reject=True)
         count += 4
+        six = inputs[(6, "s24", "wav")]
+        bmpeg("-i", six, "-af", "volume=0.5", str(Path(work, "o5.wav")), reject=True)
+        bmpeg("-i", six, "-ac", "3", str(Path(work, "o6.wav")), reject=True)
+        count += 2
+        # FLAC to WAV keeps the channel layout FFmpeg gives a FLAC file, and mixing works from it.
+        for channels in (2, 6):
+            for name in ("s16", "s24"):
+                wav_case(work, inputs[(channels, name, "flac")], "pcm_s24le")
+                count += 1
+        mix_case(work, inputs[(6, "s24", "flac")], "pcm_s16le", 2)
+        count += 1
+        # Filters on a sound of more than two channels need -ac, then run on the 16-bit mix.
+        mine, other = str(Path(work, "am.wav")), str(Path(work, "ao.wav"))
+        bmpeg("-i", six, "-af", "volume=0.5", "-ac", "2", mine)
+        ffmpeg("-i", six, "-af", "volume=0.5", "-ac", "2", other)
+        (fm, dm), (fo, do) = wav_parts(mine), wav_parts(other)
+        assert fm[:6] == fo[:6] and len(dm) == len(do), (fm, fo)
+        a, b = struct.unpack(f"<{len(dm) // 2}h", dm), struct.unpack(f"<{len(do) // 2}h", do)
+        assert max(abs(x - y) for x, y in zip(a, b)) <= 3, "volume and -ac on 6 channels differ by more than 3 steps"
+        count += 1
         # Filters work on wide input and write 16 bits: values within one step of FFmpeg's.
         mine, other = str(Path(work, "fm.wav")), str(Path(work, "fo.wav"))
         bmpeg("-i", wide, "-af", "volume=0.5", mine)
@@ -193,6 +304,40 @@ def main():
         assert len(dm) == len(do)
         a, b = struct.unpack(f"<{len(dm) // 2}h", dm), struct.unpack(f"<{len(do) // 2}h", do)
         assert max(abs(x - y) for x, y in zip(a, b)) <= 1, "volume on 24-bit differs by more than one step"
+        count += 1
+        # Mixing down with -ac, in each output coding.
+        for layout, channels, name, path in mix_inputs(work):
+            for target in (1, 2):
+                if channels == target:
+                    continue
+                for codec in (None, "pcm_s24le", "pcm_s32le", "pcm_f32le"):
+                    mix_case(work, path, codec, target)
+                    count += 1
+        # AAC-LC of 3 to 8 channels decodes with FFmpeg's samples and layout, and mixes down.
+        sources = {layout: path for layout, channels, name, path in mix_inputs(work) if name == "f32"}
+        for layout in ("3.0", "4.0", "5.0", "5.1", "7.1"):
+            for mixdown in (None, 2, 1):
+                aac_case(work, sources[layout], layout, mixdown)
+                count += 1
+        # Seven channels have no AAC-LC decoder here, so say so and leave nothing behind.
+        seven = str(Path(work, "aac-61.m4a"))
+        ffmpeg("-i", sources["6.1"], "-c:a", "aac", "-b:a", "320k", seven)
+        bmpeg("-i", seven, str(Path(work, "o7.wav")), reject=True)
+        # Filters and encoding need -ac on a sound of more than two channels.
+        six_aac = str(Path(work, "aac-5.1.m4a"))
+        bmpeg("-i", six_aac, "-af", "volume=0.5", str(Path(work, "o8.wav")), reject=True)
+        bmpeg("-i", six_aac, "-ac", "3", str(Path(work, "o9.wav")), reject=True)
+        bmpeg("-i", six_aac, "-c:a", "aac", str(Path(work, "o10.m4a")), reject=True)
+        count += 4
+        # FLAC out of decoded 5.1 keeps all six channels.
+        flac = str(Path(work, "aac51.flac"))
+        theirs = str(Path(work, "aac51f.flac"))
+        bmpeg("-i", six_aac, flac)
+        ffmpeg("-i", six_aac, theirs)
+        mine, other = probe(flac), probe(theirs)
+        # The bit depth of FLAC made from decoded AAC differs (16 against FFmpeg's 24); the speakers must not.
+        assert mine["channels"] == other["channels"] == 6, (mine, other)
+        assert mine["channel_layout"] == other["channel_layout"], (mine, other)
         count += 1
     print(f"ok {count} cases")
 
