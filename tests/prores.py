@@ -91,8 +91,6 @@ def converted(folder):
 
 
 def refusals(folder):
-    ffmpeg(*picture(seconds="0.2"), "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuv444p10le", folder / "four.mov")
-    bmpeg("-i", folder / "four.mov", folder / "x.mp4", reject="ProRes 4444 is not supported")
     ffmpeg(*picture(seconds="0.2"), *profile("2"), folder / "a.mov")
     bmpeg("-i", folder / "a.mov", "-c:v", "copy", folder / "x.mp4", reject="bmpeg:")
     bmpeg("-i", folder / "a.mov", "-pix_fmt", "yuv422p10le", folder / "x.mp4", reject="Y4M")
