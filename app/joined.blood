@@ -24,6 +24,7 @@ struct JoinAsk {
     order: u64
     /// Whether it is a list of files, whose names are checked unless `safe` is false.
     listed: bool = false
+    bytes: bool = false
     safe: bool = true
     /// What `-stream_loop` says.
     loops: Option<i64> = .None
@@ -41,6 +42,8 @@ struct JoinWant {
 struct JoinPlay {
     path: str
     lasts: Option<u64> = .None
+    from: u64 = 0
+    until: Option<u64> = .None
 }
 
 /// One file, as far as the joining needs it. All times are in nanoseconds.
@@ -66,7 +69,9 @@ fn join_ask(args: [str]) -> Option<JoinAsk> fails { Problem } {
         if key == "-safe" { ask.safe = value != "0" }
         if key == "-stream_loop" { ask.loops = .Some(join_count(value)?) }
         if key == "-i" {
-            if ask.listed || ask.loops.is_some() {
+            ask.bytes = value.starts_with("concat:")
+            if ask.bytes && (ask.listed || ask.loops.is_some()) { fail Problem { message: "concat: needs its own input" } }
+            if ask.bytes || ask.listed || ask.loops.is_some() {
                 ask.name = i + 1
                 return .Some(ask)
             }
@@ -204,7 +209,7 @@ fn join_list(text: str, list: str, safe: bool) -> Vec<JoinPlay> fails { Problem 
         if row.len() > 0 && row[row.len() - 1] == 13 { let _ = row.truncate(row.len() - 1) }
         let at: u64 = 0
         let key = join_word(row, mut at)?
-        if key == "" || key.starts_with("#") || key == "ffconcat" || key.starts_with("file_packet_meta") { continue }
+        if key == "" || key.starts_with("#") || key == "ffconcat" { continue }
         let value = join_word(row, mut at)?
         if key == "file" {
             if value == "" { fail Problem { message: "a file without a name in $list" } }
@@ -215,9 +220,13 @@ fn join_list(text: str, list: str, safe: bool) -> Vec<JoinPlay> fails { Problem 
             plays.push(JoinPlay { path: if name.starts_with("/") { name.clone() } else { "$folder$name" } })
             continue
         }
-        if key != "duration" { fail Problem { message: "'$key' is not supported in a list of files" } }
-        if plays.is_empty() { fail Problem { message: "'duration' has to follow a file in $list" } }
-        plays[plays.len() - 1].lasts = .Some(time_ns(value)?)
+        if key != "duration" && key != "inpoint" && key != "outpoint" { fail Problem { message: "'$key' is not supported in a list of files" } }
+        if plays.is_empty() { fail Problem { message: "'$key' has to follow a file in $list" } }
+        let i = plays.len() - 1
+        let time = time_ns(value)?
+        if key == "inpoint" { plays[i].from = time }
+        else if key == "outpoint" { plays[i].until = .Some(time) }
+        else { plays[i].lasts = .Some(time) }
     }
     if plays.is_empty() { fail Problem { message: "no files in $list" } }
     plays
@@ -306,11 +315,11 @@ fn join_call(args: [str]) -> bool needs { av1enc.Native, hevcenc.Native, std.sys
 
 /// Refuses what cannot work before any file is read.
 priv fn join_check(args: [str], ask: JoinAsk) needs { std.sys.Fs, netinput.Native } fails { Problem, std.sys.IoError } {
-    let what = if ask.listed { "-f concat" } else { "-stream_loop" }
+    let what = if ask.bytes { "concat:" } else if ask.listed { "-f concat" } else { "-stream_loop" }
     let path = args[ask.name]
     let piped = path == "-" || path == "pipe:" || path == "pipe:0"
     if netinput.is_url(path) || piped && !ask.listed { fail Problem { message: "$what needs a local file" } }
-    if !ask.listed && join_is_still(path) { fail Problem { message: "-stream_loop needs a film or sound, a picture is repeated by -loop 1" } }
+    if !ask.bytes && !ask.listed && join_is_still(path) { fail Problem { message: "-stream_loop needs a film or sound, a picture is repeated by -loop 1" } }
     for i in ask.from..ask.name {
         if args[i] == "-f" && args[i + 1] != "concat" { fail Problem { message: "$what does not work with -f ${args[i + 1]}" } }
         if args[i] == "-ss" && ask.loops.is_some() { fail Problem { message: "-ss before a repeated input is not supported" } }
@@ -328,14 +337,15 @@ priv fn join_base(output: str) -> str needs { std.sys.Fs, netinput.Native } fail
         let base = "$near.$n.tmp"
         let used = false
         for end in JOIN_ENDS { if std.sys.Fs.exists("$base$end")? { used = true } }
-        if !used { return base }
+        if !used && !std.sys.Fs.exists("$base.f0.mp4")? { return base }
     }
     fail Problem { message: "too many temporary files next to $near" }
 }
 
 /// The endings of the temporary files: the joined file in the forms it can have, the joined sounds, and
 /// the pictures and the sound of the file at hand.
-const JOIN_ENDS: [str; 14] = [
+const JOIN_ENDS: [str; 16] = [
+    ".slides.png", ".ts",
     ".mp4", ".mov", ".wav", ".mp3", ".txt", ".one.wav",
     ".0.wav", ".1.wav", ".2.wav", ".3.wav", ".4.wav", ".5.wav", ".6.wav", ".7.wav",
 ]
@@ -368,25 +378,53 @@ priv fn join_made(args: [str], ask: JoinAsk, base: str) -> str needs { av1enc.Na
         let text = std.text.from_utf8(load(list)?) ?? fail Problem { message: "the list of files is not UTF-8 text" }
         listed = join_list(text, if list == path { path } else { "" }, ask.safe)?
     }
-    // Every file is opened once, however often it plays.
+    if ask.bytes { listed = join_members(path)? }
+    let cut = false
+    for play in listed {
+        if play.from != 0 || play.until.is_some() { cut = true }
+        if play.until is .Some(stop) && stop <= play.from { fail Problem { message: "outpoint must follow inpoint" } }
+    }
+    if cut {
+        for play in listed {
+            if !join_is_movie(play.path) { fail Problem { message: "inpoint and outpoint need MP4 or MOV tracks" } }
+        }
+    }
+    if ask.listed || ask.bytes {
+        let plan = cli_split(args)?
+        for job in plan.jobs {
+            let output = job[job.len() - 1]
+            if output == "-" || !std.sys.Fs.exists(output)? { continue }
+            if cli_same_file(path, output) { fail Problem { message: "output $output is the same file as input $path" } }
+            for play in listed {
+                if cli_same_file(play.path, output) { fail Problem { message: "output $output is the same file as input ${play.path}" } }
+            }
+        }
+        if ask.bytes { return join_bytes(listed, base, want.copied && args[args.len() - 1].ends_with(".mp3"))? }
+        if join_is_still(listed[0].path) {
+            if ask.loops.is_some() { fail Problem { message: "-stream_loop on a slideshow is not supported" } }
+            return join_slides(listed, base, args)?
+        }
+    }
+    // A cut gets its own packet selection even when its file occurs again.
     let paths: Vec<str> = []
     let order: Vec<u64> = []
     for play in listed {
         if join_is_still(play.path) { fail Problem { message: "pictures are not supported in a list of files: ${play.path}" } }
         let at: u64 = 0
-        while at < paths.len() && paths[at] != play.path { at += 1 }
+        while at < paths.len() && (cut || paths[at] != play.path) { at += 1 }
         if at == paths.len() { paths.push(play.path.clone()) }
         order.push(at)
     }
     let mp3 = want.sound && want.copied && join_all_end(paths, ".mp3")
     // 16-bit WAV files hold the samples that decoding them gives.
-    let copied = want.copied && !join_all_end(paths, ".wav")
+    let copied = cut || want.copied && !join_all_end(paths, ".wav")
     let files: Vec<mp4read.TrackFile> = []
     let parts: Vec<JoinFile> = []
     for i in 0..paths.len() {
         let (file, part) = join_open(paths[i], i, base, want, copied && !mp3)?
         if file is .Some(opened) {
             if files.len() != i { fail Problem { message: "${paths[i]} has pictures and other files of the list have none" } }
+            if cut { join_cut(opened, mut part, listed[i], i == 0)? }
             files.push(opened)
         }
         parts.push(part)
@@ -679,13 +717,13 @@ priv fn join_wave(path: str) -> JoinWave needs { std.sys.Fs } fails { Problem, s
     w
 }
 
-priv fn join_le(d: [u8], at: u64, size: u64) -> u64 {
+fn join_le(d: [u8], at: u64, size: u64) -> u64 {
     let v: u64 = 0
     for i in 0..size { v = v | d[at + i].to_u64() << i * 8 }
     v
 }
 
-priv fn join_read(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+fn join_read(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let chunk = std.bytes.Bytes.with_capacity(size)
     let got: u64 = 0
     while got < size {
@@ -796,4 +834,106 @@ priv fn join_move(path: str, at: u64, size: u64, out: std.os.Fd) needs { std.sys
         std.sys.Fs.write_all(out, join_read(fd, at + done, piece)?)?
         done += piece
     }
+}
+
+/// FFmpeg's concat demuxer seeks back to the key picture and stops on DTS.
+/// Earlier packets remain visible. The next file starts on the requested clock.
+priv fn join_cut(file: mp4read.TrackFile, mut part: JoinFile, play: JoinPlay, first: bool) fails { Problem } {
+    let stop = play.until ?? part.lasts
+    if play.from >= part.lasts || stop <= play.from || stop > LONGEST_NS { fail Problem { message: "invalid inpoint or outpoint" } }
+    let ns: u64 = 1000000000
+    let seek = play.from.to_i64()
+    let decode = seek
+    for p in part.picks {
+        let t = file.tracks[p.track]
+        if t.sound { continue }
+        let at: i64 = p.wait.to_i64() - p.start.to_i64()
+        let target = join_scaled(play.from.to_i64(), ns, t.scale)
+        for i in 0..p.end {
+            let pts = at + if t.shifts.is_empty() { 0 } else { t.shifts[i] }
+            if t.is_key(i) && pts <= target {
+                seek = join_scaled(pts, t.scale, ns)
+                decode = join_scaled(at, t.scale, ns)
+            }
+            at += t.deltas[i].to_i64()
+            if at > target { break }
+        }
+        break
+    }
+    let early = play.from.to_i64() - seek
+    part.lasts = stop - play.from
+    if first { part.lasts += std.num.max(early, 0).to_u64() } else { part.begin += early }
+    for n in 0..part.picks.len() {
+        let p = part.picks[n]
+        let t = file.tracks[p.track]
+        let target = join_scaled(decode, ns, t.scale)
+        let zero = join_scaled(seek, ns, t.scale)
+        let limit = join_scaled(stop.to_i64(), ns, t.scale)
+        let at = p.wait.to_i64() - p.start.to_i64()
+        let start = at
+        let end = at
+        for i in 0..p.end {
+            if at >= limit { p.end = i; break }
+            if play.from > 0 && at <= target && (t.sound || t.is_key(i)) { p.first = i; start = at }
+            let pts = at + if t.shifts.is_empty() { 0 } else { t.shifts[i] }
+            at += t.deltas[i].to_i64()
+            end = std.num.max(end, pts + t.deltas[i].to_i64())
+        }
+        if p.first >= p.end || end <= zero { fail Problem { message: "no packets between inpoint and outpoint" } }
+        p.start = std.num.max(0i64, zero - start).to_u64()
+        p.wait = std.num.max(0i64, start - zero).to_u64()
+        p.length = (end - zero).to_u64()
+        part.picks[n] = p
+    }
+}
+
+/// The protocol has no list quoting. Each component is an independent local path.
+fn join_members(path: str) -> Vec<JoinPlay> fails { Problem } {
+    let members: Vec<JoinPlay> = []
+    let ts = path.ends_with(".ts")
+    let names = path[7..path.len()].clone()
+    for name in names.split("|") {
+        if name.is_empty() || name.contains(":") { fail Problem { message: "concat: needs local file names" } }
+        if members.len() == JOIN_FILES { fail Problem { message: "concat: too many files" } }
+        if !(ts && name.ends_with(".ts") || !ts && name.ends_with(".mp3")) {
+            fail Problem { message: "concat: joins MPEG-TS or MP3 bytes only, use -f concat for other containers" }
+        }
+        members.push(JoinPlay { path: name.clone() })
+    }
+    if members.is_empty() { fail Problem { message: "concat: no files" } }
+    members
+}
+
+/// A split may be inside a packet. Do not demux individual pieces.
+priv fn join_bytes(plays: [JoinPlay], base: str, keep_tags: bool) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let ts = plays[0].path.ends_with(".ts")
+    let path = if ts { "$base.ts" } else { "$base.mp3" }
+    let clock = JoinClock {}
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let first = true
+    for play in plays {
+        let info = std.sys.Fs.stat(play.path)?
+        if !(info.kind is .File) { fail Problem { message: "expected a regular file: ${play.path}" } }
+        let at: u64 = 0
+        if ts && info.len % 188 == 0 { join_transport(play.path, info.len, fd, mut clock)?; continue }
+        // The MP3 reader treats an interior ID3v2 header as EOF. Skip just that
+        // metadata at a file boundary, keeping the following MPEG frames intact.
+        if !ts && !keep_tags && !first && info.len >= 10 {
+            let input = std.sys.Fs.open(play.path, .Read)?
+            defer std.sys.Fs.close_quiet(move input)
+            let head = join_read(input, 0, 10)?
+            if raw_tag(head, 0, "ID3") {
+                for i in 6..10 {
+                    if head[i] > 127 { fail Problem { message: "invalid ID3 size" } }
+                    at = at << 7 | head[i].to_u64()
+                }
+                at += if head[5] & 16 != 0 { 20 } else { 10 }
+                if at > info.len { fail Problem { message: "truncated ID3 tag" } }
+            }
+        }
+        join_move(play.path, at, info.len - at, fd)?
+        first = false
+    }
+    path
 }
