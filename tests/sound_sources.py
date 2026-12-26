@@ -126,6 +126,8 @@ def films():
 
 def graph():
     every("graphs with sound sources", film, [
+        ("eval_graph", [], ("-filter_complex", "testsrc2=s=160x96:d=1[v];aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1[a]",
+                            "-map", "[v]", "-map", "[a]")),
         ("whole", [], ("-filter_complex", "testsrc2=s=160x96:d=1[v];sine=r=48000:d=1[a]", "-map", "[v]", "-map", "[a]")),
         ("mixed", lavfi("testsrc2=s=160x96:d=1"), ("-filter_complex", "sine=r=48000:d=1[a];sine=880:r=48000:d=1[b];[a][b]amix=inputs=2[m]",
                                                    "-map", "0:v", "-map", "[m]")),
