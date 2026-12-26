@@ -156,6 +156,59 @@ uint32_t bmpeg_sock_open(const uint8_t *host, size_t host_length, uint64_t port,
     return code;
 }
 
+// Bind adjacent datagram sockets on the same interface as the control
+// connection. Keep the first port reserved while trying its neighbour.
+static in_port_t *sock_port(struct sockaddr_storage *a) {
+    if (a->ss_family == AF_INET) return &((struct sockaddr_in *)a)->sin_port;
+    return &((struct sockaddr_in6 *)a)->sin6_port;
+}
+
+uint32_t bmpeg_sock_pair(uint64_t control, uint64_t *even, uint64_t *odd, uint64_t *port) {
+    struct sockaddr_storage local;
+    socklen_t size = sizeof local;
+    if (getsockname((int)control, (struct sockaddr *)&local, &size)) return sock_error();
+    if (local.ss_family != AF_INET && local.ss_family != AF_INET6) return SOCK_UNSUPPORTED;
+    struct addrinfo a = {0};
+    a.ai_family = local.ss_family;
+    a.ai_socktype = SOCK_DGRAM;
+    a.ai_addr = (struct sockaddr *)&local;
+    a.ai_addrlen = size;
+    for (int i = 0; i < 32; ++i) {
+        int first, other;
+        *sock_port(&local) = 0;
+        uint32_t code = sock_try(&a, OPEN_RECEIVE, 0, 0, &first);
+        if (code) return code;
+        if (getsockname(first, a.ai_addr, &size)) {
+            code = sock_error();
+            close(first);
+            return code;
+        }
+        unsigned n = ntohs(*sock_port(&local));
+        *sock_port(&local) = htons(n ^ 1);
+        code = sock_try(&a, OPEN_RECEIVE, 0, 0, &other);
+        if (!code) {
+            *even = n & 1 ? other : first;
+            *odd = n & 1 ? first : other;
+            *port = n & ~1u;
+            return SOCK_OK;
+        }
+        close(first);
+        if (code != SOCK_ERRNO + EADDRINUSE) return code;
+    }
+    return SOCK_ERRNO + EADDRINUSE;
+}
+
+// The control peer supplies port numbers only. Never resolve a second host.
+uint32_t bmpeg_sock_peer(uint64_t control, uint64_t handle, uint64_t port) {
+    struct sockaddr_storage remote;
+    socklen_t size = sizeof remote;
+    if (getpeername((int)control, (struct sockaddr *)&remote, &size)) return sock_error();
+    if (remote.ss_family != AF_INET && remote.ss_family != AF_INET6) return SOCK_UNSUPPORTED;
+    *sock_port(&remote) = htons((uint16_t)port);
+    if (connect((int)handle, (struct sockaddr *)&remote, size)) return sock_error();
+    return SOCK_OK;
+}
+
 // Reads what is there, at most `length` bytes, or one datagram.
 uint32_t bmpeg_sock_read(uint64_t handle, uint8_t *data, size_t length, uint64_t timeout_ms, uint64_t *got) {
     int fd = (int)handle;
@@ -226,6 +279,14 @@ uint32_t bmpeg_sock_open(const uint8_t *host, size_t host_length, uint64_t port,
                          uint64_t timeout_ms, uint64_t *handle) {
     (void)host; (void)host_length; (void)port; (void)flags; (void)ttl; (void)timeout_ms;
     *handle = 0;
+    return SOCK_UNSUPPORTED;
+}
+uint32_t bmpeg_sock_pair(uint64_t control, uint64_t *even, uint64_t *odd, uint64_t *port) {
+    (void)control; (void)even; (void)odd; (void)port;
+    return SOCK_UNSUPPORTED;
+}
+uint32_t bmpeg_sock_peer(uint64_t control, uint64_t handle, uint64_t port) {
+    (void)control; (void)handle; (void)port;
     return SOCK_UNSUPPORTED;
 }
 uint32_t bmpeg_sock_read(uint64_t handle, uint8_t *data, size_t length, uint64_t timeout_ms, uint64_t *got) {
