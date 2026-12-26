@@ -190,6 +190,59 @@ def test_probe(tmp):
             assert a.get(key) == b.get(key), (key, a.get(key), b.get(key))
 
 
+def test_m2ts_192_byte_packets(tmp):
+    ts = fixture(tmp, "m.m2ts", *X264.split(), "-bf", "2", "-g", "25", *AAC.split(), "-f", "mpegts", "-mpegts_m2ts_mode", "1")
+    assert ts.stat().st_size % 192 == 0
+    same_as_ffmpeg(tmp, ts)
+
+
+def test_stamp_wraparound(tmp):
+    # 95441 s is 8 589 690 000 ticks: the 33-bit clock wraps about 0.8 s into the file.
+    ts = fixture(tmp, "wrap.ts", *X264.split(), "-bf", "2", "-g", "25", *AAC.split(),
+                 "-output_ts_offset", "95443", "-f", "mpegts", seconds=4)
+    ours = tmp / "wrap_ours.mp4"
+    bmpeg("-i", str(ts), "-c", "copy", str(ours))
+    mine = packets(ours)
+    # Every stream keeps its length and its steady frame step across the wrap.
+    assert len(mine[0]) == 100 and len(mine[1]) == 174, {k: len(v) for k, v in mine.items()}
+    assert all(p[2] == 3600 for p in mine[0])
+    assert frames(ours, "-map", "0:v") == frames(ts, "-map", "0:v") or pixels(ours) == pixels(ts)
+
+
+def test_picks_the_largest_video_of_several_programs(tmp):
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+           "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100",
+           *X264.split(), *AAC.split(), "-map", "0:v", "-map", "1:a", "-map", "2:v", "-map", "3:a",
+           "-program", "title=a:st=0:st=1", "-program", "title=b:st=2:st=3", "-t", "2", "-f", "mpegts", str(tmp / "multi.ts"))
+    same_as_ffmpeg(tmp, tmp / "multi.ts")
+
+
+def test_copy_cut_at_a_key_frame(tmp):
+    ts = bframe_fixture(tmp)
+    bmpeg("-i", str(ts), "-ss", "1", "-t", "2", "-c", "copy", str(tmp / "cut.mp4"))
+    cut = packets(tmp / "cut.mp4")
+    assert len(cut[0]) == 50, len(cut[0])
+    assert pixels(tmp / "cut.mp4") == pixels(ts)[25:75]
+    # Same policy as MP4 input: a start between key frames is refused, not guessed.
+    bmpeg("-i", str(ts), "-ss", "1.5", "-c", "copy", str(tmp / "mid.mp4"), reject=True)
+
+
+def test_damage_and_lost_sync(tmp):
+    ts = bframe_fixture(tmp)
+    data = ts.read_bytes()
+    # 300 bytes gone from the middle: the sync is lost and found again, and the file still converts.
+    cut = len(data) // 2 // 188 * 188 + 37
+    (tmp / "gap.ts").write_bytes(data[:cut] + data[cut + 300:])
+    bmpeg("-i", str(tmp / "gap.ts"), "-c", "copy", str(tmp / "gap.mp4"))
+    got = packets(tmp / "gap.mp4")
+    assert 50 < len(got[0]) < 100, len(got[0])
+    command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(tmp / "gap.mp4"), "-f", "null", "-")
+    # A file cut in the middle of a packet keeps what came before.
+    (tmp / "short.ts").write_bytes(data[: len(data) * 3 // 4 + 91])
+    bmpeg("-i", str(tmp / "short.ts"), "-c", "copy", str(tmp / "short.mp4"))
+    assert len(packets(tmp / "short.mp4")[0]) > 50
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 
