@@ -1,0 +1,131 @@
+namespace app
+
+/// Most variants that a multivariant playlist may list.
+const HLS_MAX_VARIANTS: u64 = 256
+/// Most media renditions (EXT-X-MEDIA tags) that it may list.
+const HLS_MAX_RENDITIONS: u64 = 1024
+
+/// One EXT-X-STREAM-INF entry.
+struct HlsVariant {
+    uri: str
+    bandwidth: u64
+    /// Width times height, or 0 when the entry has no RESOLUTION.
+    area: u64
+    /// The AUDIO group, or empty.
+    audio: str
+}
+
+/// One EXT-X-MEDIA entry of the audio type.
+struct HlsRendition {
+    group: str
+    /// Empty when the audio is in the variant itself.
+    uri: str
+    default: bool
+}
+
+/// Whether the playlist is multivariant: it has an EXT-X-STREAM-INF line.
+fn hls_is_master(data: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(data) ?? ""
+    for line in text.split("\n") { if line.starts_with("#EXT-X-STREAM-INF") { return true } }
+    false
+}
+
+/// Reads `WxH` of a RESOLUTION attribute as the number of pixels.
+priv fn hls_area(text: str) -> u64 fails { Problem } {
+    let parts = text.split("x")
+    hls_need(parts.len() == 2, "bad HLS RESOLUTION")?
+    let w = number(parts[0])?
+    let h = number(parts[1])?
+    hls_need(w > 0 && h > 0 && w <= 65536 && h <= 65536, "bad HLS RESOLUTION")?
+    w * h
+}
+
+/// Picks the variant of a multivariant playlist and answers its URL, resolved from `base`.
+///
+/// The variant with the most pixels wins, and the first listed of equals. Variants without a
+/// RESOLUTION only count when none has one, and then the highest BANDWIDTH wins. This is what FFmpeg
+/// does for video (it opens every variant, and keeps the largest picture, the first of equals). It
+/// takes its audio from the variant with the most channels, which may be another one. This takes the
+/// audio of the chosen variant, and does not open the others to look at their pictures.
+///
+/// A chosen variant whose AUDIO group names a file of its own (its rendition with DEFAULT=YES, else the
+/// first) needs that file, which is not supported. Tags that do not matter here are ignored: I-frame
+/// lists, session data and keys, subtitles and captions. Content steering and variables are refused.
+fn hls_choose_variant(data: [u8], base: str) -> str fails { Problem } {
+    for b in data { hls_need(b >= 32 && b != 127 || b == 9 || b == 10 || b == 13, "HLS playlist is not plain text")? }
+    let text = try { std.text.from_utf8_slice(data)? } catch {
+        std.Malformed { .. } => fail Problem { message: "HLS playlist is not UTF-8" }
+    }
+    let variants: Vec<HlsVariant> = []
+    let renditions: Vec<HlsRendition> = []
+    let pending: Option<HlsVariant> = .None
+    let first = true
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        hls_need(!line.contains("\r"), "HLS playlist has a stray carriage return")?
+        if first {
+            hls_need(line == "#EXTM3U", "expected an HLS playlist")?
+            first = false
+            continue
+        }
+        if line.is_empty() { continue }
+        if !line.starts_with("#") {
+            if pending is .Some(v) {
+                hls_check_reference(line)?
+                hls_need(variants.len() < HLS_MAX_VARIANTS, "HLS playlist has more than 256 variants")?
+                variants.push(HlsVariant { uri: line.clone(), bandwidth: v.bandwidth, area: v.area, audio: v.audio.clone() })
+                pending = .None
+                continue
+            }
+            hls_need(false, "HLS multivariant playlist has a URI without a tag")?
+        }
+        hls_need(!line.starts_with("#EXTINF"), "HLS playlist is both multivariant and media")?
+        if !line.starts_with("#EXT-X-") { continue }
+        let colon = line.find(":") ?? line.len()
+        let tag = line[7..colon].clone()
+        let value = if colon == line.len() { "" } else { line[colon + 1..line.len()].clone() }
+        hls_need(pending is .None, "HLS EXT-X-STREAM-INF has no URI")?
+        hls_need(tag != "CONTENT-STEERING" && tag != "DEFINE", "HLS EXT-X-$tag is not supported")?
+        if tag == "STREAM-INF" {
+            let a = hls_attributes(value)?
+            let bandwidth = if hls_attr(a, "BANDWIDTH") is .Some(b) { number(b)? } else { 0 }
+            let area = if hls_attr(a, "RESOLUTION") is .Some(r) { hls_area(r)? } else { 0 }
+            pending = .Some(HlsVariant { uri: "", bandwidth, area, audio: hls_attr(a, "AUDIO") ?? "" })
+        } else if tag == "MEDIA" {
+            let a = hls_attributes(value)?
+            hls_need(renditions.len() < HLS_MAX_RENDITIONS, "HLS playlist has too many renditions")?
+            if (hls_attr(a, "TYPE") ?? "") == "AUDIO" {
+                let uri = hls_attr(a, "URI") ?? ""
+                if !uri.is_empty() { hls_check_reference(uri)? }
+                renditions.push(HlsRendition {
+                    group: hls_attr(a, "GROUP-ID") ?? "", uri, default: (hls_attr(a, "DEFAULT") ?? "") == "YES",
+                })
+            }
+        }
+    }
+    hls_need(pending is .None, "HLS EXT-X-STREAM-INF has no URI")?
+    hls_need(!variants.is_empty(), "HLS multivariant playlist has no variants")?
+    let any_area = false
+    for v in variants { if v.area > 0 { any_area = true } }
+    let best: u64 = 0
+    let found = false
+    for i in 0..variants.len() {
+        let v = variants[i]
+        if any_area && v.area == 0 { continue }
+        let w = variants[best]
+        let better = !found || if any_area { v.area > w.area } else { v.bandwidth > w.bandwidth }
+        if better { best = i; found = true }
+    }
+    let chosen = variants[best]
+    if !chosen.audio.is_empty() {
+        let pick: Option<HlsRendition> = .None
+        for r in renditions {
+            if r.group != chosen.audio { continue }
+            if pick is .None || (r.default && !(pick ?? r).default) { pick = .Some(HlsRendition { group: r.group.clone(), uri: r.uri.clone(), default: r.default }) }
+        }
+        if pick is .Some(r) {
+            hls_need(r.uri.is_empty(), "HLS variant needs a separate audio playlist, which is not supported")?
+        }
+    }
+    hls_resolve(base, chosen.uri)?
+}

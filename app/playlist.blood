@@ -16,11 +16,12 @@ const HLS_MAX_STEP: u64 = 3600 * 90000
 
 /// Tags that change what a segment holds, or that belong to a low-latency or a multivariant playlist.
 /// Other unknown tags have to be ignored (RFC 8216 section 6.3.1).
-const HLS_REFUSED: [str; 19] = [
-    "MAP", "BYTERANGE", "DISCONTINUITY", "DISCONTINUITY-SEQUENCE", "GAP", "I-FRAMES-ONLY", "SESSION-KEY",
-    "STREAM-INF", "I-FRAME-STREAM-INF", "MEDIA", "SESSION-DATA", "CONTENT-STEERING", "DEFINE", "SKIP",
-    "PART", "PART-INF", "PRELOAD-HINT", "RENDITION-REPORT", "SERVER-CONTROL",
+const HLS_REFUSED: [str; 16] = [
+    "MAP", "GAP", "I-FRAMES-ONLY", "SESSION-KEY", "STREAM-INF", "I-FRAME-STREAM-INF", "MEDIA", "SESSION-DATA",
+    "CONTENT-STEERING", "DEFINE", "SKIP", "PART", "PART-INF", "PRELOAD-HINT", "RENDITION-REPORT", "SERVER-CONTROL",
 ]
+/// Largest start of a byte range in a segment file.
+const HLS_MAX_OFFSET: u64 = 1 << 40
 
 fn hls_need(ok: bool, message: str) -> () fails { Problem } {
     if !ok { fail Problem { message: message.clone() } }
@@ -48,18 +49,6 @@ fn playlist_folder(url: str) -> str fails { Problem } {
         i += 1
     }
     "${url[0..cut]}/"
-}
-
-/// Only a plain file name beside the playlist will do: no folder, query, escape or hidden file.
-fn hls_segment_file(name: str) -> bool {
-    if name.len() > 255 || !name.ends_with(".ts") || name.starts_with(".") { return false }
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '.' || c == '_' || c == '-'
-        if !plain { return false }
-    }
-    true
 }
 
 priv fn refused(tag: str) -> bool {
@@ -105,7 +94,20 @@ priv fn duration_ns_of(text: str) -> u64 {
 
 /// What a media playlist lists at one moment.
 struct HlsWindow {
+    /// The reference to the file of each segment, as written in the playlist.
     names: Vec<str>
+    /// Where each segment is in its file, and how long it is (0 for the whole file).
+    starts: Vec<u64>
+    sizes: Vec<u64>
+    /// The segment starts a new timeline (EXT-X-DISCONTINUITY before it).
+    breaks: Vec<bool>
+    /// Key of each segment: 0 for none, else the number in `key_list` plus one.
+    keys: Vec<u64>
+    key_list: Vec<HlsKey>
+    /// What makes a segment the same segment: file, range and key.
+    ids: Vec<str>
+    /// The discontinuity sequence number of the first segment.
+    breaks_before: u64
     /// Segment durations in nanoseconds, one for each name.
     lengths: Vec<u64>
     /// Media sequence number of the first segment.
@@ -126,6 +128,18 @@ fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
     }
     let names = Vec.new<str>()
     let lengths: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let breaks: Vec<bool> = []
+    let keys: Vec<u64> = []
+    let key_list: Vec<HlsKey> = []
+    let ids = Vec.new<str>()
+    let key_now: u64 = 0
+    let range: Option<HlsRange> = .None
+    let before_break = false
+    let resource = ""
+    let resource_end: u64 = 0
+    let dseq: u64 = 0
     let sequence: u64 = 0
     let target: u64 = 0
     let vod = false
@@ -144,10 +158,35 @@ fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
         if line.is_empty() { continue }
         if !line.starts_with("#") {
             hls_need(timed, "HLS segment has no EXTINF duration")?
-            hls_need(hls_segment_file(line), "HLS segment must be a plain .ts file name beside the playlist")?
+            hls_check_reference(line)?
             hls_need(names.len() < HLS_MAX_SEGMENTS, "HLS playlist has more than 10000 segments")?
-            hls_need(known.insert(line.clone()), "HLS playlist repeats segment $line")?
+            let start: u64 = 0
+            let size: u64 = 0
+            if range is .Some(r) {
+                size = r.size
+                start = if r.offset is .Some(o) { o } else {
+                    hls_need(resource == line && resource_end > 0, "HLS byte range has no start and no range before it")?
+                    resource_end
+                }
+                hls_need(start <= HLS_MAX_OFFSET, "HLS byte range starts too far in")?
+                resource_end = start + size
+                resource = line.clone()
+            } else { resource = ""; resource_end = 0 }
+            range = .None
+            let id = "$line@$start+$size"
+            if key_now > 0 {
+                let k = key_list[key_now - 1]
+                id.push("#${k.uri}")
+                for b in k.iv { id.push("${b} ") }
+            }
+            hls_need(known.insert(id.clone()), "HLS playlist repeats segment $line")?
             names.push(line)
+            starts.push(start)
+            sizes.push(size)
+            breaks.push(before_break)
+            keys.push(key_now)
+            ids.push(id)
+            before_break = false
             timed = false
             continue
         }
@@ -166,7 +205,18 @@ fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
         let value = if colon == line.len() { "" } else { line[colon + 1..line.len()].clone() }
         hls_need(!refused(tag), "HLS EXT-X-$tag is not supported")?
         if tag == "KEY" {
-            hls_need(value == "METHOD=NONE", "encrypted HLS is not supported")?
+            key_now = read_key(value, mut key_list)?
+        } else if tag == "BYTERANGE" {
+            hls_need(range is .None, "HLS segment has two byte ranges")?
+            range = .Some(read_range(value)?)
+        } else if tag == "DISCONTINUITY" {
+            hls_need(value.is_empty(), "invalid HLS EXT-X-DISCONTINUITY")?
+            hls_need(!timed, "HLS EXT-X-DISCONTINUITY comes between EXTINF and its segment")?
+            before_break = true
+        } else if tag == "DISCONTINUITY-SEQUENCE" {
+            hls_need(once.insert(tag.clone()) && names.is_empty(), "invalid HLS EXT-X-DISCONTINUITY-SEQUENCE")?
+            dseq = try { number(value)? } catch { Problem { .. } => fail Problem { message: "invalid HLS EXT-X-DISCONTINUITY-SEQUENCE" } }
+            hls_need(dseq <= HLS_MAX_SEQUENCE, "invalid HLS discontinuity sequence")?
         } else if tag == "VERSION" || tag == "TARGETDURATION" || tag == "MEDIA-SEQUENCE" {
             hls_need(once.insert(tag.clone()), "HLS playlist repeats EXT-X-$tag")?
             let n = number(value)?
@@ -186,7 +236,51 @@ fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
     hls_need(once.contains("TARGETDURATION"), "HLS playlist has no target duration")?
     let ended = once.contains("ENDLIST")
     hls_need(!ended || !names.is_empty(), "HLS playlist has no segments")?
-    HlsWindow { names: move names, lengths: move lengths, first: sequence, target, vod, ended }
+    hls_need(range is .None, "HLS byte range has no segment")?
+    HlsWindow {
+        names: move names, lengths: move lengths, first: sequence, target, vod, ended, starts: move starts, sizes: move sizes,
+        breaks: move breaks, keys: move keys, key_list: move key_list, ids: move ids, breaks_before: dseq,
+    }
+}
+
+/// A byte range of a segment, with its offset if the tag gave one.
+@derive(Copy)
+struct HlsRange {
+    size: u64
+    offset: Option<u64>
+}
+
+/// Reads `n` or `n@o` of EXT-X-BYTERANGE.
+priv fn read_range(value: str) -> HlsRange fails { Problem } {
+    let parts = value.split("@")
+    hls_need(parts.len() <= 2, "bad HLS byte range")?
+    let size = range_number(parts[0])?
+    hls_need(size > 0 && size <= HLS_MAX_SEGMENT, "bad HLS byte range")?
+    let offset: Option<u64> = .None
+    if parts.len() == 2 { offset = .Some(range_number(parts[1])?) }
+    HlsRange { size, offset }
+}
+
+priv fn range_number(text: str) -> u64 fails { Problem } {
+    try { number(text)? } catch { Problem { .. } => fail Problem { message: "bad HLS byte range" } }
+}
+
+/// Reads EXT-X-KEY and answers the number of the key that segments use from now on: 0 for none, else
+/// its place in `list` plus one. Only AES-128 with the plain key format is supported.
+priv fn read_key(value: str, mut list: Vec<HlsKey>) -> u64 fails { Problem } {
+    let a = hls_attributes(value)?
+    let method = hls_attr(a, "METHOD") ?? ""
+    if method == "NONE" { return 0 }
+    hls_need(method == "AES-128", "HLS encryption $method is not supported")?
+    let format = hls_attr(a, "KEYFORMAT") ?? "identity"
+    hls_need(format == "identity" && (hls_attr(a, "KEYFORMATVERSIONS") ?? "1") == "1", "HLS key format $format is not supported")?
+    hls_need(hls_attr_quoted(a, "URI"), "HLS key has no URI")?
+    let uri = hls_attr(a, "URI") ?? ""
+    hls_check_reference(uri)?
+    let iv: Vec<u8> = if hls_attr(a, "IV") is .Some(text) { hls_parse_iv(text)? } else { [] }
+    hls_need(list.len() < 1000, "HLS playlist has too many keys")?
+    list.push(HlsKey { uri, iv })
+    list.len()
 }
 
 /// What the packets of one PID are counted by.
@@ -200,6 +294,14 @@ struct TsCounter {
     segment: u64 = 0
     /// The last packet was sent twice, which may happen once.
     repeated: bool = false
+    /// The latest decoding time (else presentation time) of the stream, as written to the output.
+    stamp: Option<u64> = .None
+    /// The last forward step between two of them, 0 before the second.
+    step: u64 = 0
+    /// The length fields of the last PES packet and of the one before, 0 when open ended or unknown.
+    /// A stream that packs many frames into one packet ends its last packet earlier than a full step.
+    size: u64 = 0
+    before: u64 = 0
 }
 
 struct TsJoin {
@@ -213,12 +315,15 @@ struct TsJoin {
     layout: Vec<u64>
     clock: Option<u64>
     segment: u64
+    /// Added to every time stamp and clock reading, so that a segment that starts its timeline again
+    /// goes on from the one before. Counts of 1/90000 s, modulo 2^33.
+    shift: u64
 }
 
 fn TsJoin.new() -> TsJoin {
     TsJoin {
         out: [], counters: Vec.from_fn<TsCounter>(HLS_PIDS, { _ => TsCounter {} }), kinds: Vec.from_fn<u8>(HLS_PIDS, { _ => 0u8 }),
-        map: 0, layout: [], clock: .None, segment: 0
+        map: 0, layout: [], clock: .None, segment: 0, shift: 0
     }
 }
 
@@ -234,12 +339,18 @@ fn TsJoin.room(j: TsJoin) -> u64 fails { Problem } {
     std.num.min(LIMIT - j.out.len(), HLS_MAX_SEGMENT)
 }
 
-/// Checks a segment and appends it. Only the packet counts change, so that they run on from the
-/// segment before. A muxer may start them again in each file, and a player would see lost packets.
-fn TsJoin.add(mut j: TsJoin, data: [u8]) fails { Problem } {
+/// Checks a segment and appends it. The packet counts change, so that they run on from the segment
+/// before: a muxer may start them again in each file, and a player would see lost packets.
+///
+/// With `restart`, the segment is the first of a new timeline (EXT-X-DISCONTINUITY). Its time stamps
+/// and clock readings are moved so that each stream goes on from where it was, one step later, and
+/// they stay moved for the segments after it. Without a restart the time stamps are not touched
+/// while the shift is zero. The streams have to be the same on both sides of a break.
+fn TsJoin.add_segment(mut j: TsJoin, data: [u8], restart: bool) fails { Problem } {
     hls_need(!data.is_empty() && data.len() % HLS_PACKET == 0, "not whole MPEG-TS packets")?
     hls_need(data.len() <= j.room()?, "too large")?
     let base = j.out.len()
+    if restart { restart_timeline(mut j, data)? }
     j.out.push_bytes(data)
     j.segment += 1
     let associated = false
@@ -263,6 +374,7 @@ fn TsJoin.add(mut j: TsJoin, data: [u8]) fails { Problem } {
                 broken = d[5] & 0x80 != 0
                 if d[5] & 0x10 != 0 {
                     hls_need(size >= 7, "bad MPEG-TS adaptation field")?
+                    if j.shift != 0 { hls_write_pcr(mut j.out, base + i * HLS_PACKET, (hls_pcr(d) + j.shift) & HLS_CLOCK_MASK) }
                     if !j.layout.is_empty() && pid == j.layout[0] { check_clock(mut j, d)? }
                 }
             }
@@ -280,6 +392,7 @@ fn TsJoin.add(mut j: TsJoin, data: [u8]) fails { Problem } {
             media = true
             if starts && is_media(j.kinds[pid]) {
                 hls_need(body.len() >= 3 && body[0] == 0 && body[1] == 0 && body[2] == 1, "bad MPEG-TS stream packet")?
+                restamp(mut j, pid, body, base + i * HLS_PACKET + at)?
             }
         } else {
             // PIDs below 32 hold tables about the network and the service.
@@ -288,6 +401,76 @@ fn TsJoin.add(mut j: TsJoin, data: [u8]) fails { Problem } {
     }
     hls_need(associated && mapped, "MPEG-TS program tables are missing")?
     hls_need(media, "MPEG-TS has no media packets")?
+}
+
+/// Notes the time of a PES packet that starts at `at` in the output, and moves its time stamps by the
+/// shift. A header that cannot be read is only an error when there is something to move.
+priv fn restamp(mut j: TsJoin, pid: u64, body: [u8], at: u64) fails { Problem } {
+    let t = try { hls_pes_times(body)? } catch {
+        Problem { message } => {
+            hls_need(j.shift == 0, message)?
+            return
+        }
+    }
+    if !t.pts { return }
+    if j.shift != 0 {
+        hls_write_stamp(mut j.out, at + 9, (t.pts_value + j.shift) & HLS_CLOCK_MASK)
+        if t.dts { hls_write_stamp(mut j.out, at + 14, (t.dts_value + j.shift) & HLS_CLOCK_MASK) }
+    }
+    let now = (hls_order_time(t) + j.shift) & HLS_CLOCK_MASK
+    let c = j.counters[pid]
+    if c.stamp is .Some(last) {
+        let delta = (now + HLS_CLOCK_MASK + 1 - last) & HLS_CLOCK_MASK
+        if delta > 0 && delta < HLS_MAX_STEP {
+            c.step = delta
+            c.before = c.size
+            c.size = t.length
+            c.stamp = .Some(now)
+        }
+    } else {
+        c.size = t.length
+        c.stamp = .Some(now)
+    }
+    j.counters[pid] = c
+}
+
+/// Chooses the shift for a segment that starts its timeline again: each stream with a known time
+/// would start one step after its last, and the latest of these starts wins, so that no stream goes
+/// back. A segment with no time stamps leaves the shift as it was.
+priv fn restart_timeline(mut j: TsJoin, data: [u8]) fails { Problem } {
+    j.clock = .None
+    if j.layout.is_empty() { return }
+    let seen = Set.new<u64>()
+    let best: Option<u64> = .None
+    for i in 0..data.len() / HLS_PACKET {
+        let d = data[i * HLS_PACKET..(i + 1) * HLS_PACKET]
+        if d.len() < HLS_PACKET || d[0] != 0x47 || d[1] & 0x40 == 0 || d[3] & 0x30 != 0x10 && d[3] & 0x30 != 0x30 { continue }
+        let pid = (d[1] & 31).to_u64() * 256 + d[2].to_u64()
+        if pid == HLS_NO_PID || j.kinds[pid] == 0 || !is_media(j.kinds[pid]) || !seen.insert(pid) { continue }
+        let at: u64 = if d[3] & 0x20 != 0 { 5 + d[4].to_u64() } else { 4 }
+        if at + 3 > HLS_PACKET || d[at] != 0 || d[at + 1] != 0 || d[at + 2] != 1 { continue }
+        let c = j.counters[pid]
+        if c.stamp is .None { continue }
+        let last = c.stamp ?? 0
+        let t = hls_pes_times(d[at..HLS_PACKET])?
+        if !t.pts { continue }
+        let step = if c.step == 0 { 3600 } else { hls_last_span(c, j.kinds[pid]) }
+        let want = (last + step + HLS_CLOCK_MASK + 1 - hls_order_time(t)) & HLS_CLOCK_MASK
+        if best is .Some(b) {
+            // Later by less than half the clock range counts as later.
+            if (want + HLS_CLOCK_MASK + 1 - b) & HLS_CLOCK_MASK < (HLS_CLOCK_MASK + 1) / 2 { best = .Some(want) }
+        } else { best = .Some(want) }
+    }
+    if best is .Some(b) { j.shift = b }
+}
+
+/// How long the last PES packet of a stream lasts: the step before it. Audio packs a fixed time per
+/// byte, so the step is scaled by the sizes of the last two packets when both have a known length (the
+/// last packet of a segment is often a partial one). Picture sizes say nothing about their time.
+priv fn hls_last_span(c: TsCounter, kind: u8) -> u64 {
+    let audio = kind == 3 || kind == 4 || kind == 0x0F || kind == 0x11 || kind == 0x81 || kind == 0x87
+    if !audio || c.size == 0 || c.before == 0 || c.size >= c.before { return c.step }
+    std.num.max(1, c.step * c.size / c.before)
 }
 
 /// Video and audio types that travel in packets with a start code. Others may hold sections.
@@ -320,9 +503,7 @@ priv fn next_count(mut j: TsJoin, pid: u64, count: u8, filled: bool, broken: boo
 
 /// A clock that goes back or leaps would need a discontinuity tag in the playlist.
 priv fn check_clock(mut j: TsJoin, d: [u8]) fails { Problem } {
-    let time: u64 = 0
-    for b in d[6..10] { time = (time << 8) | b.to_u64() }
-    time = (time << 1) | (d[10] >> 7).to_u64()
+    let time = (hls_pcr(d) + j.shift) & HLS_CLOCK_MASK
     if j.clock is .Some(last) {
         hls_need((time + HLS_CLOCK_MASK + 1 - last) & HLS_CLOCK_MASK <= HLS_MAX_STEP, "MPEG-TS clock is discontinuous")?
     }

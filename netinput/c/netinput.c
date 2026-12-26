@@ -37,6 +37,7 @@ typedef struct {
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,6 +46,7 @@ enum {
     OPT_WRITEDATA = 10001,
     OPT_URL = 10002,
     OPT_PROXY = 10004,
+    OPT_RANGE = 10007,
     OPT_ERRORBUFFER = 10010,
     OPT_USERAGENT = 10018,
     OPT_WRITEFUNCTION = 20011,
@@ -62,6 +64,7 @@ enum {
     OPT_CONNECTTIMEOUT_MS = 156,
     OPT_PROTOCOLS = 181,
     INFO_RESPONSE_CODE = 0x200002,
+    INFO_REDIRECT_URL = 0x10001F,
     CODE_FILESIZE_EXCEEDED = 63,
     ERROR_SIZE = 256,
 };
@@ -135,8 +138,10 @@ static size_t net_write(char *data, size_t size, size_t count, void *context) {
     return n;
 }
 
-static int net_configure(Curl *curl, const char *url, Body *body, char *error, uint64_t timeout_ms) {
+static int net_configure(Curl *curl, const char *url, Body *body, char *error, uint64_t timeout_ms,
+                         const char *range) {
     int bad = 0;
+    if (range) bad |= lib.setopt(curl, OPT_RANGE, range);
     long total = (long)timeout_ms;
     bad |= lib.setopt(curl, OPT_ERRORBUFFER, error);
     bad |= lib.setopt(curl, OPT_URL, url);
@@ -169,7 +174,11 @@ static void net_say(const char *text, uint8_t *out, size_t out_length, uint64_t 
 }
 
 // On success `handle` holds the body until bmpeg_net_close. On failure it stays 0.
+//
+// A `range_length` above 0 asks for that many bytes from `range_from`, and a 206 answer is accepted.
+// A redirect answer puts the Location, made absolute by libcurl, in `message`.
 uint32_t bmpeg_net_get(const uint8_t *url, size_t url_length, uint64_t limit, uint64_t timeout_ms,
+                       uint64_t range_from, uint64_t range_length,
                        uint64_t *handle, uint64_t *length, uint64_t *status, uint8_t *message,
                        size_t message_length, uint64_t *said) {
     *handle = 0; *length = 0; *status = 0; *said = 0;
@@ -177,6 +186,12 @@ uint32_t bmpeg_net_get(const uint8_t *url, size_t url_length, uint64_t limit, ui
     if (!lib.ready) return NET_UNSUPPORTED;
 
     char error[ERROR_SIZE] = {0};
+    char range[48] = {0};
+    if (range_length) {
+        if (range_from > INT64_MAX / 2 || range_length > INT64_MAX / 2) return NET_SETUP;
+        snprintf(range, sizeof range, "%llu-%llu", (unsigned long long)range_from,
+                 (unsigned long long)(range_from + range_length - 1));
+    }
     uint32_t result = NET_MEMORY;
     Curl *curl = NULL;
     char *text = malloc(url_length + 1);
@@ -187,14 +202,21 @@ uint32_t bmpeg_net_get(const uint8_t *url, size_t url_length, uint64_t limit, ui
     body->limit = limit;
     curl = lib.easy_init();
     if (!curl) goto done;
-    if (net_configure(curl, text, body, error, timeout_ms)) { result = NET_SETUP; goto done; }
+    if (net_configure(curl, text, body, error, timeout_ms, range_length ? range : NULL)) { result = NET_SETUP; goto done; }
 
     int code = lib.perform(curl);
     long answer = 0;
     lib.getinfo(curl, INFO_RESPONSE_CODE, &answer);
     *status = answer > 0 ? (uint64_t)answer : 0;
     // The status comes first: the size of an error page or a redirect does not matter.
-    if (answer >= 300 || (code == 0 && answer != 200)) result = NET_STATUS;
+    int good = answer == 200 || (range_length && answer == 206);
+    if (answer >= 300 || (code == 0 && !good)) {
+        result = NET_STATUS;
+        char *place = NULL;
+        if (answer >= 300 && answer < 400 && lib.getinfo(curl, INFO_REDIRECT_URL, &place) == 0 && place && strlen(place) <= message_length) {
+            net_say(place, message, message_length, said);
+        }
+    }
     else if (body->problem) result = body->problem;
     else if (code == CODE_FILESIZE_EXCEEDED) result = NET_TOO_LARGE;
     else if (code) {
@@ -229,9 +251,10 @@ void bmpeg_net_close(uint64_t handle) {
 #else
 
 uint32_t bmpeg_net_get(const uint8_t *url, size_t url_length, uint64_t limit, uint64_t timeout_ms,
+                       uint64_t range_from, uint64_t range_length,
                        uint64_t *handle, uint64_t *length, uint64_t *status, uint8_t *message,
                        size_t message_length, uint64_t *said) {
-    (void)url; (void)url_length; (void)limit; (void)timeout_ms; (void)message; (void)message_length;
+    (void)range_from; (void)range_length; (void)url; (void)url_length; (void)limit; (void)timeout_ms; (void)message; (void)message_length;
     *handle = 0; *length = 0; *status = 0; *said = 0;
     return NET_UNSUPPORTED;
 }
