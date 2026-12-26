@@ -20,7 +20,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only. `-ss` after an MKV input with B-frames keeps the keyframe at that very time, where FFmpeg starts with the next one (`-i f.mkv -ss 1 -c copy`: 50 pictures against 25) |
 | MOV input and output | partial | `mov.py`, `mov_output.py`, `mp4_tracks.py`, `mjpeg.py`, `prores.py` | Files of any size, with tags, covers, chapters and rotation. H.264 or MJPEG output. The comment tag is written, `mov_finish.py` |
 | MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out |
-| `-f segment` output | partial | `segments.py` | MP4, M4A, MKV, TS, WAV, MP3 and FLAC pieces, copied or encoded, with flat, CSV, M3U8 and ffconcat lists. No `-segment_wrap`, `-strftime` or `-segment_atclocktime`. MP3, WAV and FLAC inputs up to 256 MiB |
+| `-f segment` output | partial | `segments.py` | MP4, M4A, MKV, TS, WAV, MP3 and FLAC pieces, copied or encoded, with flat, CSV, M3U8 and ffconcat lists. Supports rotating filenames, bounded lists and entry prefixes. No `-strftime` or `-segment_atclocktime`. MP3, WAV and FLAC inputs up to 256 MiB |
 | MPEG-TS output | done | `e2e.py` streaming | |
 | MPEG-TS input | done | `ts_input.py`, `large_ts.py` | Files of any size and stdin. Time stamps that go back are refused |
 | HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 also go to MP4 |
@@ -104,7 +104,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | overlay, hstack, vstack, split on one input | done | `workflows.py` | |
 | overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py`, `graphs.py` | MP4, MOV, MKV, TS, PNG and JPEG inputs. Odd and moving overlay positions, `enable` |
 | concat with audio | done | `multi_input.py`, `graphs.py` | |
-| `-f concat` lists, `-stream_loop` | partial | `joins.py` | MP4, MOV, MKV, TS and sound files with equal codec settings, copied or encoded. No pictures, URLs, `inpoint` or `outpoint` |
+| `-f concat` lists, `-stream_loop` | partial | `joins.py`, `slideshows.py` | Compatible films and sound files, timed PNG or JPEG slides, MP4 and MOV inpoints and outpoints. The `concat:` protocol accepts local MPEG-TS or MP3 files. No URLs |
 | `-c copy` of MP3, FLAC, WAV, AC-3, Opus and Ogg Vorbis files | partial | `sound_copies.py` | To a file of the same kind, whole or cut, with its tags. Vorbis only whole |
 | amix | done | `mixing.py`, `graphs.py` | Also next to pictures in one graph |
 | Graphs with only sound | done | `sound_graphs.py` | Into every sound format, and into MP4 and MKV. 24-bit inputs become 16-bit, and the tags of the input are not copied |
