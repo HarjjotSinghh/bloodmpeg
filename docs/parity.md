@@ -82,9 +82,10 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | AAC-LC decoding | done | `e2e.py` aac, `long_audio.py`, `audio_formats.py` | Up to 7.1 with downmix |
 | AAC-LC encoding | partial | `e2e.py` encode_audio, `audio_formats.py` | Up to 8 channels. Raw ADTS cannot carry 2.1, quad or 6.1 |
 | WAV, RF64 and FLAC of any length | done | `long_audio.py` | Any sample coding, up to 8 channels |
-| MP3 and Opus | done | `audio_expansion.py`, `mp3_decode.py`, `opus_decode.py` | Decoding is native and at most 1 step of 65,536 from FFmpeg. Encoding goes through C libraries. MP3 in MPEG-TS is not read |
+| MP3 and Opus | done | `audio_expansion.py`, `mp3_decode.py`, `opus_decode.py` | Decoding is native and at most 1 step of 65,536 from FFmpeg. Encoding goes through C libraries. MP3 in MPEG-TS can be extracted or re-encoded |
 | 24-bit, 32-bit and float WAV, 24-bit FLAC, 5.1 | done | `audio_formats.py` | 32-bit samples become 24-bit in FLAC |
 | Raw PCM files, and WAV with 8-bit, A-law, mu-law or 64-bit float samples | done | `raw_sound.py` | `-f s16le` and the 19 other names, in both byte orders. 64-bit floats pass through 32-bit ones. Converting such a WAV loses its tags, and its output stays below 4 GiB |
+| Replace sound alongside copied or encoded video | partial | `sound_mux.py` | Matroska, WebM, MP4, MOV and MPEG-TS inputs. MKV defaults to AAC instead of Vorbis. Audio tracks are limited to 256 MiB. No E-AC-3 encoder |
 | Sound and films from standard input | done | `raw_sound.py` | `-i -`, `pipe:` and `pipe:0`, for every kind of file that bmpeg reads. All but Y4M, and MPEG-TS and FLV named with `-f`, go through a temporary file next to the output |
 | HE-AAC v1 and v2 decoding | partial | `he_aac.py` | Tested with generated streams only. Not in MKV. No copy to MP4 or M4A |
 | AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 with spectral extension, without 7.1 extension streams, enhanced coupling or adaptive hybrid transform |
