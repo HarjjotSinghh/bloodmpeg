@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+import old_tools as t
+
 binary = str(Path(sys.argv[1]).resolve())
 work = tempfile.TemporaryDirectory(prefix="bmpeg-options-")
 os.chdir(work.name)
@@ -74,6 +76,18 @@ for dest in ("-", "pipe:1", "pipe:2", "status.txt"):
 run("-progress", "a.y4m", *args, "bad.mp4", refusal="-progress")
 
 ff("-i", "a.y4m", "-c:v", "libx264", "-g", "5", "-sc_threshold", "0", "keys.mp4")
+# Numbered PNG output accepts VFR without a selection filter too. Check the
+# order and content of every picture against FFmpeg's decoded source planes.
+vfr = ["-i", "keys.mp4", "-fps_mode", "vfr"]
+ff(*vfr, "oracle-%03d.png")
+run(*vfr, "picture-%03d.png")
+expected = t.rgb601(t.planes("keys.mp4", "yuv420p"), 64, 64)
+assert len(expected) == 16 * 64 * 64 * 3
+t.check_rgb601(expected, t.planes("oracle-%03d.png", "rgb24"))
+assert t.planes("picture-%03d.png", "rgb24") == expected
+run("-i", "keys.mp4", "-r", "30", "-fps_mode", "vfr", "bad-%03d.png", refusal="contradict")
+assert not list(Path(".").glob("bad-*.png"))
+
 ff("-f", "lavfi", "-i", "color=black:s=64x64:r=4:d=1", "-f", "lavfi", "-i",
    "color=white:s=64x64:r=4:d=1", "-filter_complex", "concat=n=2:v=1:a=0", "cut.mp4")
 for name, spec, count in (("keys", r"select=eq(pict_type\,I)", 4), ("cut", "select='gt(scene,0.4)'", 1)):
