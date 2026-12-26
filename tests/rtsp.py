@@ -75,6 +75,35 @@ def streams(src):
     return body.encode(), sorted(mux, key=lambda item: item[0])
 
 
+def camera_offers(sdp, codec):
+    """Surround each real FFmpeg payload with unsupported and lower-priority offers."""
+    header, video, audio = sdp.split(b"\r\nm=")
+    other = b"H265" if codec == "h264" else b"H264"
+    sections = [header + b"\r\n"]
+    for section, pt, unsupported, fallback in [
+        (video, b"96", b"VP9/90000", other + b"/90000"),
+        (audio, b"97", b"opus/48000/2", b"MPEG4-GENERIC/44100/2"),
+    ]:
+        media, *lines = section.splitlines()
+        assert media.endswith(b"RTP/AVP " + pt)
+        mapping, = [line for line in lines if line.startswith(b"a=rtpmap:" + pt + b" ")]
+        fmtp, = [line for line in lines if line.startswith(b"a=fmtp:" + pt + b" ")]
+        attrs = [line for line in lines if line not in (mapping, fmtp)]
+        # The fallback mapping appears first, and the primary fmtp before
+        # its rtpmap. The same numbers have different meanings in each track.
+        prefix = b"112 114 " if pt == b"97" else b"112 "
+        offers = [b"m=" + media[:-len(pt)] + prefix + pt + b" 113",
+                  b"a=rtpmap:113 " + fallback, fmtp, b"a=rtpmap:112 " + unsupported, mapping]
+        if pt == b"97":
+            # Offer 960-sample AAC before the real 1024-sample payload.
+            offers.append(b"a=rtpmap:114 MPEG4-GENERIC/48000/2")
+            offers.append(b"a=fmtp:114 mode=AAC-hbr; config=1194; SizeLength=13; IndexLength=3; IndexDeltaLength=3")
+            offers.append(b"a=fmtp:113 mode=AAC-hbr; config=1210; SizeLength=13; IndexLength=3; IndexDeltaLength=3")
+        offers.append(b"a=fmtp:112 profile-id=0" if pt == b"96" else b"a=fmtp:112 useinbandfec=1")
+        sections.append(b"\r\n".join(offers + attrs) + b"\r\n")
+    return b"".join(sections)
+
+
 def request(reader, method, url):
     line = reader.readline(4096)
     assert line == f"{method} {url} RTSP/1.0\r\n".encode(), (method, line)
@@ -158,6 +187,56 @@ def disorder(mux, mode):
             yield replay[i]
 
 
+def fragment_aac(mux):
+    """Split each AU in FFmpeg's first audio packet, then resume grouped AAC."""
+    wire = []
+    seq = 65534  # Cross the RTP sequence wrap inside the first AU.
+    for stamp, channel, packet in mux:
+        if channel != 6:
+            wire.append((stamp, channel, packet))
+            continue
+        assert packet[:2] == bytes([128, 128 | 97])
+        if seq != 65534:
+            wire.append((stamp, channel, packet[:2] + struct.pack(">H", seq % 65536) + packet[4:]))
+            seq += 1
+            continue
+        base, = struct.unpack_from(">I", packet, 4)
+        bits, = struct.unpack_from(">H", packet, 12)
+        assert bits and bits % 16 == 0
+        pos = 14 + bits // 8
+        for i in range(bits // 16):
+            head, = struct.unpack_from(">H", packet, 14 + 2*i)
+            size = head >> 3
+            assert head & 7 == 0 and size >= 3 and pos + size <= len(packet)
+            au = packet[pos:pos + size]
+            pos += size
+            ticks = (base + 1024*i) % 2**32
+            for j in range(3):
+                data = au[j*size//3:(j+1)*size//3]
+                pt = 97 | (128 if j == 2 else 0)
+                header = struct.pack(">BBHI", 128, pt, seq % 65536, ticks) + packet[8:12]
+                wire.append((stamp + i*1024/48000, 6, header + struct.pack(">HH", 16, head) + data))
+                seq += 1
+        assert pos == len(packet)
+    assert seq > 65536
+    return sorted(wire, key=lambda item: item[0])
+
+
+def broken_aac(wire):
+    first, middle, last = [p for _, c, p in wire if c == 6][:3]
+    size = int.from_bytes(first[14:16], "big") >> 3
+
+    def declare(n):
+        return first[:14] + struct.pack(">H", n << 3) + first[16:]
+
+    # The changed total still fits the final packet, which used to mask the error.
+    changed = size + 1 if size < 8191 else size - 1
+    yield "changed", [declare(changed), middle, last], "changed AAC fragment size"
+    yield "full", [declare(len(first) - 16)], "AAC fragment missing marker"
+    yield "short", [first, middle[:1] + last[1:2] + middle[2:]], "unfinished AAC fragment"
+    yield "incomplete", [first, middle], "truncated RTP frame"
+
+
 def udp_send(peers, mux, mode):
     def send(channel, packet):
         peer, port = peers[channel]
@@ -212,7 +291,7 @@ def serve(sock, url, body, mux, mode):
         req = request(reader, "DESCRIBE", url)
         assert req["accept"] == "application/sdp"
         reply(sock, req, f"Content-Type: application/sdp\r\nContent-Base: {url}/base/\r\n", body)
-        if mode == "bad_sdp":
+        if mode == "bad_sdp" or mode.startswith("bad_offer_"):
             return
         session = "Session: test123;timeout=2\r\n"
         for i in range(2):
@@ -287,6 +366,8 @@ def serve(sock, url, body, mux, mode):
         assert req["session"] == "test123"
         errors = ("sequence", "truncated", "channel", "udp_gap", "udp_absent", "udp_no_audio",
                   "udp_audio_gap", "udp_gap_bye", "udp_conflict", "missing_depth")
+        if "bad_aac_" in mode:
+            return
         if mode not in errors and not mode.startswith("fu_"):
             reply(sock, req, session)
 
@@ -355,6 +436,27 @@ def copies(folder, codec):
             compare_copy(exchange(folder, sdp, mux, "udp_copy", ext=ext), ref, codec)
         yield f"UDP {codec} + AAC to {ext}", check_udp
 
+    multi = camera_offers(sdp, codec)
+    for mode, ordered in [("offers", "bounded.mp4"), ("udp_offers", "udp_copy.mp4")]:
+        def offered(mode=mode, ordered=ordered):
+            got = exchange(folder, multi, mux, mode)
+            compare_copy(got, reference, codec)
+            compare_copy(got, folder / ordered, codec, tolerance=0)
+        yield f"{mode} {codec} + AAC", offered
+
+    if codec == "h264":
+        for name, old, new, reason in [
+            ("duplicate", b"112 96 113", b"112 96 96", "duplicate SDP payload"),
+            ("conflict", b"a=rtpmap:112 VP9/90000", b"a=rtpmap:96 H265/90000", "duplicate SDP rtpmap"),
+            ("fmtp", b"a=fmtp:112 useinbandfec=1", b"a=fmtp:97 config=1210", "duplicate SDP fmtp"),
+            ("missing", b"a=rtpmap:96 H264/90000\r\n", b"", "missing SDP rtpmap"),
+            ("unoffered", b"a=fmtp:112 profile-id=0", b"a=fmtp:110 profile-id=0", "unoffered SDP payload"),
+        ]:
+            assert multi.count(old) == 1
+            body = multi.replace(old, new)
+            mode = "bad_offer_" + name
+            yield mode, lambda body=body, mode=mode, reason=reason: exchange(folder, body, mux, mode, reason)
+
     for mode in ("udp_swap", "udp_duplicate", "udp_wrap"):
         def reordered(mode=mode):
             got = exchange(folder, sdp, mux, mode)
@@ -370,6 +472,36 @@ def copies(folder, codec):
                              ("fu_marker", "unfinished"), ("fu_changed", "FU header")]:
             yield mode, lambda mode=mode, reason=reason: exchange(folder, sdp, mux, mode, reason)
         return
+
+    fragmented = fragment_aac(mux)
+    def reordered_fragments():
+        # Send the marker (sequence 0) twice before the middle fragment
+        # (65535). The receiver must order and deduplicate before assembly.
+        wire = list(fragmented)
+        a, b, c = [i for i, (_, channel, _) in enumerate(wire) if channel == 6][:3]
+        assert [int.from_bytes(wire[i][2][2:4], "big") for i in (a, b, c)] == [65534, 65535, 0]
+        wire[b], wire[c] = wire[c], wire[b]
+        wire.insert(b, wire[b])
+        got = exchange(folder, sdp, wire, "udp_aac_fragments_reordered")
+        compare_copy(got, folder / "udp_copy.mp4", codec, tolerance=0)
+    yield "UDP wrapped AAC fragments with repeated marker", reordered_fragments
+
+    for prefix, ordered in [("", "bounded.mp4"), ("udp_", "udp_copy.mp4")]:
+        def check_fragments(prefix=prefix, ordered=ordered):
+            got = exchange(folder, sdp, fragmented, prefix + "aac_fragments")
+            compare_copy(got, folder / ordered, codec, tolerance=0)
+        yield prefix + "aac_fragments", check_fragments
+
+        for name, parts, reason in broken_aac(fragmented):
+            mode = prefix + "bad_aac_" + name
+            wire = [(0, 6, part) for part in parts]
+            if name == "incomplete":
+                # Finish both tracks with a complete picture and an open audio AU.
+                video = [item for item in mux if item[0] == 0 and item[1] == 4]
+                wire = video + wire
+                for c, packet in [(5, video[0][2]), (7, parts[0])]:
+                    wire.append((0, c, b"\x81\xcb\0\1" + packet[8:12]))
+            yield mode, lambda wire=wire, mode=mode, reason=reason: exchange(folder, sdp, wire, mode, reason)
 
     yield "keep", lambda: compare_copy(exchange(folder, sdp, mux, "keep"), reference)
 
