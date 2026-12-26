@@ -1,0 +1,350 @@
+namespace avcquant
+
+// CABAC macroblock syntax for progressive 4:2:0 frames with one 16x16 partition per macroblock
+// (Rec. ITU-T H.264, 7.3.5, 9.3.2 and 9.3.3.1). It mirrors the readers of the `cabac` package.
+// Numbers passed to `Bits.bin` are ctxIdx values: the ctxIdxOffset of the element plus its
+// ctxIdxInc. A macroblock's neighbours are the left and top ones of the same picture, which are
+// always coded before it, so the per-macroblock arrays of `Picture` need no reset between pictures.
+
+// What a macroblock was, for the context of the macroblocks after it.
+const CK_SKIP: u8 = 0
+const CK_DIRECT: u8 = 1
+const CK_INTER: u8 = 2
+const CK_NXN: u8 = 3
+const CK_I16: u8 = 4
+const CK_PCM: u8 = 5
+
+// ctxIdx of the first coded_block_flag, significant_coeff_flag, last_significant_coeff_flag and
+// coeff_abs_level_minus1 of each block category: 0 Intra16x16 DC, 1 Intra16x16 AC, 2 luma 4x4,
+// 3 chroma DC, 4 chroma AC.
+const C_CODED: [u64; 5] = [85, 89, 93, 97, 101]
+const C_SIGNIFICANT: [u64; 5] = [105, 120, 134, 149, 152]
+const C_LAST: [u64; 5] = [166, 181, 195, 210, 213]
+const C_LEVEL: [u64; 5] = [227, 237, 247, 257, 266]
+
+fn cabac_flag(v: bool) -> u64 { if v { 1 } else { 0 } }
+
+/// Codes `value` as Exp-Golomb of order `order` with equiprobable bins (9.3.2.3).
+fn Bits.exp_golomb(mut b: Bits, value: u64, order: u64) {
+    let k = order
+    let rest = value
+    while rest >= (1u64 << k) {
+        b.bypass(1)
+        rest -= 1u64 << k
+        k += 1
+    }
+    b.bypass(0)
+    while k > 0 {
+        k -= 1
+        b.bypass((rest >> k) & 1)
+    }
+}
+
+/// Saves what the macroblocks after this one take from its type, coded block pattern and chroma
+/// prediction mode.
+fn Picture.note(mut p: Picture, mx: u64, my: u64, kind: u8, pattern: u64, chroma_mode: u64) {
+    let index = my * p.cols + mx
+    p.kinds[index] = kind
+    p.cbps[index] = pattern.to_u8()
+    p.cmodes[index] = chroma_mode.to_u8()
+}
+
+/// A macroblock that has no motion vector differences so far.
+fn Picture.clear_mvd(mut p: Picture, mx: u64, my: u64) {
+    let at = (my * p.cols + mx) * 4
+    for i in 0..4 { p.mvds[at + i] = 0 }
+}
+
+fn ck_of(kind: Kind) -> u8 {
+    if kind == .Inter { CK_INTER } else if kind == .Large { CK_I16 } else { CK_NXN }
+}
+
+/// Saves what the macroblocks after this one take from it, and ends it in a CABAC slice.
+fn Picture.end_mb(mut p: Picture, mut b: Bits, mx: u64, my: u64, ck: u8, pattern: u64, chroma_mode: u64) {
+    p.note(mx, my, ck, pattern, chroma_mode)
+    p.c_end(mut b, mx, my)
+}
+
+/// Ends a macroblock in a CABAC slice: end_of_slice_flag, which is 1 after the last one.
+fn Picture.c_end(p: Picture, mut b: Bits, mx: u64, my: u64) {
+    if !b.cabac { return }
+    let last = my * p.cols + mx + 1 == p.cols * p.rows
+    b.terminate(if last { 1 } else { 0 })
+}
+
+/// A skipped macroblock: its flag in a CABAC slice, whose type and neighbours' contexts follow
+/// from `ctx`, 11 in P slices and 24 in B slices, and what the neighbours need to know.
+fn Picture.skip_done(mut p: Picture, mut b: Bits, mx: u64, my: u64, ctx: u64) {
+    if b.cabac { p.c_skip_flag(mut b, mx, my, ctx, 1) }
+    p.note(mx, my, CK_SKIP, 0, 0)
+    p.dcs[my * p.cols + mx] = 0
+    p.clear_mvd(mx, my)
+    p.delta_nz = false
+    p.c_end(mut b, mx, my)
+}
+
+/// mb_skip_flag: the context counts the neighbours that are not skipped.
+fn Picture.c_skip_flag(p: Picture, mut b: Bits, mx: u64, my: u64, ctx: u64, v: u64) {
+    let index = my * p.cols + mx
+    let inc: u64 = 0
+    if mx > 0 && p.kinds[index - 1] != CK_SKIP { inc += 1 }
+    if my > 0 && p.kinds[index - p.cols] != CK_SKIP { inc += 1 }
+    b.bin(ctx + inc, v)
+}
+
+/// The bins of an Intra_16x16 type after its first, which come from the same table in every slice
+/// type, and the prediction mode that the type holds. `ctx` is the context of each bin.
+fn c_large_type(mut b: Bits, ctx: [u64; 5], large: u64, pattern: u64) {
+    b.terminate(0)
+    b.bin(ctx[0], cabac_flag(pattern % 16 != 0))
+    b.bin(ctx[1], cabac_flag(pattern / 16 != 0))
+    if pattern / 16 != 0 { b.bin(ctx[2], cabac_flag(pattern / 16 == 2)) }
+    b.bin(ctx[3], large >> 1)
+    b.bin(ctx[4], large & 1)
+}
+
+/// The macroblock type of an intra macroblock: `what` is CK_NXN, CK_I16 or CK_PCM, and `extra` 0,
+/// 5 or 23 for I, P and B slices.
+fn Picture.c_intra_type(p: Picture, mut b: Bits, mx: u64, my: u64, extra: u64, what: u8, large: u64, pattern: u64) {
+    let index = my * p.cols + mx
+    if extra == 0 {
+        let inc: u64 = 0
+        if mx > 0 && p.kinds[index - 1] != CK_NXN { inc += 1 }
+        if my > 0 && p.kinds[index - p.cols] != CK_NXN { inc += 1 }
+        b.bin(3 + inc, cabac_flag(what != CK_NXN))
+        if what == CK_PCM { b.terminate(1) }
+        else if what == CK_I16 { c_large_type(mut b, [6, 7, 8, 9, 10], large, pattern) }
+        return
+    }
+    let tail: u64 = 17
+    let more: [u64; 5] = [18, 19, 19, 20, 20]
+    if extra == 5 { b.bin(14, 1) }
+    else {
+        p.c_b_inc(mut b, mx, my, 1)
+        b.bin(30, 1)
+        b.bin(31, 1)
+        b.bin(32, 1)
+        b.bin(32, 0)
+        b.bin(32, 1)
+        tail = 32
+        more = [33, 34, 34, 35, 35]
+    }
+    b.bin(tail, cabac_flag(what != CK_NXN))
+    if what == CK_PCM { b.terminate(1) }
+    else if what == CK_I16 { c_large_type(mut b, more, large, pattern) }
+}
+
+/// The first bin of a B slice's mb_type, whose context counts the neighbours that are neither
+/// skipped nor B_Direct_16x16.
+fn Picture.c_b_inc(p: Picture, mut b: Bits, mx: u64, my: u64, v: u64) {
+    let index = my * p.cols + mx
+    let inc: u64 = 0
+    if mx > 0 && p.kinds[index - 1] != CK_SKIP && p.kinds[index - 1] != CK_DIRECT { inc += 1 }
+    if my > 0 && p.kinds[index - p.cols] != CK_SKIP && p.kinds[index - p.cols] != CK_DIRECT { inc += 1 }
+    b.bin(27 + inc, v)
+}
+
+/// P_L0_16x16.
+fn c_p_inter(mut b: Bits) {
+    b.bin(14, 0)
+    b.bin(15, 0)
+    b.bin(16, 0)
+}
+
+/// B_Direct_16x16, B_L0_16x16, B_L1_16x16 or B_Bi_16x16, by the numbers of Table 7-14.
+fn Picture.c_b_inter(p: Picture, mut b: Bits, mx: u64, my: u64, mode: u64) {
+    if mode == B_DIRECT { p.c_b_inc(mut b, mx, my, 0); return }
+    p.c_b_inc(mut b, mx, my, 1)
+    if mode == B_BOTH {
+        b.bin(30, 1)
+        b.bin(31, 0)
+        b.bin(32, 0)
+        b.bin(32, 0)
+        b.bin(32, 0)
+        return
+    }
+    b.bin(30, 0)
+    b.bin(32, if mode == B_LIST1 { 1 } else { 0 })
+}
+
+/// prev_intra4x4_pred_mode_flag and rem_intra4x4_pred_mode of the block at `at`.
+fn Picture.c_mode(p: Picture, mut b: Bits, at: u64) {
+    let likely = p.likely_mode(at)
+    let mode = p.modes[at]
+    if mode == likely { b.bin(68, 1); return }
+    b.bin(68, 0)
+    let rem = (if mode < likely { mode } else { mode - 1 }).to_u64()
+    for k in 0..3 { b.bin(69, (rem >> k) & 1) }
+}
+
+/// intra_chroma_pred_mode: the context counts the neighbours with a mode other than 0.
+fn Picture.c_chroma(p: Picture, mut b: Bits, mx: u64, my: u64, mode: u64) {
+    let index = my * p.cols + mx
+    let inc: u64 = 0
+    if mx > 0 && p.cmodes[index - 1] != 0 { inc += 1 }
+    if my > 0 && p.cmodes[index - p.cols] != 0 { inc += 1 }
+    b.bin(64 + inc, cabac_flag(mode != 0))
+    if mode == 0 { return }
+    b.bin(67, cabac_flag(mode != 1))
+    if mode != 1 { b.bin(67, cabac_flag(mode == 3)) }
+}
+
+/// coded_block_pattern, luma first. A missing neighbour counts as coded, I_PCM too, a skipped one
+/// as not.
+fn Picture.c_cbp(p: Picture, mut b: Bits, mx: u64, my: u64, pattern: u64) {
+    let index = my * p.cols + mx
+    let left: u64 = if mx > 0 { p.cbps[index - 1].to_u64() } else { 15 }
+    let top: u64 = if my > 0 { p.cbps[index - p.cols].to_u64() } else { 15 }
+    let luma = pattern % 16
+    for i in 0..4 {
+        let a = if i % 2 == 1 { luma >> (i - 1) } else { left >> (i + 1) }
+        let c = if i >= 2 { luma >> (i - 2) } else { top >> (i + 2) }
+        b.bin(73 + (1 - a % 2) + 2 * (1 - c % 2), (luma >> i) & 1)
+    }
+    let chroma = pattern / 16
+    let lc = left / 16
+    let tc = top / 16
+    b.bin(77 + cabac_flag(lc > 0) + 2 * cabac_flag(tc > 0), cabac_flag(chroma > 0))
+    if chroma > 0 { b.bin(81 + cabac_flag(lc == 2) + 2 * cabac_flag(tc == 2), cabac_flag(chroma == 2)) }
+}
+
+/// mb_qp_delta. The change wraps into -26 to 25, which the decoder undoes modulo 52.
+fn Picture.c_delta(mut p: Picture, mut b: Bits, change: i64) {
+    let d = change
+    if d > 25 { d -= 52 }
+    if d < -26 { d += 52 }
+    let code: u64 = if d > 0 { (2 * d - 1).to_u64() } else { (-2 * d).to_u64() }
+    for k in 0..code {
+        let ctx: u64 = if k == 0 { if p.delta_nz { 61 } else { 60 } } else if k == 1 { 62 } else { 63 }
+        b.bin(ctx, 1)
+    }
+    let ctx: u64 = if code == 0 { if p.delta_nz { 61 } else { 60 } } else if code == 1 { 62 } else { 63 }
+    b.bin(ctx, 0)
+    p.delta_nz = d != 0
+}
+
+/// One component of a motion vector difference, `slot` being 0 to 3 for list 0 x and y, then list
+/// 1 x and y. The context sums the same component of the left and top macroblocks.
+fn Picture.c_mvd(mut p: Picture, mut b: Bits, mx: u64, my: u64, slot: u64, v: i64) {
+    let index = my * p.cols + mx
+    let sum: u64 = 0
+    if mx > 0 { sum += p.mvds[(index - 1) * 4 + slot].to_u64() }
+    if my > 0 { sum += p.mvds[(index - p.cols) * 4 + slot].to_u64() }
+    let base: u64 = if slot % 2 == 0 { 40 } else { 47 }
+    let mag: u64 = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+    p.mvds[index * 4 + slot] = std.num.min(mag, 255).to_u8()
+    let n = std.num.min(mag, 9)
+    for k in 0..n { b.bin(mvd_context(base, sum, k), 1) }
+    if mag < 9 { b.bin(mvd_context(base, sum, n), 0) }
+    else { b.exp_golomb(mag - 9, 3) }
+    if mag != 0 { b.bypass(if v < 0 { 1 } else { 0 }) }
+}
+
+fn mvd_context(base: u64, sum: u64, k: u64) -> u64 {
+    if k == 0 { base + (if sum < 3 { 0 } else if sum <= 32 { 1 } else { 2 }) }
+    else { base + std.num.min(k + 2, 6) }
+}
+
+/// One residual block of the category `cat`, with the coded_block_flag contexts of its
+/// neighbours. Returns the number of levels that are not zero.
+fn c_block(mut b: Bits, cat: u64, left: bool, top: bool, levels: [i64]) -> u8 {
+    let size = levels.len()
+    let total: u64 = 0
+    let last: u64 = 0
+    for i in 0..size {
+        if levels[i] != 0 {
+            total += 1
+            last = i
+        }
+    }
+    b.bin(C_CODED[cat] + cabac_flag(left) + 2 * cabac_flag(top), cabac_flag(total > 0))
+    if total == 0 { return 0 }
+    for i in 0..size - 1 {
+        let inc = if cat == 3 { std.num.min(i, 2) } else { i }
+        if levels[i] == 0 { b.bin(C_SIGNIFICANT[cat] + inc, 0); continue }
+        b.bin(C_SIGNIFICANT[cat] + inc, 1)
+        b.bin(C_LAST[cat] + inc, cabac_flag(i == last))
+        if i == last { break }
+    }
+    let ones: u64 = 0
+    let larger: u64 = 0
+    let k = size
+    while k > 0 {
+        k -= 1
+        let v = levels[k]
+        if v == 0 { continue }
+        let mag: u64 = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+        let first = if larger > 0 { 0 } else { std.num.min(4, 1 + ones) }
+        b.bin(C_LEVEL[cat] + first, cabac_flag(mag > 1))
+        if mag > 1 {
+            let ctx = C_LEVEL[cat] + 5 + std.num.min(larger, 4)
+            let top_bins = std.num.min(mag, 15)
+            for _ in 2..top_bins { b.bin(ctx, 1) }
+            if mag < 15 { b.bin(ctx, 0) }
+            else { b.exp_golomb(mag - 15, 0) }
+            larger += 1
+        } else { ones += 1 }
+        b.bypass(if v < 0 { 1 } else { 0 })
+    }
+    total.to_u8()
+}
+
+/// The coded block pattern, the QP change and the residual of a macroblock in a CABAC slice.
+fn Picture.c_body(mut p: Picture, mut b: Bits, mx: u64, my: u64, kind: Kind, pattern: u64) {
+    if kind != .Large { p.c_cbp(mut b, mx, my, pattern) }
+    if pattern != 0 || kind == .Large {
+        p.c_delta(mut b, p.qp - p.prev)
+        p.prev = p.qp
+    } else {
+        p.set_qp(p.prev)
+        p.delta_nz = false
+    }
+    p.c_residual(mut b, mx, my, pattern, kind == .Large, kind != .Inter)
+}
+
+/// Writes the levels that `pattern` includes, in the order of the syntax, and saves the coefficient
+/// counts and which DC blocks had levels. A neighbour that is missing counts as coded in an intra
+/// macroblock and as not coded in the others.
+fn Picture.c_residual(mut p: Picture, mut b: Bits, mx: u64, my: u64, pattern: u64, large: bool, intra: bool) {
+    let index = my * p.cols + mx
+    let dcs: u8 = 0
+    let cols = p.cols * 4
+    let first = (my * 4) * cols + mx * 4
+    if large {
+        let l = if mx > 0 { (p.dcs[index - 1] & 1) != 0 } else { intra }
+        let t = if my > 0 { (p.dcs[index - p.cols] & 1) != 0 } else { intra }
+        if c_block(mut b, 0, l, t, p.luma_dc) > 0 { dcs = 1 }
+    }
+    for i in 0..16 {
+        let at = first + by(i) * cols + bx(i)
+        let n: u8 = 0
+        if (pattern >> (i / 4)) & 1 == 1 {
+            let l = if at % cols != 0 { p.counts[0][at - 1] != 0 } else { intra }
+            let t = if at >= cols { p.counts[0][at - cols] != 0 } else { intra }
+            n = c_block(mut b, if large { 1 } else { 2 }, l, t, p.luma[i * 16..i * 16 + (if large { 15 } else { 16 })])
+        }
+        p.counts[0][at] = n
+    }
+    if pattern >= 16 {
+        for c in 0..2 {
+            let bit: u8 = if c == 0 { 2 } else { 4 }
+            let l = if mx > 0 { (p.dcs[index - 1] & bit) != 0 } else { intra }
+            let t = if my > 0 { (p.dcs[index - p.cols] & bit) != 0 } else { intra }
+            if c_block(mut b, 3, l, t, p.chroma_dc[c * 4..c * 4 + 4]) > 0 { dcs = dcs | bit }
+        }
+    }
+    let cols2 = p.cols * 2
+    for c in 0..2 {
+        for i in 0..4 {
+            let at = (my * 2 + i / 2) * cols2 + mx * 2 + i % 2
+            let n: u8 = 0
+            if pattern >= 32 {
+                let l = if at % cols2 != 0 { p.counts[c + 1][at - 1] != 0 } else { intra }
+                let t = if at >= cols2 { p.counts[c + 1][at - cols2] != 0 } else { intra }
+                n = c_block(mut b, 4, l, t, p.chroma[(c * 4 + i) * 15..(c * 4 + i) * 15 + 15])
+            }
+            p.counts[c + 1][at] = n
+        }
+    }
+    p.dcs[index] = dcs
+}
