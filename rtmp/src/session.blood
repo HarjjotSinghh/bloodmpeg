@@ -1,0 +1,185 @@
+namespace rtmp
+
+// Simple handshake. The second word stays zero to request a plain echo.
+pub fn hello(tick: u64) -> Vec<u8> {
+    let b: Vec<u8> = [3]
+    put(mut b, tick, 4)
+    put(mut b, 0, 4)
+    let x = tick & 0xffffffff
+    for _ in 0..1528 {
+        x = (1664525 * x + 1013904223) & 0xffffffff
+        b.push((x >> 24).to_u8())
+    }
+    b
+}
+
+pub fn echo(b: [u8]) -> Vec<u8> fails { Error } {
+    check(b.len() == 1537 && b[0] == 3, "expected RTMP handshake version 3")?
+    b[1..1537].to_vec()
+}
+
+pub fn verify(sent: [u8], reply: [u8]) fails { Error } {
+    check(sent.len() == 1537 && reply.len() == 1536 && std.bytes.eq(sent[9..1537], reply[8..1536]), "bad handshake echo")?
+}
+
+pub struct Target {
+    pub tcp: str
+    pub app: str
+    pub url: str
+    pub key: str
+}
+
+pub fn parse(url: str) -> Target fails { Error } {
+    check(url.starts_with("rtmp://") && url.len() <= 4096, "invalid RTMP URL")?
+    let tail = url[7..url.len()].clone()
+    let first = tail.find("/") ?? tail.len()
+    check(first > 0 && first < tail.len(), "expected host/app/key")?
+    let host = tail[0..first].clone()
+    check(!host.contains("@") && !host.contains("?"), "invalid RTMP host")?
+    let port = if !host.contains(":") || host.ends_with("]") { ":1935" } else { "" }
+    let path = tail[first + 1..tail.len()].clone()
+    let slash = path.find("/") ?? path.len()
+    check(slash > 0 && slash + 1 < path.len(), "expected app/key")?
+    let app = path[0..slash].clone()
+    Target { tcp: "tcp://$host$port", app: app.clone(), url: "rtmp://$host/$app", key: path[slash + 1..path.len()].clone() }
+}
+
+pub struct Session {
+    pub ready: bool = false
+    pub ended: bool = false
+    pub stream: u64 = 1
+    pub reply: Vec<u8> = []
+    target: Target
+    server: bool
+    sending: bool
+    step: u64 = 0
+    window: u64 = 2500000
+    received: u64 = 0
+    ack: u64 = 0
+}
+
+fn Session.send(mut s: Session, kind: u64, id: u64, b: [u8]) fails { Error } {
+    s.reply.push_bytes(chunk(kind, id, 0, b, SEND_SIZE)?)
+}
+
+fn Session.control(mut s: Session, kind: u64, n: u64) fails { Error } {
+    let b: Vec<u8> = []
+    put(mut b, n, 4)
+    if kind == 6 { b.push(2) }
+    s.send(kind, 0, b)?
+}
+
+pub fn start(target: Target, server: bool, sending: bool) -> Session fails { Error } {
+    let s = Session { target: target.clone(), server, sending }
+    if !server {
+        s.reply = chunk(20, 0, 0, connect(target.app, target.url), 128)?
+    }
+    s.control(1, SEND_SIZE)?
+    s
+}
+
+pub fn Session.count(mut s: Session, n: u64) fails { Error } {
+    s.received += n
+    if s.window > 0 && s.received - s.ack >= s.window {
+        s.control(3, s.received)?
+        s.ack = s.received
+    }
+}
+
+fn Session.named(mut s: Session, method: str, tx: f64, id: u64) fails { Error } {
+    let b = invoke(method, tx)
+    text_value(mut b, s.target.key)
+    if method == "publish" { text_value(mut b, "live") }
+    if method == "play" { real(mut b, -2.0) }
+    s.send(20, id, b)?
+}
+
+priv fn Session.client(mut s: Session, cmd: Command) fails { Error } {
+    if cmd.name == "_result" && s.step == 0 && cmd.tx == 1.0 {
+        if s.sending {
+            s.named("releaseStream", 2.0, 0)?
+            s.named("FCPublish", 3.0, 0)?
+        }
+        s.send(20, 0, invoke("createStream", 4.0))?
+        s.step = 1
+    } else if cmd.name == "_result" && s.step == 1 && cmd.tx == 4.0 {
+        check(cmd.result >= 1.0 && cmd.result <= 4294967295.0, "bad stream id")?
+        s.stream = cmd.result.to_u64()
+        s.named(if s.sending { "publish" } else { "play" }, 0.0, s.stream)?
+        s.step = 2
+    } else if cmd.name == "onStatus" && s.step == 2 {
+        if cmd.code == (if s.sending { "NetStream.Publish.Start" } else { "NetStream.Play.Start" }) { s.ready = true }
+    }
+}
+
+fn Session.event(mut s: Session, code: u64, n: u64) fails { Error } {
+    let b: Vec<u8> = []
+    put(mut b, code, 2)
+    put(mut b, n, 4)
+    s.send(4, 0, b)?
+}
+
+priv fn Session.accept(mut s: Session, cmd: Command) fails { Error } {
+    if cmd.name == "connect" && s.step == 0 {
+        check(cmd.app == s.target.app, "wrong application")?
+        s.control(5, s.window)?
+        s.control(6, s.window)?
+        s.send(20, 0, status("_result", cmd.tx, "NetConnection.Connect.Success"))?
+        s.step = 1
+    } else if cmd.name == "releaseStream" || cmd.name == "FCPublish" {
+        let b = invoke("_result", cmd.tx)
+        b.push(5)
+        s.send(20, 0, b)?
+    } else if cmd.name == "createStream" && s.step == 1 {
+        let b = invoke("_result", cmd.tx)
+        real(mut b, 1.0)
+        s.send(20, 0, b)?
+        s.step = 2
+    } else if cmd.name == "play" || cmd.name == "publish" {
+        check(s.step == 2 && s.sending == (cmd.name == "play"), "unexpected stream request")?
+        check(cmd.key == s.target.key, "wrong stream name")?
+        s.event(0, s.stream)?
+        let code = if s.sending { "NetStream.Play.Start" } else { "NetStream.Publish.Start" }
+        s.send(20, s.stream, status("onStatus", 0.0, code))?
+        s.ready = true
+        s.step = 3
+    } else if cmd.name == "deleteStream" || cmd.name == "FCUnpublish" || cmd.name == "closeStream" {
+        s.ended = true
+    }
+}
+
+/// Read one complete message. Any response is queued for the caller to send.
+pub fn Session.handle(mut s: Session, m: Message) fails { Error } {
+    let b = m.body.view_of()
+    if m.kind == 5 || m.kind == 6 {
+        check(b.len() == (if m.kind == 5 { 4 } else { 5 }), "bad acknowledgement window")?
+        let window = number(b, 0, 4)
+        if m.kind == 5 { s.window = window; s.count(0)? } else { s.control(5, window)? }
+    } else if m.kind == 4 {
+        check(b.len() >= 6, "short user control")?
+        let code = number(b, 0, 2)
+        if code == 6 { s.event(7, number(b, 2, 4))? }
+        if code == 1 && number(b, 2, 4) == s.stream { s.ended = true }
+    } else if m.kind == 20 || m.kind == 17 {
+        let cmd = command(b, m.kind == 17)?
+        let code = cmd.code
+        if cmd.name == "_error" || cmd.level == "error" || code.ends_with(".BadName") || code.ends_with(".Failed") ||
+            code.ends_with(".Rejected") || code.ends_with(".Denied") || code.ends_with(".StreamNotFound") {
+            fail Error { reason: "server error: ${cmd.name} $code" }
+        }
+        if code == "NetStream.Play.Stop" || code == "NetStream.Play.UnpublishNotify" || code == "NetStream.Play.Complete" { s.ended = true }
+        if s.server { s.accept(cmd)? } else { s.client(cmd)? }
+    }
+}
+
+pub fn Session.finish(mut s: Session) fails { Error } {
+    if s.server {
+        s.send(20, s.stream, status("onStatus", 0.0, "NetStream.Play.Stop"))?
+        s.event(1, s.stream)?
+    } else {
+        s.named("FCUnpublish", 5.0, 0)?
+        let b = invoke("deleteStream", 6.0)
+        real(mut b, s.stream.to_f64())
+        s.send(20, 0, b)?
+    }
+}
