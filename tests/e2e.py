@@ -744,8 +744,10 @@ def net_streams():
     suite("net_streams.py")
     suite("srt_streams.py")
     suite("srt_receive.py")
+    suite("srt_listener.py")
     suite("rtmp.py")
     suite("rtsp.py")
+    suite("rtsp_media_types.py")
 
 
 def mkv_subtitles():
@@ -934,6 +936,8 @@ def raw_pixels():
     suite("raw_pixels.py")
     suite("raw_yvyu.py")
     suite("raw_pam.py")
+    suite("raw_pbm.py")
+    suite("raw_mono.py")
 
 
 def segments():
