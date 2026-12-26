@@ -719,6 +719,87 @@ def check_bmp_ppm_output(work):
     assert not (work / "once.ppm").exists() and not (work / "q.bmp").exists()
 
 
+def gif_frames(path, size):
+    """Every frame of a GIF as rgb24, as FFmpeg decodes it."""
+    out = ffmpeg("-i", str(path), "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+    n = size[0] * size[1] * 3
+    assert len(out) % n == 0, (path, len(out), n)
+    return [out[i:i + n] for i in range(0, len(out), n)]
+
+
+def gif_delays(path):
+    """The delay of each frame in hundredths of a second, read from the file itself."""
+    data = path.read_bytes()
+    assert data[:6] == b"GIF89a"
+    delays, at = [], 13
+    if data[10] & 0x80:
+        at += 3 * (2 << (data[10] & 7))
+    while data[at] != 0x3B:
+        if data[at] == 0x21:
+            if data[at + 1] == 0xF9:
+                delays.append(struct.unpack("<H", data[at + 4:at + 6])[0])
+            at += 2
+            while data[at]:
+                at += data[at] + 1
+            at += 1
+        else:
+            flags = data[at + 9]
+            at += 10 + (3 * (2 << (flags & 7)) if flags & 0x80 else 0) + 1
+            while data[at]:
+                at += data[at] + 1
+            at += 1
+    return delays
+
+
+def check_gif_output(work):
+    video = work / "test.mp4"
+    ours, theirs = work / "ours.gif", work / "theirs.gif"
+    bmpeg("-i", str(video), "-t", "1", str(ours))
+    ffmpeg("-i", str(video), "-t", "1", str(theirs))
+    assert ours.read_bytes()[:6] == b"GIF89a"
+    count, duration, size = probe(ours)
+    assert size == (W, H) and count == probe(theirs)[0] == 25, (count, size)
+    assert abs(duration - 1.0) < 0.1, duration
+    delays = gif_delays(ours)
+    assert len(delays) == 25 and sum(delays) == 100 and all(d in (3, 4, 5) for d in delays), delays
+    # Loops forever, like FFmpeg's.
+    assert b"NETSCAPE2.0" in ours.read_bytes()[:40]
+    want = [video_frame(video, i, (W, H)) for i in range(25)]
+    got = gif_frames(ours, (W, H))
+    base = gif_frames(theirs, (W, H))
+    assert len(got) == 25 and len(base) == 25
+    for n in (0, 12, 24):
+        a, b = psnr(got[n], want[n]), psnr(base[n], want[n])
+        if VERBOSE:
+            print(f"  gif frame {n}: bmpeg {a:.1f} dB, ffmpeg {b:.1f} dB, {ours.stat().st_size} vs {theirs.stat().st_size} bytes")
+        assert a >= 25 and a >= b - 1.0, (n, a, b)
+    # Part of a video: -ss, -t and -frames:v.
+    part = work / "part.gif"
+    bmpeg("-i", str(video), "-ss", "1", "-t", "0.5", str(part))
+    assert probe(part)[0] == 13 or probe(part)[0] == 12, probe(part)
+    few = work / "few.gif"
+    bmpeg("-i", str(video), "-frames:v", "5", str(few))
+    assert probe(few)[0] == 5
+    # A still picture held for 3 seconds is one long frame; moving parts only patch the canvas.
+    still = work / "still_for_gif.png"
+    ffmpeg("-ss", "1", "-i", str(video), "-frames:v", "1", str(still))
+    held = work / "held.gif"
+    bmpeg("-loop", "1", "-framerate", "10", "-i", str(still), "-t", "3", str(held))
+    assert gif_delays(held) == [300], gif_delays(held)
+    assert psnr(gif_frames(held, (W, H))[0], rgb(still)) >= 25
+    # Two different pictures from numbered files make a slide show.
+    for n, t in enumerate((0, 2), start=1):
+        ffmpeg("-ss", str(t), "-i", str(video), "-frames:v", "1", str(work / f"slide_{n}.png"))
+    show = work / "show.gif"
+    bmpeg("-framerate", "2", "-i", str(work / "slide_%d.png"), str(show))
+    assert gif_delays(show) == [50, 50], gif_delays(show)
+    # What is not possible is refused, and leaves no file.
+    bad = work / "bad_%03d.gif"
+    bmpeg("-i", str(video), "-t", "1", str(bad), reject=True)
+    bmpeg("-i", str(video), "-t", "1", "-q:v", "3", str(work / "q.gif"), reject=True)
+    assert not (work / "q.gif").exists()
+
+
 def check_bmp_ppm_input(work):
     # What FFmpeg writes, read back by bmpeg (320x240, so 4:2:0 loses some detail).
     for ext in ("bmp", "ppm"):
@@ -860,6 +941,7 @@ def main():
         check_bmp_ppm_output(work)
         check_bmp_ppm_input(work)
         check_bmp_ppm_refusals(work)
+        check_gif_output(work)
     print("ok: images")
 
 
