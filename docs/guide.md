@@ -104,6 +104,8 @@ bmpeg -i clip.mp4 -c:a mp3 clip.avi
 
 `bmpeg` reads Motion JPEG, MPEG-1, MPEG-2, MPEG-4 Part 2 (Xvid and DivX), ProRes 422 and ProRes 4444 from AVI, MOV, MP4, MKV and MPEG files. It always encodes them again; `-c:v copy` is refused. AVI output holds H.264 or Motion JPEG, with PCM, MP3, AC-3 or AAC sound. H.264 in AVI is limited to 256 MiB. Pixels are treated as square. `-pix_fmt yuv422p10le` writes the 10-bit samples of a ProRes file to Y4M.
 
+To convert a whole ProRes 422 track to 8-bit Y4M, use `bmpeg -i master.mov -pix_fmt yuv444p frames.y4m`. Use `yuv422p` to keep the original chroma width. Both preserve every row of colour samples when the video is untrimmed and unfiltered. Trimming or filtering uses the 4:2:0 pipeline.
+
 ### Encode ProRes, MPEG-2 and MPEG-4
 
 ```sh
