@@ -1,0 +1,469 @@
+namespace hevc
+
+// Reads an Annex B stream so that it can be stored in an MP4 file without decoding. Unlike `parse`,
+// which prepares for decoding, it accepts every profile, bit depth and chroma format, and keeps
+// every NAL unit. It reads only as much of the parameter sets as it needs, and does not check that
+// the pictures can be decoded.
+
+/// The most pictures one stream may have.
+const MAX_PICTURES: u64 = 4000000
+const MAX_COPY_SIDE: u64 = 16384
+
+/// An Annex B stream as an MP4 file stores it.
+pub struct Description {
+    /// The size of the pictures that show, in pixels.
+    pub width: u64
+    pub height: u64
+    /// An HEVCDecoderConfigurationRecord with four-byte NAL unit lengths. Its parameter sets are the
+    /// ones before the first picture, and are not marked as complete, as for the `hev1` tag.
+    pub config: Vec<u8>
+    /// The access units in decode order. Each NAL unit comes behind its four-byte length.
+    pub packets: Vec<Vec<u8>>
+    /// Whether each access unit starts with a random access picture.
+    pub keys: Vec<bool>
+    /// The place of each access unit among all of them in display order.
+    pub places: Vec<u64>
+    /// The frame rate the stream says it has, as a fraction, or zero for both.
+    pub rate_num: u64
+    pub rate_den: u64
+}
+
+@derive(Copy)
+struct Profile { head: u64, compatible: u64, constraints: u64, level: u64 }
+
+@derive(Copy)
+struct Timing { num: u64, den: u64, segmentation: u64 }
+
+struct Format {
+    id: u64
+    profile: Profile
+    chroma: u64
+    width: u64
+    height: u64
+    luma_depth: u64
+    chroma_depth: u64
+    sub_layers: u64
+    nested: bool
+    poc_bits: u64
+    timing: Timing
+}
+
+@derive(Copy)
+struct Pictures { id: u64, sps: u64, output_flag: bool, extra_bits: u64, tiles: bool, sync: bool }
+
+fn read_profile(mut r: Bits, layers: u64) -> Profile fails { Error } {
+    let head = r.take(8)?
+    let compatible = r.take(32)?
+    let constraints = r.take(48)?
+    let level = r.take(8)?
+    if layers > 0 {
+        let present: Vec<u64> = []
+        for _ in 0..8 { present.push(r.take(2)?) }
+        for i in 0..layers {
+            if present[i] & 2 != 0 { r.skip(88)? }
+            if present[i] & 1 != 0 { r.skip(8)? }
+        }
+    }
+    Profile { head, compatible, constraints, level }
+}
+
+fn skip_scaling_lists(mut r: Bits) fails { Error } {
+    for size in 0..4 {
+        let step: u64 = if size == 3 { 3 } else { 1 }
+        let matrix: u64 = 0
+        while matrix < 6 {
+            if r.flag()? {
+                if size > 1 { let _ = r.signed()? }
+                let count = std.num.min(64, 1u64 << (4 + (size << 1)))
+                for _ in 0..count { let _ = r.signed()? }
+            } else {
+                let _ = r.golomb()?
+            }
+            matrix += step
+        }
+    }
+}
+
+// The short-term reference picture sets of an SPS, which only need to be passed.
+fn skip_reference_sets(mut r: Bits, count: u64) fails { Error } {
+    let sizes: Vec<u64> = []
+    for i in 0..count {
+        let predicted = if i > 0 { r.flag()? } else { false }
+        if predicted {
+            // Inside an SPS, a set predicts from the one before it.
+            r.skip(1)?
+            let _ = r.golomb()?
+            let n: u64 = 0
+            for _ in 0..sizes[i - 1] + 1 {
+                let used = r.flag()?
+                let kept = if used { true } else { r.flag()? }
+                if kept { n += 1 }
+            }
+            sizes.push(n)
+        } else {
+            let negative = r.golomb()?
+            let positive = r.golomb()?
+            refuse(negative > 16 || positive > 16, "bad SPS")?
+            for _ in 0..negative + positive {
+                let _ = r.golomb()?
+                r.skip(1)?
+            }
+            sizes.push(negative + positive)
+        }
+    }
+}
+
+fn skip_hrd(mut r: Bits, layers: u64) fails { Error } {
+    let nal = r.flag()?
+    let vcl = r.flag()?
+    let sub_pictures = false
+    if nal || vcl {
+        sub_pictures = r.flag()?
+        if sub_pictures { r.skip(19)? }
+        r.skip(8)?
+        if sub_pictures { r.skip(4)? }
+        r.skip(15)?
+    }
+    for _ in 0..layers + 1 {
+        let fixed = r.flag()?
+        let within = if fixed { true } else { r.flag()? }
+        let low_delay = false
+        if within { let _ = r.golomb()? } else { low_delay = r.flag()? }
+        let count: u64 = 1
+        if !low_delay { count = r.golomb()? + 1 }
+        refuse(count > 32, "bad SPS")?
+        for used in [nal, vcl] {
+            if !used { continue }
+            for _ in 0..count {
+                let _ = r.golomb()?
+                let _ = r.golomb()?
+                if sub_pictures {
+                    let _ = r.golomb()?
+                    let _ = r.golomb()?
+                }
+                r.skip(1)?
+            }
+        }
+    }
+}
+
+fn read_vui(mut r: Bits, layers: u64) -> Timing fails { Error } {
+    if r.flag()? {
+        // 255 says that the shape of a pixel follows.
+        if r.take(8)? == 255 { r.skip(32)? }
+    }
+    if r.flag()? { r.skip(1)? }
+    if r.flag()? {
+        r.skip(4)?
+        if r.flag()? { r.skip(24)? }
+    }
+    if r.flag()? {
+        let _ = r.golomb()?
+        let _ = r.golomb()?
+    }
+    r.skip(3)?
+    if r.flag()? { for _ in 0..4 { let _ = r.golomb()? } }
+    let timing = Timing { num: 0, den: 0, segmentation: 0 }
+    if r.flag()? {
+        let units = r.take(32)?
+        let scale = r.take(32)?
+        if units > 0 && scale > 0 {
+            timing.num = scale
+            timing.den = units
+        }
+        if r.flag()? { let _ = r.golomb()? }
+        if r.flag()? { skip_hrd(mut r, layers)? }
+    }
+    if r.flag()? {
+        r.skip(3)?
+        timing.segmentation = r.golomb()?
+        refuse(timing.segmentation > 4095, "bad SPS")?
+    }
+    timing
+}
+
+fn describe_sps(nal: [u8]) -> Format fails { Error } {
+    let r = payload(nal, nal.len())
+    r.skip(4)?
+    let layers = r.take(3)?
+    refuse(layers > 6, "bad SPS")?
+    let nested = r.flag()?
+    let profile = read_profile(mut r, layers)?
+    let id = r.golomb()?
+    refuse(id > 15, "bad SPS")?
+    let chroma = r.golomb()?
+    refuse(chroma > 3, "bad SPS")?
+    if chroma == 3 { refuse(r.flag()?, "separate colour planes are not supported")? }
+    let width = r.golomb()?
+    let height = r.golomb()?
+    refuse(width == 0 || height == 0 || width > MAX_COPY_SIDE || height > MAX_COPY_SIDE, "unsupported video dimensions")?
+    if r.flag()? {
+        let across: u64 = if chroma == 1 || chroma == 2 { 2 } else { 1 }
+        let down: u64 = if chroma == 1 { 2 } else { 1 }
+        let left = r.golomb()?
+        let right = r.golomb()?
+        let top = r.golomb()?
+        let bottom = r.golomb()?
+        refuse(left > width || right > width || top > height || bottom > height, "bad SPS cropping")?
+        refuse((left + right) * across >= width || (top + bottom) * down >= height, "bad SPS cropping")?
+        width -= (left + right) * across
+        height -= (top + bottom) * down
+    }
+    let luma_depth = r.golomb()? + 8
+    let chroma_depth = r.golomb()? + 8
+    refuse(luma_depth > 16 || chroma_depth > 16, "bad SPS")?
+    let poc_bits = r.golomb()? + 4
+    refuse(poc_bits > 16, "bad SPS")?
+    let ordering = r.flag()?
+    for _ in (if ordering { 0 } else { layers })..layers + 1 {
+        for _ in 0..3 { let _ = r.golomb()? }
+    }
+    // Block and transform sizes, and the depth of the transform trees.
+    for _ in 0..6 { let _ = r.golomb()? }
+    if r.flag()? {
+        if r.flag()? { skip_scaling_lists(mut r)? }
+    }
+    // Asymmetric partitions and sample adaptive offset.
+    r.skip(2)?
+    if r.flag()? {
+        r.skip(8)?
+        let _ = r.golomb()?
+        let _ = r.golomb()?
+        r.skip(1)?
+    }
+    let sets = r.golomb()?
+    refuse(sets > 64, "bad SPS")?
+    skip_reference_sets(mut r, sets)?
+    if r.flag()? {
+        let count = r.golomb()?
+        refuse(count > 32, "bad SPS")?
+        for _ in 0..count { r.skip(poc_bits + 1)? }
+    }
+    // Temporal motion vector prediction and strong intra smoothing.
+    r.skip(2)?
+    let timing = Timing { num: 0, den: 0, segmentation: 0 }
+    if r.flag()? { timing = read_vui(mut r, layers)? }
+    refuse(timing.num > 0 && (timing.num > timing.den * 1000 || timing.num * 10 < timing.den), "unsupported frame rate")?
+    Format { id, profile, chroma, width, height, luma_depth, chroma_depth, sub_layers: layers + 1, nested, poc_bits, timing }
+}
+
+fn describe_pps(nal: [u8]) -> Pictures fails { Error } {
+    let r = payload(nal, nal.len())
+    let id = r.golomb()?
+    refuse(id > 63, "bad PPS")?
+    let sps = r.golomb()?
+    refuse(sps > 15, "bad PPS")?
+    // Dependent slice segments.
+    r.skip(1)?
+    let output_flag = r.flag()?
+    let extra_bits = r.take(3)?
+    // Sign data hiding and the CABAC initialization flag.
+    r.skip(2)?
+    let _ = r.golomb()?
+    let _ = r.golomb()?
+    let _ = r.signed()?
+    // Constrained intra prediction and transform skipping.
+    r.skip(2)?
+    if r.flag()? { let _ = r.golomb()? }
+    let _ = r.signed()?
+    let _ = r.signed()?
+    r.skip(4)?
+    let tiles = r.flag()?
+    let sync = r.flag()?
+    Pictures { id, sps, output_flag, extra_bits, tiles, sync }
+}
+
+// Whether a unit that follows a picture belongs to the next access unit.
+fn opens_access_unit(data: [u8], nal: Span) -> bool {
+    let k = kind(data, nal)
+    if k >= 41 && k <= 44 || k >= 48 && k <= 55 { return true }
+    if k >= 32 && k <= 35 || k == 39 { return true }
+    k <= 21 && nal.end > nal.start + 2 && data[nal.start + 2] & 0x80 != 0
+}
+
+fn is_slice(k: u8) -> bool { k <= 9 || k >= 16 && k <= 21 }
+
+fn same(data: [u8], a: Span, b: Span) -> bool { std.bytes.eq(data[a.start..a.end], data[b.start..b.end]) }
+
+// Adds a parameter set to the list unless it is there already.
+fn remember(mut sets: Vec<Span>, data: [u8], nal: Span) {
+    for old in sets { if same(data, old, nal) { return } }
+    sets.push(nal)
+}
+
+fn put_array(mut o: Vec<u8>, data: [u8], wanted: u8, sets: [Span]) {
+    let count: u64 = 0
+    for nal in sets { if kind(data, nal) == wanted { count += 1 } }
+    if count == 0 { return }
+    o.push(wanted)
+    o.push_u16_be(count.to_u16())
+    for nal in sets {
+        if kind(data, nal) != wanted { continue }
+        o.push_u16_be((nal.end - nal.start).to_u16())
+        o.push_bytes(data[nal.start..nal.end])
+    }
+}
+
+// The HEVCDecoderConfigurationRecord for `format`. `layers` and `nested` come from the VPS.
+fn build_config(data: [u8], format: Format, layers: u64, nested: bool, sets: [Span], parallel: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    o.push(1)
+    o.push((format.profile.head & 255).to_u8())
+    o.push_u32_be((format.profile.compatible & 0xffffffff).to_u32())
+    o.push_u16_be((format.profile.constraints >> 32 & 0xffff).to_u16())
+    o.push_u32_be((format.profile.constraints & 0xffffffff).to_u32())
+    o.push((format.profile.level & 255).to_u8())
+    o.push_u16_be((0xF000 | format.timing.segmentation).to_u16())
+    // Without a smallest slice or tile size, how the picture can be cut up is not told either.
+    o.push((0xFC | (if format.timing.segmentation == 0 { 0u64 } else { parallel })).to_u8())
+    o.push((0xFC | format.chroma).to_u8())
+    o.push((0xF8 | (format.luma_depth - 8)).to_u8())
+    o.push((0xF8 | (format.chroma_depth - 8)).to_u8())
+    // No average frame rate.
+    o.push_u16_be(0)
+    // Not a constant frame rate, the temporal layers, whether they nest, and four-byte lengths.
+    o.push((std.num.min(layers, 7) << 3 | (if nested { 4u64 } else { 0u64 }) | 3).to_u8())
+    // The arrays: the VPS, the SPS and the PPS, which the stream has to have.
+    o.push(3)
+    for wanted in [VPS, SPS, PPS] { put_array(mut o, data, wanted, sets) }
+    o
+}
+
+// How the pictures of a stream can be cut up, as the PPS says.
+fn parallelism(sets: [Pictures]) -> u64 {
+    let found: Option<u64> = .None
+    for set in sets {
+        let one: u64 = if set.tiles && set.sync { 0 } else if set.tiles { 2 } else if set.sync { 3 } else { 1 }
+        if found is .Some(old) { if old != one { return 0 } } else { found = .Some(one) }
+    }
+    if found is .Some(one) { one } else { 1 }
+}
+
+// The place of a picture among the others, as in `parse`.
+@derive(Copy)
+struct Order { sequence: u64, previous: i64, fresh: bool }
+
+/// Describes an Annex B stream. It needs a VPS, an SPS and a PPS before the first picture, and a
+/// random access picture to start with. Streams with several layers, or with a second SPS that
+/// differs from the first, are refused. Pictures keep their NAL units, so a decoder gets every
+/// parameter set again where the stream repeats it.
+pub fn describe(data: [u8]) -> Description fails { Error } {
+    let nals = split_layers(data, true)?
+    let format: Option<Format> = .None
+    let sps_nal: Option<Span> = .None
+    let layers: u64 = 0
+    let nested = false
+    let sets: Vec<Span> = []
+    let known: Vec<Pictures> = []
+    let used: Vec<Pictures> = []
+    let current: Vec<u8> = []
+    let in_picture = false
+    let picture_keys: Vec<bool> = []
+    let packets: Vec<Vec<u8>> = []
+    let pictures: Vec<Picture> = []
+    let order = Order { sequence: 0, previous: 0, fresh: true }
+    let have_vps = false
+    let started = false
+    for nal in nals {
+        let k = kind(data, nal)
+        if in_picture && opens_access_unit(data, nal) {
+            packets.push(current)
+            current = []
+            in_picture = false
+        }
+        if k == VPS {
+            if !have_vps && !started {
+                let r = payload(data[nal.start..nal.end], 8)
+                r.skip(12)?
+                layers = r.take(3)? + 1
+                nested = r.flag()?
+                have_vps = true
+            }
+            if !started { remember(mut sets, data, nal) }
+        }
+        if k == SPS {
+            let next = describe_sps(data[nal.start..nal.end])?
+            if sps_nal is .Some(old) {
+                refuse(!same(data, old, nal), "parameter sets change inside the video")?
+            } else {
+                sps_nal = .Some(nal)
+                format = .Some(next)
+                if !started { remember(mut sets, data, nal) }
+            }
+        }
+        if k == PPS {
+            let set = describe_pps(data[nal.start..nal.end])?
+            let replaced = false
+            for i in 0..known.len() { if known[i].id == set.id { known[i] = set; replaced = true } }
+            if !replaced { known.push(set) }
+            if !started {
+                let before = sets.len()
+                remember(mut sets, data, nal)
+                if sets.len() > before { used.push(set) }
+            }
+        }
+        if k == END_OF_SEQUENCE || k == END_OF_STREAM { order.fresh = true }
+        refuse(is_slice(k) && nal.end < nal.start + 3, "empty slice")?
+        if is_slice(k) && data[nal.start + 2] & 0x80 != 0 {
+            refuse(pictures.len() >= MAX_PICTURES, "stream has too many pictures")?
+            let .Some(f) = format else { fail Error { reason: "missing VPS, SPS or PPS" } }
+            refuse(!have_vps || used.is_empty(), "missing VPS, SPS or PPS")?
+            started = true
+            let random_access = k >= 16
+            refuse(order.fresh && !random_access, "video does not start with a random access picture")?
+            let r = payload(data[nal.start..nal.end], SLICE_HEAD)
+            r.skip(1)?
+            if random_access { r.skip(1)? }
+            let id = r.golomb()?
+            let found: Option<Pictures> = .None
+            for set in known { if set.id == id { found = .Some(set) } }
+            let .Some(set) = found else { fail Error { reason: "slice refers to a missing PPS" } }
+            refuse(set.sps != f.id, "PPS refers to a missing SPS")?
+            r.skip(set.extra_bits)?
+            let _ = r.golomb()?
+            if set.output_flag { r.skip(1)? }
+            let low = if k == 19 || k == 20 { 0i64 } else { r.take(f.poc_bits)?.to_i64() }
+            let range = (1u64 << f.poc_bits).to_i64()
+            let number = low
+            // An IDR or BLA picture always starts a sequence, and a CRA one only at a fresh start.
+            let starts = random_access && (k <= 20 || order.fresh)
+            if starts {
+                order.sequence += 1
+            } else {
+                let previous_low = order.previous & (range - 1)
+                number += order.previous - previous_low
+                if low < previous_low && previous_low - low >= range / 2 { number += range }
+                if low > previous_low && low - previous_low > range / 2 { number -= range }
+            }
+            let referable = k > 9 || k < 6 && k % 2 == 1
+            if data[nal.start + 1] & 7 == 1 && referable { order.previous = number }
+            order.fresh = false
+            let middle = 1i64 << 31
+            refuse(number < 0 - middle || number >= middle, "bad picture order count")?
+            pictures.push(Picture { slices: [], rank: .Some(order.sequence << 32 | (number + middle).to_u64()) })
+            picture_keys.push(random_access)
+            in_picture = true
+        }
+        let size = nal.end - nal.start
+        refuse(size > 0x7FFFFFFF, "NAL unit is too large")?
+        current.push_u32_be(size.to_u32())
+        current.push_bytes(data[nal.start..nal.end])
+    }
+    refuse(!in_picture, "stream has no pictures")?
+    packets.push(current)
+    let .Some(f) = format else { fail Error { reason: "missing VPS, SPS or PPS" } }
+    let placed = places(pictures)?
+    let ranks: Vec<u64> = []
+    for place in placed { if place is .Some(n) { ranks.push(n) } }
+    let config = build_config(data, f, layers, nested, sets, parallelism(used))
+    Description {
+        width: f.width,
+        height: f.height,
+        config,
+        packets,
+        keys: picture_keys,
+        places: ranks,
+        rate_num: f.timing.num,
+        rate_den: f.timing.den,
+    }
+}

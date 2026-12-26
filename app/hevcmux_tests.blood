@@ -1,0 +1,173 @@
+namespace app
+
+// These write HEVC with made-up access units and read it back, so no encoder is needed.
+// tests/hevc_mp4.py does the same with real streams and compares them with FFmpeg.
+
+priv fn mux_array(kind: u8, unit: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = [0x80 | kind, 0, 1, 0, unit.len().to_u8()]
+    o.push_bytes(unit)
+    o
+}
+
+priv fn mux_unit(kind: u8) -> Vec<u8> { [kind << 1, 1, 0x55, 0xAA, kind] }
+
+priv fn mux_config() -> Vec<u8> {
+    let o: Vec<u8> = [1, 1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x5A, 0xF0, 0, 0xFC, 0xFD, 0xF8, 0xF8, 0, 0, 0x0F, 3]
+    for kind in [32u8, 33, 34] { o.push_bytes(mux_array(kind, mux_unit(kind))) }
+    o
+}
+
+priv fn mux_packet(kind: u8, size: u64) -> Vec<u8> {
+    let u = mux_unit(kind)
+    for i in 0..size { u.push((i % 251).to_u8()) }
+    let o: Vec<u8> = [0, 0, (u.len() / 256).to_u8(), (u.len() % 256).to_u8()]
+    o.push_bytes(u)
+    o
+}
+
+/// Decode order I P B B, shown as I B B P, with the given composition offsets.
+priv fn mux_video(offsets: [i64], from: u64, wait: u64) -> mp4write.HevcVideo {
+    mp4write.HevcVideo {
+        width: 64,
+        height: 48,
+        tag: "hvc1",
+        config: mux_config(),
+        extra: [0, 0, 0, 16, 112, 97, 115, 112, 0, 0, 0, 1, 0, 0, 0, 1],
+        scale: 90000,
+        packets: [mux_packet(19, 30), mux_packet(1, 7), mux_packet(0, 11), mux_packet(0, 5)],
+        deltas: [3000, 3000, 3000, 3000],
+        offsets: std.slice.to_vec(offsets),
+        keys: [true, false, false, false],
+        wait,
+        from,
+        length: 12000,
+        matrix: [(i + 1).to_u8() for i in 0u64..44],
+    }
+}
+
+priv fn mux_equal(a: mp4write.HevcVideo, b: mp4write.HevcVideo) -> bool {
+    a.width == b.width && a.height == b.height && a.tag == b.tag && a.config == b.config && a.extra == b.extra &&
+        a.scale == b.scale && a.packets == b.packets && a.deltas == b.deltas && a.offsets == b.offsets &&
+        a.keys == b.keys && a.wait == b.wait && a.from == b.from && a.length == b.length && a.matrix == b.matrix
+}
+
+priv fn mux_file(v: mp4write.HevcVideo) -> Vec<u8> fails { mp4write.Error } {
+    mp4write.mux_hevc(v, .None)?
+}
+
+/// The video of a file, which must hold HEVC.
+priv fn mux_back(d: [u8]) -> mp4write.HevcVideo fails { Problem } {
+    let .Some(v) = hmux_read(d)? else { fail Problem { message: "no HEVC" } }
+    v
+}
+
+priv fn mux_reason(d: [u8]) -> str {
+    try { if hmux_read(d)?.is_some() { "accepted" } else { "none" } } catch { Problem { message } => message }
+}
+
+test "hevc comes back from its file as it was written" {
+    for (offsets, from, wait) in [
+        ([0i64, 0, 0, 0], 0u64, 0u64),
+        ([6000, 12000, 3000, 3000], 6000, 0),
+        ([6000, 12000, 3000, 3000], 6000, 4500),
+        ([0, 9000, 0 - 3000, 0 - 3000], 0, 0),
+    ] {
+        let original = mux_video(offsets, from, wait)
+        let file = mux_file(original)?
+        let back = mux_back(file)?
+        // A frame shown before it is decoded is stored later, with the start of the edit.
+        let lift = if offsets[2] < 0 { 3000 } else { 0 }
+        let want = mp4write.HevcVideo { from: from + lift, offsets: [o + lift.to_i64() for o in offsets], ..original.clone() }
+        assert mux_equal(back, want)
+        // Writing it again changes nothing.
+        assert mux_file(back)? == file
+    }
+    let hev = mp4write.HevcVideo { tag: "hev1", ..mux_video([0, 0, 0, 0], 0, 0) }
+    assert mux_back(mux_file(hev)?)?.tag == "hev1"
+}
+
+test "other video is not taken for hevc" {
+    let file = mux_file(mux_video([0, 0, 0, 0], 0, 0))?
+    let at = std.bytes.find(file, 0, file.len(), std.bytes.of_str("hvc1"))
+    assert at < file.len()
+    let other = std.slice.to_vec(file[0..file.len()])
+    other[at] = 97
+    other[at + 1] = 118
+    other[at + 2] = 99
+    other[at + 3] = 49
+    assert mux_reason(other) == "none"
+    assert mux_reason([]) == "none"
+    assert mux_reason([1, 2, 3, 4, 5, 6, 7, 8]) == "none"
+    assert mux_reason(file) == "accepted"
+}
+
+test "damaged hevc files are refused or not taken" {
+    let file = mux_file(mux_video([6000, 12000, 3000, 3000], 6000, 0))?
+    // No hvcC box.
+    let at = std.bytes.find(file, 0, file.len(), std.bytes.of_str("hvcC"))
+    let d = std.slice.to_vec(file[0..file.len()])
+    d[at + 3] = 88
+    assert mux_reason(d).ends_with(": no hvcC box")
+    // Every shorter file and every file with one changed byte is read without a trap.
+    for end in 0..file.len() {
+        let _ = mux_reason(std.slice.to_vec(file[0..end]))
+    }
+    for i in 0..file.len() {
+        for change in [0u8, 0xFF, 0x80, 1] {
+            let m = std.slice.to_vec(file[0..file.len()])
+            m[i] = change
+            let _ = mux_reason(m)
+        }
+    }
+}
+
+/// A made-up description of an Annex B stream.
+priv fn mux_stream(places: [u64], rate_num: u64, rate_den: u64) -> hevc.Description {
+    let n = places.len()
+    hevc.Description {
+        width: 64,
+        height: 48,
+        config: mux_config(),
+        packets: [mux_packet(if i == 0 { 19 } else { 1 }, 3) for i in 0..n],
+        keys: [i == 0 for i in 0..n],
+        places: std.slice.to_vec(places),
+        rate_num,
+        rate_den,
+    }
+}
+
+test "a stream gets the times FFmpeg gives it" {
+    // Shown at 0, 3, 2, 1 and 4: the frame decoded fourth is shown second, so decoding starts two
+    // frames before the first one is shown.
+    let v = hmux_stream(mux_stream([0, 3, 2, 1, 4], 30, 1), 0, 0)?
+    assert v.tag == "hev1"
+    assert v.scale == 1200000
+    assert v.deltas == [39999, 40000, 40000, 39999, 40000]
+    assert v.offsets == [79999, 159999, 79999, 0, 79999]
+    assert v.from == 79999
+    assert v.length == 199998
+    assert v.wait == 0
+    assert v.keys == [true, false, false, false, false]
+    // Without a rate in the stream, 25 frames per second.
+    let w = hmux_stream(mux_stream([0, 1, 2], 0, 0), 0, 0)?
+    assert w.deltas == [48000, 48000, 48000]
+    assert w.offsets == [0, 0, 0]
+    assert w.from == 0
+    assert w.length == 144000
+    // A rate that is given beats the one in the stream.
+    let x = hmux_stream(mux_stream([0, 1, 2], 30, 1), 50, 1)?
+    assert x.deltas == [24000, 24000, 24000]
+    // The file that comes out is valid.
+    let file = mp4write.mux_hevc(v, .None)?
+    assert mux_back(file)?.packets.len() == 5
+}
+
+test "streams with rates that cannot be stored are refused" {
+    let slow = try { let _ = hmux_stream(mux_stream([0, 1], 1, 1), 1, 11)?; "accepted" } catch { Problem { message } => message }
+    assert slow == "HEVC: unsupported frame rate"
+    let fast = try { let _ = hmux_stream(mux_stream([0, 1], 1, 1), 3000000, 1)?; "accepted" } catch { Problem { message } => message }
+    assert fast == "HEVC: unsupported frame rate"
+    let none = mux_stream([], 0, 0)
+    let empty = try { let _ = hmux_stream(none, 0, 0)?; "accepted" } catch { Problem { message } => message }
+    assert empty == "HEVC: stream has no usable pictures"
+}
