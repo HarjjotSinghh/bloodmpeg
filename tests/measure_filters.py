@@ -150,6 +150,12 @@ def noise_ratio():
         base.refuse(*two, "-filter_complex", spec if "[" in spec else "[0:v][1:v]" + spec, "bad.mkv", output="bad.mkv")
 
 
+def structure():
+    pairs()
+    compared("ssim", [])
+    stats("ssim", "ssim_one", [*i("poor.mp4"), *i("fine.mp4")], "[0:v][1:v]ssim=stats_file=FILE")
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
              "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
@@ -161,4 +167,4 @@ def refusals():
 
 
 if __name__ == "__main__":
-    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, refusals))
+    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, refusals))
