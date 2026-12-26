@@ -1,4 +1,4 @@
-"""Compare what the measuring filters report with FFmpeg.
+"""Compare what the measuring filters report, and what the sifting ones keep, with FFmpeg.
 
 Usage: python3 tests/measure_filters.py /absolute/path/to/bmpeg
 Every line must be equal from the first letter to the last, apart from the part in brackets in
@@ -161,15 +161,38 @@ def equal_share():
     compared("identity", [])
 
 
+def sifted(name, inputs, option, spec):
+    """The same pictures at the same times."""
+    base.ffmpeg(*inputs, option, spec, *written(f"ref_{name}"))
+    done = base.bmpeg(*inputs, option, spec, *written(f"out_{name}"))
+    assert done.returncode == 0, (name, done.stderr[-600:])
+    base.same_video(name, f"out_{name}.mkv", f"ref_{name}.mkv")
+
+
+def alikes():
+    """Pictures that repeat: held for some time, and three film pictures in every four."""
+    make("held.mp4", "testsrc2=s=162x122:r=7,fps=25,noise=alls=3:allf=t", "-crf", "20")
+    make("film.mp4", "testsrc2=s=162x122:r=24,fps=30", "-crf", "24", seconds=4)
+    make("mix.mp4", "testsrc2=s=162x122:r=30,select='not(gt(n,45)*eq(mod(n,5),4))',fps=30", "-crf", "24", seconds=4)
+    chain = "setpts=N/FRAME_RATE/TB"
+    cases = [("plain", "held.mp4", "mpdecimate"), ("again", "held.mp4", f"mpdecimate,{chain}"), ("most", "held.mp4", "mpdecimate=max=2"),
+             ("apart", "held.mp4", "mpdecimate=max=-2"), ("keep", "held.mp4", "mpdecimate=keep=1"), ("tight", "held.mp4", "mpdecimate=hi=200:lo=60:frac=0.1"),
+             ("unique", "held.mp4", "mpdecimate=mode=1:min=2"), ("twice", "film.mp4", f"hflip,mpdecimate,{chain},mpdecimate=max=1")]
+    for name, path, spec in cases:
+        sifted(f"alike_{name}", i(path), "-vf", spec)
+    sifted("alike_graph", [*i("held.mp4"), *i("fine.mp4")], "-filter_complex", "[0:v]mpdecimate[a];[1:v][a]overlay")
+    print(f"PASS {len(cases) + 1} films with mpdecimate", flush=True)
+
+
 def refusals():
     wrong = ["cropdetect=mode=mvedges", "cropdetect=mode=grey", "cropdetect=bogus=1", "cropdetect=limit=70000",
              "cropdetect=round=-1", "cropdetect=limit=x", "blackdetect=d=-1", "blackdetect=pic_th=2",
              "blackdetect=enable=1", "freezedetect=d=x", "freezedetect=n=2", "blackframe=amount=101",
-             "blackframe=threshold=256", "psnr"]
+             "blackframe=threshold=256", "psnr", "mpdecimate=frac=2", "mpdecimate=min=0"]
     for spec in wrong:
         base.refuse(*i("a.mp4"), "-vf", spec, "bad.mkv", output="bad.mkv")
     print(f"PASS {len(wrong)} wrong options are refused", flush=True)
 
 
 if __name__ == "__main__":
-    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, equal_share, refusals))
+    graphs.main((crops, blacks, freezes, black_frames, noise_ratio, structure, equal_share, alikes, refusals))
