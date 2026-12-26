@@ -1,0 +1,190 @@
+namespace hevcdec
+
+// Per-cell flags. A cell is 4x4 luma samples.
+const F_NOFILTER: u8 = 1
+const F_EDGE_V: u8 = 2
+const F_EDGE_H: u8 = 4
+
+/// Entries per coding tree block in `Dec.sao`: six per colour component.
+const SAO_STRIDE: u64 = 18
+
+/// The decoder state for the picture being decoded. Samples of the three planes sit in one buffer:
+/// luma first, then Cb, then Cr. Per-cell maps are indexed by `(y >> 2) * cells_w + (x >> 2)`.
+struct Dec {
+    sps: Sps = Sps {}
+    pps: Pps = Pps {}
+    sl: Slice = Slice {}
+    slices: Vec<Slice> = []
+    c: Cabac = Cabac { data: [] }
+    w: u64 = 0
+    h: u64 = 0
+    cw: u64 = 0
+    ch: u64 = 0
+    planes: Vec<u8> = []
+    cells_w: u64 = 0
+    cells_h: u64 = 0
+    // Set when a coding unit starts: slice address and tile. Equal tags mean "available" for syntax.
+    tag: Vec<u32> = []
+    // Set once the luma of a block is reconstructed. Equal tags mean the samples can be predicted from.
+    done: Vec<u32> = []
+    mode: Vec<u8> = []
+    qpy: Vec<u8> = []
+    depth: Vec<u8> = []
+    flags: Vec<u8> = []
+    ctbs_w: u64 = 0
+    ctbs_h: u64 = 0
+    // The slice segment (index into `slices` plus one) and slice address of each coding tree block.
+    ctb_slice: Vec<u64> = []
+    ctb_addr: Vec<u64> = []
+    sao: Vec<i16> = []
+    cols: u64 = 1
+    rows: u64 = 1
+    col_bd: Vec<u64> = []
+    row_bd: Vec<u64> = []
+    rs_to_ts: Vec<u64> = []
+    ts_to_rs: Vec<u64> = []
+    tile_of: Vec<u64> = []
+    scans: Vec<u8> = []
+    dct: Vec<i64> = []
+    coef: Vec<i64> = []
+    tmp: Vec<i64> = []
+    refs: Vec<i64> = []
+    filt: Vec<i64> = []
+    ang: Vec<i64> = []
+    avl: Vec<u8> = []
+    csbf: Vec<u8> = []
+    sigp: Vec<u64> = []
+    pflag: Vec<u64> = []
+    lev: Vec<i64> = []
+    wpp_ctx: Vec<u8> = []
+    ds_ctx: Vec<u8> = []
+    slice_addr: u64 = 0
+    cur_tag: u32 = 0
+    qp_last: i64 = 0
+    qp_pred: i64 = 0
+    qp_y: i64 = 0
+    cu_delta: i64 = 0
+    delta_coded: bool = false
+    bypass: bool = false
+    cu_x: u64 = 0
+    cu_y: u64 = 0
+    chroma_mode: u64 = 1
+    intra_nxn: bool = false
+    max_x: u64 = 0
+    max_y: u64 = 0
+    tskip: bool = false
+    // Set when a block that the loop filters must leave alone has been decoded in this picture.
+    nofilter: bool = false
+}
+
+fn Dec.new() -> Dec {
+    Dec {
+        scans: all_scans()
+        dct: dct_matrix()
+        coef: Vec.filled<i64>(1024, 0)
+        tmp: Vec.filled<i64>(1024, 0)
+        refs: Vec.filled<i64>(129, 0)
+        filt: Vec.filled<i64>(129, 0)
+        ang: Vec.filled<i64>(160, 0)
+        avl: Vec.filled<u8>(129, 0)
+        csbf: Vec.filled<u8>(64, 0)
+        sigp: Vec.filled<u64>(16, 0)
+        pflag: Vec.filled<u64>(4, 0)
+        lev: Vec.filled<i64>(16, 0)
+    }
+}
+
+/// Offset of plane `c` in `Dec.planes`.
+@inline
+fn Dec.base(d: Dec, c: u64) -> u64 {
+    if c == 0 { 0 } else if c == 1 { d.w * d.h } else { d.w * d.h + d.cw * d.ch }
+}
+
+@inline
+fn Dec.stride(d: Dec, c: u64) -> u64 { if c == 0 { d.w } else { d.cw } }
+
+/// Boundaries of the tiles along one axis, in coding tree blocks: `count + 1` values from 0 to
+/// `total`. A non-uniform layout gives all but the last size.
+fn tile_bounds(total: u64, count: u64, uniform: bool, sizes: [u64]) -> Vec<u64> fails { Error } {
+    refuse(count == 0 || count > total, "more tiles than coding tree blocks")?
+    let out: Vec<u64> = [0]
+    if uniform {
+        for i in 1..=count { out.push(i * total / count) }
+    } else {
+        refuse(sizes.len() + 1 != count, "bad tile layout")?
+        let at: u64 = 0
+        for i in 0..sizes.len() {
+            at += sizes[i]
+            refuse(at >= total, "tile sizes exceed the picture")?
+            out.push(at)
+        }
+        out.push(total)
+    }
+    out
+}
+
+/// Fills the tile maps for the picture parameters.
+fn Dec.layout(mut d: Dec) fails { Error } {
+    let p = d.pps.clone()
+    d.cols = if p.tiles { p.tile_cols } else { 1 }
+    d.rows = if p.tiles { p.tile_rows } else { 1 }
+    d.col_bd = tile_bounds(d.ctbs_w, d.cols, p.uniform || !p.tiles, p.col_widths)?
+    d.row_bd = tile_bounds(d.ctbs_h, d.rows, p.uniform || !p.tiles, p.row_heights)?
+    let n = d.ctbs_w * d.ctbs_h
+    d.rs_to_ts = Vec.filled<u64>(n, 0)
+    d.ts_to_rs = Vec.filled<u64>(n, 0)
+    d.tile_of = Vec.filled<u64>(n, 0)
+    let ts: u64 = 0
+    for tr in 0..d.rows {
+        for tc in 0..d.cols {
+            for y in d.row_bd[tr]..d.row_bd[tr + 1] {
+                for x in d.col_bd[tc]..d.col_bd[tc + 1] {
+                    let rs = y * d.ctbs_w + x
+                    d.rs_to_ts[rs] = ts
+                    d.ts_to_rs[ts] = rs
+                    d.tile_of[rs] = tr * d.cols + tc
+                    ts += 1
+                }
+            }
+        }
+    }
+}
+
+/// Prepares for a new picture with these parameter sets.
+fn Dec.start(mut d: Dec, sps: Sps, pps: Pps) fails { Error } {
+    let same = d.w == sps.width && d.h == sps.height && d.sps.log2_ctb == sps.log2_ctb && d.planes.len() > 0
+    d.sps = sps.clone()
+    d.pps = pps.clone()
+    d.slices = []
+    d.nofilter = false
+    d.ctbs_w = d.sps.ctbs_w()
+    d.ctbs_h = d.sps.ctbs_h()
+    d.layout()?
+    let n = d.ctbs_w * d.ctbs_h
+    if same {
+        for i in 0..d.tag.len() {
+            d.tag[i] = 0
+            d.done[i] = 0
+            d.flags[i] = 0
+        }
+        for i in 0..n { d.ctb_slice[i] = 0 }
+    } else {
+        d.w = d.sps.width
+        d.h = d.sps.height
+        d.cw = d.w / 2
+        d.ch = d.h / 2
+        d.planes = Vec.filled<u8>(d.w * d.h + 2 * d.cw * d.ch, 0)
+        d.cells_w = d.w / 4
+        d.cells_h = d.h / 4
+        let cells = d.cells_w * d.cells_h
+        d.tag = Vec.filled<u32>(cells, 0)
+        d.done = Vec.filled<u32>(cells, 0)
+        d.mode = Vec.filled<u8>(cells, 1)
+        d.qpy = Vec.filled<u8>(cells, 0)
+        d.depth = Vec.filled<u8>(cells, 0)
+        d.flags = Vec.filled<u8>(cells, 0)
+        d.ctb_slice = Vec.filled<u64>(n, 0)
+        d.ctb_addr = Vec.filled<u64>(n, 0)
+        d.sao = Vec.filled<i16>(n * SAO_STRIDE, 0)
+    }
+}

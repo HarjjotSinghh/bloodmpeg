@@ -1,0 +1,466 @@
+namespace hevcdec
+
+// Coding tree syntax of clause 7.3.8 for intra pictures: slice segment data, SAO parameters, coding
+// quadtree, coding units, transform tree and transform units.
+
+/// Index of the 4x4 cell holding luma sample (x, y).
+@inline
+fn Dec.cell(d: Dec, x: u64, y: u64) -> u64 { (y >> 2) * d.cells_w + (x >> 2) }
+
+/// Whether the luma sample (x, y) belongs to a coding unit already started in the current slice and
+/// tile.
+fn Dec.avail(d: Dec, x: i64, y: i64) -> bool {
+    if x < 0 || y < 0 { return false }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    if ux >= d.w || uy >= d.h { return false }
+    d.tag[d.cell(ux, uy)] == d.cur_tag
+}
+
+/// Reads `n` bits (at most 8) at bit position `at` of `data`.
+fn read_bits(data: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n {
+        let p = at + i
+        v = v << 1 | ((data[p >> 3].to_u64() >> (7 - (p & 7))) & 1)
+    }
+    v
+}
+
+/// Tags the cells of a coding unit and stores its quadtree depth.
+fn Dec.begin_cu(mut d: Dec, x0: u64, y0: u64, n: u64, depth: u64) {
+    let cx = x0 >> 2
+    let cy = y0 >> 2
+    let k = n >> 2
+    let dv = depth.to_u8()
+    for j in 0..k {
+        let row = (cy + j) * d.cells_w + cx
+        for i in 0..k {
+            d.tag[row + i] = d.cur_tag
+            d.depth[row + i] = dv
+        }
+    }
+}
+
+/// Stores the quantizer and loop filter flags of a finished coding unit.
+fn Dec.end_cu(mut d: Dec, x0: u64, y0: u64, n: u64, flag: u8) {
+    let cx = x0 >> 2
+    let cy = y0 >> 2
+    let k = n >> 2
+    let q = d.qp_y.to_u8()
+    if flag != 0 { d.nofilter = true }
+    for j in 0..k {
+        let row = (cy + j) * d.cells_w + cx
+        for i in 0..k {
+            d.qpy[row + i] = q
+            d.flags[row + i] = d.flags[row + i] | flag
+        }
+    }
+    d.qp_last = d.qp_y
+}
+
+/// Stores the intra mode of a prediction block.
+fn Dec.set_mode(mut d: Dec, x0: u64, y0: u64, n: u64, mode: u64) {
+    let cx = x0 >> 2
+    let cy = y0 >> 2
+    let k = n >> 2
+    let m = mode.to_u8()
+    for j in 0..k {
+        let row = (cy + j) * d.cells_w + cx
+        for i in 0..k { d.mode[row + i] = m }
+    }
+}
+
+/// Marks a reconstructed transform block and its edges for the loop filter.
+fn Dec.mark_tu(mut d: Dec, x0: u64, y0: u64, n: u64) {
+    let cx = x0 >> 2
+    let cy = y0 >> 2
+    let k = n >> 2
+    for j in 0..k {
+        let row = (cy + j) * d.cells_w + cx
+        for i in 0..k {
+            let e: u8 = if i == 0 { F_EDGE_V } else { 0 }
+            if j == 0 { e = e | F_EDGE_H }
+            d.done[row + i] = d.cur_tag
+            d.flags[row + i] = d.flags[row + i] | e
+        }
+    }
+}
+
+/// Starts a quantization group: resets the delta and derives the predicted quantizer.
+fn Dec.start_group(mut d: Dec, x0: u64, y0: u64) {
+    d.delta_coded = false
+    d.cu_delta = 0
+    let mask = d.sps.ctb() - 1
+    let prev = d.qp_last
+    let a = if (x0 & mask) != 0 { d.qpy[d.cell(x0 - 1, y0)].to_i64() } else { prev }
+    let b = if (y0 & mask) != 0 { d.qpy[d.cell(x0, y0 - 1)].to_i64() } else { prev }
+    d.qp_pred = (a + b + 1) >> 1
+    d.qp_y = d.qp_pred
+}
+
+/// The SAO parameters of one coding tree block (clause 7.3.8.3).
+fn Dec.sao_syntax(mut d: Dec, rx: u64, ry: u64) {
+    let rs = ry * d.ctbs_w + rx
+    let at = rs * SAO_STRIDE
+    for i in 0..SAO_STRIDE { d.sao[at + i] = 0 }
+    if !d.sl.sao_luma && !d.sl.sao_chroma { return }
+    let tile = d.tile_of[rs]
+    let src: u64 = 0
+    let merge = false
+    if rx > 0 && rs > d.slice_addr && d.tile_of[rs - 1] == tile {
+        if d.c.bin(C_SAO_MERGE) == 1 {
+            merge = true
+            src = rs - 1
+        }
+    }
+    if !merge && ry > 0 && rs - d.ctbs_w >= d.slice_addr && d.tile_of[rs - d.ctbs_w] == tile {
+        if d.c.bin(C_SAO_MERGE) == 1 {
+            merge = true
+            src = rs - d.ctbs_w
+        }
+    }
+    if merge {
+        for i in 0..SAO_STRIDE { d.sao[at + i] = d.sao[src * SAO_STRIDE + i] }
+        return
+    }
+    for ci in 0..3 {
+        let on = if ci == 0 { d.sl.sao_luma } else { d.sl.sao_chroma }
+        if !on { continue }
+        let o = at + ci * 6
+        if ci < 2 {
+            if d.c.bin(C_SAO_TYPE) == 1 { d.sao[o] = if d.c.bypass() == 0 { 1 } else { 2 } }
+        } else {
+            d.sao[o] = d.sao[o - 6]
+        }
+        let kind = d.sao[o]
+        if kind == 0 { continue }
+        for k in 0..4 {
+            let v: i16 = 0
+            while v < 7 && d.c.bypass() == 1 { v += 1 }
+            d.sao[o + 2 + k] = v
+        }
+        if kind == 1 {
+            for k in 0..4 {
+                if d.sao[o + 2 + k] != 0 && d.c.bypass() == 1 { d.sao[o + 2 + k] = -d.sao[o + 2 + k] }
+            }
+            d.sao[o + 1] = d.c.bits(5).to_i16()
+        } else {
+            d.sao[o + 1] = if ci < 2 { d.c.bits(2).to_i16() } else { d.sao[o - 5] }
+            d.sao[o + 4] = -d.sao[o + 4]
+            d.sao[o + 5] = -d.sao[o + 5]
+        }
+    }
+}
+
+/// The luma intra mode of the prediction block at (x, y), from the three most probable modes or
+/// the remainder (clause 8.4.2). `prev` is `prev_intra_luma_pred_flag`.
+fn Dec.derive_mode(mut d: Dec, x: u64, y: u64, prev: bool) -> u64 {
+    let a: u64 = 1
+    let b: u64 = 1
+    if d.avail(x.to_i64() - 1, y.to_i64()) { a = d.mode[d.cell(x - 1, y)].to_u64() }
+    if (y & (d.sps.ctb() - 1)) != 0 && d.avail(x.to_i64(), y.to_i64() - 1) {
+        b = d.mode[d.cell(x, y - 1)].to_u64()
+    }
+    let c0: u64 = a
+    let c1: u64 = b
+    let c2: u64 = 26
+    if a == b {
+        if a < 2 {
+            c0 = 0
+            c1 = 1
+        } else {
+            c1 = 2 + ((a + 29) % 32)
+            c2 = 2 + ((a - 1) % 32)
+        }
+    } else if a != 0 && b != 0 {
+        c2 = 0
+    } else if a != 1 && b != 1 {
+        c2 = 1
+    }
+    if prev {
+        if d.c.bypass() == 0 { return c0 }
+        return if d.c.bypass() == 0 { c1 } else { c2 }
+    }
+    let m = d.c.bits(5)
+    let t: u64 = 0
+    if c0 > c1 {
+        t = c0
+        c0 = c1
+        c1 = t
+    }
+    if c0 > c2 {
+        t = c0
+        c0 = c2
+        c2 = t
+    }
+    if c1 > c2 {
+        t = c1
+        c1 = c2
+        c2 = t
+    }
+    if m >= c0 { m += 1 }
+    if m >= c1 { m += 1 }
+    if m >= c2 { m += 1 }
+    m
+}
+
+/// The luma intra modes of a coding unit: one block, or four for an N x N partition.
+fn Dec.luma_modes(mut d: Dec, x0: u64, y0: u64, log2: u64) {
+    let parts: u64 = if d.intra_nxn { 4 } else { 1 }
+    let size: u64 = if d.intra_nxn { (1u64 << log2) >> 1 } else { 1u64 << log2 }
+    for i in 0..parts { d.pflag[i] = d.c.bin(C_PREV_INTRA) }
+    for i in 0..parts {
+        let px = x0 + (i & 1) * size
+        let py = y0 + (i >> 1) * size
+        let prev = d.pflag[i] == 1
+        let m = d.derive_mode(px, py, prev)
+        d.set_mode(px, py, size, m)
+    }
+}
+
+/// The chroma intra mode of a coding unit (4:2:0 has one for the whole unit).
+fn Dec.chroma_modes(mut d: Dec, x0: u64, y0: u64) {
+    let idx: u64 = 4
+    if d.c.bin(C_CHROMA_MODE) == 1 { idx = d.c.bits(2) }
+    let luma = d.mode[d.cell(x0, y0)].to_u64()
+    if idx == 4 {
+        d.chroma_mode = luma
+        return
+    }
+    let m: u64 = if idx == 0 { 0 } else if idx == 1 { 26 } else if idx == 2 { 10 } else { 1 }
+    d.chroma_mode = if m == luma { 34 } else { m }
+}
+
+/// `cu_qp_delta_abs` and its sign (clause 7.3.8.14), then the quantizer of the unit.
+fn Dec.qp_delta(mut d: Dec) fails { Error } {
+    let mag: u64 = 0
+    if d.c.bin(C_QP_DELTA) == 1 {
+        mag = 1
+        while mag < 5 && d.c.bin(C_QP_DELTA + 1) == 1 { mag += 1 }
+        if mag == 5 {
+            let k: u64 = 0
+            while d.c.bypass() == 1 {
+                mag += 1u64 << k
+                k += 1
+                refuse(k > 16, "bad quantizer delta")?
+            }
+            mag += d.c.bits(k)
+        }
+    }
+    let delta = mag.to_i64()
+    if mag > 0 && d.c.bypass() == 1 { delta = -delta }
+    refuse(delta < -26 || delta > 25, "bad quantizer delta")?
+    d.delta_coded = true
+    d.cu_delta = delta
+    d.qp_y = (d.qp_pred + delta + 52) % 52
+}
+
+/// Predicts and reconstructs the chroma blocks of a transform unit.
+priv fn Dec.chroma_block(mut d: Dec, x0: u64, y0: u64, log2: u64, cb: bool, cr: bool) fails { Error } {
+    let mode = d.chroma_mode
+    for c in 1..3 {
+        d.predict(c, x0, y0, log2, mode)
+        if if c == 1 { cb } else { cr } {
+            let off = if c == 1 { d.pps.cb_offset + d.sl.cb_offset } else { d.pps.cr_offset + d.sl.cr_offset }
+            let qp = chroma_qp(std.num.clamp(d.qp_y + off, 0, 57))
+            d.residual(c, x0, y0, log2, mode, qp)?
+        }
+    }
+}
+
+/// One transform unit: luma, then chroma.
+priv fn Dec.unit(mut d: Dec, x0: u64, y0: u64, xb: u64, yb: u64, log2: u64, blk: u64, cl: bool, cb: bool, cr: bool) fails { Error } {
+    if (cl || cb || cr) && d.pps.cu_qp_delta && !d.delta_coded { d.qp_delta()? }
+    let mode = d.mode[d.cell(x0, y0)].to_u64()
+    d.predict(0, x0, y0, log2, mode)
+    if cl {
+        let qp = d.qp_y
+        d.residual(0, x0, y0, log2, mode, qp)?
+    }
+    d.mark_tu(x0, y0, 1u64 << log2)
+    if log2 > 2 {
+        d.chroma_block(x0 >> 1, y0 >> 1, log2 - 1, cb, cr)?
+    } else if blk == 3 {
+        d.chroma_block(xb >> 1, yb >> 1, 2, cb, cr)?
+    }
+}
+
+/// The transform tree of clause 7.3.8.8. `xb`, `yb` is the parent's origin; `pcb` and `pcr` are the
+/// parent's chroma coded flags.
+priv fn Dec.tree(mut d: Dec, x0: u64, y0: u64, xb: u64, yb: u64, log2: u64, depth: u64, blk: u64, pcb: bool, pcr: bool) fails { Error } {
+    let max_depth = d.sps.depth_intra + (if d.intra_nxn { 1 } else { 0 })
+    let split = log2 > d.sps.log2_max_tb || (d.intra_nxn && depth == 0)
+    if log2 <= d.sps.log2_max_tb && log2 > d.sps.log2_min_tb && depth < max_depth && !(d.intra_nxn && depth == 0) {
+        split = d.c.bin(C_SPLIT_TU + 5 - log2) == 1
+    }
+    let cb = pcb
+    let cr = pcr
+    if log2 > 2 {
+        cb = false
+        cr = false
+        if depth == 0 || pcb { cb = d.c.bin(C_CBF_CHROMA + depth) == 1 }
+        if depth == 0 || pcr { cr = d.c.bin(C_CBF_CHROMA + depth) == 1 }
+    }
+    if split {
+        let h = 1u64 << (log2 - 1)
+        d.tree(x0, y0, x0, y0, log2 - 1, depth + 1, 0, cb, cr)?
+        d.tree(x0 + h, y0, x0, y0, log2 - 1, depth + 1, 1, cb, cr)?
+        d.tree(x0, y0 + h, x0, y0, log2 - 1, depth + 1, 2, cb, cr)?
+        d.tree(x0 + h, y0 + h, x0, y0, log2 - 1, depth + 1, 3, cb, cr)?
+    } else {
+        let inc: u64 = if depth == 0 { 1 } else { 0 }
+        let cl = d.c.bin(C_CBF_LUMA + inc) == 1
+        d.unit(x0, y0, xb, yb, log2, blk, cl, cb, cr)?
+    }
+}
+
+/// Reads the PCM samples of a coding unit straight from the bytes after the `pcm_flag`.
+fn Dec.pcm(mut d: Dec, x0: u64, y0: u64, log2: u64) fails { Error } {
+    let n = 1u64 << log2
+    let at = d.c.aligned() * 8
+    let total = d.c.data.len() * 8
+    for c in 0..3 {
+        let size = if c == 0 { n } else { n >> 1 }
+        let bits = if c == 0 { d.sps.pcm_bits_luma } else { d.sps.pcm_bits_chroma }
+        let stride = d.stride(c)
+        let base = d.base(c)
+        let px = if c == 0 { x0 } else { x0 >> 1 }
+        let py = if c == 0 { y0 } else { y0 >> 1 }
+        refuse(at + size * size * bits > total, "PCM samples run past the slice data")?
+        for j in 0..size {
+            for i in 0..size {
+                let v = read_bits(d.c.data, at, bits)
+                at += bits
+                d.planes[base + (py + j) * stride + px + i] = (v << (8 - bits)).to_u8()
+            }
+        }
+    }
+    d.c.start((at + 7) / 8)
+    d.set_mode(x0, y0, n, 1)
+    d.mark_tu(x0, y0, n)
+}
+
+/// A coding unit (clause 7.3.8.5). Pictures here are all intra.
+fn Dec.cu(mut d: Dec, x0: u64, y0: u64, log2: u64, depth: u64) fails { Error } {
+    let n = 1u64 << log2
+    d.begin_cu(x0, y0, n, depth)
+    d.bypass = d.pps.transquant_bypass && d.c.bin(C_BYPASS) == 1
+    d.intra_nxn = false
+    if log2 == d.sps.log2_min_cb { d.intra_nxn = d.c.bin(C_PART_MODE) == 0 }
+    let flag: u8 = if d.bypass { F_NOFILTER } else { 0 }
+    let pcm = false
+    if !d.intra_nxn && d.sps.pcm && log2 >= d.sps.log2_min_pcm && log2 <= d.sps.log2_max_pcm {
+        pcm = d.c.terminate()
+    }
+    if pcm {
+        d.pcm(x0, y0, log2)?
+        if d.sps.pcm_loop_filter_disabled { flag = F_NOFILTER }
+    } else {
+        d.luma_modes(x0, y0, log2)
+        d.chroma_modes(x0, y0)
+        d.tree(x0, y0, x0, y0, log2, 0, 0, false, false)?
+    }
+    d.end_cu(x0, y0, n, flag)
+}
+
+/// The coding quadtree of clause 7.3.8.4.
+fn Dec.quadtree(mut d: Dec, x0: u64, y0: u64, log2: u64, depth: u64) fails { Error } {
+    let n = 1u64 << log2
+    let inside = x0 + n <= d.w && y0 + n <= d.h
+    let split = log2 > d.sps.log2_min_cb
+    if inside && split {
+        let inc: u64 = 0
+        if d.avail(x0.to_i64() - 1, y0.to_i64()) && d.depth[d.cell(x0 - 1, y0)].to_u64() > depth { inc += 1 }
+        if d.avail(x0.to_i64(), y0.to_i64() - 1) && d.depth[d.cell(x0, y0 - 1)].to_u64() > depth { inc += 1 }
+        split = d.c.bin(C_SPLIT_CU + inc) == 1
+    }
+    if d.pps.cu_qp_delta && log2 + d.pps.cu_qp_delta_depth >= d.sps.log2_ctb { d.start_group(x0, y0) }
+    if split {
+        let h = n >> 1
+        d.quadtree(x0, y0, log2 - 1, depth + 1)?
+        if x0 + h < d.w { d.quadtree(x0 + h, y0, log2 - 1, depth + 1)? }
+        if y0 + h < d.h { d.quadtree(x0, y0 + h, log2 - 1, depth + 1)? }
+        if x0 + h < d.w && y0 + h < d.h { d.quadtree(x0 + h, y0 + h, log2 - 1, depth + 1)? }
+    } else {
+        d.cu(x0, y0, log2, depth)?
+    }
+}
+
+/// Decodes the slice segment whose header is in `Dec.sl` and whose payload is `payload`.
+fn Dec.segment(mut d: Dec, move payload: Vec<u8>) fails { Error } {
+    let ctbs = d.ctbs_w * d.ctbs_h
+    refuse(d.sl.address >= ctbs, "slice address is outside the picture")?
+    refuse(d.sl.dependent && d.slices.len() == 0, "dependent slice segment without a slice")?
+    refuse(d.sl.data > payload.len(), "slice data is missing")?
+    if !d.sl.dependent {
+        d.slice_addr = d.sl.address
+        d.qp_last = d.sl.qp
+        d.qp_y = d.sl.qp
+    }
+    d.slices.push(d.sl.clone())
+    let seg = d.slices.len()
+    d.c.data = payload
+    d.c.start(d.sl.data)
+    d.c.reset(d.sl.qp)
+    let first_rs = d.sl.address
+    let t0 = d.tile_of[first_rs]
+    let t0x = d.col_bd[t0 % d.cols]
+    let t0y = d.row_bd[t0 / d.cols]
+    let t0w = d.col_bd[t0 % d.cols + 1] - t0x
+    let at_start = first_rs % d.ctbs_w == t0x && first_rs / d.ctbs_w == t0y
+    if d.sl.dependent && !at_start && (t0w >= 2 || !d.pps.wpp) && d.ds_ctx.len() == C_COUNT {
+        d.c.ctx = d.ds_ctx.clone()
+    }
+    let log2 = d.sps.log2_ctb
+    let ts = d.rs_to_ts[first_rs]
+    let first = true
+    let more = true
+    while more {
+        let rs = d.ts_to_rs[ts]
+        let rx = rs % d.ctbs_w
+        let ry = rs / d.ctbs_w
+        let tile = d.tile_of[rs]
+        let tx = d.col_bd[tile % d.cols]
+        let ty = d.row_bd[tile / d.cols]
+        refuse(d.ctb_slice[rs] != 0, "coding tree block decoded twice")?
+        d.ctb_slice[rs] = seg
+        d.ctb_addr[rs] = d.slice_addr
+        d.cur_tag = ((d.slice_addr + 1) << 12 | (tile + 1)).to_u32()
+        if rx == tx && ry == ty {
+            d.qp_last = d.sl.qp
+            if !first { d.c.reset(d.sl.qp) }
+        } else if d.pps.wpp && rx == tx {
+            d.qp_last = d.sl.qp
+            if !first { d.c.reset(d.sl.qp) }
+            if ry > 0 && rx + 1 < d.ctbs_w {
+                let tr = rs - d.ctbs_w + 1
+                if d.ctb_slice[tr] != 0 && d.ctb_addr[tr] == d.slice_addr && d.tile_of[tr] == tile && d.wpp_ctx.len() == C_COUNT {
+                    d.c.ctx = d.wpp_ctx.clone()
+                }
+            }
+        }
+        d.sao_syntax(rx, ry)
+        d.quadtree(rx << log2, ry << log2, log2, 0)?
+        if d.pps.wpp && rx == tx + 1 { d.wpp_ctx = d.c.ctx.clone() }
+        refuse(d.c.overrun(), "slice data ends early")?
+        let end = d.c.terminate()
+        ts += 1
+        first = false
+        if end {
+            more = false
+        } else {
+            refuse(ts >= ctbs, "slice runs past the last coding tree block")?
+            let nrs = d.ts_to_rs[ts]
+            let ntile = d.tile_of[nrs]
+            let new_row = d.pps.wpp && nrs % d.ctbs_w == d.col_bd[ntile % d.cols]
+            if (d.pps.tiles && ntile != tile) || new_row {
+                let eos = d.c.terminate()
+                refuse(!eos, "missing end of substream before coding tree block $ts")?
+                let at = d.c.aligned()
+                d.c.start(at)
+            }
+        }
+    }
+    if d.pps.dependent_slices { d.ds_ctx = d.c.ctx.clone() }
+}
