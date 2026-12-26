@@ -181,7 +181,7 @@ def check_ffv1(work, source, label):
     assert pixels(out) == pixels(source), "FFV1 pixels differ from the decoded source"
 
 
-def check_reencode(work, source, label):
+def check_reencode(work, source, label, floor=25):
     out = work / f"{label}.h264.mp4"
     bmpeg("-i", str(source), str(out))
     command("ffprobe", "-v", "error", str(out))
@@ -193,7 +193,7 @@ def check_reencode(work, source, label):
     note = subprocess.run(["ffmpeg", "-nostdin", "-v", "info", "-i", str(out), "-i", str(source), "-lavfi",
                            "[0:v][1:v]psnr", "-f", "null", "-"], capture_output=True, stdin=subprocess.DEVNULL).stderr.decode()
     average = float([w for w in note.split() if w.startswith("average:")][-1].split(":")[1])
-    assert average > 25, ("psnr", average)
+    assert average > floor, ("psnr", average)
 
 
 def check_pcm_to_aac(work, source, label):
