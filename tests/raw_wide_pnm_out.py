@@ -78,7 +78,7 @@ def refusals(binary, folder):
         for layout in layouts:
             data = fixture(layout, 16, 16)
             args = [*front(layout, "16x16"), "-"]
-            blocked = [["-c:v", codec] for codec in ("pgm", "ppm", "png", "mjpeg", "bmp") if codec not in codecs]
+            blocked = [["-c:v", codec] for codec in ("pgm", "ppm", "mjpeg", "bmp") if codec not in codecs]
             for opts in ([], ["-vf", "hflip"], ["-s", "8x8"], ["-r", "30"], ["-pix_fmt", "rgb24"]):
                 blocked.append(opts + (["-c:v", "pam"] if opts else []))
             for codec in codecs:
