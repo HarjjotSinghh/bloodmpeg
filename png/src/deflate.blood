@@ -1,0 +1,403 @@
+namespace png
+
+// Deflate (RFC 1951) in a zlib wrapper (RFC 1950): LZ77 with hash chains and lazy matching, then
+// for every block the smallest of stored, fixed and dynamic Huffman coding.
+
+const WINDOW: u64 = 32768
+const HASH_MASK: u64 = 0x7FFF
+/// A block ends at this many tokens, or when it covers this many input bytes, so that a stored
+/// block (at most 65535 bytes) is always possible.
+const BLOCK_TOKENS: u64 = 32768
+const BLOCK_RAW: u64 = 60000
+const LEN_BASE: [u64; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+]
+const LEN_EXTRA: [u64; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+const DIST_BASE: [u64; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+const DIST_EXTRA: [u64; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]
+/// The order in which code length code lengths are sent.
+const CL_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Bits are sent starting at the lowest.
+struct BitOut {
+    out: Vec<u8>
+    acc: u64
+    used: u64
+}
+
+/// Appends the low `n` bits of `value`, at most 32 of them.
+fn BitOut.put(mut b: BitOut, value: u64, n: u64) {
+    b.acc = b.acc | (value << b.used)
+    b.used += n
+    while b.used >= 8 {
+        b.out.push((b.acc & 255).to_u8())
+        b.acc = b.acc >> 8
+        b.used -= 8
+    }
+}
+
+fn BitOut.align(mut b: BitOut) {
+    if b.used > 0 {
+        b.out.push((b.acc & 255).to_u8())
+        b.acc = 0
+        b.used = 0
+    }
+}
+
+/// Lookup tables that every block needs.
+struct Tables {
+    len_code: Vec<u8>
+    dist_code: Vec<u8>
+    fixed_lit: Vec<u8>
+    fixed_lit_codes: Vec<u32>
+    fixed_dist: Vec<u8>
+    fixed_dist_codes: Vec<u32>
+}
+
+fn tables() -> Tables {
+    // Index: match length, up to 258.
+    let len_code: Vec<u8> = Vec.with_capacity(259)
+    for _ in 0..259 { len_code.push(0) }
+    for c in 0u64..29 {
+        for l in LEN_BASE[c]..LEN_BASE[c] + (1u64 << LEN_EXTRA[c]) {
+            if l <= 258 { len_code[l] = c.to_u8() }
+        }
+    }
+    len_code[258] = 28
+    // As in zlib: index distance - 1 up to 256, then (distance - 1) / 128 beyond.
+    let dist_code: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512 { dist_code.push(0) }
+    for c in 0u64..30 {
+        for d in DIST_BASE[c]..DIST_BASE[c] + (1u64 << DIST_EXTRA[c]) {
+            if d <= 256 { dist_code[d - 1] = c.to_u8() } else { dist_code[256 + ((d - 1) >> 7)] = c.to_u8() }
+        }
+    }
+    let fixed_lit: Vec<u8> = []
+    for s in 0..288 {
+        fixed_lit.push(if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 })
+    }
+    let fixed_dist: Vec<u8> = []
+    for _ in 0..30 { fixed_dist.push(5) }
+    let fixed_lit_codes = canonical_codes(fixed_lit)
+    let fixed_dist_codes = canonical_codes(fixed_dist)
+    Tables { len_code, dist_code, fixed_lit, fixed_lit_codes, fixed_dist, fixed_dist_codes }
+}
+
+fn dist_symbol(t: Tables, d: u64) -> u64 {
+    if d <= 256 { t.dist_code[d - 1].to_u64() } else { t.dist_code[256 + ((d - 1) >> 7)].to_u64() }
+}
+
+@derive(Copy)
+struct Found { len: u64, dist: u64 }
+
+/// Hash chains over the last 32 KiB. Positions are stored plus one, so that 0 means none.
+struct Matcher {
+    head: Vec<u32>
+    prev: Vec<u32>
+    chain: u64
+    nice: u64
+}
+
+fn hash3(d: [u8], p: u64) -> u64 {
+    let v = d[p].to_u64() | (d[p + 1].to_u64() << 8) | (d[p + 2].to_u64() << 16)
+    ((v * 0x9E37_79B1) >> 17) & HASH_MASK
+}
+
+fn Matcher.insert(mut m: Matcher, d: [u8], p: u64) {
+    if p + 3 <= d.len() {
+        let h = hash3(d, p)
+        m.prev[p & (WINDOW - 1)] = m.head[h]
+        m.head[h] = (p + 1).to_u32()
+    }
+}
+
+/// The longest earlier match for the bytes at `p`, or length 0.
+fn Matcher.find(m: Matcher, d: [u8], p: u64) -> Found {
+    let best = Found { len: 0, dist: 0 }
+    if p + 3 > d.len() { return best }
+    let most = std.num.min(258, d.len() - p)
+    let cand = m.head[hash3(d, p)].to_u64()
+    let tries = m.chain
+    let len: u64 = 2
+    while cand != 0 && tries > 0 {
+        let c = cand - 1
+        let dist = p - c
+        if dist > WINDOW { break }
+        if d[c + len] == d[p + len] {
+            let l: u64 = 0
+            while l < most && d[c + l] == d[p + l] { l += 1 }
+            if l > len {
+                len = l
+                best = Found { len: l, dist }
+                if l >= m.nice || l == most { break }
+            }
+        }
+        let next = m.prev[c & (WINDOW - 1)].to_u64()
+        if next != 0 && next - 1 >= c { break }
+        cand = next
+        tries -= 1
+    }
+    best
+}
+
+fn zeros64(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+fn zeros32(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+/// Tokens of one block: a literal is the byte, a match is `length << 16 | distance`.
+fn token_symbols(t: Tables, tokens: [u32], mut lit: Vec<u64>, mut dist: Vec<u64>) -> u64 {
+    // Returns the number of extra bits that the matches carry.
+    let extra: u64 = 0
+    for tok in tokens {
+        let len = (tok >> 16).to_u64()
+        if len == 0 {
+            lit[tok.to_u64()] += 1
+        } else {
+            let lc = t.len_code[len].to_u64()
+            lit[257 + lc] += 1
+            extra += LEN_EXTRA[lc]
+            let dc = dist_symbol(t, (tok & 0xFFFF).to_u64())
+            dist[dc] += 1
+            extra += DIST_EXTRA[dc]
+        }
+    }
+    lit[256] += 1
+    extra
+}
+
+fn code_bits(lengths: [u8], freq: [u64]) -> u64 {
+    let total: u64 = 0
+    for s in 0..freq.len() { total += freq[s] * lengths[s].to_u64() }
+    total
+}
+
+/// Run-length coded code lengths, as the dynamic block header sends them: the code length symbol
+/// in the low byte and its extra bits above.
+fn rle_lengths(all: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let v = all[i]
+        let run: u64 = 1
+        while i + run < all.len() && all[i + run] == v { run += 1 }
+        if v == 0 && run >= 3 {
+            let r = std.num.min(run, 138)
+            if r >= 11 { out.push(18 | ((r - 11).to_u32() << 8)) } else { out.push(17 | ((r - 3).to_u32() << 8)) }
+            i += r
+        } else if v != 0 && run >= 4 {
+            out.push(v.to_u32())
+            i += 1
+            let left = run - 1
+            while left >= 3 {
+                let r = std.num.min(left, 6)
+                out.push(16 | ((r - 3).to_u32() << 8))
+                left -= r
+                i += r
+            }
+        } else {
+            out.push(v.to_u32())
+            i += 1
+        }
+    }
+    out
+}
+
+fn extra_bits_of(sym: u32) -> u64 {
+    if sym == 16 { 2 } else if sym == 17 { 3 } else if sym == 18 { 7 } else { 0 }
+}
+
+fn write_stored(mut o: BitOut, data: [u8], last: bool) {
+    o.put(if last { 1 } else { 0 }, 1)
+    o.put(0, 2)
+    o.align()
+    let n = data.len()
+    o.out.push((n & 255).to_u8())
+    o.out.push((n >> 8).to_u8())
+    o.out.push((255 - (n & 255)).to_u8())
+    o.out.push((255 - (n >> 8)).to_u8())
+    o.out.push_bytes(data)
+}
+
+fn write_tokens(
+    mut o: BitOut, t: Tables, tokens: [u32],
+    lit_len: [u8], lit_codes: [u32], dist_len: [u8], dist_codes: [u32],
+) {
+    for tok in tokens {
+        let len = (tok >> 16).to_u64()
+        if len == 0 {
+            let s = tok.to_u64()
+            o.put(lit_codes[s].to_u64(), lit_len[s].to_u64())
+        } else {
+            let lc = t.len_code[len].to_u64()
+            o.put(lit_codes[257 + lc].to_u64(), lit_len[257 + lc].to_u64())
+            o.put(len - LEN_BASE[lc], LEN_EXTRA[lc])
+            let d = (tok & 0xFFFF).to_u64()
+            let dc = dist_symbol(t, d)
+            o.put(dist_codes[dc].to_u64(), dist_len[dc].to_u64())
+            o.put(d - DIST_BASE[dc], DIST_EXTRA[dc])
+        }
+    }
+    o.put(lit_codes[256].to_u64(), lit_len[256].to_u64())
+}
+
+/// Writes one block, the cheapest of the three kinds. `raw` is the input the tokens stand for.
+fn write_block(mut o: BitOut, t: Tables, tokens: [u32], raw: [u8], last: bool) {
+    let lit = zeros64(286)
+    let dist = zeros64(30)
+    let extra = token_symbols(t, tokens, mut lit, mut dist)
+    // A dynamic distance code needs two symbols at least, so that the code stays complete.
+    let dist_used: u64 = 0
+    for s in 0u64..30 { if dist[s] > 0 { dist_used += 1 } }
+    if dist_used < 2 {
+        for s in 0u64..2 {
+            if dist[s] == 0 && dist_used < 2 {
+                dist[s] = 1
+                dist_used += 1
+            }
+        }
+    }
+    let lit_len = code_lengths(lit, 15)
+    let dist_len = code_lengths(dist, 15)
+    let hlit: u64 = 286
+    while hlit > 257 && lit_len[hlit - 1] == 0 { hlit -= 1 }
+    let hdist: u64 = 30
+    while hdist > 1 && dist_len[hdist - 1] == 0 { hdist -= 1 }
+    let all: Vec<u8> = []
+    for s in 0..hlit { all.push(lit_len[s]) }
+    for s in 0..hdist { all.push(dist_len[s]) }
+    let rle = rle_lengths(all)
+    let cl_freq = zeros64(19)
+    for r in rle { cl_freq[(r & 255).to_u64()] += 1 }
+    let cl_len = code_lengths(cl_freq, 7)
+    let hclen: u64 = 19
+    while hclen > 4 && cl_len[CL_ORDER[hclen - 1]] == 0 { hclen -= 1 }
+    let header_bits: u64 = 14 + 3 * hclen
+    for r in rle { header_bits += cl_len[(r & 255).to_u64()].to_u64() + extra_bits_of(r & 255) }
+    let dynamic = 3 + header_bits + code_bits(lit_len, lit) + code_bits(dist_len, dist) + extra
+    // The fixed code leaves 286 and 287 unused, and the two sets of counts are the same.
+    let fixed = 3 + code_bits(t.fixed_lit, lit) + code_bits(t.fixed_dist, dist) + extra
+    let stored = 3 + 7 + 32 + 8 * raw.len()
+    if stored <= fixed && stored <= dynamic {
+        write_stored(mut o, raw, last)
+    } else if fixed <= dynamic {
+        o.put(if last { 3 } else { 2 }, 3)
+        write_tokens(mut o, t, tokens, t.fixed_lit, t.fixed_lit_codes, t.fixed_dist, t.fixed_dist_codes)
+    } else {
+        o.put(if last { 5 } else { 4 }, 3)
+        o.put(hlit - 257, 5)
+        o.put(hdist - 1, 5)
+        o.put(hclen - 4, 4)
+        for i in 0..hclen { o.put(cl_len[CL_ORDER[i]].to_u64(), 3) }
+        let cl_codes = canonical_codes(cl_len)
+        for r in rle {
+            let s = (r & 255).to_u64()
+            o.put(cl_codes[s].to_u64(), cl_len[s].to_u64())
+            o.put((r >> 8).to_u64(), extra_bits_of(r & 255))
+        }
+        let lit_codes = canonical_codes(lit_len)
+        let dist_codes = canonical_codes(dist_len)
+        write_tokens(mut o, t, tokens, lit_len, lit_codes, dist_len, dist_codes)
+    }
+}
+
+fn deflate_into(mut o: BitOut, t: Tables, data: [u8], level: u64) {
+    let n = data.len()
+    if level == 0 || n == 0 {
+        // No matching: stored blocks, or one empty fixed block for no data.
+        if n == 0 {
+            let none: Vec<u32> = []
+        write_block(mut o, t, none, data, true)
+            return
+        }
+        let at: u64 = 0
+        while at < n {
+            let end = std.num.min(at + 65535, n)
+            write_stored(mut o, data[at..end], end == n)
+            at = end
+        }
+        return
+    }
+    let chains: [u64; 10] = [0, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+    let m = Matcher { head: zeros32(HASH_MASK + 1), prev: zeros32(WINDOW), chain: chains[std.num.min(level, 9)], nice: if level >= 6 { 258 } else { 32 } }
+    let lazy = level >= 4
+    let tokens: Vec<u32> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let known = Found { len: 0, dist: 0 }
+    let have = false
+    while i < n {
+        let cur = if have { known } else { m.find(data, i) }
+        have = false
+        m.insert(data, i)
+        if cur.len >= 3 {
+            if lazy && cur.len < m.nice && i + 1 < n {
+                let next = m.find(data, i + 1)
+                if next.len > cur.len {
+                    tokens.push(data[i].to_u32())
+                    known = next
+                    have = true
+                    i += 1
+                    if tokens.len() >= BLOCK_TOKENS || i - start >= BLOCK_RAW {
+                        write_block(mut o, t, tokens, data[start..i], false)
+                        tokens.clear()
+                        start = i
+                    }
+                    continue
+                }
+            }
+            tokens.push((cur.len << 16 | cur.dist).to_u32())
+            // Index the positions inside the match, but not for fast levels' long matches.
+            let stop = i + cur.len
+            let j = i + 1
+            while j < stop {
+                if level >= 3 || cur.len < 16 { m.insert(data, j) }
+                j += 1
+            }
+            i = stop
+        } else {
+            tokens.push(data[i].to_u32())
+            i += 1
+        }
+        if tokens.len() >= BLOCK_TOKENS || i - start >= BLOCK_RAW {
+            write_block(mut o, t, tokens, data[start..i], i == n)
+            tokens.clear()
+            start = i
+        }
+    }
+    // A block written inside the loop was the last one when it ended at the end of the input.
+    if start < n {
+        write_block(mut o, t, tokens, data[start..n], true)
+    }
+}
+
+/// Compresses `data` into a zlib stream. `level` 0 stores, 1 is fastest and 9 searches the hardest.
+fn zlib_compress(data: [u8], level: u64) -> Vec<u8> {
+    let t = tables()
+    let o = BitOut { out: Vec.with_capacity(data.len() / 2 + 64), acc: 0, used: 0 }
+    o.out.push(0x78)
+    o.out.push(0x9C)
+    deflate_into(mut o, t, data, level)
+    o.align()
+    let sum = adler32(data)
+    o.out.push((sum >> 24).to_u8())
+    o.out.push(((sum >> 16) & 255).to_u8())
+    o.out.push(((sum >> 8) & 255).to_u8())
+    o.out.push((sum & 255).to_u8())
+    o.out
+}
