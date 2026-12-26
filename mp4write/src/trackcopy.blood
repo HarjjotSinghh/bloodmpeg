@@ -1,0 +1,758 @@
+namespace mp4write
+
+// Copies whole tracks from files on disk into a new MP4 or MOV file. The times are copied in ticks of
+// each track's own clock, so nothing is rounded, and only the tables are held in memory.
+
+/// Media bytes of one track that are put together. A single packet may be larger.
+const COPY_CHUNK: u64 = 4 * 1024 * 1024
+/// How much of one track is put together, in microseconds.
+const COPY_SPAN: i64 = 500000
+/// The finest movie clock. Edits are exact when a common multiple of the track clocks is below it.
+const COPY_CLOCK: u64 = 20000000
+/// How many sync samples are looked at to find one that a video can start at.
+const COPY_LOOK: u64 = 4096
+/// Sound packets kept in front of a cut, so that the first one that plays decodes as it should: one for
+/// codecs whose packets overlap. MP3 packets borrow bytes from up to nine before them, and Opus wants
+/// 80 ms, which may be 32 packets.
+const COPY_LEAD: [u64; 3] = [1, 10, 32]
+
+/// A part of one track, and when it plays.
+@derive(Copy)
+pub struct CopyPick {
+    /// Which file, and which of its tracks.
+    pub file: u64
+    pub track: u64
+    /// The samples from `first` up to `end` are kept, in decode order.
+    pub first: u64
+    pub end: u64
+    /// Ticks of nothing before the track plays.
+    pub wait: u64
+    /// The tick that plays first, counted from the decode time of the sample `first`.
+    pub start: u64
+    /// Ticks that play.
+    pub length: u64
+}
+
+/// What the new file is like.
+pub struct CopyForm {
+    /// A MOV file, or an MP4 file if not.
+    pub quicktime: bool
+    /// Whether an MP4 file is named as one with only sound.
+    pub sound_only: bool
+    /// A whole udta box, or nothing.
+    pub extra: Vec<u8>
+}
+
+/// Picks a whole track with its own edits. Samples that the edits hide are kept, as FFmpeg does. An edit
+/// of pictures starts with the first one that begins inside it, because FFmpeg moves that one to the
+/// start of the edit and hides the one before. Pictures without an edit that start late get one that
+/// waits for the first of them, because the new file always has an edit list.
+pub fn copy_pick(files: [mp4read.TrackFile], file: u64, track: u64) -> CopyPick fails { Error } {
+    copy_picked(files[file].tracks[track], file, track)?
+}
+
+/// Where the first picture or sound of a whole track plays, as `copy_begin` counts it.
+pub fn copy_first(t: mp4read.TrackInfo) -> u64 fails { Error } { copy_begins(t, copy_picked(t, 0, 0)?) }
+
+priv fn copy_picked(t: mp4read.TrackInfo, file: u64, track: u64) -> CopyPick fails { Error } {
+    check(t.spans.len() > 0, "${if t.sound { "audio" } else { "video" }} track is empty")?
+    let edited = !t.sound && (t.start != 0 || t.length != 0 || t.wait != 0)
+    let last: u64 = 0
+    let at: u64 = 0
+    let from: Option<u64> = .None
+    for i in 0..t.spans.len() {
+        let shown = copy_shown(t, at, i)
+        at += t.deltas[i]
+        last = std.num.max(last, shown + t.deltas[i])
+        if !t.sound && shown >= t.start && (t.length == 0 || shown - t.start < t.length) {
+            from = .Some(if from is .Some(best) { std.num.min(best, shown) } else { shown })
+        }
+    }
+    check(last > t.start && (!edited || from.is_some()), "edit list shows nothing")?
+    let start = from ?? t.start
+    let rest = last - start
+    let length = if t.length == 0 { rest } else { std.num.min(t.length - (start - t.start), rest) }
+    let wait = if t.sound || edited { t.wait } else { start }
+    CopyPick { file, track, first: 0, end: t.spans.len(), wait, start, length }
+}
+
+/// When the sample `i` is shown, for the decode time `at`. Never below zero.
+priv fn copy_shown(t: mp4read.TrackInfo, at: u64, i: u64) -> u64 {
+    if t.shifts.len() == 0 { return at }
+    let v = at.to_i64() + t.shifts[i]
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+/// When the first picture or sound of the pick plays, in nanoseconds from the start of its file. The
+/// first picture may come later than the edit list says.
+pub fn copy_begin(files: [mp4read.TrackFile], p: CopyPick) -> u64 { copy_begins(files[p.file].tracks[p.track], p) }
+
+priv fn copy_begins(t: mp4read.TrackInfo, p: CopyPick) -> u64 {
+    let at: u64 = 0
+    let found: Option<u64> = .None
+    for i in p.first..p.end {
+        let shown = copy_shown(t, at, i)
+        // Sound that has begun already plays from the start on.
+        if shown >= p.start || t.sound && shown + t.deltas[i] > p.start {
+            let from = if shown > p.start { shown - p.start } else { 0 }
+            if found is .Some(best) { found = .Some(std.num.min(best, from)) } else { found = .Some(from) }
+            if from == 0 { break }
+        }
+        at += t.deltas[i]
+    }
+    convert(p.wait + found.unwrap_or(0), t.scale, NS, false)
+}
+
+/// When the pick ends, as `copy_begin` counts it.
+pub fn copy_ends(files: [mp4read.TrackFile], p: CopyPick) -> u64 {
+    convert(p.wait + p.length, files[p.file].tracks[p.track].scale, NS, false)
+}
+
+/// When each sample of the pick plays, in decode order and as `copy_begin` counts it. A hidden one
+/// counts as if it played first.
+pub fn copy_times(files: [mp4read.TrackFile], p: CopyPick) -> Vec<u64> {
+    let t = files[p.file].tracks[p.track]
+    let out = Vec.with_capacity<u64>(p.end - p.first)
+    let at: u64 = 0
+    for i in p.first..p.end {
+        let shown = std.num.max(copy_shown(t, at, i), p.start)
+        out.push(convert(p.wait + (shown - p.start), t.scale, NS, false))
+        at += t.deltas[i]
+    }
+    out
+}
+
+/// The pick with only its first `count` samples, up to the end of the last one that plays.
+/// Fails when all of them are hidden.
+pub fn copy_leading(files: [mp4read.TrackFile], p: CopyPick, count: u64) -> CopyPick fails { Error } {
+    let t = files[p.file].tracks[p.track]
+    let q = p
+    q.end = std.num.min(p.end, p.first + count)
+    let last = p.start
+    let at: u64 = 0
+    for i in q.first..q.end {
+        let shown = copy_shown(t, at, i)
+        at += t.deltas[i]
+        if shown < p.start + p.length { last = std.num.max(last, shown + t.deltas[i]) }
+    }
+    check(last > p.start, "no video frames in the requested range")?
+    q.length = std.num.min(p.length, last - p.start)
+    q
+}
+
+/// The nearest tick for a time in nanoseconds.
+priv fn copy_tick(ns: u64, scale: u64) -> u64 { convert(ns, NS, scale, false) }
+
+/// Starts the movie `cut_ns` after `base_ns`, which counts from the start of the file, and ends it at
+/// `until_ns` when that is given, which counts from there as well. Tracks of sound that have nothing
+/// left are dropped.
+///
+/// A video keeps the packets from the last sync sample that shows at or before the cut, and the edit
+/// list hides what comes before the cut. At the other end the packets that kept ones need stay, hidden
+/// in the same way, and the last picture plays whole. A cut at zero keeps everything, as nothing has to
+/// go. For H.264 the first packet is read to see that it is an IDR picture. One that is not loses its
+/// mark as a sync sample, because a player would start there.
+///
+/// Fails when no picture is left.
+pub fn copy_cut(mut files: Vec<mp4read.TrackFile>, picks: [CopyPick], base_ns: u64, cut_ns: u64, until_ns: Option<u64>) -> Vec<CopyPick>
+    needs { std.sys.Fs } fails { Error, mp4read.Error, std.sys.IoError }
+{
+    let out = Vec.with_capacity<CopyPick>(picks.len())
+    for p in picks {
+        let t = files[p.file].tracks[p.track]
+        let from = copy_tick(base_ns + cut_ns, t.scale)
+        let stop = p.wait + p.length
+        if until_ns is .Some(ns) { stop = std.num.min(stop, copy_tick(ns, t.scale)) }
+        let begin = std.num.max(from, p.wait)
+        if stop <= begin {
+            check(t.sound, "no video frames in the requested range")?
+            continue
+        }
+        let q = p
+        q.length = stop - begin
+        // Where the kept part is on the clock of the samples.
+        let show = p.start + (begin - p.wait)
+        q.wait = begin - from
+        if cut_ns == 0 && until_ns.is_none() {
+            q.start = show
+            out.push(q)
+            continue
+        }
+        for i in copy_range_of(files[p.file], mut q, show, p.start + p.length, cut_ns > 0)? { copy_unmark(mut files[p.file].tracks[p.track], i) }
+        copy_shorten(mut files[p.file].tracks[p.track], q)
+        out.push(q)
+    }
+    check(out.len() > 0, "nothing in the requested range")?
+    out
+}
+
+/// Sets the samples of `q` and its start, for a part that plays `q.length` ticks from the tick `from`.
+/// The last picture may play up to the tick `limit`, where the edits of the source end.
+/// Nothing goes from the front unless `front` is set. Returns the sync samples that are none.
+priv fn copy_range_of(file: mp4read.TrackFile, mut q: CopyPick, from: u64, limit: u64, front: bool) -> Vec<u64>
+    needs { std.sys.Fs } fails { Error, mp4read.Error, std.sys.IoError }
+{
+    let t = file.tracks[q.track]
+    let show = from
+    let until = show + q.length
+    let keys: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let last = q.first
+    let seen = false
+    let finish = until
+    let fakes: Vec<u64> = []
+    let at: u64 = 0
+    for i in q.first..q.end {
+        let shown = copy_shown(t, at, i)
+        if shown < until && shown + t.deltas[i] > show {
+            last = i
+            seen = true
+            finish = std.num.max(finish, shown + t.deltas[i])
+        }
+        if front && shown <= show && t.is_key(i) {
+            keys.push(i)
+            starts.push(at)
+        }
+        at += t.deltas[i]
+    }
+    if !seen { fail Error { reason: if t.sound { "no audio in the requested range" } else { "no video frames in the requested range" } } }
+    if !t.sound { q.length = std.num.max(until, std.num.min(finish, limit)) - show }
+    if keys.len() > 0 {
+        let k = keys.len() - 1
+        if t.sound {
+            k -= std.num.min(k, copy_lead(t))
+        } else if entry_in(t.kind, ["avc1", "avc3"]) {
+            let looked: u64 = 0
+            while k > 0 && !is_idr(t.setup, file.sample(q.track, keys[k])?)? {
+                looked += 1
+                fakes.push(keys[k])
+                check(looked < COPY_LOOK, "no keyframe found before the cut, re-encode the video")?
+                k -= 1
+            }
+        }
+        q.first = keys[k]
+        show -= starts[k]
+    }
+    q.end = last + 1
+    q.start = show
+    fakes
+}
+
+/// Takes the mark of a sync sample from the sample `i`.
+priv fn copy_unmark(mut t: mp4read.TrackInfo, i: u64) {
+    if t.keys.len() == 0 { t.keys = [true for _ in t.spans] }
+    t.keys[i] = false
+}
+
+/// Ends uncompressed sound at the moment where `q` ends, because players do not trim it by the edit list.
+priv fn copy_shorten(mut t: mp4read.TrackInfo, q: CopyPick) {
+    let .Some(format) = t.pcm else { return }
+    let last = q.end - 1
+    let before = copy_moments(t, q.first, last)
+    let until = q.start + q.length
+    if until <= before || until - before >= t.deltas[last] { return }
+    t.deltas[last] = until - before
+    t.spans[last].size = t.deltas[last] * format.bytes * t.channels
+}
+
+/// Whether the pick keeps pictures that show after its end, because earlier ones need them.
+pub fn copy_trails(files: [mp4read.TrackFile], p: CopyPick) -> bool {
+    let t = files[p.file].tracks[p.track]
+    let at: u64 = 0
+    for i in p.first..p.end {
+        if copy_shown(t, at, i) >= p.start + p.length { return true }
+        at += t.deltas[i]
+    }
+    false
+}
+
+/// A track of AAC packets in memory, for `copy_tracks`. It plays without its priming and its padding.
+pub fn copy_held(a: mp4read.Audio) -> mp4read.TrackFile fails { Error, mp4read.Error } {
+    check(a.packets.len() > 0, "audio track is empty")?
+    check(a.rate > 0, "bad audio sample rate")?
+    let total = a.packets.len() * AAC_FRAME
+    let start = convert(a.delay_ns, NS, a.rate, false)
+    let rest = convert(a.padding_ns, NS, a.rate, false)
+    check(start < total && rest < total - start, "invalid AAC trim")?
+    let bytes: Vec<u8> = []
+    let spans = Vec.with_capacity<mp4read.Span>(a.packets.len())
+    for p in a.packets {
+        spans.push(mp4read.Span { at: bytes.len(), size: p.len() })
+        bytes.push_bytes(p)
+    }
+    let t = mp4read.TrackInfo {
+        sound: true, scale: a.rate, language: 0x55C4, name: std.slice.to_vec(std.bytes.of_str("SoundHandler")),
+        entry: [], kind: std.slice.to_vec(std.bytes.of_str("mp4a")),
+        setup: audio_setup(a), setup_kind: std.slice.to_vec(std.bytes.of_str("esds")),
+        rate: a.rate, channels: a.channels, pcm: .None, mask: 0, matrix: [], shown_width: 0, shown_height: 0,
+        enabled: true, spans, deltas: [AAC_FRAME for _ in a.packets], shifts: [], keys: [],
+        wait: 0, start, length: total - start - rest,
+    }
+    mp4read.track_held(move t, move bytes)?
+}
+
+/// How many packets the first one that plays needs before it.
+priv fn copy_lead(t: mp4read.TrackInfo) -> u64 {
+    if t.pcm.is_some() || entry_in(t.kind, ["fLaC", "alac"]) { return 0 }
+    if entry_is(t.kind, "Opus") { return COPY_LEAD[2] }
+    let object = t.object_type()
+    if entry_is(t.kind, ".mp3") || object == 0x69 || object == 0x6B { return COPY_LEAD[1] }
+    COPY_LEAD[0]
+}
+
+/// Samples of one track that are together in the file.
+@derive(Copy)
+priv struct CopyChunk {
+    pick: u64
+    first: u64
+    end: u64
+    size: u64
+    /// When its first sample is decoded, in microseconds of the movie.
+    time: i64
+}
+
+/// Cuts the samples of a pick into chunks.
+priv fn copy_chunks(t: mp4read.TrackInfo, p: CopyPick, pick: u64) -> Vec<CopyChunk> {
+    let out: Vec<CopyChunk> = []
+    let at: u64 = 0
+    let shift = convert(p.wait, t.scale, 1000000, false).to_i64() - convert(p.start, t.scale, 1000000, false).to_i64()
+    for i in p.first..p.end {
+        let time = convert(at, t.scale, 1000000, false).to_i64() + shift
+        let size = t.spans[i].size
+        let n = out.len()
+        if n > 0 && time - out[n - 1].time < COPY_SPAN && out[n - 1].size + size <= COPY_CHUNK {
+            out[n - 1].end = i + 1
+            out[n - 1].size += size
+        } else {
+            out.push(CopyChunk { pick, first: i, end: i + 1, size, time })
+        }
+        at += t.deltas[i]
+    }
+    out
+}
+
+/// Puts the chunks of all tracks in the order of their times. The first track goes first when two are
+/// the same.
+priv fn copy_order(chunks: [Vec<CopyChunk>]) -> Vec<CopyChunk> {
+    let out: Vec<CopyChunk> = []
+    let next: Vec<u64> = [0 for _ in chunks]
+    loop {
+        let best: Option<u64> = .None
+        for k in 0..chunks.len() {
+            if next[k] == chunks[k].len() { continue }
+            let sooner = if best is .Some(b) { chunks[k][next[k]].time < chunks[b][next[b]].time } else { true }
+            if sooner { best = .Some(k) }
+        }
+        let .Some(k) = best else { break }
+        out.push(chunks[k][next[k]])
+        next[k] += 1
+    }
+    out
+}
+
+/// Writes the picked tracks to a new file at `path` and returns its size. The first picked track of
+/// each kind plays by default when none of them does so in its own file.
+///
+/// The file must not exist, and nothing is left of it when this fails. Memory is needed for the tables,
+/// and for 64 MiB of samples at most. A codec that the new file cannot hold is refused before anything
+/// is written.
+pub fn copy_tracks(files: [mp4read.TrackFile], picks: [CopyPick], form: CopyForm, path: str) -> u64
+    needs { std.sys.Fs } fails { Error, mp4read.Error, std.sys.IoError }
+{
+    copy_tracks_as(files, picks, form, path, MAX_32)?
+}
+
+/// Like `copy_tracks`. A file of more than `limit` bytes gets 64-bit offsets, so tests can have them in
+/// small files.
+priv fn copy_tracks_as(files: [mp4read.TrackFile], picks: [CopyPick], form: CopyForm, path: str, limit: u64) -> u64
+    needs { std.sys.Fs } fails { Error, mp4read.Error, std.sys.IoError }
+{
+    if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    check(picks.len() > 0, "no tracks to copy")?
+    let each = Vec.with_capacity<Vec<CopyChunk>>(picks.len())
+    for k in 0..picks.len() { each.push(copy_chunks(files[picks[k].file].tracks[picks[k].track], picks[k], k)) }
+    let order = copy_order(each)
+    let head = copy_head(files, picks, form, order, limit)?
+    let total = head.len()
+    for c in order { total += c.size }
+
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer remove_quiet(path)
+    try {
+        std.sys.Fs.write_all(fd, head)?
+        for c in order {
+            let p = picks[c.pick]
+            let i = c.first
+            while i < c.end {
+                let end = copy_near(files[p.file].tracks[p.track].spans, i, c.end)
+                std.sys.Fs.write_all(fd, copy_media(files[p.file], p.track, i, end)?)?
+                i = end
+            }
+        }
+    } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    std.sys.Fs.close(move fd)?
+    total
+}
+
+/// Where the samples end that are read together with the one at `i`: those that follow it closely in
+/// the source.
+priv fn copy_near(spans: [mp4read.Span], i: u64, limit: u64) -> u64 {
+    let from = spans[i].at
+    let to = from + spans[i].size
+    let used = spans[i].size
+    let end = i + 1
+    while end < limit {
+        let s = spans[end]
+        if s.at < to { break }
+        let all = s.at + s.size - from
+        used += s.size
+        if all > 2 * used + 65536 || all > 2 * COPY_CHUNK { break }
+        to = s.at + s.size
+        end += 1
+    }
+    end
+}
+
+/// The samples from `first` to `end` without what is between them.
+priv fn copy_media(file: mp4read.TrackFile, track: u64, first: u64, end: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError }
+{
+    let spans = file.tracks[track].spans
+    let from = spans[first].at
+    let last = spans[end - 1]
+    let d = file.bytes(from, last.at + last.size - from)?
+    let used: u64 = 0
+    for k in first..end { used += spans[k].size }
+    if used == d.len() { return d }
+    let out = Vec.with_capacity<u8>(used)
+    for k in first..end { out.push_bytes(d[spans[k].at - from..spans[k].at - from + spans[k].size]) }
+    out
+}
+
+/// Everything before the media data.
+priv fn copy_head(files: [mp4read.TrackFile], picks: [CopyPick], form: CopyForm, order: [CopyChunk], limit: u64) -> Vec<u8> fails { Error } {
+    let scales = [files[p.file].tracks[p.track].scale for p in picks]
+    let clock = copy_clock(scales)
+    let media: u64 = 0
+    for c in order { media += c.size }
+    let o: Vec<u8> = []
+    let tables = copy_moov(mut o, files, picks, form, order, clock, false)?
+    let long = o.len() + 8 + media > limit
+    if long {
+        o = []
+        tables = copy_moov(mut o, files, picks, form, order, clock, true)?
+    }
+    check(o.len() <= MAX_32, "tables are too large")?
+    let at = o.len() + if long { 16u64 } else { 8u64 }
+    for c in order {
+        let table = tables[c.pick]
+        if long { o.put_u64_be(table, at) } else { o.put_u32_be(table, at.to_u32()) }
+        tables[c.pick] = table + if long { 8u64 } else { 4u64 }
+        at += c.size
+    }
+    // A size of one says that the real one follows the name.
+    put(mut o, if long { 1 } else { media + 8 }, 4)
+    o.push_bytes(std.bytes.of_str("mdat"))
+    if long { put(mut o, media + 16, 8) }
+    o
+}
+
+/// The least common multiple of the track clocks, or microseconds when that is too fine.
+priv fn copy_clock(scales: [u64]) -> u64 {
+    let out: u64 = 1
+    for s in scales {
+        let a = out
+        let b = s
+        while b != 0 {
+            let r = a % b
+            a = b
+            b = r
+        }
+        // Both are below 2^32.
+        out = out / a * s
+        if out > COPY_CLOCK { return 1000000 }
+    }
+    // Players count in milliseconds or finer.
+    while out < 1000 { out *= 10 }
+    out
+}
+
+/// Whether the pick `k` is one that players turn on. When no track of its kind is, the first one is.
+priv fn copy_enabled(files: [mp4read.TrackFile], picks: [CopyPick], k: u64) -> bool {
+    let sound = files[picks[k].file].tracks[picks[k].track].sound
+    let first: Option<u64> = .None
+    for i in 0..picks.len() {
+        let t = files[picks[i].file].tracks[picks[i].track]
+        if t.sound != sound { continue }
+        if t.enabled { return files[picks[k].file].tracks[picks[k].track].enabled }
+        if first.is_none() { first = .Some(i) }
+    }
+    first == .Some(k)
+}
+
+/// The ftyp and moov boxes. Returns where the chunk offsets of each track are.
+priv fn copy_moov(mut o: Vec<u8>, files: [mp4read.TrackFile], picks: [CopyPick], form: CopyForm, order: [CopyChunk], clock: u64, long: bool) -> Vec<u64> fails { Error } {
+    copy_brand(mut o, files, picks, form)
+    let moov = open(mut o, "moov")
+    let longest: u64 = 0
+    for p in picks { longest = std.num.max(longest, copy_length(p, files[p.file].tracks[p.track].scale, clock)) }
+    let mvhd = open_header(mut o, "mvhd", 0, [clock], longest)
+    // Normal speed and volume.
+    put(mut o, 0x10000, 4)
+    put(mut o, 0x100, 2)
+    put(mut o, 0, 2)
+    put(mut o, 0, 8)
+    put_matrix(mut o)
+    for _ in 0..3 { put(mut o, 0, 8) }
+    put(mut o, picks.len() + 1, 4)
+    close(mut o, mvhd)
+    let sounds: u64 = 0
+    for p in picks { if files[p.file].tracks[p.track].sound { sounds += 1 } }
+    let tables = Vec.with_capacity<u64>(picks.len())
+    for k in 0..picks.len() {
+        let p = picks[k]
+        let t = files[p.file].tracks[p.track]
+        let entry = copy_entry(t, files[p.file].quicktime, form.quicktime)?
+        let trak = open(mut o, "trak")
+        let tkhd = open_header(mut o, "tkhd", if copy_enabled(files, picks, k) { 3 } else { 2 }, [k + 1, 0], copy_length(p, t.scale, clock))
+        put(mut o, 0, 8)
+        // Sound tracks are choices for each other when there is more than one.
+        put(mut o, if t.sound && sounds > 1 { 1 } else { 0 }, 4)
+        put(mut o, if t.sound { 0x100 } else { 0 }, 2)
+        put(mut o, 0, 2)
+        if t.sound { put_matrix(mut o) } else { o.push_bytes(t.matrix) }
+        put(mut o, if t.sound { 0 } else { t.shown_width }, 4)
+        put(mut o, if t.sound { 0 } else { t.shown_height }, 4)
+        close(mut o, tkhd)
+        put_copy_edits(mut o, t, p, clock)
+        tables.push(put_copy_media(mut o, t, p, k, entry, order, form.quicktime, long)?)
+        close(mut o, trak)
+    }
+    o.push_bytes(form.extra)
+    close(mut o, moov)
+    tables
+}
+
+priv fn copy_brand(mut o: Vec<u8>, files: [mp4read.TrackFile], picks: [CopyPick], form: CopyForm) {
+    if form.quicktime {
+        qt_brand(mut o)
+        return
+    }
+    let avc = false
+    let av1 = false
+    for p in picks {
+        let kind = files[p.file].tracks[p.track].kind
+        if entry_in(kind, ["avc1", "avc3"]) { avc = true }
+        if entry_is(kind, "av01") { av1 = true }
+    }
+    let ftyp = open(mut o, "ftyp")
+    o.push_bytes(std.bytes.of_str(if form.sound_only { "M4A " } else { "isom" }))
+    put(mut o, 512, 4)
+    o.push_bytes(std.bytes.of_str(if form.sound_only { "M4A isomiso2" } else if av1 { "isomav01iso2" } else { "isomiso2" }))
+    if avc { o.push_bytes(std.bytes.of_str("avc1")) }
+    o.push_bytes(std.bytes.of_str(if form.sound_only { "mp42" } else { "mp41" }))
+    close(mut o, ftyp)
+}
+
+/// How long the pick takes up the movie, with the wait in front.
+priv fn copy_length(p: CopyPick, scale: u64, clock: u64) -> u64 {
+    convert(p.wait, scale, clock, false) + convert(p.length, scale, clock, true)
+}
+
+/// How far the shifts of the pick are moved up so that none is negative.
+priv fn copy_bias(t: mp4read.TrackInfo, p: CopyPick) -> u64 {
+    if t.shifts.len() == 0 { return 0 }
+    let least: i64 = 0
+    for i in p.first..p.end { least = std.num.min(least, t.shifts[i]) }
+    (0 - least).to_u64()
+}
+
+priv fn put_copy_edits(mut o: Vec<u8>, t: mp4read.TrackInfo, p: CopyPick, clock: u64) {
+    let wait = convert(p.wait, t.scale, clock, false)
+    let length = convert(p.length, t.scale, clock, true)
+    let start = p.start + copy_bias(t, p)
+    let wide = wait > MAX_32 || length > MAX_32 || start > MAX_32
+    let size: u64 = if wide { 8 } else { 4 }
+    let edts = open(mut o, "edts")
+    let elst = open_full(mut o, "elst", if wide { 1 } else { 0 }, 0)
+    put(mut o, if wait > 0 { 2 } else { 1 }, 4)
+    if wait > 0 {
+        put(mut o, wait, size)
+        // A start of -1 shows nothing.
+        for _ in 0..size { put(mut o, 255, 1) }
+        put(mut o, 0x10000, 4)
+    }
+    put(mut o, length, size)
+    put(mut o, start, size)
+    put(mut o, 0x10000, 4)
+    close(mut o, elst)
+    close(mut o, edts)
+}
+
+/// The mdia box. Returns where the chunk offsets are.
+priv fn put_copy_media(
+    mut o: Vec<u8>, t: mp4read.TrackInfo, p: CopyPick, pick: u64, entry: [u8], order: [CopyChunk], quicktime: bool, long: bool,
+) -> u64 fails { Error } {
+    let mdia = open(mut o, "mdia")
+    let total: u64 = 0
+    for i in p.first..p.end { total += t.deltas[i] }
+    let mdhd = open_header(mut o, "mdhd", 0, [t.scale], total)
+    put(mut o, copy_language(t.language, quicktime), 2)
+    put(mut o, 0, 2)
+    close(mut o, mdhd)
+    put_copy_name(mut o, t, quicktime)
+    let minf = open(mut o, "minf")
+    let head = open_full(mut o, if t.sound { "smhd" } else { "vmhd" }, 0, if t.sound { 0 } else { 1 })
+    put(mut o, 0, if t.sound { 4 } else { 8 })
+    close(mut o, head)
+    if quicktime { qt_data_handler(mut o) }
+    let dinf = open(mut o, "dinf")
+    let dref = open_full(mut o, "dref", 0, 0)
+    put(mut o, 1, 4)
+    // The media data is in this file.
+    let url = open_full(mut o, "url ", 0, 1)
+    close(mut o, url)
+    close(mut o, dref)
+    close(mut o, dinf)
+    let stbl = open(mut o, "stbl")
+    let stsd = open_full(mut o, "stsd", 0, 0)
+    put(mut o, 1, 4)
+    o.push_bytes(entry)
+    close(mut o, stsd)
+    put_copy_times(mut o, t, p)
+    let at = put_copy_places(mut o, t, p, pick, order, long)?
+    put_copy_roll(mut o, t, p)
+    close(mut o, stbl)
+    close(mut o, minf)
+    close(mut o, mdia)
+    at
+}
+
+/// The hdlr box with the name that the track has. QuickTime counts the letters in front and MP4 ends
+/// them with a zero.
+priv fn put_copy_name(mut o: Vec<u8>, t: mp4read.TrackInfo, quicktime: bool) {
+    let hdlr = open_full(mut o, "hdlr", 0, 0)
+    if quicktime { o.push_bytes(std.bytes.of_str("mhlr")) } else { put(mut o, 0, 4) }
+    o.push_bytes(std.bytes.of_str(if t.sound { "soun" } else { "vide" }))
+    put(mut o, 0, 8)
+    put(mut o, 0, 4)
+    let name = if t.name.len() > 0 { t.name.clone() } else { std.slice.to_vec(std.bytes.of_str(if t.sound { "SoundHandler" } else { "VideoHandler" })) }
+    name.truncate(255)
+    if quicktime { put(mut o, name.len(), 1) }
+    o.push_bytes(name)
+    if !quicktime { put(mut o, 0, 1) }
+    close(mut o, hdlr)
+}
+
+/// The stts, ctts and stss boxes.
+priv fn put_copy_times(mut o: Vec<u8>, t: mp4read.TrackInfo, p: CopyPick) {
+    if t.pcm.is_some() {
+        // Each moment is a sample of one tick.
+        let stts = open_full(mut o, "stts", 0, 0)
+        put(mut o, 1, 4)
+        put(mut o, copy_moments(t, p.first, p.end), 4)
+        put(mut o, 1, 4)
+        close(mut o, stts)
+        return
+    }
+    put_runs(mut o, "stts", t.deltas[p.first..p.end])
+    if t.shifts.len() > 0 {
+        let bias = copy_bias(t, p).to_i64()
+        let shifts = [(s + bias).to_u64() for s in t.shifts[p.first..p.end]]
+        // Shifts that are all zero say nothing.
+        let any = false
+        for s in shifts { if s != 0 { any = true } }
+        if any { put_runs(mut o, "ctts", shifts) }
+    }
+    if t.keys.len() == 0 { return }
+    let keys = [i - p.first + 1 for i in p.first..p.end if t.keys[i]]
+    if keys.len() == p.end - p.first { return }
+    let stss = open_full(mut o, "stss", 0, 0)
+    put(mut o, keys.len(), 4)
+    for k in keys { put(mut o, k, 4) }
+    close(mut o, stss)
+}
+
+/// Moments of uncompressed sound in the pieces from `first` to `end`.
+priv fn copy_moments(t: mp4read.TrackInfo, first: u64, end: u64) -> u64 {
+    let sum: u64 = 0
+    for i in first..end { sum += t.deltas[i] }
+    sum
+}
+
+/// The stsc, stsz and chunk offset boxes. Returns where the offsets start.
+priv fn put_copy_places(mut o: Vec<u8>, t: mp4read.TrackInfo, p: CopyPick, pick: u64, order: [CopyChunk], long: bool) -> u64 fails { Error } {
+    let counts = [if t.pcm.is_some() { copy_moments(t, c.first, c.end) } else { c.end - c.first } for c in order if c.pick == pick]
+    let stsc = open_full(mut o, "stsc", 0, 0)
+    let count_at = o.len()
+    put(mut o, 0, 4)
+    let runs: u64 = 0
+    for i in 0..counts.len() {
+        if i > 0 && counts[i] == counts[i - 1] { continue }
+        put(mut o, i + 1, 4)
+        put(mut o, counts[i], 4)
+        put(mut o, 1, 4)
+        runs += 1
+    }
+    o.put_u32_be(count_at, runs.to_u32())
+    close(mut o, stsc)
+    let stsz = open_full(mut o, "stsz", 0, 0)
+    if t.pcm is .Some(format) {
+        let moments = copy_moments(t, p.first, p.end)
+        check(moments <= 0xFFFFFFFF, "audio track is too long")?
+        put(mut o, format.bytes * t.channels, 4)
+        put(mut o, moments, 4)
+    } else {
+        put(mut o, 0, 4)
+        put(mut o, p.end - p.first, 4)
+        for i in p.first..p.end { put(mut o, t.spans[i].size, 4) }
+    }
+    close(mut o, stsz)
+    let offsets = open_full(mut o, if long { "co64" } else { "stco" }, 0, 0)
+    put(mut o, counts.len(), 4)
+    let at = o.len()
+    for _ in counts { put(mut o, 0, if long { 8 } else { 4 }) }
+    close(mut o, offsets)
+    at
+}
+
+/// Says how many packets a player must decode before the first one that it wants to play.
+priv fn put_copy_roll(mut o: Vec<u8>, t: mp4read.TrackInfo, p: CopyPick) {
+    let object = t.object_type()
+    if entry_is(t.kind, "mp4a") && object != 0x69 && object != 0x6B {
+        put_roll(mut o, p.end - p.first, 1)
+    } else if entry_is(t.kind, "Opus") {
+        // 80 ms at the 48000 Hz that Opus always counts in.
+        let step = std.num.max(t.deltas[p.first], 120)
+        put_roll(mut o, p.end - p.first, (3840 + step - 1) / step)
+    }
+}
+
+/// QuickTime's numbers for languages, in the order of their numbers.
+const COPY_LANGUAGES: [str; 24] = [
+    "eng", "fra", "ger", "ita", "dut", "sve", "spa", "dan", "por", "nor", "heb", "jpn", "ara", "fin", "gre", "ice", "mlt", "tur",
+    "hr ", "chi", "urd", "hin", "tha", "kor",
+]
+
+/// The language code for the other kind of file. QuickTime has numbers of its own below 0x400, and both
+/// have three letters in 15 bits otherwise.
+priv fn copy_language(code: u64, quicktime: bool) -> u64 {
+    let unknown: u64 = if quicktime { 0x7FFF } else { 0x55C4 }
+    if code == 0x7FFF || code == 0x55C4 { return unknown }
+    if code < 0x400 {
+        if quicktime { return code }
+        if code >= COPY_LANGUAGES.len() || code == 18 { return unknown }
+        return copy_letters(COPY_LANGUAGES[code])
+    }
+    if quicktime { for k in 0..COPY_LANGUAGES.len() { if k != 18 && copy_letters(COPY_LANGUAGES[k]) == code { return k } } }
+    code
+}
+
+/// Three letters as five bits each.
+priv fn copy_letters(name: str) -> u64 {
+    let out: u64 = 0
+    for b in std.bytes.of_str(name) { out = out << 5 | (b & 31).to_u64() }
+    out
+}

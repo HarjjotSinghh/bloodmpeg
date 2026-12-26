@@ -160,6 +160,16 @@ def check_wav(work, source, label):
     assert got[1] == want[1], "samples differ"
 
 
+def check_wide_wav(work, source, label):
+    """Float sound and more than two channels, as FFmpeg reads the WAV file back."""
+    out, ref = work / f"{label}.wav", work / f"{label}.ref.wav"
+    bmpeg("-i", str(source), str(out))
+    ffmpeg("-i", str(source), "-vn", str(ref))
+    got, want = (ffmpeg("-i", str(p), "-f", "s16le", "-") for p in (out, ref))
+    assert probe(out, "a:0")[0]["channels"] == probe(ref, "a:0")[0]["channels"], "channels"
+    assert got == want, ("samples differ", len(got), len(want))
+
+
 def check_aac_wav(work, source, label):
     """AAC decodes to the same length and, within one step, to the same samples as FFmpeg."""
     out, ref = work / f"{label}.wav", work / f"{label}.ref.wav"
@@ -226,8 +236,12 @@ def check_rotation(work, source, label):
 
     assert rotation(out) == rotation(ref) and rotation(out) != [], (rotation(out), rotation(ref))
     same_video(out, ref, pixels_too=False)
-    # Decoding turned video is still refused, as it was for MP4.
-    bmpeg("-i", str(rotated), str(work / f"{label}.rot.mkv"), reject=True)
+    # Decoding turns the picture, as FFmpeg does by itself.
+    turned = work / f"{label}.rot.mkv"
+    bmpeg("-i", str(rotated), "-an", str(turned))
+    size = probe(turned)[0]
+    assert (size["width"], size["height"]) == (96, 160), (size["width"], size["height"])
+    assert pixels(turned) == pixels(rotated), "turned pixels differ"
 
 
 def check_timecode(work, source, label):
@@ -238,20 +252,25 @@ def check_timecode(work, source, label):
     check_aac_wav(work, stamped, f"{label}_tc")
 
 
+def check_pcm_copy(work, source, label):
+    """Uncompressed sound next to video goes into MP4 as it is, in the packets of FFmpeg."""
+    check_copy(work, source, label)
+    out, ref = work / f"{label}.copy.mp4", work / f"{label}.ref.mp4"
+    a, b = probe(out, "a:0")[0], probe(ref, "a:0")[0]
+    for key in ("codec_name", "codec_tag_string", "channels", "channel_layout", "sample_rate"):
+        assert a.get(key) == b.get(key), (key, a.get(key), b.get(key))
+
+
 def check_refusals(work, aac, bframes):
-    bad = {}
-    bad["float"] = make(work, "float.mov", audio="pcm_f32le", video=False)
-    bad["six"] = make(work, "six.mov", audio="pcm_s16le", video=False, options=["-ac", "6"])
-    for name, path in bad.items():
-        bmpeg("-i", str(path), str(work / f"{name}.wav"), reject=True)
     data = aac.read_bytes()
     for name, cut in (("half", len(data) // 2), ("tail", len(data) - 100), ("head", 20), ("zero", 0)):
         broken = work / f"{name}.broken.mov"
         broken.write_bytes(data[:cut])
         bmpeg("-i", str(broken), "-c", "copy", str(work / f"{name}.out.mp4"), reject=True)
-    # A video copy with PCM sound that cannot be copied into MP4 says so.
-    pcm = work / "pcm_video.mov"
-    bmpeg("-i", str(pcm), "-c", "copy", str(work / "pcm_copy.mp4"), reject=True)
+    # FFmpeg has no way to write 8-bit sound into MP4 either.
+    small = make(work, "pcm_small.mov", audio="pcm_u8")
+    bmpeg("-i", str(small), "-c", "copy", str(work / "pcm_small.mp4"), reject=True)
+    assert not (work / "pcm_small.mp4").exists()
 
 
 def tests(work):
@@ -275,6 +294,10 @@ def tests(work):
     for codec in ("pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s32le", "pcm_u8", "pcm_s8"):
         source = make(work, f"{codec}.mov", audio=codec, video=False)
         yield f"{codec} sound to WAV", (lambda s=source, c=codec: check_wav(work, s, c))
+    for name, codec, channels in (("float", "pcm_f32le", "2"), ("six", "pcm_s16le", "6")):
+        source = make(work, f"{name}.mov", audio=codec, video=False, options=["-ac", channels])
+        yield f"{codec} sound with {channels} channels to WAV", (lambda s=source, n=name: check_wide_wav(work, s, n))
+    yield "PCM MOV with video copied to MP4", lambda: check_pcm_copy(work, pcm, "pcm_copy")
     yield "PCM MOV with video to WAV", lambda: check_wav(work, pcm, "pcm_video")
     yield "PCM MOV with video copied without audio", lambda: check_copy(work, pcm, "pcm_an", ("-c", "copy", "-an"), audio=False)
     yield "PCM MOV encoded to AAC", lambda: check_pcm_to_aac(work, pcm, "pcm_video")
