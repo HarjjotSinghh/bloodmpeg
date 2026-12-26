@@ -80,13 +80,57 @@ struct Damage {
 /// Rounds like FFmpeg when it goes from ticks to milliseconds or nanoseconds.
 fn scaled(ticks: u64, unit: u64, rate: u64) -> u64 { (ticks * unit + rate / 2) / rate }
 
-/// The number in the first Matroska element with this two-byte ID, or zero without one.
-fn element(d: [u8], id: [u8]) -> u64 {
-    let at = std.bytes.find(d, 0, d.len(), id)
-    if at >= d.len() { return 0 }
+const MISSING: u64 = 18446744073709551615
+
+/// Length in bytes of the EBML number that starts with `b`, which is 9 when `b` is zero.
+fn ebml_len(b: u8) -> u64 {
+    let n: u64 = 1
+    while n < 9 && (b.to_u64() & (0x80u64 >> (n - 1))) == 0 { n += 1 }
+    n
+}
+
+fn ebml_be(d: [u8], a: u64, b: u64) -> u64 {
     let v: u64 = 0
-    for i in 0..(d[at + 2] & 15).to_u64() { v = v * 256 + d[at + 3 + i].to_u64() }
+    for i in a..b { v = (v << 8) | d[i].to_u64() }
     v
+}
+
+/// Whether the Matroska element with this ID holds other elements that `ebml_find` looks into.
+fn ebml_master(id: u64) -> bool {
+    id == 0x18538067 || id == 0x1654AE6B || id == 0xAE || id == 0x1F43B675 || id == 0xA0
+}
+
+/// The number in the first element with this ID, found by walking element headers from `start` to
+/// `end` and looking only inside Segment, Tracks, TrackEntry, Cluster and BlockGroup. Packet data is
+/// skipped by its size, so bytes in it that look like an ID are never read. MISSING without one.
+fn ebml_find(d: [u8], start: u64, end: u64, id: u64) -> u64 {
+    let at = start
+    while at < end {
+        let id_len = ebml_len(d[at])
+        if id_len > 4 || at + id_len >= end { return MISSING }
+        let size_at = at + id_len
+        let size_len = ebml_len(d[size_at])
+        if size_len > 8 || size_at + size_len > end { return MISSING }
+        let body = size_at + size_len
+        let mask = (1u64 << (7 * size_len)) - 1
+        let size = ebml_be(d, size_at, body) & mask
+        // An unknown size runs to the end of its parent.
+        let stop = if size == mask || size > end - body { end } else { body + size }
+        let kind = ebml_be(d, at, size_at)
+        if kind == id { return ebml_be(d, body, stop) }
+        if ebml_master(kind) {
+            let found = ebml_find(d, body, stop, id)
+            if found != MISSING { return found }
+        }
+        at = stop
+    }
+    MISSING
+}
+
+/// The number in the first Matroska element with this ID, or zero without one.
+fn element(d: [u8], id: u64) -> u64 {
+    let found = ebml_find(d, 0, d.len(), id)
+    if found == MISSING { 0 } else { found }
 }
 
 /// Checks the audio track of file.mp4 against what FFmpeg says about it and its Matroska copy.
@@ -130,8 +174,8 @@ fn sound_matches(dir: str, a: mp4read.Audio)
     assert a.padding_ns == scaled(end, 1000000000, a.rate)
     // FFmpeg's own Matroska copy asks for the same.
     let mkv = std.sys.Fs.read("$dir/copy.mkv")?
-    assert element(mkv, b"\x56\xAA") == a.delay_ns
-    assert element(mkv, b"\x75\xA2") == a.padding_ns
+    assert element(mkv, 0x56AA) == a.delay_ns
+    assert element(mkv, 0x75A2) == a.padding_ns
 }
 
 /// Checks every returned field against what FFmpeg says about the same file.
@@ -767,8 +811,8 @@ test "apple's gapless tag" {
         std.sys.Fs.write("$dir/tagged.m4a", d)?
         ffmpeg(dir, "-i tagged.m4a -c copy tagged.mkv")?
         let mkv = std.sys.Fs.read("$dir/tagged.mkv")?
-        assert element(mkv, b"\x56\xAA") == a.delay_ns
-        assert element(mkv, b"\x75\xA2") == a.padding_ns
+        assert element(mkv, 0x56AA) == a.delay_ns
+        assert element(mkv, 0x75A2) == a.padding_ns
         assert mp4read.extract_audio(tagged(bare, " 00000000 00000840 00000064 000000000000b75c"))?.delay_ns == a.delay_ns
         // Numbers that do not add up, keep nothing, are not numbers or are missing.
         for numbers in [
@@ -787,6 +831,37 @@ test "apple's gapless tag" {
         let edited = std.sys.Fs.read("$dir/edited.m4a")?
         same_sound(mp4read.extract_audio(tagged(edited, good))?, mp4read.extract_audio(edited)?)
     }
+}
+
+/// One Matroska element with a one-byte size, so the body must be shorter than 127 bytes.
+fn ebml_element(id: [u8], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(id)
+    out.push(0x80 | body.len().to_u8())
+    out.push_bytes(body)
+    out
+}
+
+test "bytes inside packets are not read as Matroska elements" {
+    // A block whose data holds both IDs, each followed by a size and a number, ahead of the real ones.
+    let stray = ebml_element(b"\xA3", b"\x56\xAA\x84\x00\x00\x00\x07\x75\xA2\x84\x00\x00\x00\x09")
+    let padding = ebml_element(b"\xA0", ebml_element(b"\x75\xA2", b"\x01\x23"))
+    let cluster: Vec<u8> = []
+    cluster.push_bytes(stray)
+    cluster.push_bytes(padding)
+    let delay = ebml_element(b"\xAE", ebml_element(b"\x56\xAA", b"\x80\x00"))
+    let segment: Vec<u8> = []
+    segment.push_bytes(ebml_element(b"\x1F\x43\xB6\x75", cluster))
+    segment.push_bytes(ebml_element(b"\x16\x54\xAE\x6B", delay))
+    let file = ebml_element(b"\x18\x53\x80\x67", segment)
+    assert element(file, 0x56AA) == 0x8000
+    assert element(file, 0x75A2) == 0x0123
+    // Without the real elements nothing is found, however much the data looks like them.
+    let bare = ebml_element(b"\x18\x53\x80\x67", ebml_element(b"\x1F\x43\xB6\x75", stray))
+    assert element(bare, 0x56AA) == 0
+    assert element(bare, 0x75A2) == 0
+    assert element(b"", 0x56AA) == 0
+    assert element(b"\x00\x00\x00", 0x56AA) == 0
 }
 
 test "audio comes out whatever the video is" {
