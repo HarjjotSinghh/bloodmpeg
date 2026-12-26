@@ -108,6 +108,7 @@ ffmpeg("-i", "s16.wav", "-c:a", "aac", "a.aac")
 ffmpeg("-i", "s16.wav", "-c:a", "ac3", "a.ac3")
 ffmpeg("-i", "s16.wav", "-ar", "48000", "-c:a", "libopus", "a.opus")
 ffmpeg("-i", "a.mp4", "-an", "-pix_fmt", "yuv420p", "a.y4m")
+ffmpeg("-i", "a.mp4", "-an", "-c:v", "copy", "a.h264")
 for path in ("s16.wav", "a.wav", "a.flac", "a.mp3", "a.aac", "a.ac3", "a.opus", "a.mp4", "a.mkv"):
     if bmpeg("-y", "-i", path, "-vn", "-c:a", "pcm_s16le", "direct.wav").returncode:
         check(path + " by name", False, "refused")
@@ -115,7 +116,7 @@ for path in ("s16.wav", "a.wav", "a.flac", "a.mp3", "a.aac", "a.ac3", "a.opus", 
     for dash in ("-", "pipe:0", "pipe:"):
         if ran(f"{path} through {dash}", bmpeg("-y", "-i", dash, "-vn", "-c:a", "pcm_s16le", "piped.wav", data=Path(path).read_bytes())):
             check(f"{path} through {dash} is the same", Path("piped.wav").read_bytes() == Path("direct.wav").read_bytes())
-for path in ("a.mp4", "a.mkv", "a.avi", "a.y4m"):
+for path in ("a.mp4", "a.mkv", "a.avi", "a.y4m", "a.h264"):
     ran(path + " by name", bmpeg("-y", "-i", path, "-an", "direct.y4m"))
     if ran(f"{path} through a pipe", bmpeg("-y", "-i", "-", "-an", "piped.y4m", data=Path(path).read_bytes())):
         check(f"{path} through a pipe is the same", Path("piped.y4m").read_bytes() == Path("direct.y4m").read_bytes())

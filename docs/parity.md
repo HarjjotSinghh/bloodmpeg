@@ -10,6 +10,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MP4 stream copy over 256 MiB | done | `timeline.py` | |
 | MP4 cuts between keyframes | done | `edit_cuts.py`, `large_cuts.py`, `mp4_edits.py` | Written with an edit list like FFmpeg, and read back with the hidden pictures left out |
 | HEVC in MP4, from MP4 or Annex B | done | `hevc_mp4.py` | Annex B with B-frames gets real display times, FFmpeg writes pts equal to dts |
+| Raw H.264 and HEVC input | done | `raw_video.py`, `raw_sound.py` | `.h264`, `.264`, `.avc`, `.h26l`, `.hevc` and `.h265` files or `-f h264` and `-f hevc`, also from standard input, with `-r` and `-framerate`. Decoded, encoded or copied. Copies with B-frames get real display times, where FFmpeg writes broken ones. Up to 256 MiB, and the stream has to start with an IDR picture |
 | Fragmented MP4 output | done | `e2e.py` streaming | |
 | Fragmented MP4 input | done | `fragmented_input.py`, `mp4_tracks.py`, `workflows.py` | Files of any size. From a URL up to 256 MiB |
 | MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |

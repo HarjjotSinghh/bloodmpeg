@@ -1,0 +1,214 @@
+namespace app
+
+// Annex B inputs have no container clock. Use the sequence timing when present and
+// make one MP4 sample per frame, in decode order, with a separate presentation clock.
+
+/// Input -r sets the clock even when the sequence specified its own rate.
+fn annexb_rate(num: u64, den: u64, fallback: str, forced: str) -> TimingRate fails { Problem } {
+    if !forced.is_empty() { return timing_rate(forced)? }
+    if num > 0 && den > 0 {
+        let rate = probe_ratio(num, den)
+        return timing_ratio(rate.num, rate.den, "sequence timing")?
+    }
+    if !fallback.is_empty() { return timing_rate(fallback)? }
+    TimingRate { num: 25, den: 1 }
+}
+
+/// Offsets of access units. For raster-ordered slices first_mb_in_slice is zero
+/// (a leading one bit) only on the first slice. Prefix units belong to the next
+/// picture even in the absence of an access unit delimiter.
+fn annexb_starts(data: [u8]) -> Vec<u64> fails { Problem } {
+    let marks = ts_in_nals(data)
+    let starts: Vec<u64> = []
+    let first: u64 = 0
+    let picture = false
+    for i in 0..marks.len() / 2 {
+        let at = marks[2 * i]
+        let end = marks[2 * i + 1]
+        let kind = data[at] & 31
+        ts_in_need(data[at] & 128 == 0 && end > at + 1, "damaged H.264 NAL unit")?
+        let slice = kind == 1 || kind == 5
+        let prefix = (kind >= 6 && kind <= 9) || (kind >= 14 && kind <= 18)
+        if picture && (prefix || (slice && data[at + 1] & 128 != 0)) {
+            starts.push(first)
+            ts_in_need(starts.len() < TS_IN_MAX_UNITS, "too many H.264 pictures")?
+            first = at - 3
+            picture = false
+        }
+        if slice { picture = true }
+    }
+    if picture { starts.push(first) }
+    ts_in_need(!starts.is_empty(), "no H.264 pictures")?
+    starts
+}
+
+/// State of H.264 section 8.2.1. Each IDR begins an independent set of order counts.
+priv struct AnnexbOrder {
+    epoch: u64 = 0
+    high: i64 = 0
+    low: i64 = 0
+    number: u64 = 0
+    offset: u64 = 0
+}
+
+/// Type 1 counts completed cycles of reference pictures and then the steps
+/// of the current cycle. Damaged counts outside 32 bits wrap as in the decoder.
+@overflow(wrap)
+priv fn annexb_expected(c: avchead.Config, number: u64, reference: bool) -> i64 {
+    let count = c.poc_cycle.len()
+    let n = if !reference && number > 0 { number - 1 } else { number }
+    let value = if reference { 0i64 } else { c.poc_non_ref }
+    if count > 0 && n > 0 {
+        let cycle: i64 = 0
+        for step in c.poc_cycle { cycle += step }
+        value += (n / count).to_i64() * cycle
+        for j in 0..(n % count) { value += c.poc_cycle[j] }
+    }
+    value.to_i32().to_i64()
+}
+
+priv fn annexb_count(mut state: AnnexbOrder, c: avchead.Config, s: avchead.Slice) -> i64 {
+    if s.idr { state = AnnexbOrder { epoch: state.epoch + 1 } }
+    let top: i64 = 0
+    let bottom: i64 = 0
+    if c.poc_type == 0 {
+        let low = s.poc_lsb.to_i64()
+        let wrap = c.max_poc_lsb.to_i64()
+        let high = state.high
+        if state.low - low >= wrap / 2 { high += wrap }
+        else if low - state.low > wrap / 2 { high -= wrap }
+        if s.is_ref { state.high = high; state.low = low }
+        top = high + low
+        bottom = top + s.poc_delta[0]
+    } else {
+        if s.frame_num < state.number { state.offset += c.max_frame_num }
+        state.number = s.frame_num
+        let n = state.offset + s.frame_num
+        if c.poc_type == 1 {
+            top = annexb_expected(c, n, s.is_ref) + s.poc_delta[0]
+            bottom = top + c.poc_bottom + s.poc_delta[1]
+        } else {
+            top = 2 * n.to_i64() - (if s.is_ref { 0i64 } else { 1i64 })
+            bottom = top
+        }
+    }
+    let count = if s.field { if s.bottom { bottom } else { top } } else { std.num.min(top, bottom) }
+    for mark in s.marks {
+        if mark.op == 5 {
+            state = AnnexbOrder { epoch: state.epoch + 1, low: if s.bottom { 0 } else { top - count } }
+            return 0
+        }
+    }
+    count
+}
+
+/// Convert the epoch and signed order count of each packet into its display index.
+fn annexb_ranks(keys: [u64]) -> Vec<u64> fails { Problem } {
+    let sorted = keys.to_vec()
+    sorted.sort_u64()
+    let places: Map<u64, u64> = Map.new()
+    for i in 0..sorted.len() { places.insert(sorted[i], i) }
+    ts_in_need(places.len() == keys.len(), "duplicate H.264 picture order count")?
+    let ranks: Vec<u64> = Vec.with_capacity(keys.len())
+    for k in keys { ranks.push(places.get(k) ?? 0) }
+    ranks
+}
+
+/// Accept one frame or a complementary pair of fields per sample. Parameter
+/// sets repeated at a later keyframe remain in that sample for the decoder.
+priv fn annexb_packets(data: [u8], starts: [u64], config: [u8], mut packets: Vec<Vec<u8>>) -> Vec<u64>
+    fails { Problem, avchead.Error } {
+    let c = avchead.parse(config)?
+    let state = AnnexbOrder {}
+    let keys: Vec<u64> = []
+    let i: u64 = 0
+    while i < starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { data.len() }
+        let (packet, idr) = ts_in_avcc_unit(data[starts[i]..end])?
+        ts_in_need(i > 0 || idr, "H.264 input must start with an IDR picture")?
+        i += 1
+        if avchead.follow(c, packet)? is .Some(next) { c = next }
+        if avchead.starts_field(c, packet) && i < starts.len() {
+            let stop = if i + 1 < starts.len() { starts[i + 1] } else { data.len() }
+            let (second, _) = ts_in_avcc_unit(data[starts[i]..stop])?
+            if avchead.completes(c, packet, second) {
+                packet.push_bytes(second)
+                i += 1
+            }
+        }
+        let pictures = avchead.pictures(c, packet)?
+        let count = annexb_count(mut state, c, pictures[0][0])
+        if pictures.len() == 2 {
+            let other = annexb_count(mut state, c, pictures[1][0])
+            count = std.num.min(count, other)
+        }
+        ts_in_need(count >= -2147483648 && count <= 2147483647, "H.264 picture order count out of range")?
+        keys.push((state.epoch << 32) | (count + 2147483648).to_u64())
+        packets.push(move packet)
+    }
+    annexb_ranks(keys)?
+}
+
+/// Round absolute frame positions, so fractional rates do not accumulate error.
+fn annexb_tick(i: u64, rate: TimingRate) -> u64 {
+    (i * TS_IN_SCALE * rate.den + rate.num / 2) / rate.num
+}
+
+/// Shift both clocks far enough to hold negative decode timestamps in TsInMedia.
+/// The muxer subtracts origin again and puts the decode delay in an edit list.
+fn annexb_clock(ranks: [u64], rate: TimingRate) -> (Vec<u64>, Vec<u64>, u64) fails { Problem } {
+    let pts: Vec<u64> = []
+    let dts: Vec<u64> = []
+    let delay: u64 = 0
+    ts_in_need(annexb_tick(ranks.len(), rate) <= TS_IN_LONGEST, "raw H.264 video is too long")?
+    for i in 0..ranks.len() {
+        let shown = annexb_tick(ranks[i], rate)
+        let decoded = annexb_tick(i, rate)
+        if decoded > shown { delay = std.num.max(delay, decoded - shown) }
+        pts.push(shown)
+        dts.push(decoded)
+    }
+    for i in 0..pts.len() { pts[i] += delay }
+    (pts, dts, delay)
+}
+
+priv fn annexb_avc(data: [u8], fallback: str, forced: str) -> Vec<u8> fails { Problem } {
+    let starts = annexb_starts(data)?
+    let end = if starts.len() > 1 { starts[1] } else { data.len() }
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    old_avc_sets(data[0..end], mut sps, mut pps)?
+    ts_in_need(!sps.is_empty() && !pps.is_empty(), "missing H.264 parameter sets")?
+    let info = ts_in_sps(sps[0])?
+    let stream = ffp_stream("video", "h264")
+    let (_, fields) = ffp_avc_sps(mut stream, sps[0])?
+    let rate = annexb_rate(fields.num, 2 * fields.den, fallback, forced)?
+    let config = ts_in_config(sps, pps, info)?
+    let packets: Vec<Vec<u8>> = []
+    let ranks = try { annexb_packets(data, starts, config, mut packets)? }
+        catch { avchead.Error { reason } => fail Problem { message: "H.264: $reason" }, _ => ? }
+    let (pts, dts, origin) = annexb_clock(ranks, rate)?
+    let times_ms: Vec<u64> = [(p - origin + 45) / 90 for p in pts]
+    let frame_ns = (1000000000 * rate.den + rate.num / 2) / rate.num
+    let movie = mp4read.Movie { width: info.width, height: info.height, config, packets, times_ms, frame_ns, audio: .None }
+    ts_in_mux(TsInMedia { movie, pts, dts, origin, sound: [] }, .None)?
+}
+
+/// Reuse HEVC's native description and muxer when input timing options are present.
+priv fn annexb_hevc(data: [u8], fallback: str, forced: str) -> Vec<u8> fails { Problem } {
+    let d = try { hevc.describe(data)? }
+        catch { hevc.Error { reason } => fail Problem { message: "HEVC: $reason" } }
+    let rate = annexb_rate(d.rate_num, d.rate_den, fallback, forced)?
+    let video = hmux_stream(d, rate.num, rate.den)?
+    try { mp4write.mux_hevc(video, .None)? }
+        catch { mp4write.Error { reason } => fail Problem { message: "MP4 muxer: $reason" } }
+}
+
+fn annexb_write(name: str, temp: str, h265: bool, fallback: str, forced: str)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let data = load(name)?
+    let movie = if h265 { annexb_hevc(data, fallback, forced)? } else { annexb_avc(data, fallback, forced)? }
+    let fd = std.sys.Fs.open(temp, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, movie)?
+}
