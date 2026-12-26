@@ -109,6 +109,14 @@ CASES = [
     ("setsar=1", None, 0, 0),
     ("setsar=r=1/1", "setsar=1", 0, 0),
     ("setdar=ratio=dar", "null", 0, 0),
+    ("eq=contrast=1.3", None, 0, 0),
+    ("eq=brightness=0.1", None, 0, 0),
+    ("eq=contrast=0.7:brightness=-0.2", None, 0, 0),
+    ("eq=saturation=1.5", None, 0, 0),
+    ("eq=saturation=0", None, 0, 0),
+    ("eq=gamma=2.2", None, 0, 0),
+    ("eq=gamma=0.6:contrast=1.2:brightness=0.05:saturation=0.8", None, 0, 0),
+    ("eq=1.5:0.1:2:1.8", None, 0, 0),
     ("hflip,vflip", None, 0, 0),
     ("gray", "lutyuv=u=128:v=128", 0, 0),
     ("negate", None, 0, 0),
@@ -121,6 +129,7 @@ REFUSALS = [
     "transpose=4", "transpose=sideways", "crop=iw+2:ih", "crop=16:16:1:0", "crop=16:16:500:0",
     "crop=16:16:x=0:nope=1", "format=rgb24", "format=yuv444p", "format=gray|yuv420p", "drawbox=1:2:8:8:red@0.5",
     "drawbox=replace=1", "drawbox=4:2:8:8:red:-1", "drawbox=color=nonsense", "drawbox=1:2:3:4:red:1:0:9",
+    "eq=contrast=-1", "eq=gamma_r=2", "eq=saturation=4", "eq=brightness=2", "eq=eval=frame", "eq=bogus=1",
     "setsar=2", "setdar=16/9", "setsar=1:2:3", "setsar=bogus=1", "hflip=1", "scale=64:32,", "scale='iw/2",
 ]
 
