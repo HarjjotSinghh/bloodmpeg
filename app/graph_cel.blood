@@ -1,0 +1,432 @@
+namespace app
+
+// Pixel work of the filters that join or reshape pictures inside a filter graph.
+
+/// A picture inside a graph: planar 4:2:0 of any size, where an odd side rounds the chroma up.
+/// `alpha` has one byte for each luma pixel, or is empty for an opaque picture. `state` is what
+/// `hqdn3d` remembers for the next picture. `site` is where the chroma samples sit in a row,
+/// `SITE_LEFT` for pictures from H.264. A picture made of several takes the place of the first.
+/// `wide` is the chroma at full size when the picture comes straight from `xfade`, so that a
+/// second `xfade` does not scale it once more.
+struct Cel { w: u64, h: u64, pix: Vec<u8>, alpha: Vec<u8>, state: Vec<u16>, site: i64, wide: Vec<u8> }
+
+fn cel_new(w: u64, h: u64, move pix: Vec<u8>, site: i64) -> Cel { Cel { w, h, pix, alpha: [], state: [], site, wide: [] } }
+
+fn Cel.duplicate(c: Cel) -> Cel {
+    Cel { w: c.w, h: c.h, pix: c.pix.clone(), alpha: c.alpha.clone(), state: c.state.clone(), site: c.site, wide: c.wide.clone() }
+}
+
+fn Cel.bytes(c: Cel) -> u64 { c.pix.len() + c.alpha.len() + c.state.len() * 2 + c.wide.len() }
+
+/// Bytes of the three planes of a `w` by `h` picture.
+fn cel_size(w: u64, h: u64) -> u64 { w * h + (w + 1) / 2 * ((h + 1) / 2) * 2 }
+
+fn cel_blank(w: u64, h: u64, c: Yuv) -> Cel {
+    let pix = Vec.filled<u8>(w * h, c.y)
+    let chroma = (w + 1) / 2 * ((h + 1) / 2)
+    for _ in 0..chroma { pix.push(c.u) }
+    for _ in 0..chroma { pix.push(c.v) }
+    cel_new(w, h, move pix, SITE_CENTRE)
+}
+
+// BT.601 like `image_to_frame`, but with FFmpeg's chroma: pairs of pixels side by side are
+// averaged, then the bicubic scaler halves the rows and moves the samples to `site`. Both sides
+// are even.
+priv fn cel_image(rgb: [u8], w: u64, h: u64, site: i64) -> Vec<u8> {
+    let out = image_to_frame(rgb, w, h)
+    if h < 8 { return move out }
+    out.truncate(w * h)
+    for plane in 0..2 {
+        let half: Vec<u8> = Vec.with_capacity(w / 2 * h)
+        for i in 0..w / 2 * h {
+            let at = i * 6
+            let r = rgb[at].to_i64() + rgb[at + 3].to_i64()
+            let g = rgb[at + 1].to_i64() + rgb[at + 4].to_i64()
+            let b = rgb[at + 2].to_i64() + rgb[at + 5].to_i64()
+            let v = if plane == 0 { -9714 * r - 19070 * g + 28784 * b } else { 28784 * r - 24103 * g - 4681 * b }
+            half.push(((v + (128 << 17) + 65536) >> 17).to_u8())
+        }
+        scale_sited(half, 0, w / 2, h, w / 2, h / 2, SCALE_BICUBIC, SITE_CENTRE, site, mut out)
+    }
+    out
+}
+
+/// Turns RGB pixels and an alpha plane into a picture. Chroma averages 2x2 pixels, and an odd
+/// edge repeats its last pixel. Even sizes give what `image_to_frame` gives.
+fn cel_from_rgb(rgb: [u8], move alpha: Vec<u8>, w: u64, h: u64, site: i64) -> Cel {
+    if w % 2 == 0 && h % 2 == 0 { return Cel { w, h, pix: cel_image(rgb, w, h, site), alpha, state: [], site, wide: [] } }
+    let ew = w + w % 2
+    let eh = h + h % 2
+    let wide: Vec<u8> = Vec.with_capacity(ew * eh * 3)
+    for y in 0..eh {
+        let row = std.num.min(y, h - 1) * w * 3
+        wide.push_bytes(rgb[row..row + w * 3])
+        if ew != w { wide.push_bytes(rgb[row + w * 3 - 3..row + w * 3]) }
+    }
+    let even = cel_image(wide, ew, eh, site)
+    let pix: Vec<u8> = Vec.with_capacity(cel_size(w, h))
+    for y in 0..h { pix.push_bytes(even[y * ew..y * ew + w]) }
+    pix.push_bytes(even[ew * eh..even.len()])
+    Cel { w, h, pix, alpha, state: [], site, wide: [] }
+}
+
+// Filters that FFmpeg runs on formats without alpha drop it.
+priv fn cel_drops_alpha(filter: Filter) -> bool {
+    match filter { .Eq { .. } => true, .Unsharp { .. } => true, _ => false }
+}
+
+/// Runs a filter of `filter.blood`. The geometry filters and blurs treat alpha like luma.
+fn cel_each(move c: Cel, filter: Filter, from: Geometry, to: Geometry) -> Cel {
+    let Cel { pix, alpha, site, .. } = move c
+    let sited: Vec<Filter> = [filter.clone()]
+    if site == SITE_LEFT { filters_sited_left(mut sited) }
+    if !alpha.is_empty() {
+        if cel_drops_alpha(filter) { alpha = [] }
+        else {
+            let same = match filter {
+                .FlipX => false, .FlipY => false, .Crop { .. } => false, .Pad { .. } => false,
+                .Transpose(_) => false, .BoxBlur { .. } => false, .Gblur { .. } => false, .Rotate { .. } => false,
+                _ => true,
+            }
+            if !same {
+                // Alpha runs through the filter as the luma of a grey picture.
+                for _ in 0..from.w * from.h / 2 { alpha.push(128) }
+                // What a filter adds around the picture is solid.
+                let out = if filter is .Pad { x, y, size, .. } {
+                    transform(alpha, from, to, .Pad { x, y, size, y_: 255, u: 128, v: 128 })
+                } else if filter is .Rotate { angle, size, smooth, .. } {
+                    transform(alpha, from, to, .Rotate { angle, size, fill: Yuv { y: 255, u: 128, v: 128 }, smooth })
+                } else { transform(alpha, from, to, filter) }
+                out.truncate(to.w * to.h)
+                alpha = move out
+            }
+        }
+    }
+    Cel { w: to.w, h: to.h, pix: transform(pix, from, to, sited[0]), alpha, state: [], site, wide: [] }
+}
+
+fn cel_resize(move c: Cel, w: u64, h: u64, kernel: u64) -> Cel {
+    let out: Vec<u8> = Vec.with_capacity(cel_size(w, h))
+    scale_plane(c.pix, 0, c.w, c.h, w, h, kernel, mut out)
+    let base = c.w * c.h
+    let cw = (c.w + 1) / 2
+    let ch = (c.h + 1) / 2
+    for plane in 0..2 {
+        scale_sited(c.pix, base + plane * cw * ch, cw, ch, (w + 1) / 2, (h + 1) / 2, kernel, c.site, c.site, mut out)
+    }
+    let alpha: Vec<u8> = []
+    if !c.alpha.is_empty() { scale_plane(c.alpha, 0, c.w, c.h, w, h, kernel, mut alpha) }
+    Cel { w, h, pix: out, alpha, state: [], site: c.site, wide: [] }
+}
+
+/// Scales alpha by `p`; a picture without alpha counts as opaque. A negative `p` drops alpha.
+fn cel_veil(move c: Cel, p: f64) -> Cel {
+    if p < 0.0 { c.alpha = []; return c }
+    if c.alpha.is_empty() { c.alpha = Vec.filled<u8>(c.w * c.h, 255) }
+    let table: Vec<u8> = [clip8(hue_rint(p * i.to_f64())) for i in 0u64..256]
+    for a in mut c.alpha { a = table[a.to_u64()] }
+    c
+}
+
+// v / 255 rounded, as FFmpeg's FAST_DIV255.
+priv fn cel_div255(v: u64) -> u64 { ((v + 128) * 257) >> 16 }
+
+// The weight of the upper picture when the lower one has alpha `below` too.
+priv fn cel_over(above: u64, below: u64) -> u64 {
+    if above == 0 || above == 255 { return above }
+    ((above << 16) - (above << 9) + above) / (((above + below) << 8) - (above + below) - below * above)
+}
+
+// Mean alpha of the 2x2 pixels under chroma pixel (x, y), as `vf_overlay.c` takes it.
+priv fn cel_mean_alpha(alpha: [u8], w: u64, h: u64, x: u64, y: u64) -> u64 {
+    let at = y * 2 * w + x * 2
+    let right = x * 2 + 1 < w
+    let down = y * 2 + 1 < h
+    let a = alpha[at].to_u64()
+    if right && down { return (a + alpha[at + 1].to_u64() + alpha[at + w].to_u64() + alpha[at + w + 1].to_u64()) >> 2 }
+    let across = if right { (a + alpha[at + 1].to_u64()) >> 1 } else { a }
+    let along = if down { (a + alpha[at + w].to_u64()) >> 1 } else { a }
+    (across + along) >> 1
+}
+
+/// Draws `top` on `main` with its corner at `x`, `y`, both even. Parts outside are cut off.
+fn cel_overlay(mut main: Cel, top: Cel, x: i64, y: i64) {
+    let mbase: u64 = 0
+    let tbase: u64 = 0
+    // Alpha of the lower picture before this overlay changes it.
+    let old: Vec<u8> = main.alpha.clone()
+    for plane in 0..3 {
+        let sub: u64 = if plane == 0 { 1 } else { 2 }
+        let mw = (main.w + sub - 1) / sub
+        let mh = (main.h + sub - 1) / sub
+        let tw = (top.w + sub - 1) / sub
+        let th = (top.h + sub - 1) / sub
+        let ox = x / sub.to_i64()
+        let oy = y / sub.to_i64()
+        let x0 = std.num.max(0, 0 - ox)
+        let y0 = std.num.max(0, 0 - oy)
+        let x1 = std.num.min(tw.to_i64(), mw.to_i64() - ox)
+        let y1 = std.num.min(th.to_i64(), mh.to_i64() - oy)
+        let j = y0
+        while j < y1 && x0 < x1 {
+            let to = mbase + ((oy + j) * mw.to_i64() + ox + x0).to_u64()
+            let from = tbase + j.to_u64() * tw + x0.to_u64()
+            let run = (x1 - x0).to_u64()
+            if top.alpha.is_empty() {
+                for i in 0..run { main.pix[to + i] = top.pix[from + i] }
+                if plane == 0 && !main.alpha.is_empty() { for i in 0..run { main.alpha[to + i] = 255 } }
+                j += 1
+                continue
+            }
+            for i in 0..run {
+                let tx = x0.to_u64() + i
+                let ty = j.to_u64()
+                let a = if plane == 0 { top.alpha[from + i].to_u64() } else { cel_mean_alpha(top.alpha, top.w, top.h, tx, ty) }
+                if a == 0 { continue }
+                if !old.is_empty() {
+                    let mx = (ox + x0).to_u64() + i
+                    let my = (oy + j).to_u64()
+                    let under = if plane == 0 { old[my * main.w + mx].to_u64() } else { cel_mean_alpha(old, main.w, main.h, mx, my) }
+                    a = std.num.min(255, cel_over(a, under))
+                }
+                let d = main.pix[to + i].to_u64()
+                main.pix[to + i] = cel_div255(d * (255 - a) + top.pix[from + i].to_u64() * a).to_u8()
+                if plane == 0 && !old.is_empty() {
+                    let s = top.alpha[from + i].to_u64()
+                    let d = old[to + i].to_u64()
+                    main.alpha[to + i] = (d + cel_div255((255 - d) * s)).to_u8()
+                }
+            }
+            j += 1
+        }
+        mbase += mw * mh
+        tbase += tw * th
+    }
+}
+
+/// Mixes a picture with colour `c`; `factor` out of 65536 is the share of the picture. With
+/// `alpha` only the alpha plane fades, towards transparent.
+fn cel_fade(mut cel: Cel, factor: i64, c: Yuv, alpha: bool) {
+    if alpha {
+        if cel.alpha.is_empty() { cel.alpha = Vec.filled<u8>(cel.w * cel.h, 255) }
+        for a in mut cel.alpha { a = ((a.to_i64() * factor + 32768) >> 16).to_u8() }
+        return
+    }
+    let luma = cel.w * cel.h
+    let chroma = (cel.w + 1) / 2 * ((cel.h + 1) / 2)
+    timing_blend_colour(mut cel.pix, luma, chroma, factor, c)
+}
+
+const CEL_FADE: u64 = 0
+const CEL_WIPELEFT: u64 = 1
+const CEL_WIPERIGHT: u64 = 2
+const CEL_WIPEUP: u64 = 3
+const CEL_WIPEDOWN: u64 = 4
+const CEL_SLIDELEFT: u64 = 5
+const CEL_SLIDERIGHT: u64 = 6
+const CEL_SLIDEUP: u64 = 7
+const CEL_SLIDEDOWN: u64 = 8
+const CEL_DISSOLVE: u64 = 9
+const CEL_FADEBLACK: u64 = 10
+const CEL_FADEWHITE: u64 = 11
+
+/// The progress of a picture outside the transition.
+const CEL_WHOLE: f64 = 2.0
+
+/// The transition called `name`.
+fn cel_xfade_kind(name: str) -> u64 fails { Problem } {
+    let names = ["fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright", "slideup",
+        "slidedown", "dissolve", "fadeblack", "fadewhite"]
+    for i in 0..names.len() { if names[i] == name { return i } }
+    fail Problem { message: "xfade transition '$name' is not supported" }
+}
+
+// FFmpeg works in single precision and cuts the result, so each step here is rounded alike.
+priv fn cel_smooth(low: f64, high: f64, x: f64) -> f64 {
+    let from = f32_round(low)
+    let t = std.num.clamp(f32_round(f32_round(x - from) / f32_round(high - from)), 0.0, 1.0)
+    f32_round(f32_round(t * t) * f32_round(3.0 - f32_round(2.0 * t)))
+}
+
+priv fn cel_mix(a: f64, b: f64, p: f64) -> f64 {
+    f32_round(f32_round(a * p) + f32_round(b * f32_round(1.0 - p)))
+}
+
+// The chroma planes of `c` scaled up to the size of the luma.
+priv fn cel_chroma_up(c: Cel) -> Vec<u8> {
+    if !c.wide.is_empty() { return c.wide.clone() }
+    let out: Vec<u8> = Vec.with_capacity(c.w * c.h * 2)
+    let part = (c.w / 2) * (c.h / 2)
+    for plane in 0..2 {
+        scale_sited(c.pix, c.w * c.h + plane * part, c.w / 2, c.h / 2, c.w, c.h, SCALE_BICUBIC, c.site, SITE_CENTRE, mut out)
+    }
+    out
+}
+
+/// One picture of a transition. `p` runs from 1, mostly `a`, down to 0, mostly `b`, and
+/// `CEL_WHOLE` gives all of `a`. FFmpeg blends chroma at full size, so it is scaled up and back
+/// here too, also where nothing is blended.
+/// Both sides of the picture are even and at least 16.
+fn cel_xfade(a: Cel, b: Cel, kind: u64, p: f64) -> Cel {
+    let w = a.w
+    let h = a.h
+    let size = w * h
+    let out: Vec<u8> = Vec.with_capacity(a.pix.len())
+    let tint = if p == CEL_WHOLE {
+        out.push_bytes(a.pix[0..size])
+        cel_chroma_up(a)
+    } else {
+        cel_xfade_plane(a.pix, b.pix, 0, w, h, kind, p, false, mut out)
+        let ca = cel_chroma_up(a)
+        let cb = cel_chroma_up(b)
+        let mixed: Vec<u8> = Vec.with_capacity(size * 2)
+        for plane in 0..2 { cel_xfade_plane(ca, cb, plane * size, w, h, kind, p, true, mut mixed) }
+        mixed
+    }
+    for plane in 0..2 {
+        scale_sited(tint, plane * size, w, h, w / 2, h / 2, SCALE_BICUBIC, SITE_CENTRE, a.site, mut out)
+    }
+    Cel { w, h, pix: out, alpha: [], state: [], site: a.site, wide: tint }
+}
+
+priv fn cel_xfade_plane(a: [u8], b: [u8], base: u64, w: u64, h: u64, kind: u64, p: f64, tint: bool, mut out: Vec<u8>) {
+    if kind != CEL_FADE && kind < CEL_FADEBLACK {
+        for y in 0..h { cel_xfade_row(a, b, base + y * w, w, h, y, kind, p, mut out) }
+        return
+    }
+    let bg = if tint { 128.0 } else if kind == CEL_FADEWHITE { 255.0 } else { 0.0 }
+    let left = cel_smooth(0.8, 1.0, p)
+    let right = cel_smooth(0.2, 1.0, p)
+    // What each value of the two pictures adds to the result.
+    let from_a: Vec<f64> = Vec.with_capacity(256)
+    let from_b: Vec<f64> = Vec.with_capacity(256)
+    let rest = f32_round(1.0 - p)
+    for v in 0u64..256 {
+        let value = v.to_f64()
+        from_a.push(f32_round((if kind == CEL_FADE { value } else { cel_mix(value, bg, left) }) * p))
+        from_b.push(f32_round((if kind == CEL_FADE { value } else { cel_mix(bg, value, right) }) * rest))
+    }
+    for i in base..base + w * h {
+        out.push(std.num.clamp(f32_round(from_a[a[i].to_u64()] + from_b[b[i].to_u64()]), 0.0, 255.0).to_u8())
+    }
+}
+
+// Sine in single precision with the polynomials of glibc. A correctly rounded sine differs from it
+// in the last bit now and then, which moves pixels of `dissolve`. `x` is from 0 to 1000000.
+priv fn cel_sine(x: f64) -> f64 {
+    let n = std.f64.floor(x * 0.6366197723675814 + 0.5)
+    // Half pi in two parts, the first short enough for an exact product.
+    let r = x - n * 1.5707963267341256 - n * 0.0000000000607710050650619224932
+    let q = n.to_u64() % 4
+    let r2 = r * r
+    let v = if q % 2 == 0 {
+        r + r * r2 * (-0.1666665494370108413502152) + r * r2 * r2 * (0.0083321781461388536027535 + r2 * (-0.0001951729898138572548774))
+    } else {
+        1.0 + r2 * (-0.4999999972510822399129893) + r2 * r2 * 0.0416666233243445163769714 + r2 * r2 * r2 * ((-0.0013886763794376040959816) + r2 * 0.0000243904507035645424704)
+    }
+    f32_round(if q >= 2 { -v } else { v })
+}
+
+// One row of a transition that takes every pixel from one of the pictures. `row` is
+// where row `y` of the plane starts.
+priv fn cel_xfade_row(a: [u8], b: [u8], row: u64, w: u64, h: u64, y: u64, kind: u64, p: f64, mut out: Vec<u8>) {
+    let q = f32_round(1.0 - p)
+    if kind == CEL_WIPELEFT || kind == CEL_WIPERIGHT {
+        let left = kind == CEL_WIPELEFT
+        let z = f32_round(w.to_f64() * (if left { p } else { q })).to_u64()
+        for x in 0..w { out.push(if (x > z) == left { b[row + x] } else { a[row + x] }) }
+    } else if kind == CEL_WIPEUP || kind == CEL_WIPEDOWN {
+        let up = kind == CEL_WIPEUP
+        let z = f32_round(h.to_f64() * (if up { p } else { q })).to_u64()
+        out.push_bytes(if (y > z) == up { b[row..row + w] } else { a[row..row + w] })
+    } else if kind == CEL_SLIDELEFT || kind == CEL_SLIDERIGHT {
+        let width = w.to_i64()
+        let z = std.f64.trunc(f32_round((if kind == CEL_SLIDELEFT { -p } else { p }) * w.to_f64())).to_i64()
+        for x in 0..w {
+            let zx = z + x.to_i64()
+            let zz = (zx % width + width) % width
+            let at = row + zz.to_u64()
+            out.push(if zx >= 0 && zx < width { b[at] } else { a[at] })
+        }
+    } else if kind == CEL_SLIDEUP || kind == CEL_SLIDEDOWN {
+        let height = h.to_i64()
+        let z = std.f64.trunc(f32_round((if kind == CEL_SLIDEUP { -p } else { p }) * h.to_f64())).to_i64()
+        let zy = z + y.to_i64()
+        let zz = ((zy % height + height) % height).to_u64()
+        let at = row - y * w + zz * w
+        out.push_bytes(if zy >= 0 && zy < height { b[at..at + w] } else { a[at..at + w] })
+    } else {
+        for x in 0..w {
+            let turn = f32_round(f32_round(x.to_f64() * f32_round(12.9898)) + f32_round(y.to_f64() * f32_round(78.233)))
+            let r = f32_round(cel_sine(turn) * f32_round(43758.545))
+            let noise = f32_round(r - std.f64.floor(r))
+            let smooth = f32_round(f32_round(f32_round(noise * 2.0) + f32_round(p * 2.0)) - 1.5)
+            out.push(if smooth >= 0.5 { a[row + x] } else { b[row + x] })
+        }
+    }
+}
+
+/// Puts pictures next to each other, or on top of each other. The caller checks the sizes.
+fn cel_stack(parts: [Cel], across: bool) -> Cel {
+    let w: u64 = if across { 0 } else { parts[0].w }
+    let h: u64 = if across { parts[0].h } else { 0 }
+    for p in parts { if across { w += p.w } else { h += p.h } }
+    let out: Vec<u8> = Vec.with_capacity(cel_size(w, h))
+    for plane in 0u64..3 {
+        let sub: u64 = if plane == 0 { 1 } else { 2 }
+        let rows = if across { h / sub } else { 1 }
+        for y in 0..rows {
+            for p in parts {
+                let pw = p.w / sub
+                let ph = p.h / sub
+                let base = if plane == 0 { 0 } else { p.w * p.h + (plane - 1) * pw * ph }
+                if across { out.push_bytes(p.pix[base + y * pw..base + (y + 1) * pw]) }
+                else { out.push_bytes(p.pix[base..base + pw * ph]) }
+            }
+        }
+    }
+    cel_new(w, h, move out, parts[0].site)
+}
+
+/// The grid of `tile`: `cols` by `rows` pictures of `w` by `h`, `margin` around them and
+/// `padding` between them. All lengths are even.
+@derive(Copy)
+struct CelGrid { cols: u64, rows: u64, w: u64, h: u64, margin: u64, padding: u64, color: Yuv }
+
+fn CelGrid.width(g: CelGrid) -> u64 { g.cols * (g.w + g.padding) - g.padding + 2 * g.margin }
+
+fn CelGrid.height(g: CelGrid) -> u64 { g.rows * (g.h + g.padding) - g.padding + 2 * g.margin }
+
+fn cel_sheet(g: CelGrid) -> Cel { cel_blank(g.width(), g.height(), g.color) }
+
+/// Copies picture `k` of a grid into its place.
+fn cel_tile(mut sheet: Cel, g: CelGrid, move c: Cel, k: u64) {
+    let x = g.margin + (k % g.cols) * (g.w + g.padding)
+    let y = g.margin + (k / g.cols) * (g.h + g.padding)
+    c.alpha = []
+    cel_overlay(mut sheet, c, x.to_i64(), y.to_i64())
+}
+
+/// One picture of `zoompan`: the part at `x`, `y` that a zoom of `p` shows, scaled to `w` by `h`.
+fn cel_zoom(c: Cel, w: u64, h: u64, p: f64, x: i64, y: i64) -> Cel {
+    let cw = std.num.max(1, (c.w.to_f64() / p).to_u64())
+    let ch = std.num.max(1, (c.h.to_f64() / p).to_u64())
+    let part: Vec<u8> = Vec.with_capacity(cel_size(cw, ch))
+    let base: u64 = 0
+    for plane in 0..3 {
+        let sub: u64 = if plane == 0 { 1 } else { 2 }
+        let pw = (c.w + sub - 1) / sub
+        let ph = (c.h + sub - 1) / sub
+        let nw = (cw + sub - 1) / sub
+        let nh = (ch + sub - 1) / sub
+        let px = std.num.min(x.to_u64() / sub, pw - nw)
+        let py = std.num.min(y.to_u64() / sub, ph - nh)
+        for row in 0..nh {
+            let at = base + (py + row) * pw + px
+            part.push_bytes(c.pix[at..at + nw])
+        }
+        base += pw * ph
+    }
+    if cw == w && ch == h { return cel_new(w, h, move part, c.site) }
+    cel_resize(cel_new(cw, ch, move part, c.site), w, h, SCALE_BICUBIC)
+}
