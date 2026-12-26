@@ -149,7 +149,11 @@ def copied_list_other_containers():
 def lists_of_other_containers():
     for end in ["ts", "mkv"]:
         read = ["-f", "concat", "-i", f"{end}.txt"]
+        # The list uses two distinct files. A third numbered file is unrelated.
+        neighbour = Path(f"o.{end}.mp4.0.tmp.f2.mp4")
+        neighbour.write_bytes(b"keep")
         ok(*read, "-c", "copy", f"o.{end}.mp4")
+        assert neighbour.read_bytes() == b"keep"
         ffmpeg(*read, "-c", "copy", f"o.ff.{end}.mp4")
         a, b = shown(f"o.{end}.mp4"), shown(f"o.ff.{end}.mp4")
         assert [x[1] for x in a] == [x[1] for x in b], (end, len(a), len(b))
