@@ -29,6 +29,7 @@ pub struct Target {
     pub tcp: str
     pub root: str
     pub url: str
+    pub auth: BasicAuth = BasicAuth {}
     host: str
     port: u64
 }
@@ -82,36 +83,56 @@ priv fn literal_key(host: str) -> str fails { Error } {
     "[${lower(address)}${text[zone..text.len()]}]"
 }
 
-pub fn target(url: str) -> Target fails { Error } {
+priv fn parse_target(url: str, allow_auth: bool) -> Target fails { Error } {
     safe(url)?
     check(url.starts_with("rtsp://"), "expected rtsp://host/path")?
     check(!url.contains("\\") && !url.contains("#"), "invalid RTSP URL")?
     let rest = url[7..url.len()]
     let first = rest.find("/") ?? rest.len()
     let authority = rest[0..first]
-    check(!authority.contains("@"), "RTSP authentication is unavailable")?
-    let end = authority.find(":") ?? authority.len()
+    let path = rest[first..rest.len()]
+    let auth = BasicAuth.none()
+    let hostport = authority
+    let at = authority.find("@") ?? authority.len()
+    if at < authority.len() {
+        check(allow_auth, "RTSP control URL must not contain authentication")?
+        hostport = authority[at + 1..authority.len()]
+        check(!hostport.contains("@"), "invalid RTSP credentials")?
+        auth = parse_basic_auth(authority[0..at])?
+    }
+    let end = hostport.find(":") ?? hostport.len()
     let host = ""
-    if authority.starts_with("[") {
-        let close = authority.find("]") ?? fail Error { reason: "invalid RTSP literal" }
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? fail Error { reason: "invalid RTSP literal" }
         end = close + 1
-        host = literal_key(authority[0..end])?
+        host = literal_key(hostport[0..end])?
     } else {
-        host_name(authority[0..end])?
-        host = lower(authority[0..end])
+        host_name(hostport[0..end])?
+        host = lower(hostport[0..end])
     }
     let port: u64 = 554
-    if end < authority.len() {
-        check(authority.byte(end) == ':', "invalid RTSP authority")?
-        let digits = authority[end + 1..authority.len()]
+    if end < hostport.len() {
+        check(hostport.byte(end) == ':', "invalid RTSP authority")?
+        let digits = hostport[end + 1..hostport.len()]
         port = std.num.parse_u64(digits) ?? 0
         check(port > 0 && port <= 65535 && digits == "$port", "invalid RTSP port")?
     }
-    Target { tcp: "tcp://${authority[0..end]}:$port", root: "rtsp://$authority", url: url.clone(), host, port }
+    Target {
+        tcp: "tcp://${hostport[0..end]}:$port",
+        root: "rtsp://$hostport",
+        url: "rtsp://$hostport$path",
+        auth,
+        host,
+        port,
+    }
+}
+
+pub fn target(url: str) -> Target fails { Error } {
+    parse_target(url, true)?
 }
 
 priv fn same_authority(t: Target, url: str) fails { Error } {
-    let other = target(url)?
+    let other = parse_target(url, false)?
     check(other.host == t.host && other.port == t.port, "different RTSP authority")?
 }
 
@@ -155,16 +176,21 @@ pub fn UserAgent.parse(value: str) -> UserAgent fails { Error } {
 }
 
 pub fn UserAgent.wire(agent: UserAgent, method: str, url: str, seq: u64, session: str, channel: u64, udp: bool) -> Vec<u8> fails { Error } {
+    agent.wire_auth(method, url, seq, session, channel, udp, BasicAuth.none())?
+}
+
+pub fn UserAgent.wire_auth(agent: UserAgent, method: str, url: str, seq: u64, session: str, channel: u64, udp: bool, auth: BasicAuth) -> Vec<u8> fails { Error } {
     safe(url)?
     safe(method)?
     let extra = ""
-    if method == "DESCRIBE" { extra = "Accept: application/sdp\r\n" }
+    if auth.is_active() { extra = "Authorization: ${auth.header_value()}\r\n" }
+    if method == "DESCRIBE" { extra = "${extra}Accept: application/sdp\r\n" }
     if method == "SETUP" && udp {
         check(channel > 0 && channel < 65535 && channel % 2 == 0, "invalid UDP port")?
-        extra = "Transport: RTP/AVP/UDP;unicast;client_port=$channel-${channel + 1}\r\n"
+        extra = "${extra}Transport: RTP/AVP/UDP;unicast;client_port=$channel-${channel + 1}\r\n"
     } else if method == "SETUP" {
         check(channel < 255, "invalid channel")?
-        extra = "Transport: RTP/AVP/TCP;unicast;interleaved=$channel-${channel + 1}\r\n"
+        extra = "${extra}Transport: RTP/AVP/TCP;unicast;interleaved=$channel-${channel + 1}\r\n"
     }
     if !session.is_empty() { safe(session)?; extra = "${extra}Session: $session\r\n" }
     std.bytes.of_str("$method $url RTSP/1.0\r\nCSeq: $seq\r\nUser-Agent: ${agent.value}\r\n$extra\r\n")
@@ -197,6 +223,9 @@ pub fn flags_prefer_tcp(value: str) -> bool fails { Error } {
 @derive(Copy, Eq)
 pub enum Transport { Tcp, Udp, PreferTcp, PreferUdp }
 
+@derive(Copy, Eq)
+pub enum SetupAction { Accepted, RetryAuth, RetryTransport }
+
 pub fn Item.expect(item: Item, seq: u64) fails { Error } {
     let _ = response(item, seq, false)?
 }
@@ -205,6 +234,44 @@ pub fn Item.expect(item: Item, seq: u64) fails { Error } {
 /// the response and CSeq before acting on a transport refusal.
 pub fn Item.retry_setup(item: Item, seq: u64, mode: Transport, track: u64) -> bool fails { Error } {
     response(item, seq, track == 0 && (mode == .PreferTcp || mode == .PreferUdp))?
+}
+
+priv fn check_basic_401(lines: [str], mut auth: BasicAuth) fails { Error } {
+    check(auth.has_credentials(), "RTSP 401 authentication required")?
+    check(!auth.is_active(), "RTSP 401 authentication failed")?
+    check(has_basic_challenge(lines), "RTSP 401 unsupported authentication scheme")?
+    auth.active = true
+}
+
+/// Validate status and CSeq; return true once when a 401 Basic challenge can
+/// activate credentials supplied in the URL.
+pub fn Item.accept_or_challenge(item: Item, seq: u64, mut auth: BasicAuth) -> bool fails { Error } {
+    check(item.channel == RESPONSE && !item.head.is_empty(), "expected RTSP response")?
+    let lines = item.head.split("\r\n")
+    let status = response_status(lines[0])?
+    response_cseq(lines, seq)?
+    if status == "200" { return false }
+    if status == "401" {
+        check_basic_401(lines, mut auth)?
+        return true
+    }
+    fail Error { reason: "RTSP status $status" }
+}
+
+/// Validate a SETUP response, distinguishing a single Basic auth challenge
+/// from a track-0 dual-transport 461 fallback.
+pub fn Item.setup_action(item: Item, seq: u64, mode: Transport, track: u64, mut auth: BasicAuth) -> SetupAction fails { Error } {
+    check(item.channel == RESPONSE && !item.head.is_empty(), "expected RTSP response")?
+    let lines = item.head.split("\r\n")
+    let status = response_status(lines[0])?
+    response_cseq(lines, seq)?
+    if status == "200" { return .Accepted }
+    if status == "401" {
+        check_basic_401(lines, mut auth)?
+        return .RetryAuth
+    }
+    if status == "461" && track == 0 && (mode == .PreferTcp || mode == .PreferUdp) { return .RetryTransport }
+    fail Error { reason: "RTSP status $status" }
 }
 
 // RTSP-Version SP three digits SP Reason-Phrase. A bare status code
