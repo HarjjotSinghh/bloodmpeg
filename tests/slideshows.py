@@ -74,3 +74,13 @@ for text, reason, output in [
     assert result.returncode == 1 and reason in result.stderr.decode(), result
     assert before == {p: p.read_bytes() for p in Path().iterdir()}
 print("Music and four refusals passed")
+
+# A private spool name alone must not change how a regular PNG is read.
+name = "red.0.tmp.slides.png"
+Path(name).write_bytes(Path("red.png").read_bytes())
+args = ["-i", name, "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+ff(*args, "image-ref.mp4")
+subprocess.run([binary, *args, "image.mp4"], check=True, timeout=60,
+               env={**os.environ, "PATH": "/nonexistent"})
+assert frames("image.mp4") == frames("image-ref.mp4")
+print("PNG with a temporary-looking name passed")
