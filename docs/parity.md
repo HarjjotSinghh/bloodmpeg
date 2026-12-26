@@ -47,7 +47,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | DASH input | partial | `dash.py` | One static period with MP4 segments and one stream of video, without encryption |
 | MPEG-TS over UDP, RTP and TCP | partial | `net_streams.py` | An output is made in full before it is sent. No RTCP |
 | RTMP | partial | `rtmp.py` | Publish and receive, including listen mode. Packet copy for AVC and HEVC, live H.264 encoding from indexed AVC MP4. Input uses a temporary FLV up to 16 GiB. No encrypted or tunnelled RTMP |
-| RTSP, SRT | missing | | |
+| RTSP input | partial | `rtsp.py` | Interleaved TCP or unicast UDP with H.264 or single-layer HEVC and AAC. Local packet copy to MP4, MKV or MPEG-TS. HEVC needs stable parameter sets and an initial random-access picture. UDP requires ordered packets from the control peer on consecutive ports. No authentication or RTSP output |
+| SRT | missing | | |
 
 ## Video codecs
 
