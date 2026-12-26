@@ -1,6 +1,7 @@
 """RTSP input over loopback. Run python3 -B tests/rtsp.py /absolute/path/to/bmpeg."""
 from contextlib import ExitStack
 from pathlib import Path
+import json
 import re
 import socket
 import struct
@@ -13,13 +14,15 @@ from flv import packets, same_packets
 from hls_fmp4 import units
 
 
-def fixture(folder, hevc=False):
+def fixture(folder, hevc=False, bframes=0):
     video = (["-c:v", "libx265", "-x265-params", "pools=1:log-level=error:info=0", "-tag:v", "hvc1"]
              if hevc else ["-c:v", "libx264"])
+    if bframes:
+        video += ["-threads", "1", "-x264-params", "b-adapt=0"]
     path = folder / "source.mp4"
     run([*FF, "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=2",
          "-f", "lavfi", "-i", "sine=frequency=334:sample_rate=48000:duration=2",
-         *video, "-g", "25", "-bf", "0", "-c:a", "aac", path])
+         *video, "-g", "50" if bframes else "25", "-bf", str(bframes), "-c:a", "aac", path])
     return path
 
 
@@ -55,9 +58,13 @@ def streams(src):
     mux = []
     for channel, rate, data in [(4, 90000, pictures), (6, 48000, samples)]:
         zero = int.from_bytes(data[0][4:8], "big")
+        # Merge tracks without reordering either RTP sequence. A reference
+        # picture is transmitted before the B pictures it predicts.
+        sent = 0
         for packet in data:
             stamp = (int.from_bytes(packet[4:8], "big") - zero) % 2**32
-            mux.append((stamp / rate, channel, packet))
+            sent = max(sent, stamp)
+            mux.append((sent / rate, channel, packet))
     return body.encode(), sorted(mux, key=lambda item: item[0])
 
 
@@ -189,6 +196,21 @@ def serve(sock, url, body, mux, mode):
         elif mode == "sequence":
             video = [p for _, c, p in mux if c == 4]
             sock.sendall(framed(4, video[0]) + framed(4, video[2]))
+        elif mode == "missing_depth":
+            # This SPS explicitly advertises zero reorder depth. Put the third
+            # picture between the first two on the presentation clock.
+            wire = bytearray()
+            for stamp, channel, packet in mux:
+                if channel != 4:
+                    continue
+                if stamp > .08:
+                    break
+                if stamp == 0:
+                    first = int.from_bytes(packet[4:8], "big")
+                if stamp == .08:
+                    packet = packet[:4] + struct.pack(">I", (first + 1800) % 2**32) + packet[8:]
+                wire.extend(framed(4, packet))
+            sock.sendall(wire)
         elif mode.startswith("fu_"):
             video = [p for _, c, p in mux if c == 4]
             i = next(i for i, p in enumerate(video) if (p[12] >> 1) & 63 == 49 and p[14] & 128)
@@ -220,18 +242,19 @@ def serve(sock, url, body, mux, mode):
             sock.sendall(wire[3:])
         req = request(reader, "TEARDOWN", url + "/base/")
         assert req["session"] == "test123"
-        if mode not in ("sequence", "truncated", "channel", "udp_gap", "udp_absent", "udp_no_audio") and not mode.startswith("fu_"):
+        errors = ("sequence", "truncated", "channel", "udp_gap", "udp_absent", "udp_no_audio", "missing_depth")
+        if mode not in errors and not mode.startswith("fu_"):
             reply(sock, req, session)
 
 
-def exchange(folder, sdp, mux, mode, error="", ext="mp4"):
+def exchange(folder, sdp, mux, mode, error="", ext="mp4", duration="1"):
     out = folder / f"{mode}.{ext}"
     with socket.socket() as server:
         server.bind((HOST, 0))
         server.listen()
         server.settimeout(6)
         url = f"rtsp://{HOST}:{server.getsockname()[1]}/movie"
-        limit = [] if mode in ("end", "udp_end") else ["-t", "1"]
+        limit = [] if mode in ("end", "udp_end") else ["-t", duration]
         transport = "udp" if mode.startswith("udp_") else "tcp"
         timeout = "500000" if mode in ("udp_absent", "udp_no_audio") else "3000000"
         args = [*BM, "-rtsp_transport", transport, "-timeout", timeout, "-i", url, *limit, "-c", "copy", out]
@@ -315,14 +338,50 @@ def copies(folder, codec):
 
     for mode, reason in [("channel", "unknown interleaved"), ("cseq", "CSeq"), ("unauthorized", "401"),
                          ("sequence", "sequence"), ("silent", "timed out"), ("oversized", "too long"),
-                         ("bad_sdp", "SDP"), ("truncated", "truncated")]:
+                         ("bad_sdp", "SDP"), ("truncated", "truncated"), ("missing_depth", "SPS reorder depth")]:
         body = sdp.replace(b"H264", b"VP90") if mode == "bad_sdp" else sdp
         yield mode, lambda body=body, mode=mode, reason=reason: exchange(folder, body, mux, mode, reason)
+
+
+def presentation(path):
+    data = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames",
+                "-show_entries", "frame=pts_time,pict_type", "-of", "json", path])
+    return [(frame["pts_time"], frame["pict_type"]) for frame in json.loads(data)["frames"]]
+
+
+def b_copies(folder, count):
+    folder.mkdir()
+    src = fixture(folder, bframes=count)
+    sdp, mux = streams(src)
+    # The fixture starts both RTP clocks at zero. Keep video edits (including
+    # negative DTS) but include the AAC priming packet as the first sound.
+    # At 0.9s with three B pictures the next reference crosses the
+    # boundary before two pictures that still belong inside the cut.
+    duration = "0.9" if count == 3 else "1"
+    for ext in ["mp4", "mkv"]:
+        def check(ext=ext):
+            ref = folder / f"reference.{ext}"
+            run([*FF, "-i", src, "-ignore_editlist", "1", "-i", src,
+                 "-map", "0:v", "-map", "1:a", "-t", duration, "-c", "copy", ref])
+            video = packets(ref)
+            assert any(a[1] > b[1] for a, b in zip(video, video[1:])), video[:4]
+            assert video[0][1] == packets(ref, "a")[0][1] == 0
+            # FFmpeg copies by decode time. Some reference pictures in this
+            # prefix are presented beyond the requested boundary.
+            assert max(p[1] for p in video) >= float(duration) * 1000
+            got = exchange(folder, sdp, mux, "bframes", ext=ext, duration=duration)
+            compare_copy(got, ref)
+            shown = presentation(ref)
+            assert len(shown) == len(video) and any(kind == "B" for _, kind in shown)
+            assert presentation(got) == shown, ext
+        yield f"TCP H.264 with {count} B pictures + AAC to {ext}", check
 
 
 def checks(folder):
     for codec in ["h264", "hevc"]:
         yield from copies(folder / codec, codec)
+    for count in (1, 2, 3):
+        yield from b_copies(folder / f"b{count}", count)
 
 
 if __name__ == "__main__":
