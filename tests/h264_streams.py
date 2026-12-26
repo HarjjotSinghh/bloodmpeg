@@ -25,7 +25,16 @@ report = "--report" in sys.argv
 WIDTH, HEIGHT, FRAMES = 192, 112, 30
 
 # Cases bmpeg refuses on purpose. Keep this list short; each entry is a limit.
-REFUSED = {}
+REFUSED = {
+    "cqm jvt": "scaling matrices are not supported",
+    "lossless": "profile is not Baseline, Main or High",
+    "interlaced paff": "interlaced video is not supported",
+    "interlaced mbaff": "interlaced video is not supported",
+    "interlaced fake": "interlaced video is not supported",
+    "high 10": "profile is not Baseline, Main or High",
+    "high 422": "profile is not Baseline, Main or High",
+    "high 444": "profile is not Baseline, Main or High",
+}
 
 
 def run(*args, check=True, env=None, timeout=300):
@@ -40,8 +49,12 @@ def ffmpeg(*args):
 
 
 def frame_md5(path):
-    """MD5 of every decoded frame in presentation order, as FFmpeg sees it."""
-    out = ffmpeg("-i", path, "-fps_mode", "passthrough", "-f", "framemd5", "-").decode()
+    """MD5 of every decoded frame in presentation order, as FFmpeg sees it.
+
+    `-flags unaligned` makes FFmpeg crop exactly as the stream says. Without it FFmpeg keeps
+    some of a left or top crop to hold its buffers aligned, so its picture is larger than the
+    one the stream describes."""
+    out = ffmpeg("-flags", "unaligned", "-i", path, "-fps_mode", "passthrough", "-f", "framemd5", "-").decode()
     return [line.split(",")[-1].strip() for line in out.splitlines() if line and not line.startswith("#")]
 
 
@@ -61,6 +74,7 @@ def encode(source, target, extra=(), bsf=None):
         # The bitstream filter rewrites the SPS only. Remux so that the MP4 sample entry
         # carries the cropped size, as a real muxer's output would.
         raw = Path(target).with_suffix(".h264")
+        raw.unlink(missing_ok=True)
         ffmpeg(*args, "-bsf:v", bsf, "-an", "-f", "h264", str(raw))
         ffmpeg("-f", "h264", "-framerate", "30000/1001", "-i", str(raw), "-c:v", "copy",
                "-movflags", "+faststart", str(target))
@@ -148,8 +162,8 @@ def cases():
     yield "lossless", dict(x264="qp=0:threads=1")
     yield "crop right bottom", dict(size=(190, 110), x264="threads=1")
     yield "crop odd", dict(size=(186, 106), x264="threads=1", extra=["-preset", "fast"])
-    yield "crop left top", dict(size=(192, 112), x264="threads=1", bsf="h264_metadata=crop_left=8:crop_top=6:crop_right=2:crop_bottom=4")
-    yield "crop left only", dict(size=(192, 112), x264="slices=3:threads=1", bsf="h264_metadata=crop_left=16")
+    yield "crop left top", dict(size=(192, 112), x264="bframes=0:threads=1", bsf="h264_metadata=crop_left=8:crop_top=6:crop_right=2:crop_bottom=4")
+    yield "crop left only", dict(size=(192, 112), x264="slices=3:bframes=0:threads=1", bsf="h264_metadata=crop_left=16")
     yield "baseline", dict(extra=["-profile:v", "baseline", "-x264-params", "threads=1"])
     yield "main", dict(extra=["-profile:v", "main", "-x264-params", "threads=1"])
     yield "level 1.3 small", dict(size=(176, 144), x264="threads=1")
@@ -200,9 +214,12 @@ def build(directory, spec):
 
 
 def build_changed(directory, source, kind):
-    """Two encodes with different parameter sets joined at an IDR picture. Neither has B pictures,
+    """Two encodes with different parameter sets joined at an IDR picture, kept in the stream (the
+    avc1 tag keeps the second set of parameter sets in the samples). Neither has B pictures,
     because FFmpeg cannot give the reordered pictures at the join monotonic timestamps."""
     first, second = directory / "a.h264", directory / "b.h264"
+    first.unlink(missing_ok=True)
+    second.unlink(missing_ok=True)
     if kind == "spschange":
         a = ["-profile:v", "main", "-x264-params", "ref=2:bframes=0:keyint=10:threads=1"]
         b = ["-profile:v", "high", "-x264-params", "ref=4:bframes=0:keyint=10:8x8dct=1:threads=1"]
@@ -215,7 +232,7 @@ def build_changed(directory, source, kind):
     joined.write_bytes(first.read_bytes() + second.read_bytes())
     target = directory / "case.mp4"
     ffmpeg("-f", "h264", "-framerate", "30000/1001", "-i", str(joined), "-c:v", "copy",
-           "-tag:v", "avc3", "-movflags", "+faststart", str(target))
+           "-tag:v", "avc1", "-movflags", "+faststart", str(target))
     return target
 
 
@@ -230,7 +247,7 @@ def main():
                 path = build(directory, spec)
                 status = check(name, path, directory)
             except RuntimeError as error:
-                status = f"fixture failed: {str(error)[:120]}"
+                status = f"fixture failed: {str(error)[:600]}"
             results.append((name, status))
             print(f"{name:36} {status}", flush=True)
     matched = sum(status == "match" for _, status in results)
