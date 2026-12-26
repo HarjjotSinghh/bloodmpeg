@@ -1,4 +1,4 @@
-"""Compare the sound sources sine, anullsrc and aevalsrc with FFmpeg, as inputs (`-f lavfi -i`) and at the
+"""Compare the sound sources sine, anullsrc, aevalsrc and anoisesrc with FFmpeg, as inputs (`-f lavfi -i`) and at the
 start of filter graphs.
 
 Usage: python3 tests/sound_sources.py /absolute/path/to/bmpeg
@@ -35,6 +35,16 @@ AEVAL = [
     ("eval_ties", "aevalsrc=(n-2.5)/32768:s=1000:d=6ms"),
     ("eval_clip", "aevalsrc=2|-2:s=8000:c=stereo:d=0.01"),
     ("eval_condition", "aevalsrc='if(lt(t,0.01),0.125,-0.125)':d=0.02:c=mono"),
+]
+
+
+NOISE = [
+    ("noise_default", "anoisesrc=seed=42:d=1"),
+    ("noise_short", "anoisesrc=s=0:d=0.33333:r=8000:n=17:c=white:a=0.37"),
+    ("noise_named", "anoisesrc=sample_rate=32000:amplitude=0.2:duration=0.25:color=white:seed=5:nb_samples=113"),
+    ("noise_high", "anoisesrc=seed=4294967295:d=0.2:colour=white"),
+    ("noise_positional", "anoisesrc=44100:0.5:0.12:white:2147483648:19"),
+    ("noise_silent", "anoisesrc=s=71:c=0:a=0:r=96000:d=1ms"),
 ]
 
 
@@ -100,10 +110,13 @@ def every(title, check, cases):
 
 
 def inputs():
-    every("sound sources as inputs", exact, [(name, lavfi(spec)) for name, spec in TONES + AEVAL]
+    every("sound sources as inputs", exact, [(name, lavfi(spec)) for name, spec in TONES + AEVAL + NOISE]
           + [("eval_end", lavfi("aevalsrc=0.5*sin(2*PI*440*t):s=48000"), ("-t", "0.125")),
              ("eval_front", ["-t", "0.25", *lavfi("aevalsrc=0|0:s=48000")]),
              ("eval_shorter", lavfi("aevalsrc=t:d=0.5"), ("-t", "0.1")),
+             ("noise_end", lavfi("anoisesrc=s=1234:a=0.1"), ("-t", "0.125")),
+             ("noise_front", ["-t", "0.25", *lavfi("anoisesrc=seed=32:d=0:r=44100")]),
+             ("noise_shorter", lavfi("anoisesrc=s=3:d=0.5"), ("-t", "0.1")),
              ("cut", lavfi("sine"), ("-t", "0.7")), ("front", ["-t", "0.5", *lavfi("sine=r=48000")]),
              ("cut_quiet", lavfi("anullsrc"), ("-t", "0.31")), ("later", lavfi("sine=d=1"), ("-ss", "0.4")),
              ("until", lavfi("sine"), ("-to", "0.6"))])
@@ -125,6 +138,9 @@ def films():
 
 
 def graph():
+    every("PCM from a sound source graph", exact, [
+        ("noise_graph", [], ("-filter_complex", "anoisesrc=s=42:r=48000:d=0.125:n=17[a]", "-map", "[a]")),
+    ])
     every("graphs with sound sources", film, [
         ("eval_graph", [], ("-filter_complex", "testsrc2=s=160x96:d=1[v];aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1[a]",
                             "-map", "[v]", "-map", "[a]")),
@@ -142,15 +158,19 @@ def refusals():
     bad += ["aevalsrc", "aevalsrc=nosuch:d=0.1", "aevalsrc=sin(:d=1", "aevalsrc=0|0:c=mono:d=1",
             "aevalsrc=0:s=0:d=1", "aevalsrc=0:n=0:d=1", "aevalsrc=0:d=bogus", "aevalsrc=0:fake=1:d=1",
             "aevalsrc=0/0:d=1", "aevalsrc='while(1,0)':d=1", "aevalsrc=0:d=1000000"]
+    bad += ["anoisesrc=d=1", "anoisesrc=s=-1:d=1", "anoisesrc=s=4294967296:d=1", "anoisesrc=s=5:c=pink:d=1",
+            "anoisesrc=s=5:n=0:d=1", "anoisesrc=s=5:r=0:d=1", "anoisesrc=s=5:a=-1:d=1", "anoisesrc=s=5:a=1.1:d=1",
+            "anoisesrc=s=5:d=-1", "anoisesrc=s=5:d=1000000", "anoisesrc=s=5:density=0.1:d=1"]
     for spec in bad:
         base.refuse(*lavfi(spec), "bad.wav", output="bad.wav")
         tidy(spec)
-    for spec in ("sine", "anullsrc", "aevalsrc=0"):
+    endless = ("sine", "anullsrc", "aevalsrc=0", "anoisesrc=seed=3")
+    for spec in endless:
         base.refuse(*lavfi(spec), "bad.wav", output="bad.wav", text="never ends")
     # The output cannot be written: the generated sound must still be removed.
     base.refuse(*lavfi("sine=d=1"), "nowhere/bad.wav", output="nowhere/bad.wav")
     tidy("unwritable output")
-    print(f"PASS {len(bad) + 4} wrong sound sources are refused", flush=True)
+    print(f"PASS {len(bad) + len(endless) + 1} wrong sound sources are refused", flush=True)
 
 
 if __name__ == "__main__":
