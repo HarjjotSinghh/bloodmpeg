@@ -165,6 +165,23 @@ def edits(folder):
         assert len(packets(make(folder, name, "-i", source, "-frames:v", "7", "-c:v", "mpeg4", "-q:v", "3", "-bf", "2"))) == 7
 
 
+def pcm_in_mp4(folder):
+    """FFmpeg accepts integer PCM next to MPEG-4 Part 2 in MP4."""
+    source = folder / "a.mp4"
+    ffmpeg(*picture(seconds="0.2"), *TONE, *H264, "-c:a", "aac", source)
+    args = ["-i", source, "-c:v", "mpeg4", "-c:a", "pcm_s16le"]
+    ref = folder / "ref.mp4"
+    ffmpeg(*args, ref)
+    out = make(folder, "out.mp4", *args)
+    for path in (ref, out):
+        assert [s["codec_name"] for s in streams(path)] == ["mpeg4", "pcm_s16le"]
+    assert len(raw(out)) == len(raw(ref)) == 5 * 160 * 96 * 3 // 2
+    same_pictures(folder, out)
+    a, b = [memoryview(ffmpeg("-i", path, "-f", "s16le", "-")).cast("h") for path in (out, ref)]
+    assert len(a) == len(b) == 57600
+    assert max(abs(x - y) for x, y in zip(a, b)) <= 1
+
+
 def refusals(folder):
     source, out = folder / "a.mp4", folder / "out.mp4"
     ffmpeg(*picture(seconds="0.2"), *TONE, *H264, "-c:a", "aac", source)
@@ -173,7 +190,7 @@ def refusals(folder):
             (["-crf", "20"], "does not take the options of H.264"), (["-q:v", "3", "-b:v", "1M"], "either -q:v or -b:v"),
             (["-q:v", "0"], ""), (["-q:v", "32"], ""), (["-g", "601"], "-g"), (["-bf", "17"], ""),
             (["-pix_fmt", "yuv422p10le"], "yuv420p"), (["-profile:v", "3"], "need ProRes"), (["-maxrate", "1M"], "-b:v"),
-            (["-c:a", "pcm_s16le"], "takes -c:a"), (["-movflags", "rtphint"], "-movflags")):
+            (["-c:a", "pcm_f32le"], "takes -c:a"), (["-movflags", "rtphint"], "-movflags")):
         bmpeg(*base, *more, out, reject=text)
         assert not out.exists()
     for name in ("out.ts", "out.webm", "out.mpg", "out.m2v"):
@@ -185,4 +202,4 @@ def refusals(folder):
 
 
 if __name__ == "__main__":
-    main([containers, shapes, bitrate, quality, edits, refusals], __doc__)
+    main([containers, shapes, bitrate, quality, edits, pcm_in_mp4, refusals], __doc__)
