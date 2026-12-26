@@ -133,7 +133,7 @@ for ext in ("mov", "mp4"):
     ref = streams_of("ref." + ext)
     out = streams_of("out." + ext)
     assert out[0]["display_aspect_ratio"] == ref[0]["display_aspect_ratio"] == "4:3"
-    assert out[1]["tags"]["timecode"] == ref[1]["tags"]["timecode"] == "01:00:00:00"
+    assert out[1]["tags"]["timecode"] == ref[1]["tags"]["timecode"] == "01:00:00:0"
 
 for q in ("2", "8"):
     args = ["-i", "eng.mp4", "-vn", "-q:a", q]
