@@ -892,6 +892,7 @@ def cli_options():
 
 def null_output():
     suite("null_output.py")
+    suite("md5_output.py")
 
 
 def mp3_decode():
