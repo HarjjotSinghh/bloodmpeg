@@ -4,6 +4,8 @@ Usage: python3 tests/cli_options.py [path/to/bmpeg]
 """
 import json
 import os
+import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -232,5 +234,24 @@ for rate in ["24", "30000/1001", "50"]:
     ffmpeg("-f", "lavfi", "-i", f"color=gray:s=160x96:r={rate}:d=1,format=yuv420p,geq=lum='16+2.8*N':cb=128:cr=128",
            "-c:v", "libx265", "-x265-params", "log-level=error", f"{name}.hevc")
     assert abs(video(same(name, ["-i", f"{name}.hevc"], audio=False))[-1] - (1 - 1 / eval(rate))) < 0.05, rate
+
+
+def full_disk():
+    """Lets every file grow to 1000 bytes only."""
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1000, 1000))
+
+
+# An output that cannot be written whole is not left behind.
+for args in [["-i", "a.wav", "cut.wav"], ["-y", "-i", "a.wav", "cut.wav"], ["-i", "av.mp4", "-c:v", "h264", "cut.mp4"]]:
+    run = subprocess.run([binary, *args], capture_output=True, timeout=120, preexec_fn=full_disk)
+    assert run.returncode == 1 and run.stderr, (args, run)
+    assert not Path(args[-1]).exists(), (args, "a partial file was left")
+    checks += 1
+# A device is not a partial file.
+os.symlink("/dev/full", "full.wav")
+run = subprocess.run([binary, "-y", "-i", "a.wav", "full.wav"], capture_output=True, timeout=120)
+assert run.returncode == 1 and os.path.islink("full.wav"), run
+checks += 1
 
 print(f"ok: {checks} command line checks")
