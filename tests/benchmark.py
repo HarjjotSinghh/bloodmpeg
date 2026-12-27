@@ -27,6 +27,19 @@ class Benchmarks(unittest.TestCase):
             self.assertEqual(item["frames"], frames)
         ElementTree.fromstring(progress.benchmark_svg(SAVED))
 
+    def test_hd_snapshot(self):
+        data = json.loads((ROOT / "docs/benchmarks-hd.json").read_text())
+        self.assertEqual(data["fixture"], [benchmark.hd_fixture(*size) for size in benchmark.HD_SIZES])
+        for field in ("bmpeg_sha256", "ffmpeg", "cpu", "system", "arch"):
+            self.assertEqual(data[field], SAVED[field])
+        for job, (_, height) in zip(data["results"], benchmark.HD_SIZES):
+            self.assertEqual(job["args"], ["-i", f"{height}p.mp4", "frames.y4m"])
+            self.assertEqual(job["frames"], 100)
+            self.assertEqual(job["label"], f"H.264 {height}p")
+        svg = progress.benchmark_svg(data, hd=True)
+        self.assertEqual(svg, (ROOT / "docs/benchmarks-hd.svg").read_text())
+        ElementTree.fromstring(svg)
+
     def test_either_side_can_win(self):
         sample = copy.deepcopy(SAVED)
         series = sample["results"][0]["ns"]

@@ -98,9 +98,9 @@ def history(current, live):
     return '<ol class="plot">\n' + "\n".join(bars) + '\n</ol>'
 
 
-def timings(data):
+def timings(data, hd=False):
     """Compute all display values from integer samples, including disjoint-range highlights."""
-    if data["schema"] != 1 or data["runs"] != 8 or len(data["results"]) != 4:
+    if data["schema"] != 1 or data["runs"] != 8 or len(data["results"]) != (2 if hd else 4):
         raise ValueError("incomplete benchmark run")
     if not re.fullmatch("[a-f0-9]{64}", data["bmpeg_sha256"]):
         raise ValueError("missing binary fingerprint")
@@ -122,33 +122,30 @@ def timings(data):
     return rows
 
 
-def benchmark_svg(data):
-    rows = timings(data)
+def benchmark_svg(data, hd=False):
+    rows = timings(data, hd=hd)
     peak = max(max(a, b) for _, a, b, _ in rows)
     blue, grey = "#165ac9", "#526176"
-    cpu = data["cpu"]
-    if len(cpu) > 32:
-        cpu = cpu[:31] + "…"
-    title = f'2 s at 320×180 · {data["runs"]} runs · {escape(cpu)}'
+    height = 66 + 56 * len(rows)
+    title = "H.264 decode · 4 s" if hd else "Short clips · 2 s"
     items = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 276" width="760" height="276" role="img">',
-        '<title>Median time in milliseconds, including startup. Lower is better.</title>',
-        '<rect width="760" height="276" rx="12" fill="#f6f8fb"/>',
-        '<g font-family="system-ui, sans-serif" fill="#192438" font-size="16">',
-        '<text x="20" y="30" font-weight="600">Median time · lower is better</text>',
-        f'<text x="480" y="30" text-anchor="end" fill="{blue}">bmpeg</text>',
-        f'<text x="590" y="30" text-anchor="end" fill="{grey}">FFmpeg</text>',
-        '<text x="738" y="30" text-anchor="end">Clear lead</text>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 {height}" width="700" height="{height}" role="img">',
+        f'<title>{title}. Median elapsed time with startup in milliseconds. Lower is better.</title>',
+        f'<rect width="700" height="{height}" rx="12" fill="#f6f8fb"/>',
+        '<g font-family="system-ui, sans-serif" fill="#192438" font-size="18" style="font-variant-numeric:tabular-nums">',
+        f'<text x="18" y="33" font-weight="600">{title}</text>',
+        f'<text x="414" y="33" text-anchor="end" fill="{blue}">bmpeg</text>',
+        f'<text x="530" y="33" text-anchor="end" fill="{grey}">FFmpeg</text>',
+        '<text x="682" y="33" text-anchor="end">Clear lead</text>',
     ]
     for index, (name, x, y, lead) in enumerate(rows):
-        top = 45 + index * 47
-        items.append(f'<path d="M20 {top}H738" stroke="#dce2eb"/>')
-        items.append(f'<text x="20" y="{top+29}">{name}</text>')
-        for value, offset, right, color in ((x, 13, 480, blue), (y, 25, 590, grey)):
-            items.append(f'<rect x="154" y="{top+offset}" width="{218*value/peak:.2f}" height="8" rx="3" fill="{color}"/>')
-            items.append(f'<text x="{right}" y="{top+29}" text-anchor="end" fill="{color}">{value:.2f} ms</text>')
-        items.append(f'<text x="738" y="{top+29}" text-anchor="end" font-weight="600">{lead or "—"}</text>')
-    items.append(f'<text x="20" y="258" fill="{grey}" font-size="14">{title} · FFmpeg {escape(data["ffmpeg"])} · {escape(data["measured_utc"][:10])}</text>')
+        top = 50 + index * 56
+        items.append(f'<path d="M18 {top}H682" stroke="#dce2eb"/>')
+        items.append(f'<text x="18" y="{top+34}">{name}</text>')
+        for value, offset, right, color in ((x, 16, 414, blue), (y, 30, 530, grey)):
+            items.append(f'<rect x="162" y="{top+offset}" width="{142*value/peak:.2f}" height="10" rx="2" fill="{color}"/>')
+            items.append(f'<text x="{right}" y="{top+34}" text-anchor="end" fill="{color}">{value:.2f} ms</text>')
+        items.append(f'<text x="682" y="{top+34}" text-anchor="end" font-weight="600">{lead or "—"}</text>')
     items.append('</g></svg>')
     return "\n".join(items) + "\n"
 
@@ -222,6 +219,15 @@ def main():
         return
     html, svg = render("HEAD" if args.live else None, args.measurements)
     chart = (LIVE if args.live else PUBLIC).with_name("benchmarks.svg")
+    if not args.live:
+        hd = PUBLIC.with_name("benchmarks-hd.json")
+        hd_chart = hd.with_suffix(".svg")
+        hd_svg = benchmark_svg(json.loads(hd.read_text()), hd=True)
+        if args.check:
+            if hd_chart.read_text() != hd_svg:
+                raise SystemExit("Stale HD graphic. Run make progress and stage docs/benchmarks-hd.svg.")
+        else:
+            hd_chart.write_text(hd_svg, encoding="utf-8")
     if args.check:
         if chart.read_text(encoding="utf-8") != svg:
             raise SystemExit("Stale README graphic. Run make progress and stage docs/benchmarks.svg.")
