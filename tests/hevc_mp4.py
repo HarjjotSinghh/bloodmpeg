@@ -10,6 +10,7 @@ the decoded pixels of both outputs are compared. Damaged and unsupported input m
 import hashlib
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -126,9 +127,9 @@ def pixels(path):
 
 # ---------------------------------------------------------------- fixtures
 
-def make(work, name, *, bframes, audio, pix="yuv420p", rate="25", frames=40, keyint=12, tag=None, extra=""):
+def make(work, name, *, bframes, audio, pix="yuv420p", rate="25", frames=40, keyint=12, tag=None, extra="", size="160x96"):
     path = work / name
-    args = ["-f", "lavfi", "-i", f"testsrc2=size=160x96:rate={rate}"]
+    args = ["-f", "lavfi", "-i", f"testsrc2=size={size}:rate={rate}"]
     if audio:
         args += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"]
     args += ["-frames:v", str(frames), "-c:v", "libx265", "-pix_fmt", pix,
@@ -245,8 +246,87 @@ def check_stream_copy(work, source, label):
     for kind in (32, 33, 34):
         assert mine_sets[kind] == ref_sets[kind], f"parameter sets of type {kind} differ"
     assert pixels(out) == pixels(source)
+    shape = [[probe(p)[0][k] for k in ("width", "height")] for p in (out, ref)]
+    assert shape[0] == shape[1], ("picture sizes differ", shape)
     command("ffprobe", "-v", "error", str(out))
     return stream
+
+
+def check_trailing_units(work, stream, source):
+    """Units after the last picture do not make a picture, and do not stop the copy."""
+    data = stream.read_bytes()
+    sets = b"".join(b"\0\0\0\1" + u for u in nal_units(data) if u[0] >> 1 in (32, 33, 34))
+    plain = work / "trailing.plain.mp4"
+    bmpeg("-i", str(stream), "-c", "copy", str(plain))
+    for name, tail in [("sets", sets), ("delimiter", b"\0\0\1\x46\1\x50"), ("sei", b"\0\0\1\x4e\1\5\1\0\x80")]:
+        path, out = work / f"trailing_{name}.hevc", work / f"trailing_{name}.mp4"
+        path.write_bytes(data + tail)
+        bmpeg("-i", str(path), "-c", "copy", str(out))
+        assert payloads(out)[:-1] == payloads(plain)[:-1], f"{name}: packets differ"
+        assert probe(out)[1][-1]["pts"] == probe(plain)[1][-1]["pts"], f"{name}: times differ"
+        assert len(payloads(out)) == len(payloads(plain)), f"{name}: another packet appeared"
+        assert pixels(out) == pixels(source), f"{name}: pixels differ"
+
+
+def check_vps_rate(work, stream):
+    """The VPS says 30 pictures a second and the SPS 25. FFmpeg believes the VPS."""
+    fast = work / "vps_fast.hevc"
+    ffmpeg("-i", str(stream), "-c", "copy", "-bsf:v", "hevc_metadata=tick_rate=30:num_ticks_poc_diff_one=1", "-f", "hevc", str(fast))
+    slow_sps = next(u for u in nal_units(stream.read_bytes()) if u[0] >> 1 == 33)
+    units = [slow_sps if u[0] >> 1 == 33 else u for u in nal_units(fast.read_bytes())]
+    path, out, ref = work / "vps_rate.hevc", work / "vps_rate.mp4", work / "vps_rate.ref.mp4"
+    path.write_bytes(b"".join(b"\0\0\0\1" + u for u in units))
+    bmpeg("-i", str(path), "-c", "copy", str(out))
+    ffmpeg("-i", str(path), "-c", "copy", str(ref))
+    mine, theirs = [p["duration"] for p in probe(out)[1]], [p["duration"] for p in probe(ref)[1]]
+    assert close(mine, theirs), (mine[:3], theirs[:3])
+    assert abs(theirs[0] - Fraction(1, 30)) < Fraction(1, 10000), "fixture does not have the rate in its VPS"
+
+
+def check_mutations(work, source, count=60, seed=20261224):
+    """Damaged files are copied or refused. They never crash the tool or leave an output behind."""
+    dice = random.Random(seed)
+    data = source.read_bytes()
+    env = {"PATH": "/nonexistent"}
+    path, out = work / f"mutated{source.suffix}", work / "mutated.out.mp4"
+    # An MP4 file is damaged in its tables, which are at its end, and a raw stream anywhere.
+    start = data.index(b"moov") if source.suffix == ".mp4" else 0
+    refused = 0
+    for n in range(count):
+        broken = bytearray(data)
+        for _ in range(dice.randint(1, 4)):
+            broken[dice.randrange(start, len(broken))] = dice.randrange(256)
+        if n % 5 == 0:
+            del broken[dice.randrange(start, len(broken)):]
+        path.write_bytes(broken)
+        out.unlink(missing_ok=True)
+        result = subprocess.run([binary, "-i", str(path), "-c", "copy", str(out)], env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        if result.returncode == 0:
+            assert out.exists(), f"mutation {n}: no output"
+            continue
+        refused += 1
+        assert result.returncode == 1 and b"bmpeg:" in result.stderr, (n, result.returncode, result.stderr[-300:])
+        assert not out.exists(), f"mutation {n}: output exists after a refusal"
+    assert 0 < refused < count, f"{refused} of {count} files refused, so one outcome was never seen"
+
+
+def rotation(path):
+    info = json.loads(command("ffprobe", "-v", "error", "-of", "json", "-select_streams", "v:0", "-show_streams", str(path)))
+    return [s["rotation"] for s in info["streams"][0].get("side_data_list", []) if "rotation" in s]
+
+
+def check_rotated(work, source):
+    """A copy of turned video stays turned."""
+    for kind in ("mp4", "mov"):
+        turned = work / f"turned.{kind}"
+        ffmpeg("-display_rotation", "90", "-i", str(source), "-c", "copy", str(turned))
+        assert rotation(turned) == [90], "fixture is not turned"
+        for name, flags in [("copy", ["-c", "copy"]), ("aac", ["-c:v", "copy", "-c:a", "aac"]), ("an", ["-c", "copy", "-an"])]:
+            out = work / f"turned.{kind}.{name}.mp4"
+            bmpeg("-i", str(turned), *flags, str(out))
+            assert rotation(out) == [90], (kind, name, rotation(out))
+            same_video(out, turned)
 
 
 def ffprobe_ok(path):
@@ -362,6 +442,9 @@ def tests(work):
     ntsc = make(work, "ntsc.mp4", bframes=2, audio=False, rate="30000/1001")
     hvc1 = make(work, "hvc1.mp4", bframes=2, audio=True, tag="hvc1")
     hev1 = make(work, "hev1.mp4", bframes=2, audio=False, tag="hev1")
+    # Cropping, colour and pixel shape in the SPS, and parameter sets before every key frame.
+    rich = make(work, "rich.mp4", bframes=3, audio=False, size="150x90",
+                extra=":colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited:sar=4:repeat-headers=1:aud=1")
     assert hevc_entry(hvc1)[0] == "hvc1" and hevc_entry(hev1)[0] == "hev1"
     assert any(p["pts"] != p["dts"] for p in probe(ordered)[1]), "fixture has no B-frames"
 
@@ -372,6 +455,7 @@ def tests(work):
     yield "MP4 copy of Main 10", lambda: check_mp4_copy(work, ten, "ten")
     yield "MP4 copy at 30000/1001", lambda: check_mp4_copy(work, ntsc, "ntsc", audio=False)
     yield "MP4 copy keeps hvc1", lambda: check_mp4_copy(work, hvc1, "hvc1")
+    yield "MP4 copy keeps the rotation", lambda: check_rotated(work, ordered)
     yield "MP4 copy keeps hev1", lambda: check_mp4_copy(work, hev1, "hev1", audio=False)
 
     streams = {}
@@ -394,6 +478,11 @@ def tests(work):
         ffprobe_ok(out)
 
     yield "Annex B copy with a separate audio file", stream_with_audio
+    yield "Annex B copy with cropping, colour and repeated headers", lambda: stream("s_rich", rich)
+    yield "Annex B mutations", lambda: check_mutations(work, streams["s_bframes"])
+    yield "MP4 mutations", lambda: check_mutations(work, ordered)
+    yield "Annex B copy with units after the last picture", lambda: check_trailing_units(work, streams["s_bframes"], ordered)
+    yield "Annex B copy with the rate in the VPS", lambda: check_vps_rate(work, streams["s_plain"])
     yield "refusals", lambda: check_refusals(work, ordered, hvc1, streams["s_bframes"])
 
 

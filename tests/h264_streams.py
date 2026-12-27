@@ -81,13 +81,11 @@ def encode(source, target, extra=(), bsf=None):
 
 
 def decode_native(path, target):
-    """Run bmpeg with no FFmpeg on PATH. Returns (ok, message)."""
+    """Run bmpeg with no FFmpeg on PATH. Returns (exit status, last line of its messages)."""
     result = subprocess.run([str(binary), "-i", str(path), str(target)],
                             capture_output=True, timeout=300,
                             env={**os.environ, "PATH": "/nonexistent"})
-    if result.returncode:
-        return False, result.stderr.decode(errors="replace").strip().splitlines()[-1:]
-    return True, ""
+    return result.returncode, result.stderr.decode(errors="replace").strip().splitlines()[-1:]
 
 
 def check(name, path, directory):
@@ -95,14 +93,18 @@ def check(name, path, directory):
     out = directory / "native.y4m"
     out.unlink(missing_ok=True)
     try:
-        ok, message = decode_native(path, out)
+        code, message = decode_native(path, out)
     except subprocess.TimeoutExpired:
         return "crash: timeout"
-    if not ok:
+    if code:
         text = " ".join(message)
-        return ("refused: " if "bmpeg:" in text else "crash: ") + text[:160]
+        if code != 1 or "bmpeg:" not in text:
+            return f"crash: exit {code} {text[:160]}"
+        return "crash: output left behind" if out.exists() else "refused: " + text[:160]
     want = frame_md5(path)
     got = frame_md5(out)
+    if not want:
+        return "mismatch: FFmpeg decoded no frames"
     if want == got:
         return "match"
     if len(want) != len(got):
@@ -291,6 +293,9 @@ def main():
         if not ok:
             failed += 1
             print("FAIL", name, status)
+    if not results:
+        print("FAIL no case matches --only", only)
+        return 1
     print("FAIL" if failed else "PASS", f"{len(results) - failed}/{len(results)}")
     return 1 if failed else 0
 

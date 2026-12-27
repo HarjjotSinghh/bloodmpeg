@@ -8,6 +8,10 @@ namespace hevc
 /// The most pictures one stream may have.
 const MAX_PICTURES: u64 = 4000000
 const MAX_COPY_SIDE: u64 = 16384
+/// The largest parameter set that a configuration record can hold.
+const MAX_SET_SIZE: u64 = 65535
+/// The most different parameter sets before the first picture: 16 VPS, 16 SPS and 64 PPS.
+const MAX_SETS: u64 = 96
 
 /// An Annex B stream as an MP4 file stores it.
 pub struct Description {
@@ -182,6 +186,38 @@ fn read_vui(mut r: Bits, layers: u64) -> Timing fails { Error } {
     timing
 }
 
+@derive(Copy)
+struct VideoSet { layers: u64, nested: bool, timing: Option<Timing> }
+
+fn describe_vps(nal: [u8]) -> VideoSet fails { Error } {
+    let r = payload(nal, nal.len())
+    r.skip(12)?
+    let layers = r.take(3)? + 1
+    let nested = r.flag()?
+    // Only the timing is wanted from the rest, so a VPS that ends early has none.
+    let timing = try { read_vps_timing(mut r, layers)? } catch { Error { .. } => .None }
+    VideoSet { layers, nested, timing }
+}
+
+fn read_vps_timing(mut r: Bits, layers: u64) -> Option<Timing> fails { Error } {
+    r.skip(16)?
+    refuse(layers > 7, "bad VPS")?
+    let _ = read_profile(mut r, layers - 1)?
+    let ordering = r.flag()?
+    for _ in (if ordering { 0 } else { layers - 1 })..layers {
+        for _ in 0..3 { let _ = r.golomb()? }
+    }
+    let last_layer = r.take(6)?
+    let layer_sets = r.golomb()?
+    refuse(layer_sets > 1023, "bad VPS")?
+    r.skip(layer_sets * (last_layer + 1))?
+    if !r.flag()? { return .None }
+    let units = r.take(32)?
+    let scale = r.take(32)?
+    if units == 0 || scale == 0 { return .Some(Timing { num: 0, den: 0, segmentation: 0 }) }
+    .Some(Timing { num: scale, den: units, segmentation: 0 })
+}
+
 fn describe_sps(nal: [u8]) -> Format fails { Error } {
     let r = payload(nal, nal.len())
     r.skip(4)?
@@ -243,7 +279,6 @@ fn describe_sps(nal: [u8]) -> Format fails { Error } {
     r.skip(2)?
     let timing = Timing { num: 0, den: 0, segmentation: 0 }
     if r.flag()? { timing = read_vui(mut r, layers)? }
-    refuse(timing.num > 0 && (timing.num > timing.den * 1000 || timing.num * 10 < timing.den), "unsupported frame rate")?
     Format { id, profile, chroma, width, height, luma_depth, chroma_depth, sub_layers: layers + 1, nested, poc_bits, timing }
 }
 
@@ -278,7 +313,7 @@ fn opens_access_unit(data: [u8], nal: Span) -> bool {
     let k = kind(data, nal)
     if k >= 41 && k <= 44 || k >= 48 && k <= 55 { return true }
     if k >= 32 && k <= 35 || k == 39 { return true }
-    k <= 21 && nal.end > nal.start + 2 && data[nal.start + 2] & 0x80 != 0
+    is_slice(k) && nal.end > nal.start + 2 && data[nal.start + 2] & 0x80 != 0
 }
 
 fn is_slice(k: u8) -> bool { k <= 9 || k >= 16 && k <= 21 }
@@ -286,8 +321,10 @@ fn is_slice(k: u8) -> bool { k <= 9 || k >= 16 && k <= 21 }
 fn same(data: [u8], a: Span, b: Span) -> bool { std.bytes.eq(data[a.start..a.end], data[b.start..b.end]) }
 
 // Adds a parameter set to the list unless it is there already.
-fn remember(mut sets: Vec<Span>, data: [u8], nal: Span) {
+fn remember(mut sets: Vec<Span>, data: [u8], nal: Span) fails { Error } {
+    refuse(nal.end - nal.start > MAX_SET_SIZE, "parameter set is too large")?
     for old in sets { if same(data, old, nal) { return } }
+    refuse(sets.len() >= MAX_SETS, "too many parameter sets")?
     sets.push(nal)
 }
 
@@ -351,8 +388,7 @@ pub fn describe(data: [u8]) -> Description fails { Error } {
     let nals = split_layers(data, true)?
     let format: Option<Format> = .None
     let sps_nal: Option<Span> = .None
-    let layers: u64 = 0
-    let nested = false
+    let video = VideoSet { layers: 0, nested: false, timing: .None }
     let sets: Vec<Span> = []
     let known: Vec<Pictures> = []
     let used: Vec<Pictures> = []
@@ -373,13 +409,10 @@ pub fn describe(data: [u8]) -> Description fails { Error } {
         }
         if k == VPS {
             if !have_vps && !started {
-                let r = payload(data[nal.start..nal.end], 8)
-                r.skip(12)?
-                layers = r.take(3)? + 1
-                nested = r.flag()?
+                video = describe_vps(data[nal.start..nal.end])?
                 have_vps = true
             }
-            if !started { remember(mut sets, data, nal) }
+            if !started { remember(mut sets, data, nal)? }
         }
         if k == SPS {
             let next = describe_sps(data[nal.start..nal.end])?
@@ -388,7 +421,7 @@ pub fn describe(data: [u8]) -> Description fails { Error } {
             } else {
                 sps_nal = .Some(nal)
                 format = .Some(next)
-                if !started { remember(mut sets, data, nal) }
+                if !started { remember(mut sets, data, nal)? }
             }
         }
         if k == PPS {
@@ -398,7 +431,7 @@ pub fn describe(data: [u8]) -> Description fails { Error } {
             if !replaced { known.push(set) }
             if !started {
                 let before = sets.len()
-                remember(mut sets, data, nal)
+                remember(mut sets, data, nal)?
                 if sets.len() > before { used.push(set) }
             }
         }
@@ -449,13 +482,18 @@ pub fn describe(data: [u8]) -> Description fails { Error } {
         current.push_u32_be(size.to_u32())
         current.push_bytes(data[nal.start..nal.end])
     }
-    refuse(!in_picture, "stream has no pictures")?
-    packets.push(current)
+    refuse(pictures.is_empty(), "stream has no pictures")?
+    // Units after the last picture, such as repeated parameter sets, have no picture of their own to
+    // open, so they stay with the last one.
+    if in_picture { packets.push(current) } else { packets[packets.len() - 1].push_bytes(current) }
     let .Some(f) = format else { fail Error { reason: "missing VPS, SPS or PPS" } }
+    // The timing of the VPS goes before that of the SPS, as in FFmpeg.
+    let timing = if video.timing is .Some(t) { t } else { f.timing }
+    refuse(timing.num > 0 && (timing.num > timing.den * 1000 || timing.num * 10 < timing.den), "unsupported frame rate")?
     let placed = places(pictures)?
     let ranks: Vec<u64> = []
     for place in placed { if place is .Some(n) { ranks.push(n) } }
-    let config = build_config(data, f, layers, nested, sets, parallelism(used))
+    let config = build_config(data, f, video.layers, video.nested, sets, parallelism(used))
     Description {
         width: f.width,
         height: f.height,
@@ -463,7 +501,7 @@ pub fn describe(data: [u8]) -> Description fails { Error } {
         packets,
         keys: picture_keys,
         places: ranks,
-        rate_num: f.timing.num,
-        rate_den: f.timing.den,
+        rate_num: timing.num,
+        rate_den: timing.den,
     }
 }
