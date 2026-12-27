@@ -1,0 +1,134 @@
+namespace avc
+
+// FFmpeg makes the clips. `Decoder.decode` is compared with FFmpeg by `tests/h264_streams.py`; here
+// `Decoder.decode_batch` is compared with `Decoder.decode`.
+
+struct BatchClip {
+    config: Vec<u8>
+    samples: Vec<Vec<u8>>
+}
+
+fn batch_run(dir: str, program: str, args: str) -> Vec<u8>
+    needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let cmd = std.sys.command(program)
+    std.sys.in_dir(mut cmd, dir)
+    for a in args.split(" ") { std.sys.arg(mut cmd, a) }
+    let out = std.sys.run_bytes(cmd, 200000000)?
+    if out.truncated || !(out.status is .Code(0)) { fail Error { reason: "$program $args failed" } }
+    out.stdout
+}
+
+/// A clip of 176x144 made by libx264 with `params`.
+fn batch_clip(dir: str, frames: u64, params: str) -> BatchClip
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, Error } {
+    let _ = batch_run(dir, "ffmpeg", "-v error -y -f lavfi -i testsrc2=size=176x144:rate=25 -frames:v $frames -pix_fmt yuv420p -c:v libx264 -x264-params $params clip.mp4")?
+    let _ = batch_run(dir, "ffmpeg", "-v error -y -i clip.mp4 -map 0:v -c copy -f data packets")?
+    let mp4 = std.sys.Fs.read("$dir/clip.mp4")?
+    let at = std.bytes.find(mp4, 0, mp4.len(), "avcC")
+    let size = mp4[at - 2].to_u64() * 256 + mp4[at - 1].to_u64()
+    let packets = std.sys.Fs.read("$dir/packets")?
+    let sizes = std.bytes.to_str(batch_run(dir, "ffprobe", "-v error -show_entries packet=size -of csv=p=0 clip.mp4")?)?
+    let samples: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for line in sizes.trim().lines() {
+        let n = std.num.parse_u64(line.trim())?
+        samples.push(std.slice.to_vec(packets[from..from + n]))
+        from += n
+    }
+    BatchClip { config: std.slice.to_vec(mp4[at + 4..at - 4 + size]), samples }
+}
+
+/// Decodes one by one, up to the first failure.
+fn batch_plainly(mut d: Decoder, samples: [Vec<u8>]) -> Batch {
+    let out = Batch { images: [], failure: .None }
+    for s in samples {
+        try { out.images.push(d.decode(s)?) } catch { Error { reason } => { out.failure = .Some(reason) } }
+        if out.failure is .Some(_) { break }
+    }
+    out
+}
+
+fn batch_same(a: Batch, b: Batch) -> bool {
+    if a.images.len() != b.images.len() || a.failure.clone().unwrap_or("") != b.failure.clone().unwrap_or("") { return false }
+    for i in 0..a.images.len() { if !std.bytes.eq(a.images[i], b.images[i]) { return false } }
+    true
+}
+
+const BATCH_CLIPS: [str; 4] = [
+    "bframes=3:b-adapt=0:b-pyramid=normal:ref=4:keyint=9:min-keyint=1",
+    "bframes=2:b-adapt=0:direct=temporal:slices=3:weightb=1:ref=3",
+    "bframes=0:cabac=0:slices=4:ref=1",
+    "keyint=1:8x8dct=1"
+]
+
+test "a batch has the pictures that decoding one by one gives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("avcbatch")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for params in BATCH_CLIPS {
+            let k = batch_clip(t.path().clone(), 20, params)?
+            let want = batch_plainly(mut Decoder.new(k.config, 176, 144)?, k.samples)
+            assert want.images.len() == 20 && want.failure.is_none()
+            for n in [1u64, 3, 16, 20] {
+                let d = Decoder.new(k.config, 176, 144)?
+                let got = Batch { images: [], failure: .None }
+                let at: u64 = 0
+                while at < 20 {
+                    let Batch { images, failure } = d.decode_batch(k.samples[at..std.num.min(at + n, 20)])
+                    assert failure.is_none()
+                    for image in move images { got.images.push(move image) }
+                    at += n
+                }
+                assert batch_same(got, want)
+                // References keep their places, and a batch needs one more for each of its pictures.
+                assert d.frames.len() <= 4 + n
+            }
+        }
+    }
+}
+
+test "a batch stops at a damaged picture and goes on from the references before it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("avcbatch")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for params in BATCH_CLIPS {
+            let k = batch_clip(t.path().clone(), 12, params)?
+            for bad in [0u64, 1, 5, 11] {
+                let samples = k.samples.clone()
+                let n = samples[bad].len()
+                samples[bad].truncate(n - n / 3)
+                let one = Decoder.new(k.config, 176, 144)?
+                let all = Decoder.new(k.config, 176, 144)?
+                let want = batch_plainly(mut one, samples)
+                let got = all.decode_batch(samples)
+                assert got.images.len() == bad && got.failure is .Some(_)
+                assert batch_same(got, want)
+                assert batch_same(all.decode_batch(k.samples[bad..12]), batch_plainly(mut one, k.samples[bad..12]))
+            }
+        }
+    }
+}
+
+test "flipped bits never trap and fail alike in a batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("avcbatch")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let failed: u64 = 0
+        for params in BATCH_CLIPS {
+            let k = batch_clip(t.path().clone(), 6, params)?
+            for round in 0..150u64 {
+                let samples = k.samples.clone()
+                let i = round % 6
+                // Every other round hits the header, the rest anywhere.
+                let bits = samples[i].len() * 8
+                let bit = if round % 2 == 0 { 32 + round * 7 % 100 } else { round * 7919 * 31 % bits }
+                samples[i][bit / 8] = samples[i][bit / 8] ^ (1u8 << (bit % 8).to_u8())
+                let want = batch_plainly(mut Decoder.new(k.config, 176, 144)?, samples)
+                let d = Decoder.new(k.config, 176, 144)?
+                assert batch_same(d.decode_batch(samples), want)
+                if want.failure is .Some(_) { failed += 1 }
+            }
+        }
+        assert failed > 100
+    }
+}
