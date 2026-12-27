@@ -55,6 +55,20 @@ class Benchmarks(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     benchmark.signature(path, 1)
 
+    def test_hd_frame_signature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "frames.y4m"
+            for w, h in benchmark.HD_SIZES:
+                header = f"YUV4MPEG2 W{w} H{h} F25:1 C420mpeg2\nFRAME\n".encode()
+                pixels = bytes(w * h * 3 // 2)
+                path.write_bytes(header + pixels)
+                self.assertEqual(benchmark.signature(path, 1, w, h), benchmark.sha(pixels))
+                with self.assertRaises(ValueError):
+                    benchmark.signature(path, 1)
+                path.write_bytes(header.replace(b"C420mpeg2", b"C422") + pixels)
+                with self.assertRaises(ValueError):
+                    benchmark.signature(path, 1, w, h)
+
     def test_stale_build_cannot_publish(self):
         script = ROOT / "tools/benchmark.py"
         with tempfile.TemporaryDirectory() as tmp:

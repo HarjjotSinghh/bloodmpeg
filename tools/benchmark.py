@@ -29,7 +29,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def signature(path, count):
+def signature(path, count, width=320, height=180):
     """Ignore container headers, never the frame rate, frame content or packet timing."""
     if path.suffix == ".mp4":
         raw = subprocess.check_output([
@@ -42,14 +42,18 @@ def signature(path, count):
         return sha(json.dumps(packets, sort_keys=True).encode())
     with path.open("rb") as stream:
         fields = stream.readline().split()
-        if not fields or fields[0] != b"YUV4MPEG2" or not {b"W320", b"H180", b"F25:1"} <= set(fields):
+        required = {f"W{width}".encode(), f"H{height}".encode(), b"F25:1"}
+        chroma = next((f for f in fields if f.startswith(b"C")), b"C420jpeg")
+        if (not fields or fields[0] != b"YUV4MPEG2" or not required <= set(fields)
+                or chroma not in (b"C420", b"C420jpeg", b"C420mpeg2", b"C420paldv")):
             raise ValueError(f"unexpected Y4M format: {fields}")
         digest = hashlib.sha256()
+        size = width * height * 3 // 2
         for _ in range(count):
             if stream.readline().split()[:1] != [b"FRAME"]:
                 raise ValueError("missing frame")
-            pixels = stream.read(320 * 180 * 3 // 2)
-            if len(pixels) != 86400:
+            pixels = stream.read(size)
+            if len(pixels) != size:
                 raise ValueError("incomplete picture")
             digest.update(pixels)
         if stream.read(1):
@@ -57,13 +61,29 @@ def signature(path, count):
         return digest.hexdigest()
 
 
-def measure(folder, binary):
+HD_SIZES = [(1280, 720), (1920, 1080)]
+
+
+def hd_fixture(width, height):
+    return ["-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate=25",
+            "-frames:v", "100", *FIXTURE[6:-1], f"{height}p.mp4"]
+
+
+def measure(folder, binary, hd=False):
     ff = [shutil.which("ffmpeg") or "ffmpeg", "-nostdin", "-v", "error"]
-    subprocess.run([*ff, *FIXTURE], cwd=folder, check=True, timeout=30)
-    subprocess.run([*ff, "-i", "clip.mp4", "clip.y4m"], cwd=folder, check=True, timeout=30)
+    if hd:
+        fixture = [hd_fixture(w, h) for w, h in HD_SIZES]
+        for command in fixture:
+            subprocess.run([*ff, *command], cwd=folder, check=True, timeout=90)
+        jobs = [(f"H.264 {h}p", f"{h}p.mp4", [], "frames.y4m", 100, w, h) for w, h in HD_SIZES]
+    else:
+        fixture = FIXTURE
+        subprocess.run([*ff, *FIXTURE], cwd=folder, check=True, timeout=30)
+        subprocess.run([*ff, "-i", "clip.mp4", "clip.y4m"], cwd=folder, check=True, timeout=30)
+        jobs = [(*job, 320, 180) for job in JOBS]
     fingerprint = sha(binary.read_bytes())
     results = []
-    for label, source, options, output, frames in JOBS:
+    for label, source, options, output, frames, width, height in jobs:
         args = ["-i", source, *options, output]
         target = folder / output
         expected = signature(folder / source, frames) if output.endswith(".mp4") else None
@@ -78,9 +98,9 @@ def measure(folder, binary):
                 elapsed = perf_counter_ns() - start
                 if result.returncode:
                     raise RuntimeError(f"{label} ({tool}): {result.stderr.decode(errors='replace')}")
-                actual = signature(target, frames)
+                actual = signature(target, frames, width, height)
                 if expected is None:
-                    expected = actual  # FFmpeg warmup, for the three pixel comparisons.
+                    expected = actual  # FFmpeg warmup, for pixel comparisons.
                 if expected != actual:
                     raise ValueError(f"{label} ({tool}): output differs on pair {pair}")
                 target.unlink()
@@ -99,8 +119,8 @@ def measure(folder, binary):
     version = subprocess.check_output([ff[0], "-version"], text=True).splitlines()[0].split()[2]
     return dict(schema=1, measured_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 cpu=cpu, system=platform.system(), arch=platform.machine(), ffmpeg=version,
-                bmpeg_sha256=fingerprint, runs=RUNS, fixture=FIXTURE,
-                inputs={name: sha((folder / name).read_bytes()) for name in ("clip.mp4", "clip.y4m")},
+                bmpeg_sha256=fingerprint, runs=RUNS, fixture=fixture,
+                inputs={name: sha((folder / name).read_bytes()) for name in sorted({job[1] for job in jobs})},
                 results=results)
 
 
@@ -120,6 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("--hd", action="store_true", help="time four-second H.264 decodes at 720p and 1080p")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--record-build", action="store_true")
     mode.add_argument("--if-current", action="store_true")
@@ -140,7 +161,7 @@ def main():
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 
     with tempfile.TemporaryDirectory() as tmp:
-        data = measure(Path(tmp), args.binary.resolve(strict=True))
+        data = measure(Path(tmp), args.binary.resolve(strict=True), args.hd)
     if args.if_current:
         if stamp.read_text() != build_key(args.binary):
             raise SystemExit("Build changed during the run")
