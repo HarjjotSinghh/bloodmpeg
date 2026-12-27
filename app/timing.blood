@@ -1,6 +1,6 @@
 namespace app
 
-// Video filters that change when a frame is shown: fps, setpts, trim and fade.
+// Video filters that change when a frame is shown: fps, framestep, setpts, trim and fade.
 //
 // A `Retimer` holds the `-vf` chain split at every timing filter. The ordinary filters between
 // them stay a `Plan` each, so the picture work is the same code as without timing filters. Frames
@@ -30,7 +30,7 @@ const TIMING_MAX_COPIES: i64 = 100000
 const TIMING_MAX_BYTES: u64 = 4294967296
 
 @derive(Copy)
-enum TimingKind { Pixels, Fps, SetPts, Trim, Fade, Text }
+enum TimingKind { Pixels, Fps, FrameStep, SetPts, Trim, Fade, Text }
 
 @derive(Copy)
 enum TimingRound { Zero, Inf, Down, Up, Near }
@@ -56,6 +56,7 @@ struct TimingStage {
     seen: bool
     first: i64
     count: i64
+    stride: u64 = 1
     cut_start: i64
     cut_end: i64
     cut_duration: i64
@@ -74,11 +75,11 @@ struct TimingStage {
     text: Option<TextLayer>
 }
 
-struct Retimer { stages: Vec<TimingStage>, dst: Geometry, frame_ns: u64 }
+struct Retimer { stages: Vec<TimingStage>, dst: Geometry, frame_ns: u64, stepped: Option<TimingRate> }
 
 /// Like `timing_plan`, for the pictures of the file `path`.
-fn film_timing(path: str, spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails { Problem } {
-    let found = timing_plan(spec, src, frame_ns)?
+fn film_timing(path: str, spec: str, src: Geometry, frame_ns: u64, native: Option<TimingRate>) -> Option<Retimer> fails { Problem } {
+    let found = timing_plan_at(spec, src, frame_ns, native)?
     if !film_named(path) { return found }
     let .Some(r) = move found else { return .None }
     r.sited_left()
@@ -102,7 +103,7 @@ priv fn timing_blank(kind: TimingKind, move plan: Plan, geometry: Geometry, rate
 priv fn timing_nothing() -> Plan { Plan { filters: Vec.new<Filter>(), dst: Geometry { w: 0, h: 0 } } }
 
 priv fn timing_is(name: str) -> bool {
-    name == "fps" || name == "setpts" || name == "trim" || name == "fade" || text_is(name)
+    name == "fps" || name == "framestep" || name == "setpts" || name == "trim" || name == "fade" || text_is(name)
 }
 
 priv fn timing_copy(pixels: [u8]) -> Vec<u8> {
@@ -201,6 +202,21 @@ priv fn timing_count(text: str, what: str) -> i64 fails { Problem } {
     v.to_i64()
 }
 
+// Keep the original timestamps and time base. Only the advertised rate changes.
+// Cancel before multiplying so repeated steps stay inside the timing limits.
+fn timing_framestep(text: str, rate: TimingRate) -> (u64, TimingRate) fails { Problem } {
+    let step = number(parse_args("framestep", text, ["step"])?.text("step", "1"))?
+    if step == 0 || step > 2147483647 { fail Problem { message: "framestep needs an integer from 1 to 2147483647" } }
+    if rate.num == 0 { return (step, rate) }
+    let reduced = timing_gcd(rate.num, rate.den)
+    let num = rate.num / reduced
+    let den = rate.den / reduced
+    let common = timing_gcd(num, step)
+    let factor = step / common
+    if den > 1000000 / factor { fail Problem { message: "framestep output rate denominator exceeds 1000000" } }
+    (step, TimingRate { num: num / common, den: den * factor })
+}
+
 priv fn timing_parse_fps(text: str, geometry: Geometry) -> TimingStage fails { Problem } {
     let a = parse_args("fps", text, ["fps", "start_time", "round", "eof_action"])?
     if a.get("start_time") is .Some(_) { fail Problem { message: "fps does not support start_time" } }
@@ -258,6 +274,10 @@ priv fn timing_name(item: str) -> str {
 /// Splits `spec` at its timing filters. Returns `.None` when it has none, and then nothing about
 /// the filter chain changes. `frame_ns` is the input's frame duration, the source of FRAME_RATE.
 fn timing_plan(spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails { Problem } {
+    timing_plan_at(spec, src, frame_ns, .None)?
+}
+
+priv fn timing_plan_at(spec: str, src: Geometry, frame_ns: u64, native: Option<TimingRate>) -> Option<Retimer> fails { Problem } {
     if spec.is_empty() { return .None }
     let items = split_top(spec, 44)?
     let found = false
@@ -268,6 +288,8 @@ fn timing_plan(spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails
     if items.len() > 16 { fail Problem { message: "at most 16 filters" } }
     let probe = probe_rate(frame_ns)
     let rate = TimingRate { num: if probe.num == 0 { 1 } else { probe.num }, den: probe.den }
+    let exact = native
+    let stepped: Option<TimingRate> = .None
     let stages = Vec.new<TimingStage>()
     let geometry = src
     let pending = ""
@@ -293,7 +315,18 @@ fn timing_plan(spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails
         if name == "fps" {
             let stage = timing_parse_fps(text, geometry)?
             rate = stage.rate
+            exact = .None
+            stepped = .None
             frame = (1000000000 * rate.den + rate.num / 2) / rate.num
+            stages.push(stage)
+        } else if name == "framestep" {
+            let (stride, slower) = timing_framestep(text, exact ?? rate)?
+            rate = slower
+            exact = .None
+            stepped = .Some(rate)
+            frame = (1000000000 * rate.den + rate.num / 2) / rate.num
+            let stage = timing_blank(.FrameStep, move timing_nothing(), geometry, rate)
+            stage.stride = stride
             stages.push(stage)
         } else if name == "trim" { stages.push(timing_parse_trim(text, geometry, rate)?) }
         else if name == "fade" { stages.push(timing_parse_fade(text, geometry, rate)?) }
@@ -315,7 +348,7 @@ fn timing_plan(spec: str, src: Geometry, frame_ns: u64) -> Option<Retimer> fails
         stages.push(timing_blank(.Pixels, move part, geometry, rate))
         geometry = next
     }
-    .Some(Retimer { stages, dst: geometry, frame_ns: frame })
+    .Some(Retimer { stages, dst: geometry, frame_ns: frame, stepped })
 }
 
 // ---- fps ----
@@ -521,6 +554,10 @@ priv fn timing_step(mut st: TimingStage, move frame: TimingFrame, mut out: Vec<T
             out.push(TimingFrame { pixels: apply(move pixels, st.geometry, st.plan)?, time, span })
         },
         .Fps => timing_fps(mut st, move frame, mut out)?,
+        .FrameStep => {
+            if st.count.to_u64() % st.stride == 0 { out.push(move frame) }
+            st.count += 1
+        },
         .SetPts => timing_setpts(mut st, move frame, mut out)?,
         .Trim => timing_trim(mut st, move frame, mut out),
         .Fade => timing_fade(mut st, move frame, mut out)?,
