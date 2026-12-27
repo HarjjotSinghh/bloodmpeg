@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import benchmark
 import progress
+import readme
 
 SAVED = json.loads((ROOT / "docs/benchmarks.json").read_text())
 
@@ -54,6 +55,26 @@ class Benchmarks(unittest.TestCase):
         series["ffmpeg"].pop()
         with self.assertRaises(ValueError):
             progress.benchmark_svg(sample)
+
+    def test_readme_coverage(self):
+        source = "## Files & pictures\n| A | done |\n| B | partial |\n| C | missing |"
+        areas = readme.inventory(source)
+        self.assertIn("1 of 3 tracked features are complete (33.3%)", readme.coverage_text(areas))
+        self.assertIn("1 missing", readme.coverage_text(areas))
+        svg = readme.parity_svg(areas)
+        ElementTree.fromstring(svg)
+        self.assertIn("Files &amp; pictures", svg)
+        self.assertIn("Missing", svg)
+        with self.assertRaises(ValueError):
+            readme.inventory(source.replace("partial", "unknown"))
+
+    def test_readme_preserves_handwritten_sections(self):
+        block = "<!-- coverage:start -->\nold\n<!-- coverage:end -->"
+        original = "intro\n" + block + "\nnotes"
+        self.assertEqual(readme.replace_block(original, "coverage", "new"), original.replace("old", "new"))
+        for bad in ("", block + block):
+            with self.assertRaises(ValueError):
+                readme.replace_block(bad, "coverage", "new")
 
     def test_frames(self):
         with tempfile.TemporaryDirectory() as tmp:
