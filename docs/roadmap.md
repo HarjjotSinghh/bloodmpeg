@@ -8,8 +8,9 @@ Convert between MP4, MOV, MKV and MPEG-TS, cut without re-encoding, decode 8-bit
 
 ## Next milestone
 
-1. Bring H.264 decoding at 720p and above closer to FFmpeg on all threads.
-2. Decode interlaced H.264.
+Bring H.264 decoding at 720p and above closer to FFmpeg on all threads. The [HD decode comparison](benchmarks-hd.svg) checks every frame before reporting a time.
+
+Interlaced H.264 decoding now has [field and frame tests](../tests/h264_interlaced.py). High 10, 4:2:2 and 4:4:4 samples retain their full precision in Y4M output. Other outputs convert them to 8-bit 4:2:0.
 
 The [parity list](parity.md) shows every tracked FFmpeg feature with its state and test.
 

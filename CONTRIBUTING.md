@@ -17,6 +17,14 @@ Keep each pull request focused. Add a small regression test for the behavior you
 
 ## Progress tracking
 
+After a substantial feature, codec or performance change, refresh the [README](README.md) in the same batch.
+
+1. Update the [parity list](docs/parity.md) with the test and remaining limits. Record verified additions outside the original inventory in the [comparison log](docs/parity-baseline.md). Update the handwritten examples, addition count and limits in the README.
+2. Run `make benchmark` on an idle machine. It measures both suites and regenerates the README summaries, three charts and dashboard. For a documentation-only change, `make progress` reuses the saved timings.
+3. Run `make progress-check`. Review the README, charts, both sets of raw samples and the dashboard together. If measurement is blocked, retain the dated results and state what remains unmeasured.
+
+Edit [the generator](tools/readme.py) for text inside the README's coverage and benchmark markers. The checks flag stale generated sections. The original December 24 benchmark stays archived.
+
 Use a full clone. From the repository root, run `make progress-live` for a report on the latest commit in `out/progress.html`. To refresh on every commit, first check `git config --get core.hooksPath` and inspect any existing hooks. If none are configured, enable the repository hooks locally with
 
 ```sh
