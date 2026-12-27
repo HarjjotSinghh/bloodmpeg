@@ -26,6 +26,6 @@ Install the [build and test dependencies](guide.md#build-and-test). Run on an id
 - `make benchmark` builds a release and updates the saved JSON, README graphic and public dashboard. Review those three files together before committing.
 - `make benchmark-live` times an existing matching release after `make build`. It writes the dashboard, SVG and JSON under `out/` and leaves tracked files alone.
 - With the [Git hooks enabled](../CONTRIBUTING.md#progress-tracking), a commit refreshes the local timings if the release and source fingerprints still match. Otherwise the dashboard labels the previous results as a saved run. Hooks never rebuild the executable.
-- Each passing CI run uploads its own report and raw samples in the `bloodmpeg-progress` artifact. CI has read-only repository access. The README keeps the reviewed snapshot so fluctuations on shared runners never rewrite it.
+- Each passing CI run uploads its own report and raw samples in the `bloodmpeg-progress` artifact from Linux and `bloodmpeg-progress-macos` from macOS. CI has read-only repository access. The README keeps the reviewed snapshot so fluctuations on shared runners never rewrite it.
 
 The JSON records the CPU, OS family, FFmpeg version, executable and fixture hashes, commands and individual timings. Fresh CI and hook runs include the tested Git revision. Compare like machines and toolchains when looking for regressions.
