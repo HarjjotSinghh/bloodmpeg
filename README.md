@@ -54,13 +54,13 @@ See [all documented limits](docs/guide.md#compatibility-and-limits) and the [roa
 ## Performance against FFmpeg
 
 <!-- benchmarks:start -->
-**Median elapsed time, lower is better.** 2026-12-27 · Intel Core Ultra 9 285K · Linux x86_64 · FFmpeg 9.1-3+b1 · bmpeg binary `e428a4f5317b`
+**Median elapsed time, lower is better.** 2026-12-27 · Intel Core Ultra 9 285K · Linux x86_64 · FFmpeg 9.1-3+b1 · bmpeg binary `88a4435b1d5b`
 
 Each tool ran 8 times per job after warmup. All packet or pixel checks passed. The two charts use separate scales.
 
-[![Median ms, bmpeg vs FFmpeg. Copy MP4 1.89 vs 42.95. Flip Y4M 4.79 vs 44.92. Trim H.264 6.64 vs 50.62. Decode H.264 14.59 vs 52.78](docs/benchmarks.svg)](docs/benchmarks.json)
+[![Median ms, bmpeg vs FFmpeg. Copy MP4 2.12 vs 39.96. Flip Y4M 4.21 vs 47.16. Trim H.264 7.04 vs 49.77. Decode H.264 13.79 vs 50.86](docs/benchmarks.svg)](docs/benchmarks.json)
 
-[![Median ms, bmpeg vs FFmpeg. H.264 720p 204.53 vs 121.77. H.264 1080p 438.85 vs 207.52](docs/benchmarks-hd.svg)](docs/benchmarks-hd.json)
+[![Median ms, bmpeg vs FFmpeg. H.264 720p 203.58 vs 119.57. H.264 1080p 427.93 vs 207.24](docs/benchmarks-hd.svg)](docs/benchmarks-hd.json)
 
 bmpeg finished first on all four 320×180 jobs. FFmpeg was faster decoding 100 frames at both 720p and 1080p. Startup can dominate a short command.
 <!-- benchmarks:end -->
