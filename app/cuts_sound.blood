@@ -1,0 +1,315 @@
+namespace app
+
+// Files of nothing but sound as tracks for `track_copy`, so that MP3, Opus, FLAC, AC-3 and WAV go into
+// MP4 and MOV without being decoded. Each file is taken apart into its packets, and the samples that its
+// own header says not to play are left to the edit list. Files go through memory, up to 256 MiB.
+
+/// The most packets in one file, so that small packets cannot take many times their size in memory.
+const RAW_MOST: u64 = 4000000
+/// Kilobits per second of AC-3 for each pair of size codes.
+const RAW_AC3_KBPS: [u64; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+
+/// Whether the name is one of a file that `raw_track` reads.
+fn raw_kind(path: str) -> bool {
+    for ext in [".mp3", ".opus", ".ogg", ".flac", ".ac3", ".wav"] { if path.ends_with(ext) { return true } }
+    false
+}
+
+/// Whether the options ask to copy a file of sound into an MP4, MOV or M4A.
+fn raw_job(o: Options) -> bool {
+    raw_kind(o.input) && !netinput.is_url(o.input) && o.audio == "copy" && !o.no_audio && o.extra.is_empty() &&
+        o.mix.is_empty() && (o.format == "mp4" || o.format == "m4a")
+}
+
+/// The file `path` with the bytes `data` as one track.
+fn raw_track(path: str, move data: Vec<u8>) -> mp4read.TrackFile fails { Problem } {
+    let file = if path.ends_with(".mp3") { raw_mp3(move data)? }
+        else if path.ends_with(".flac") { raw_flac(move data)? }
+        else if path.ends_with(".ac3") { raw_ac3(move data)? }
+        else if path.ends_with(".wav") { raw_wav(data)? }
+        else { raw_opus(data)? }
+    file
+}
+
+/// A track without packets yet.
+priv fn raw_info(kind: str, rate: u64, channels: u64) -> mp4read.TrackInfo {
+    mp4read.TrackInfo {
+        sound: true, scale: rate, language: 0x55C4, name: std.slice.to_vec(std.bytes.of_str("SoundHandler")),
+        entry: [], kind: std.slice.to_vec(std.bytes.of_str(kind)), setup: [], setup_kind: [],
+        rate, channels, pcm: .None, mask: 0, matrix: [], shown_width: 0, shown_height: 0,
+        enabled: true, spans: [], deltas: [], shifts: [], keys: [], wait: 0, start: 0, length: 0,
+    }
+}
+
+priv fn raw_held(move t: mp4read.TrackInfo, move data: Vec<u8>) -> mp4read.TrackFile fails { Problem } {
+    if t.spans.is_empty() { fail Problem { message: "no audio frames in the input" } }
+    try { mp4read.track_held(move t, move data)? } catch { mp4read.Error { at, reason } => fail sound_bad(at, reason) }
+}
+
+priv fn raw_push(mut t: mp4read.TrackInfo, at: u64, size: u64, lasts: u64) fails { Problem } {
+    if t.spans.len() == RAW_MOST { fail Problem { message: "too many audio frames" } }
+    t.spans.push(mp4read.Span { at, size })
+    t.deltas.push(lasts)
+}
+
+/// `size` bytes from `at` on as a big-endian number. The caller has checked that they exist.
+priv fn raw_be(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size { v = v << 8 | d[at + i].to_u64() }
+    v
+}
+
+priv fn raw_tag(d: [u8], at: u64, text: str) -> bool {
+    at + text.len() <= d.len() && std.bytes.eq(d[at..at + text.len()], std.bytes.of_str(text))
+}
+
+// MP3
+
+/// One Layer III frame header.
+@derive(Copy, Eq, Show)
+priv struct RawMp3 { size: u64, samples: u64, rate: u64, channels: u64 }
+
+priv fn raw_mp3_frame(d: [u8], at: u64) -> Option<RawMp3> {
+    if at + 4 > d.len() || d[at] != 0xFF || d[at + 1] & 0xE0 != 0xE0 || d[at + 1] >> 1 & 3 != 1 { return .None }
+    let version = d[at + 1] >> 3 & 3
+    let index = (d[at + 2] >> 4).to_u64()
+    let clock = (d[at + 2] >> 2 & 3).to_u64()
+    if version == 1 || clock == 3 || index == 0 || index == 15 { return .None }
+    let mpeg1 = version == 3
+    let rate = (if mpeg1 { [44100u64, 48000, 32000] } else if version == 2 { [22050u64, 24000, 16000] }
+        else { [11025u64, 12000, 8000] })[clock]
+    let kbps = if mpeg1 { MKV_KBPS_1[index] } else { MKV_KBPS_2[index] }
+    let samples: u64 = if mpeg1 { 1152 } else { 576 }
+    let size = samples / 8 * kbps * 1000 / rate + (d[at + 2] >> 1 & 1).to_u64()
+    .Some(RawMp3 { size, samples, rate, channels: if d[at + 3] >> 6 == 3 { 1 } else { 2 } })
+}
+
+/// How far the tag of the encoder goes into the frame at `at`, when the frame is not sound but the Xing
+/// or Info frame: the samples that LAME says it added at the start and the end.
+priv fn raw_mp3_lame(d: [u8], at: u64, frame: RawMp3) -> Option<Option<(u64, u64)>> {
+    let side: u64 = if frame.samples == 1152 { if frame.channels == 1 { 17 } else { 32 } } else if frame.channels == 1 { 9 } else { 17 }
+    let tag = at + 4 + side
+    if !raw_tag(d, tag, "Xing") && !raw_tag(d, tag, "Info") { return .None }
+    let end = at + frame.size
+    if tag + 8 > end { return .Some(.None) }
+    let flags = raw_be(d, tag + 4, 4)
+    let lame = tag + 8
+    for (bit, size) in [(1u64, 4u64), (2, 4), (4, 100), (8, 4)] { if flags & bit != 0 { lame += size } }
+    if lame + 24 > end { return .Some(.None) }
+    if !raw_tag(d, lame, "LAME") && !raw_tag(d, lame, "Lavf") && !raw_tag(d, lame, "Lavc") { return .Some(.None) }
+    let both = raw_be(d, lame + 21, 3)
+    .Some(.Some((both >> 12, both & 4095)))
+}
+
+/// An MP3 file. The Xing frame is left out, and what its tag says about padding goes into the edit list
+/// with the delay of the decoder, but no more than one frame at the start, as in FFmpeg.
+priv fn raw_mp3(move d: Vec<u8>) -> mp4read.TrackFile fails { Problem } {
+    let at: u64 = 0
+    // An ID3 tag in front, with its size in groups of seven bits.
+    while raw_tag(d, at, "ID3") && at + 10 <= d.len() {
+        let size: u64 = 0
+        for i in 6..10 { size = size << 7 | (d[at + i] & 0x7F).to_u64() }
+        at += 10 + size + if d[at + 5] & 0x10 != 0 { 10 } else { 0 }
+    }
+    let .Some(first) = raw_mp3_frame(d, at) else { fail Problem { message: "MP3: no Layer III frame at the start" } }
+    let t = raw_info(".mp3", first.rate, first.channels)
+    let pads: Option<(u64, u64)> = .None
+    if at + first.size <= d.len() && raw_mp3_lame(d, at, first) is .Some(found) {
+        pads = found
+        at += first.size
+    }
+    while at < d.len() {
+        let .Some(frame) = raw_mp3_frame(d, at) else {
+            // Tags may follow the sound.
+            if raw_tag(d, at, "TAG") || raw_tag(d, at, "APETAGEX") || raw_tag(d, at, "ID3") { break }
+            fail Problem { message: "MP3: no frame at byte $at" }
+        }
+        if frame.rate != t.rate || frame.samples != first.samples { fail Problem { message: "MP3: the sample rate changes" } }
+        // Encoders that were stopped leave a part of a frame.
+        if frame.size > d.len() - at { break }
+        raw_push(mut t, at, frame.size, frame.samples)?
+        at += frame.size
+    }
+    if pads is .Some((front, back)) {
+        let total = t.spans.len() * first.samples
+        let start = std.num.min(front + SOUND_MP3_LATE, first.samples)
+        let rest = if back > SOUND_MP3_LATE { back - SOUND_MP3_LATE } else { 0 }
+        if start + rest < total {
+            t.start = start
+            t.length = total - start - rest
+        }
+    }
+    raw_held(move t, move d)?
+}
+
+// Opus
+
+/// The `dOps` box for an OpusHead packet. The box has the same fields with big-endian numbers.
+priv fn raw_dops(head: [u8]) -> Vec<u8> fails { Problem } {
+    if head.len() < 19 || !raw_tag(head, 0, "OpusHead") { fail Problem { message: "Opus: bad header" } }
+    let out: Vec<u8> = [0, head[9], head[11], head[10], head[15], head[14], head[13], head[12], head[17], head[16], head[18]]
+    if head[18] != 0 {
+        let end = 21 + head[9].to_u64()
+        if head.len() < end { fail Problem { message: "Opus: bad header" } }
+        out.push_bytes(head[19..end])
+    }
+    out
+}
+
+priv fn raw_opus(data: [u8]) -> mp4read.TrackFile fails { Problem } {
+    let s = try { opus.demux(data)? } catch { opus.Error { reason } => fail Problem { message: "Opus: $reason" } }
+    let t = raw_info("Opus", SOUND_RATE_OPUS, s.head[9].to_u64())
+    t.setup = raw_dops(s.head)?
+    t.setup_kind = std.slice.to_vec(b"dOps")
+    let bytes: Vec<u8> = []
+    let total: u64 = 0
+    for i in 0..s.packets.len() {
+        raw_push(mut t, bytes.len(), s.packets[i].len(), s.samples[i])?
+        bytes.push_bytes(s.packets[i])
+        total += s.samples[i]
+    }
+    if s.skip >= total || s.padding >= total - s.skip { fail Problem { message: "Opus: nothing in the file plays" } }
+    t.start = s.skip
+    t.length = total - s.skip - s.padding
+    raw_held(move t, move bytes)?
+}
+
+// FLAC
+
+/// One entry of the table for a checksum of `bits` bits, 8 or 16, that starts with the top bit.
+priv fn raw_crc_entry(index: u64, bits: u64, polynomial: u64) -> u64 {
+    let v = index << (bits - 8)
+    for _ in 0..8 { v = if v >> (bits - 1) & 1 == 1 { v << 1 ^ polynomial } else { v << 1 } }
+    v & ((1 << bits) - 1)
+}
+
+/// The samples in the FLAC frame whose header is at `at`, or None when there is no whole header.
+priv fn raw_flac_frame(d: [u8], at: u64, crc8: [u64]) -> Option<u64> {
+    if at + 6 > d.len() || d[at] != 0xFF || d[at + 1] & 0xFE != 0xF8 { return .None }
+    let (block, clock) = ((d[at + 2] >> 4).to_u64(), d[at + 2] & 15)
+    if block == 0 || clock == 15 || d[at + 3] >> 4 > 10 || d[at + 3] & 1 != 0 { return .None }
+    // The number of the frame has as many bytes as its first one has leading ones.
+    let lead = d[at + 4].to_u64()
+    let count: u64 = 0
+    while count < 8 && lead >> (7 - count) & 1 == 1 { count += 1 }
+    if count == 1 || count == 8 { return .None }
+    let p = at + 4 + std.num.max(count, 1)
+    let long: u64 = if block == 6 { 1 } else if block == 7 { 2 } else { 0 }
+    let end = p + long + if clock == 12 { 1 } else if clock > 12 { 2 } else { 0 }
+    if end >= d.len() { return .None }
+    let crc: u64 = 0
+    for i in at..end { crc = crc8[crc ^ d[i].to_u64()] }
+    if crc != d[end].to_u64() { return .None }
+    .Some(if long != 0 { raw_be(d, p, long) + 1 } else if block == 1 { 192 }
+        else if block < 6 { 576 << (block - 2) } else { 256 << (block - 8) })
+}
+
+/// A FLAC file. Its frames do not say how long they are, so each ends where its checksum fits and the
+/// next one starts.
+priv fn raw_flac(move d: Vec<u8>) -> mp4read.TrackFile fails { Problem } {
+    if !raw_tag(d, 0, "fLaC") || d.len() < 42 || d[4] & 0x7F != 0 || raw_be(d, 5, 3) != 34 {
+        fail Problem { message: "FLAC: no STREAMINFO at the start" }
+    }
+    let packed = raw_be(d, 18, 4)
+    let rate = packed >> 12
+    if rate == 0 { fail Problem { message: "FLAC: bad sample rate" } }
+    let t = raw_info("fLaC", rate, (packed >> 9 & 7) + 1)
+    // The box holds a version, then the blocks, of which only the first one matters.
+    t.setup = [0, 0, 0, 0, 0x80, 0, 0, 34]
+    t.setup.push_bytes(d[8..42])
+    t.setup_kind = std.slice.to_vec(b"dfLa")
+    let at: u64 = 4
+    loop {
+        if at + 4 > d.len() { fail Problem { message: "FLAC: damaged metadata" } }
+        let last = d[at] & 0x80 != 0
+        at += 4 + raw_be(d, at + 1, 3)
+        if last { break }
+    }
+    let crc8 = [raw_crc_entry(i, 8, 0x07) for i in 0..256]
+    let crc16 = [raw_crc_entry(i, 16, 0x8005) for i in 0..256]
+    if at >= d.len() { fail Problem { message: "FLAC: no frames" } }
+    let .Some(lasts) = raw_flac_frame(d, at, crc8) else { fail Problem { message: "FLAC: no frame at byte $at" } }
+    let crc: u64 = 0
+    for p in at..d.len() {
+        // The checksum of a frame with its own checksum is zero.
+        if crc == 0 && p > at && d[p] == 0xFF {
+            if raw_flac_frame(d, p, crc8) is .Some(next) {
+                raw_push(mut t, at, p - at, lasts)?
+                at = p
+                lasts = next
+            }
+        }
+        crc = (crc << 8 & 0xFFFF) ^ crc16[crc >> 8 ^ d[p].to_u64()]
+    }
+    if crc != 0 { fail Problem { message: "FLAC: damaged frame at byte $at" } }
+    raw_push(mut t, at, d.len() - at, lasts)?
+    raw_held(move t, move d)?
+}
+
+// AC-3
+
+/// The part of an AC-3 header that stays the same in a file.
+@derive(Copy, Eq, Show)
+priv struct RawAc3 { clock: u64, code: u64, stream: u64, mode: u64, layout: u64, low: u64 }
+
+priv fn raw_ac3_frame(d: [u8], at: u64) -> Option<RawAc3> {
+    if at + 7 > d.len() || d[at] != 0x0B || d[at + 1] != 0x77 { return .None }
+    let bits = raw_be(d, at + 4, 3)
+    let layout = d[at + 6].to_u64() >> 5
+    // Mix levels come between the layout and the bit for the low channel, two bits each.
+    let skip: u64 = 0
+    if layout & 1 != 0 && layout != 1 { skip += 2 }
+    if layout & 4 != 0 { skip += 2 }
+    if layout == 2 { skip += 2 }
+    let h = RawAc3 { clock: bits >> 22, code: bits >> 16 & 63, stream: bits >> 11 & 31, mode: bits >> 8 & 7,
+        layout, low: d[at + 6].to_u64() >> (4 - skip) & 1 }
+    if h.clock == 3 || h.code >= 38 || h.stream > 8 { return .None }
+    .Some(h)
+}
+
+priv fn raw_ac3_size(h: RawAc3) -> u64 {
+    let kbps = RAW_AC3_KBPS[h.code / 2]
+    if h.clock == 0 { return kbps * 4 }
+    if h.clock == 2 { return kbps * 6 }
+    (kbps * 96000 / 44100 + h.code % 2) * 2
+}
+
+priv fn raw_ac3(move d: Vec<u8>) -> mp4read.TrackFile fails { Problem } {
+    let .Some(first) = raw_ac3_frame(d, 0) else { fail Problem { message: "AC-3: no frame at the start" } }
+    let t = raw_info("ac-3", [48000u64, 44100, 32000][first.clock], [2u64, 1, 2, 3, 3, 4, 4, 5][first.layout] + first.low)
+    let set = first.clock << 22 | first.stream << 17 | first.mode << 14 | first.layout << 11 | first.low << 10 | first.code / 2 << 5
+    t.setup = [(set >> 16).to_u8(), (set >> 8 & 255).to_u8(), (set & 255).to_u8()]
+    t.setup_kind = std.slice.to_vec(b"dac3")
+    let at: u64 = 0
+    while at < d.len() {
+        let .Some(h) = raw_ac3_frame(d, at) else { fail Problem { message: "AC-3: no frame at byte $at" } }
+        if h.clock != first.clock || h.layout != first.layout || h.low != first.low {
+            fail Problem { message: "AC-3: the format changes at byte $at" }
+        }
+        let size = raw_ac3_size(h)
+        if size > d.len() - at { break }
+        raw_push(mut t, at, size, 1536)?
+        at += size
+    }
+    raw_held(move t, move d)?
+}
+
+// WAV
+
+priv fn raw_wav(data: [u8]) -> mp4read.TrackFile fails { Problem } {
+    let w = try { sound.wide_from_wav(data)? } catch { e => fail Problem { message: "WAV: $e" } }
+    let bytes: u64 = if w.coding is .Int16 { 2 } else if w.coding is .Int24 { 3 } else { 4 }
+    let float = w.coding is .Float32
+    let t = raw_info(if float { "fpcm" } else { "ipcm" }, w.rate, w.channels)
+    t.pcm = .Some(mp4read.TrackPcm { bytes, big: false, signed: true, float })
+    t.mask = w.mask
+    let unit = bytes * w.channels
+    let count = w.bytes.len() / unit
+    let at: u64 = 0
+    while at < count {
+        let piece = std.num.min(1024, count - at)
+        raw_push(mut t, at * unit, piece * unit, piece)?
+        at += piece
+    }
+    raw_held(move t, w.bytes)?
+}

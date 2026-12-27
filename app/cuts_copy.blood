@@ -1,46 +1,52 @@
 namespace app
 
-// Stream copies from MP4 and MOV into MP4, MOV and M4A. `mp4read` lists the tracks, `mp4write` writes
-// them, and this file decides which ones go, where they are cut and what else goes along. The media
-// data is read in pieces, so a file may be of any size.
+// Stream copies from MP4 and MOV, and from files of sound, into MP4, MOV and M4A. `mp4read` lists the
+// tracks or `cuts_sound.blood` makes one, `mp4write` writes them, and this file decides which ones go,
+// where they are cut and what else goes along. The media data of an MP4 or MOV is read in pieces, so such
+// a file may be of any size.
 
 /// What `-map 0` adds to `audio_map`: every track of the first input. `mkv_map_audio` never returns it.
 const COPY_MAP_ALL: u64 = 0xFFFFFFFE
 
 /// Whether the options ask for a copy that `track_copy` can do, going by names alone.
 fn track_copy_job(o: Options) -> bool {
+    if o.audio_only && raw_job(o) { return !copy_encodes(o) }
     if !mov_family(o.input) && !o.input.ends_with(".m4a") || netinput.is_url(o.input) { return false }
     if o.to_pipe() || o.format != "mp4" && o.format != "m4a" || !o.mix.is_empty() { return false }
     if o.audio_only { return o.extra.is_empty() && !copy_encodes(o) }
     o.video == "copy"
 }
 
-/// Whether `track_copy` follows the maps of these options. Fails for `-map 0` in any other job, as no
-/// other path writes more than one picture and one sound.
+/// Whether `track_copy` follows the maps of these options, or the readers of `reader_mp4.blood` do, which
+/// take one mapped track of sound. Fails for `-map 0` in any other job, as no other path writes more than
+/// one picture and one sound.
 fn track_copy_maps(o: Options) -> bool fails { Problem } {
     if track_copy_job(o) { return true }
     if o.audio_map.contains(COPY_MAP_ALL) {
         fail Problem { message: "-map 0 needs a stream copy from MP4 or MOV into MP4, MOV or M4A" }
     }
-    false
+    let named = mov_family(o.input) || o.audio_only && o.input.ends_with(".m4a")
+    named && !netinput.is_url(o.input) && o.audio_map.len() == 1 && o.mix.is_empty() && (o.audio_only || o.video != "copy")
 }
 
 /// Whether the options ask for new sound.
 priv fn copy_encodes(o: Options) -> bool { o.audio == "aac" || o.edits_pcm() || o.ab != 0 }
 
-/// Copies the wanted tracks of an MP4 or MOV into a new MP4, MOV or M4A without decoding the video. Sound
-/// is copied too, unless the options change it or it comes from a second input. Returns false, and writes
-/// nothing, for work of another kind and for input that only the older paths can judge.
+/// Copies the wanted tracks of an MP4 or MOV, or a file of sound, into a new MP4, MOV or M4A without
+/// decoding the video. Sound is copied too, unless the options change it or it comes from a second input.
+/// Returns false, and writes nothing, for work of another kind and for input that only the older paths
+/// can judge.
 fn track_copy(mut o: Options) -> bool
     needs { std.sys.Fs, std.sys.Stdio, netinput.Native, opus.Native, mp3.Native } fails { Problem, std.sys.IoError } {
     if !track_copy_job(o) { return false }
     if o.start_ns > LONGEST_NS || o.duration_ns > LONGEST_NS { fail Problem { message: "cut time too long" } }
-    let source = try { mp4read.open_tracks(o.input)? } catch {
+    let source = try { if raw_job(o) { raw_track(o.input, load(o.input)?)? } else { mp4read.open_tracks(o.input)? } } catch {
         mp4read.Error { at, reason } => {
             // The older paths have their own words for damage, but they do not read large files.
             if std.sys.Fs.stat(o.input)?.len <= LIMIT { return false }
             fail Problem { message: "MP4 byte $at: $reason" }
         },
+        Problem { message } => fail Problem { message },
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
     }
     if source.tracks.is_empty() || !copy_fits(o, source)? { return false }
@@ -148,8 +154,8 @@ priv fn copy_run(mut o: Options, move source: mp4read.TrackFile) -> u64
         files.push(move made)
         picks.push(mp4write.copy_pick(files, files.len() - 1, 0)?)
     }
-    if extra_track(o)? is .Some(track) {
-        let made = mp4write.copy_held(track)?
+    if copy_second(o)? is .Some(second) {
+        let made = move second
         made.tracks[0].wait = copy_ticks(base, made.tracks[0].scale)
         files.push(move made)
         picks.push(mp4write.copy_pick(files, files.len() - 1, 0)?)
@@ -158,7 +164,7 @@ priv fn copy_run(mut o: Options, move source: mp4read.TrackFile) -> u64
     o.duration_ns = duration
     let until: Option<u64> = if duration == 0 { .None } else { .Some(base + start + duration) }
     let kept = mp4write.copy_cut(mut files, picks, base, start, until)?
-    copy_whole_end(files, kept, start + duration)?
+    if duration != 0 { copy_whole_end(files, kept, start + duration)? }
     let plan = CarryPlan {
         quicktime: o.mov, cover: !o.mov && (o.audio_only || o.audio_map.contains(COPY_MAP_ALL)),
         from_ns: base + start, until_ns: until ?? 0,
@@ -166,6 +172,17 @@ priv fn copy_run(mut o: Options, move source: mp4read.TrackFile) -> u64
     let extra = carry_extras(files[0], o.metadata, plan)?
     let form = mp4write.CopyForm { quicktime: o.mov, sound_only: o.format == "m4a", extra }
     mp4write.copy_tracks(files, kept, form, o.output)?
+}
+
+/// The sound of the second input: its packets as they are with `-c:a copy`, except from an MP4 or MOV,
+/// whose AAC the older code reads, and AAC made from it otherwise.
+priv fn copy_second(o: Options) -> Option<mp4read.TrackFile>
+    needs { std.sys.Fs, netinput.Native, opus.Native, mp3.Native }
+    fails { Problem, std.sys.IoError, mp4write.Error, mp4read.Error } {
+    if o.extra.is_empty() { return .None }
+    if o.audio == "copy" && raw_kind(o.extra) { return .Some(raw_track(o.extra, input_data(o.extra)?)?) }
+    let .Some(track) = extra_track(o)? else { return .None }
+    .Some(mp4write.copy_held(track)?)
 }
 
 /// Refuses an end that H.264 pictures after it are needed for. Older players show those pictures.
@@ -189,10 +206,10 @@ priv fn copy_m4a(t: mp4read.TrackInfo) fails { Problem } {
 
 /// One audio track of `source`, encoded again, that starts when the old one does.
 priv fn copy_encoded(source: mp4read.TrackFile, n: u64, o: Options) -> mp4read.TrackFile
-    needs { std.sys.Fs } fails { Problem, std.sys.IoError, mp4write.Error, mp4read.Error } {
+    needs { std.sys.Fs, opus.Native, mp3.Native } fails { Problem, std.sys.IoError, mp4write.Error, mp4read.Error } {
     let t = source.tracks[n]
-    let track = if t.pcm.is_some() { compressed_track(copy_wav(source.pcm(n)?)?, "decoded.wav", o)? }
-        else { transcode_audio(source.audio(n)?, o)? }
+    let track = if sound_codec(t) == "aac" { transcode_audio(source.audio(n)?, o)? }
+        else { compressed_track(sound_decoded(source, n)?, "decoded.wav", o)? }
     let made = mp4write.copy_held(track)?
     made.tracks[0].wait = copy_ticks(copy_time(t.wait, t.scale), made.tracks[0].scale)
     made.tracks[0].language = t.language
