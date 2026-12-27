@@ -1,0 +1,114 @@
+namespace avcquant
+
+/// A coded picture: the slice without its NAL unit header, and what references need.
+struct DeepShot {
+    data: Vec<u8>
+    pixels: Vec<u8>
+    motion: Vec<DeepMove>
+}
+
+/// The slice header (7.3.3), up to the first bin.
+fn DeepSpec.header(s: DeepSpec, t: DeepTask, base: i64, reorder: bool) -> Vec<u8> {
+    let b = Bits.empty()
+    b.ue(0)
+    b.ue(if t.slice == KEY { 7 } else if t.slice == PREDICTED { 5 } else { 6 })
+    b.ue(0)
+    b.put(t.frame_num % (1 << FRAME_BITS), FRAME_BITS)
+    if t.slice == KEY { b.ue(t.id % 2) }
+    if reorder { b.put(t.poc.to_u64() % (1 << POC_BITS), POC_BITS) }
+    if t.slice == BETWEEN { b.put(1, 1) } // spatial direct prediction
+    if t.slice != KEY {
+        let given = t.counts[0] > 1 || t.counts[1] > 1
+        b.put(if given { 1 } else { 0 }, 1)
+        if given {
+            b.ue(t.counts[0] - 1)
+            if t.slice == BETWEEN { b.ue(t.counts[1] - 1) }
+        }
+        b.put(if t.order.is_empty() { 0 } else { 1 }, 1)
+        let at: i64 = 0
+        for back in t.order {
+            // Each entry is given by its distance from the one before; later ones are newer.
+            b.ue(if back > at { 0 } else { 1 })
+            b.ue((if back > at { back - at } else { at - back }).to_u64() - 1)
+            at = back
+        }
+        if !t.order.is_empty() { b.ue(3) }
+        if t.slice == BETWEEN { b.put(0, 1) }
+    }
+    if t.slice == KEY { b.put(0, 2) } else if t.kept {
+        b.put(if t.drops.is_empty() { 0 } else { 1 }, 1)
+        for back in t.drops {
+            b.ue(1)
+            b.ue(back.to_u64() - 1)
+        }
+        if !t.drops.is_empty() { b.ue(0) }
+    }
+    if t.slice != KEY { b.ue(0) } // cabac_init_idc
+    b.se(t.qp - base)
+    while b.pos % 8 != 0 { b.put(1, 1) }
+    b.data
+}
+
+/// Codes a picture as one slice.
+fn DeepSpec.shoot(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], base: i64, reorder: bool) -> DeepShot fails { Error } {
+    let count = s.cols * s.rows
+    let area = s.w * s.h
+    let cur: Vec<u8> = Vec.filled(area + area / 2, 0)
+    let infos: Vec<DeepInfo> = Vec.filled(count, DEEP_NOTHING)
+    let writer = DeepWriter.new(deep_states(t.qp, t.slice == KEY), area / 8 + 64)
+    let k = DeepTools.new(t.qp, writer.states, true)
+    let qp = t.qp
+    let delta = false
+    for at in 0..count {
+        let mx = at % s.cols
+        let my = at / s.cols
+        if k.qp != t.qps[at] { k = DeepTools.new(t.qps[at], writer.states, true) } else { k.states = writer.states }
+        let p = DeepSpot {
+            mx, my, src: deep_load(t.source, s.w, s.h, mx, my)
+            near: DeepNear.new(infos, at, s.cols, t.slice, t.counts, qp, delta, s.high)
+            edges: DeepEdges.new(cur, s.w, s.h, mx, my), starts: [(0, 0); 2]
+        }
+        let c = if t.slice == KEY {
+            if s.intra(p, k, 1 << 40) is .Some(v) { v } else { fail Error { reason: "no way to code a macroblock" } }
+        } else { s.inter(t, dpb, p, k, at) }
+        let info = deep_macroblock(mut writer, p.near, c)
+        delta = info.qp != qp
+        qp = info.qp
+        infos[at] = info
+        deep_store(mut cur, s.w, s.h, mx, my, c.rec)
+        if at + 1 < count { writer.proceed() }
+    }
+    writer.finish()
+    let data = s.header(t, base, reorder)
+    data.push_bytes(writer.out)
+    try { deblock.filter(mut cur, s.w, s.h, s.outline(t, infos), 0, 0, 0)? }
+    catch { deblock.Error { reason } => fail Error { reason } }
+    let motion = Vec.with_capacity<DeepMove>(count)
+    for i in infos { motion.push(i.motion) }
+    DeepShot { data, pixels: cur, motion }
+}
+
+/// What deblocking needs of every 4x4 block.
+priv fn DeepSpec.outline(s: DeepSpec, t: DeepTask, infos: [DeepInfo]) -> Vec<deblock.Info> {
+    let out = Vec.with_capacity<deblock.Info>(s.cols * s.rows * 16)
+    for y in 0..s.rows * 4 {
+        for mx in 0..s.cols {
+            let m = infos[y / 4 * s.cols + mx]
+            for x in 0..4 {
+                let b = y % 4 / 2 * 2 + x / 2
+                let r0 = m.motion.refs[b]
+                let r1 = m.motion.refs[b + 4]
+                let f0 = if r0 < 0 { 0 } else { r0.to_u64() }
+                let f1 = if r1 < 0 { 0 } else { r1.to_u64() }
+                out.push(deblock.Info {
+                    intra: m.intra, nonzero: m.nz[y % 4 * 4 + x] != 0, qp: m.qp, eight: m.t8
+                    ref0: if r0 < 0 { -1 } else { t.lists[0][f0].to_i64() }
+                    ref1: if r1 < 0 { -1 } else { t.lists[1][f1].to_i64() }
+                    mvx: m.motion.x[b].to_i64(), mvy: m.motion.y[b].to_i64()
+                    mvx1: m.motion.x[b + 4].to_i64(), mvy1: m.motion.y[b + 4].to_i64()
+                })
+            }
+        }
+    }
+    out
+}
