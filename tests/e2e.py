@@ -817,6 +817,7 @@ def hevc_encode():
 
 def images():
     suite("images.py")
+    suite("qoi.py")
 
 
 def flv():
