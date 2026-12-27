@@ -25,7 +25,7 @@ bmpeg -show_streams -of json clip.mp4
 
 [The parity list](docs/parity.md) names the test and scope of each feature. **Complete** means the default suite compares that scope against FFmpeg. **Partial** means the tested cases work with documented limits.
 
-[25 additional operations](docs/parity-baseline.md#previously-absent-commands) passed focused comparisons across several Linux builds. These overlap existing features, so they are counted separately. Recent additions include whole-stream MD5 and SHA-256, 8-bit and 16-bit TIFF output, and [frame selection with `framestep`](docs/parity-baseline.md#n25--select-every-nth-frame).
+[26 additional operations](docs/parity-baseline.md#previously-absent-commands) passed focused comparisons across several Linux builds. These overlap existing features, so they are counted separately. Recent additions include whole-stream MD5 and SHA-256, 8-bit and 16-bit TIFF output, [frame selection with `framestep`](docs/parity-baseline.md#n25--select-every-nth-frame) and [bright region detection with `bbox`](docs/parity-baseline.md#n26--find-bright-regions-with-bbox).
 
 ## What works
 
