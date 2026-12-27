@@ -17,6 +17,8 @@ priv const TS_IN_CLOCK: u64 = 8589934592
 /// The most bytes the program tables are searched in.
 priv const TS_IN_TABLE_SCAN: u64 = 16 * 1024 * 1024
 priv const TS_IN_MAX_UNITS: u64 = 1000000
+/// Largest H.264 parameter set. Real ones are below 100 bytes.
+priv const TS_IN_MAX_SET: u64 = 4096
 /// A PES packet may be as large as a whole picture.
 priv const TS_IN_MAX_PES: u64 = 64 * 1024 * 1024
 
@@ -122,6 +124,14 @@ priv fn ts_in_crc(table: [u8]) -> u64 {
     crc
 }
 
+/// The section at the start of `buf` when all of it is there and its CRC is right, or nothing.
+priv fn ts_in_whole_section(buf: [u8]) -> Vec<u8> {
+    if buf.len() < 12 { return [] }
+    let size = (buf[1] & 15).to_u64() * 256 + buf[2].to_u64() + 3
+    if size < 12 || size > 1024 || size > buf.len() || ts_in_crc(buf[0..size]) != 0 { return [] }
+    std.slice.to_vec(buf[0..size])
+}
+
 /// Collects the sections of one PID. Answers a whole section, with its CRC checked, once it is there.
 priv fn ts_in_section(mut t: TsInTables, pid: u64, d: [u8]) -> Vec<u8> {
     let at = ts_in_payload(d)
@@ -130,8 +140,15 @@ priv fn ts_in_section(mut t: TsInTables, pid: u64, d: [u8]) -> Vec<u8> {
     let buf: Vec<u8> = t.open.lookup(pid) ?? []
     if d[1] & 0x40 != 0 {
         let skip = body[0].to_u64() + 1
-        if skip >= body.len() { return [] }
-        buf = std.slice.to_vec(body[skip..body.len()])
+        if skip > body.len() { t.open.insert(pid, []); return [] }
+        // The section before this one may end in front of it.
+        let next = std.slice.to_vec(body[skip..body.len()])
+        if !buf.is_empty() {
+            buf.push_bytes(body[1..skip])
+            let whole = ts_in_whole_section(buf)
+            if !whole.is_empty() { t.open.insert(pid, next); return whole }
+        }
+        buf = next
     } else if buf.is_empty() {
         return []
     } else { buf.push_bytes(body) }
@@ -139,10 +156,8 @@ priv fn ts_in_section(mut t: TsInTables, pid: u64, d: [u8]) -> Vec<u8> {
     let size = (buf[1] & 15).to_u64() * 256 + buf[2].to_u64() + 3
     if size > 1024 { t.open.insert(pid, []); return [] }
     if buf.len() < size { t.open.insert(pid, buf); return [] }
-    buf.truncate(size)
     t.open.insert(pid, [])
-    if ts_in_crc(buf) != 0 || buf.len() < 12 { return [] }
-    buf
+    ts_in_whole_section(buf)
 }
 
 priv fn ts_in_read_association(mut t: TsInTables, s: [u8]) {
@@ -451,6 +466,7 @@ priv fn ts_in_skip_scaling(mut r: TsInBits, count: u64) fails { Problem } {
 
 priv fn ts_in_sps(nal: [u8]) -> TsInSps fails { Problem } {
     ts_in_need(nal.len() >= 5, "truncated H.264 SPS")?
+    ts_in_need(nal.len() <= TS_IN_MAX_SET, "H.264 parameter set is too large")?
     let r = TsInBits { data: ts_in_rbsp(nal), pos: 0 }
     let profile = r.take(8)?
     let _ = r.take(16)?
@@ -465,6 +481,7 @@ priv fn ts_in_sps(nal: [u8]) -> TsInSps fails { Problem } {
         if chroma == 3 { let _ = r.take(1)? }
         luma_depth = r.ue()? + 8
         chroma_depth = r.ue()? + 8
+        ts_in_need(luma_depth <= 14 && chroma_depth <= 14, "bad H.264 bit depth")?
         let _ = r.take(1)?
         if r.take(1)? == 1 { ts_in_skip_scaling(mut r, if chroma != 3 { 8 } else { 12 })? }
     }
@@ -542,7 +559,9 @@ priv fn ts_in_avcc_unit(d: [u8]) -> (Vec<u8>, bool) fails { Problem } {
 }
 
 /// Builds the avcC record from the first parameter sets in the stream.
-priv fn ts_in_config(sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>>, info: TsInSps) -> Vec<u8> {
+priv fn ts_in_config(sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>>, info: TsInSps) -> Vec<u8> fails { Problem } {
+    for s in sps { ts_in_need(s.len() <= TS_IN_MAX_SET, "H.264 parameter set is too large")? }
+    for p in pps { ts_in_need(p.len() <= TS_IN_MAX_SET, "H.264 parameter set is too large")? }
     let out: Vec<u8> = [1, sps[0][1], sps[0][2], sps[0][3], 0xFF, 0xE0 | sps.len().to_u8()]
     for s in sps { out.push_u16_be(s.len().to_u16()); out.push_bytes(s) }
     out.push(pps.len().to_u8())
@@ -597,7 +616,7 @@ struct TsInSound {
 
 /// Reads the sound of a demuxed stream. `anchor` is a picture time that the first sound stamp is
 /// unwrapped against.
-priv fn ts_in_sound(s: TsIn, anchor: u64) -> TsInSound {
+priv fn ts_in_sound(s: TsIn, anchor: u64) -> TsInSound fails { Problem } {
     let r = TsInSound { frames: [], starts: [], nth: [], config: [], rate: 0, channels: 0 }
     // Each PES packet holds whole ADTS frames, the first of them at the packet's time.
     let al: Option<u64> = .Some(anchor)
@@ -610,6 +629,7 @@ priv fn ts_in_sound(s: TsIn, anchor: u64) -> TsInSound {
             r.channels = part.channels
         } else if part.config != r.config { continue }
         let t = ts_in_unwrap(al, u.pts ?? 0)
+        ts_in_need(r.starts.is_empty() || t >= r.starts[r.starts.len() - 1], "MPEG-TS sound time stamps go back")?
         al = .Some(t)
         for j in 0..part.packets.len() {
             r.frames.push(part.packets[j].clone())
@@ -668,9 +688,9 @@ fn ts_in_media(data: [u8]) -> TsInMedia fails { Problem } {
     }
     ts_in_need(!packets.is_empty() && !sps.is_empty() && !pps.is_empty(), "MPEG-TS has no H.264 key frame with parameter sets")?
     let info = ts_in_sps(sps[0])?
-    let config = ts_in_config(sps, pps, info)
+    let config = ts_in_config(sps, pps, info)?
 
-    let snd = ts_in_sound(s, stamps[0])
+    let snd = ts_in_sound(s, stamps[0])?
     let frames = snd.frames
     let starts = snd.starts
     let nth = snd.nth
@@ -741,7 +761,7 @@ fn ts_in_hevc_raw(data: [u8]) -> Option<TsInRaw> fails { Problem } {
     if pick.kind != 0x24 { return .None }
     let s = ts_in_demux(data, pick)?
     ts_in_need(!s.video.is_empty(), "MPEG-TS has no complete HEVC picture")?
-    let raw = TsInRaw { annexb: [], pts: [], dts: [], sound: ts_in_sound(s, 0) }
+    let raw = TsInRaw { annexb: [], pts: [], dts: [], sound: TsInSound { frames: [], starts: [], nth: [], config: [], rate: 0, channels: 0 } }
     let last: Option<u64> = .None
     for u in s.video {
         ts_in_need(u.pts.is_some(), "HEVC picture without a time stamp")?
@@ -753,6 +773,6 @@ fn ts_in_hevc_raw(data: [u8]) -> Option<TsInRaw> fails { Problem } {
         raw.pts.push(t)
         raw.dts.push(d)
     }
-    raw.sound = ts_in_sound(s, raw.pts[0])
+    raw.sound = ts_in_sound(s, raw.pts[0])?
     .Some(raw)
 }
