@@ -48,14 +48,16 @@ def verify(binary, folder, name, w, h):
     source = folder / "bits.bin"
     output = folder / "out.bin"
     source.write_bytes(alternate)
-    for layout in (name, "gray", "rgb24"):
+    for layout in (name, "gray", "rgb24", "bgr24", "rgba", "bgra"):
         tail = ["-pix_fmt", layout, *RAW]
         expected = success(*FF, *front, "-", *tail, "-", data=packed)
         if layout == name:
             assert expected == packed
         else:
-            channels = 3 if layout == "rgb24" else 1
-            assert all(expected[i::channels] == gray for i in range(channels)), (name, layout, w, h)
+            channels = 1 if layout == "gray" else 4 if layout.endswith("a") else 3
+            assert all(expected[i::channels] == gray for i in range(min(channels, 3))), (name, layout, w, h)
+            if channels == 4:
+                assert expected[3::4] == bytes([255]) * len(gray), (name, layout, w, h)
         assert success(binary, *front, "pipe:0", *tail, "pipe:1", data=packed) == expected
         assert success(binary, *front, "-", "-frames:v", "1", *tail, "-", data=packed) == expected[:len(expected)//3]
         success(binary, "-y", *front, source, *tail, output)
@@ -67,13 +69,15 @@ def errors(binary, folder, name, other):
     packed, _ = fixture(17, 13)
     size = len(packed) // 3
     front = [*RAW, "-pixel_format", name, "-video_size", "17x13", "-i", "-"]
-    for data in (b"", packed[:1], packed[:size-1], packed[:size+1], packed[:-1]):
-        args = [*front, "-pix_fmt", "gray", *RAW, "-"]
-        ref = run(*FF, *args, data=data)
-        got = run(binary, *args, data=data)
-        assert (got.returncode, got.stdout, bool(got.stderr)) == (ref.returncode, ref.stdout, bool(ref.stderr)), (name, len(data), got.stderr)
+    for layout in ("gray", "bgr24", "rgba", "bgra"):
+        args = [*front, "-pix_fmt", layout, *RAW, "-"]
+        for data in (b"", packed[:1], packed[:size-1], packed[:size+1], packed[:-1]):
+            ref = run(*FF, *args, data=data)
+            got = run(binary, *args, data=data)
+            assert (got.returncode, got.stdout, bool(got.stderr)) == (
+                ref.returncode, ref.stdout, bool(ref.stderr)), (name, layout, len(data), got.stderr)
     target = folder / "bad.bin"
-    bad = [front + ["-pix_fmt", fmt] for fmt in (other, "yuv420p", "rgba")]
+    bad = [front + ["-pix_fmt", fmt] for fmt in (other, "yuv420p", "argb")]
     bad += [front + ["-vf", vf] for vf in ("hflip", "format=rgb24")]
     bad += [[*RAW, "-pixel_format", name, "-s", dim, "-i", "-"]
             for dim in ("0x2", "2x0", "4097x2", "2x4097", "bogus", "18446744073709551616x2")]
