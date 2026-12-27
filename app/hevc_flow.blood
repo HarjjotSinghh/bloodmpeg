@@ -98,7 +98,7 @@ priv fn hevc_flow_split(data: [u8]) -> Vec<Vec<u8>> fails { Problem } {
 /// Picks the samples out of an MP4 file and converts them, with its AAC audio unless `-an` says no or
 /// `extra` holds the audio. Returns `.None` when the file holds no HEVC, and then leaves `extra` alone.
 fn hevc_flow_mp4(data: [u8], o: Options, mut extra: Option<mp4read.Audio>) -> Option<Vec<u8>>
-    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native }
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
     fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
     let .Some(video) = hmux_read(data)? else { return .None }
     let .Some(track) = hevc_track(data)? else { return .None }
@@ -118,7 +118,7 @@ fn hevc_flow_mp4(data: [u8], o: Options, mut extra: Option<mp4read.Audio>) -> Op
 
 /// Converts an Annex B stream, which runs at the rate it claims or at 25 frames per second.
 fn hevc_flow_raw(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native }
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
     fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
     let audio = select_audio(o, .None, move extra)?
     let flow = HevcFlow { sets: [], prefix: 4, packets: hevc_flow_split(data)?, times: [], rate_num: 25, rate_den: 1,
@@ -128,7 +128,7 @@ fn hevc_flow_raw(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> V
 
 /// Converts the HEVC track `v` of a Matroska file with the audio that `o` picks, or `extra`.
 fn hevc_flow_mkv(m: mkvread.Mkv, v: u64, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native }
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
     fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
     let video = mkv_hevc_video(m, v)?
     let a: Option<u64> = if o.no_audio || extra.is_some() { .None } else { mkv_pick_one(m, o)? }
@@ -143,7 +143,7 @@ fn hevc_flow_mkv(m: mkvread.Mkv, v: u64, o: Options, move extra: Option<mp4read.
 /// Converts the HEVC of a transport stream on its own stamps, with its AAC unless `-an` says no or
 /// `extra` holds the audio. Time zero is the first stamp of either.
 fn hevc_flow_ts(raw: TsInRaw, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native }
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
     fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
     let packets = hevc_flow_split(raw.annexb)?
     let n = packets.len()
@@ -285,7 +285,7 @@ priv fn hevc_flow_after(sorted: [i64], mut at: u64, time: i64, usual: u64) -> i6
 
 /// Decodes `flow`, filters and encodes the pictures and gives the finished file.
 priv fn hevc_flow_run(move flow: HevcFlow, o: Options, move audio: Option<mp4read.Audio>) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native }
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
     fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
     let pump = HevcPump { decoder: hevcdec.Decoder.new(), next: hevc_flow_first(flow, o.start_ns), done: false, shown: 0 }
     pump.feed(flow.sets, flow.prefix, 0, true)?
@@ -308,25 +308,78 @@ priv fn hevc_flow_run(move flow: HevcFlow, o: Options, move audio: Option<mp4rea
     }
     let output = sink(o, src, flow.frame_ns, move audio)?
     defer Sink.close(move output)
-    let next = Option.Some(move first)
-    let at: u64 = 0
-    let last: i64 = -1
-    while next.take() is .Some(p) {
-        let time = pump.time(flow, p.tag)
-        if output.stop != 0 && time >= output.stop.to_i64() { break }
-        if time >= 0 && (flow.end_ns == 0 || time < flow.end_ns) {
-            if time <= last { fail Problem { message: "HEVC pictures and their times are in different orders" } }
-            if last < 0 && time != 0 && o.format == "fmp4" && o.start_ns == 0 {
-                fail Problem { message: "fragmented MP4 requires video starting at zero" }
-            }
-            last = time
-            let until = hevc_flow_after(sorted, mut at, time, flow.frame_ns)
-            output.push(p.take_8bit(), time.to_u64(), (until - time).to_u64())?
-        }
-        pump.decoder.reuse(move p)
-        next = pump.picture(flow)?
-    }
+    let time = pump.time(flow, first.tag)
+    hevc_flow_push(flow, move pump, HevcShown { time, picture: move first }, sorted, o, mut output)?
     output.finish()?
+}
+
+/// How many decoded pictures may wait for the filters and the encoder.
+const HEVC_FLOW_AHEAD: u64 = 3
+
+/// A decoded picture and when it shows.
+struct HevcShown {
+    time: i64
+    picture: hevcdec.Picture
+}
+
+/// Filters and encodes the pictures in display order, starting with `first`, while a second thread
+/// decodes at most `HEVC_FLOW_AHEAD` pictures ahead. Used pictures go back for their memory.
+priv fn hevc_flow_push(flow: HevcFlow, move pump: HevcPump, move first: HevcShown, sorted: [i64], o: Options, mut output: Sink)
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let shown = std.sync.Channel.new<HevcShown>(HEVC_FLOW_AHEAD)
+    defer std.sync.Channel.release(move shown)
+    let used = std.sync.Channel.new<hevcdec.Picture>(HEVC_FLOW_AHEAD + 2)
+    defer std.sync.Channel.release(move used)
+    // The decoder with its state moves to the other thread through a channel of its own.
+    let pumps = std.sync.Channel.new<HevcPump>(1)
+    defer std.sync.Channel.release(move pumps)
+    let _ = pumps.try_send(move pump)
+    let failed = std.sync.Channel.new<Problem>(1)
+    defer std.sync.Channel.release(move failed)
+    scope {
+        let decoding = fork {
+            // The failure must be there before the end of the pictures is.
+            try { hevc_flow_decode(flow, pumps, shown, used)? } catch { e => { let _ = failed.try_send(move e) } }
+            std.sync.Channel.close(shown)
+        }
+        defer std.tasks.Task.join_ok(move decoding)
+        // Whatever happens below, the decoder must not wait for room that never comes.
+        defer std.sync.Channel.close(shown)
+        let at: u64 = 0
+        let last: i64 = -1
+        let next = Option.Some(move first)
+        while next.take() is .Some(p) {
+            let time = p.time
+            if output.stop != 0 && time >= output.stop.to_i64() { break }
+            if time >= 0 && (flow.end_ns == 0 || time < flow.end_ns) {
+                if time <= last { fail Problem { message: "HEVC pictures and their times are in different orders" } }
+                if last < 0 && time != 0 && o.format == "fmp4" && o.start_ns == 0 {
+                    fail Problem { message: "fragmented MP4 requires video starting at zero" }
+                }
+                last = time
+                let until = hevc_flow_after(sorted, mut at, time, flow.frame_ns)
+                output.push(p.picture.take_8bit(), time.to_u64(), (until - time).to_u64())?
+            }
+            let _ = used.try_send(move p.picture)
+            next = try { Option.Some(shown.recv()?) } catch { std.sync.ChannelClosed => Option.None }
+        }
+        if failed.try_recv() is .Ok(e) { fail move e }
+    }
+}
+
+/// Decodes the rest of `flow` into `shown` until the last picture or until the channel is closed.
+priv fn hevc_flow_decode(flow: HevcFlow, pumps: std.sync.Channel<HevcPump>, shown: std.sync.Channel<HevcShown>, used: std.sync.Channel<hevcdec.Picture>)
+    needs { std.tasks.Tasks } fails { Problem } {
+    let .Ok(pump) = pumps.try_recv() else { return }
+    while pump.picture(flow)? is .Some(picture) {
+        let time = pump.time(flow, picture.tag)
+        match shown.send(HevcShown { time, picture: move picture }) {
+            .Ok(_) => {},
+            .Err(_) => { return }
+        }
+        while used.try_recv() is .Ok(old) { pump.decoder.reuse(move old) }
+    }
 }
 
 /// Writes 10-bit pictures to Y4M as they are, with the header FFmpeg gives it.
