@@ -77,6 +77,9 @@ ff(*video, *tone, "-map", "0", "-map", "1", "-map", "1", "-c:v", "libx264",
 cases = [
     ("reset", "film.mp4", "mp4", ["-segment_time", "00:00:01", "-reset_timestamps", "1"]),
     ("two", "two.mp4", "mp4", ["-segment_times", "0.6,1.2,2.5"]),
+    ("frame-key", "film.mp4", "mp4", ["-segment_frames", "10,20"]),
+    ("frame-late", "two.mp4", "mp4", ["-segment_frames", "6,12,28", "-reset_timestamps", "1"]),
+    ("frame-same", "film.mp4", "mp4", ["-segment_frames", "1,1,2,99"]),
     ("long", "film.mp4", "bin", ["-segment_time", "10", "-segment_format", "mp4"]),
 ]
 for ext in ("mkv", "ts"):
@@ -123,6 +126,10 @@ assert Path("out001.mp4").stat().st_size > 4
 run(*base, "bad.mp4", error="pattern")
 for value in ("0", "-1"):
     run(*base, "-segment_time", value, "bad%d.mp4", error="")
+for value in ("0", "-1", "11,10", "2147483647", "1,bad"):
+    run(*base, "-segment_frames", value, "bad%d.mp4", error="-segment_frames")
+for option in ("-segment_time", "-segment_times"):
+    run(*base, "-segment_frames", "10", option, "1", "bad%d.mp4", error="-segment_frames")
 for option in ("-segment_wrap", "-segment_list_size"):
     for value in ("-1", "2147483648"):
         run(*base, option, value, "bad%d.mp4", error=option)
@@ -134,4 +141,4 @@ Path("broken.mp4").write_bytes(b"broken")
 run("-i", "broken.mp4", "-f", "segment", "bad%d.mp4", error="")
 assert not list(Path(".").glob("bad*"))
 assert not failed, failed
-print(f"{len(cases)} segment comparisons and 12 output/refusal checks passed")
+print(f"{len(cases)} segment comparisons and 19 output/refusal checks passed")
