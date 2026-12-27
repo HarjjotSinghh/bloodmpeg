@@ -96,6 +96,16 @@ def same(name, args, audio=True, slack=0.03, pictures=True):
     return ours
 
 
+# Standalone help aliases must print the same usage text without an input.
+ff_usage = ffmpeg("--help")
+usage = ok("--help").stdout
+assert usage.startswith(b"bmpeg ") and b"-allowed_media_types" in usage and b"anoisesrc" in usage
+for alias in ("-h", "-help", "-?"):
+    assert ff_usage and ffmpeg(alias) == ff_usage, alias
+    result = ok(alias)
+    assert result.stdout == usage and not result.stderr, alias
+
+
 ffmpeg("-f", "lavfi", "-i", "color=gray:s=160x96:r=25:d=3,format=yuv420p,geq=lum='16+2.8*N':cb=128:cr=128",
        "-f", "lavfi", "-i", "sine=440:r=48000:d=3", "-c:v", "libx264", "-g", "25", "-bf", "2", "-c:a", "aac", "-ac", "2", "av.mp4")
 ffmpeg("-f", "lavfi", "-i", "sine=880:r=48000:d=3", "a.wav")
