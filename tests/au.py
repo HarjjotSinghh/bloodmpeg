@@ -57,7 +57,28 @@ def inputs():
     print("AU file and pipe inputs, tags, decoded samples and invalid headers passed")
 
 
+def outputs():
+    for channels in (1, 2):
+        fixture(channels)
+        for codec in ["", *CODES.values()]:
+            options = ["-c:a", "pcm_" + codec] if codec else []
+            args = ["-i", "src.wav", *options]
+            ff(*args, "ref.au")
+            run("-y", *args, "out.au")
+            assert info("ref.au") == info("out.au"), codec
+            assert Path("ref.au").read_bytes() == Path("out.au").read_bytes(), codec
+            assert run(*args, "-f", "au", "-") == ff(*args, "-f", "au", "-"), codec
+    for name in ("copy", "pcm_s16le", "aac"):
+        run("-i", "src.wav", "-c:a", name, "invalid.au", reject=True)
+    keep = Path("out.au").read_bytes()
+    p = subprocess.run([binary, "-y", "-i", "out.au", "out.au"], capture_output=True, timeout=15)
+    assert p.returncode and Path("out.au").read_bytes() == keep
+    assert not list(Path(".").glob("*.tmp.*"))
+    print("AU files and stdout, metadata, encoded bytes and refusals passed")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         os.chdir(folder)
         inputs()
+        outputs()
