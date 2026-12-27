@@ -280,6 +280,24 @@ def check_vps_rate(work, stream):
     assert abs(theirs[0] - Fraction(1, 30)) < Fraction(1, 10000), "fixture does not have the rate in its VPS"
 
 
+def rotation(path):
+    info = json.loads(command("ffprobe", "-v", "error", "-of", "json", "-select_streams", "v:0", "-show_streams", str(path)))
+    return [s["rotation"] for s in info["streams"][0].get("side_data_list", []) if "rotation" in s]
+
+
+def check_rotated(work, source):
+    """A copy of turned video stays turned."""
+    for kind in ("mp4", "mov"):
+        turned = work / f"turned.{kind}"
+        ffmpeg("-display_rotation", "90", "-i", str(source), "-c", "copy", str(turned))
+        assert rotation(turned) == [90], "fixture is not turned"
+        for name, flags in [("copy", ["-c", "copy"]), ("aac", ["-c:v", "copy", "-c:a", "aac"]), ("an", ["-c", "copy", "-an"])]:
+            out = work / f"turned.{kind}.{name}.mp4"
+            bmpeg("-i", str(turned), *flags, str(out))
+            assert rotation(out) == [90], (kind, name, rotation(out))
+            same_video(out, turned)
+
+
 def ffprobe_ok(path):
     command("ffprobe", "-v", "error", str(path))
 
@@ -403,6 +421,7 @@ def tests(work):
     yield "MP4 copy of Main 10", lambda: check_mp4_copy(work, ten, "ten")
     yield "MP4 copy at 30000/1001", lambda: check_mp4_copy(work, ntsc, "ntsc", audio=False)
     yield "MP4 copy keeps hvc1", lambda: check_mp4_copy(work, hvc1, "hvc1")
+    yield "MP4 copy keeps the rotation", lambda: check_rotated(work, ordered)
     yield "MP4 copy keeps hev1", lambda: check_mp4_copy(work, hev1, "hev1", audio=False)
 
     streams = {}
