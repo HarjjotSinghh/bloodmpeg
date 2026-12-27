@@ -172,6 +172,8 @@ CASES = [
     ("hue=s=-10:b=10", None, 0, 0),
     ("hue=s=-11:b=11", None, 0, 0),
     ("hue=h=1e1:s=10", None, 0, 0),
+    ("hue=h=1000080", None, 0, 0),
+    ("hue=h=123456.7", None, 0, 0),
     ("unsharp", None, 0, 0),
     ("unsharp=5:5:1.5:5:5:0", None, 0, 0),
     ("unsharp=3:3:-1", None, 0, 0),
