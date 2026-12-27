@@ -1,4 +1,4 @@
-"""SRT caller to a real FFmpeg listener. Usage: python3 -B tests/srt_streams.py /path/to/bmpeg"""
+"""SRT sender with FFmpeg as listener or caller. Usage: python3 -B tests/srt_streams.py /path/to/bmpeg"""
 import os
 import socket
 import subprocess
@@ -54,6 +54,30 @@ def listen(path, send, size):
         if listener.poll() is None:
             listener.kill()
             listener.communicate()
+
+
+def serve(binary, path, size):
+    """The file publisher binds first. FFmpeg connects and remuxes all its packets."""
+    n = port()
+    url = f"srt://127.0.0.1:{n}"
+    output = path.with_name(f"served-{size}.ts")
+    args = [binary, "-i", path, "-c", "copy", "-f", "mpegts",
+            url + f"?mode=listener&listen_timeout=5000000&timeout=3000000&pkt_size={size}"]
+    with subprocess.Popen(args, env=ENV, stderr=subprocess.PIPE) as publisher:
+        try:
+            wait_bound(publisher, n)
+            peer = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "mpegts",
+                                   "-i", url + "?mode=caller&connect_timeout=2000&timeout=4000000",
+                                   "-map", "0:v", "-map", "0:a", "-c", "copy", output],
+                                  capture_output=True, timeout=12)
+            assert publisher.wait(timeout=6) == 0, publisher.stderr.read()
+            assert peer.returncode == 0, peer.stderr
+        finally:
+            if publisher.poll() is None:
+                publisher.kill()
+    same(output, path)
+    assert decoded(output) == decoded(path)
+    assert decoded(output, "a") == decoded(path, "a")
 
 
 def interrupted(binary, path, drop):
@@ -123,13 +147,12 @@ def verify(binary, folder):
         result = subprocess.run([binary, *args], env=ENV, capture_output=True, timeout=5)
         assert result.returncode == 1 and b"network: srt" in result.stderr, result
     assert not (folder / "in.mp4").exists()
-    # A listener is an input only. Reject it as an output before trying
-    # to read the source, even if the source itself would fail.
+    # Invalid combinations are still rejected before reading the source.
     invalid = subprocess.run([binary, "-i", folder / "absent.ts", "-c", "copy",
-                              "-f", "mpegts", url + "?mode=listener"],
+                              "-f", "mpegts", url + "?mode=listener&connect_timeout=100"],
                              env=ENV, capture_output=True, timeout=5)
-    assert invalid.returncode == 1 and b"SRT output requires caller mode" in invalid.stderr, invalid
-    for query in ("mode=listener", "mode=rendezvous", "passphrase=hidden", "listen=1",
+    assert invalid.returncode == 1 and b"connect_timeout" in invalid.stderr, invalid
+    for query in ("mode=listener&listen_timeout=0", "mode=rendezvous", "passphrase=hidden", "listen=1",
                   "pkt_size=187", "timeout=0", "connect_timeout=10001", "unknown=1"):
         result = invoke(f"srt://127.0.0.1:{port()}?{query}")
         assert result.returncode == 1 and b"network" in result.stderr, (query, result)
@@ -143,6 +166,11 @@ def verify(binary, folder):
         return
     assert b"cannot connect" in result.stderr, result
 
+    start = time.monotonic()
+    result = invoke(f"srt://127.0.0.1:{port()}?mode=listener&listen_timeout=250000")
+    assert result.returncode == 1 and b"listener timed out" in result.stderr, result
+    assert time.monotonic() - start < 5, result
+
     def send(n, size):
         query = "" if size == 1316 else f"?mode=caller&pkt_size={size}&connect_timeout=2000"
         result = invoke(f"srt://127.0.0.1:{n}" + query)
@@ -150,6 +178,7 @@ def verify(binary, folder):
 
     for size in (1316, 376):
         listen(path, send, size)
+        serve(binary, path, size)
     roundtrip(binary, path)
     interrupted(binary, path, drop=True)
     interrupted(binary, path, drop=False)
