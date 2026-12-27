@@ -74,11 +74,14 @@ tone = ["-f", "lavfi", "-i", "sine=r=48000:d=3.2"]
 ff(*video, *tone, "-c:v", "libx264", "-g", "10", "-c:a", "aac", "film.mp4")
 ff(*video, *tone, "-map", "0", "-map", "1", "-map", "1", "-c:v", "libx264",
    "-bf", "0", "-force_key_frames", "0.7,1.5,2.9", "-c:a", "aac", "two.mp4")
+# A low input timescale makes the MP4 muxer choose a different video clock.
+ff("-i", "two.mp4", "-map", "0", "-c", "copy", "-video_track_timescale", "1000", "low.mp4")
 cases = [
     ("reset", "film.mp4", "mp4", ["-segment_time", "00:00:01", "-reset_timestamps", "1"]),
     ("two", "two.mp4", "mp4", ["-segment_times", "0.6,1.2,2.5"]),
     ("frame-key", "film.mp4", "mp4", ["-segment_frames", "10,20"]),
     ("frame-late", "two.mp4", "mp4", ["-segment_frames", "6,12,28", "-reset_timestamps", "1"]),
+    ("frame-low", "low.mp4", "mp4", ["-segment_frames", "6,12,28", "-reset_timestamps", "1"]),
     ("frame-same", "film.mp4", "mp4", ["-segment_frames", "1,1,2,99"]),
     ("long", "film.mp4", "bin", ["-segment_time", "10", "-segment_format", "mp4"]),
 ]
