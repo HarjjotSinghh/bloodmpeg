@@ -50,4 +50,11 @@ and first twelve checks unchanged.
 | N15–16 | P096 video sources | Generate 75% and 100% PAL colour bars | `tests/sources.py` |
 | N17–18 | P066 audio files | Read and write uncompressed signed PCM AIFF | `tests/aiff.py` |
 
-The original binary rejected all six. No new binary has been measured yet.
+The original binary rejected all six.
+
+## Executable comparisons on Linux
+
+With FFmpeg 9.1-3+b1, the release build of `b30a457d` passed N02–N18.
+The N01 test failed on the second MP4 segment with two AAC tracks and
+`-reset_timestamps 1`. The compressed packets matched but the decoded
+audio differed. Count N01 only after the entire segment comparison passes.
