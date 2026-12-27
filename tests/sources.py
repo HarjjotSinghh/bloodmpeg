@@ -1,4 +1,4 @@
-"""Compare the sources color, nullsrc, smptebars, testsrc and testsrc2 with FFmpeg, as inputs
+"""Compare the sources color, nullsrc, smptebars, pal75bars, pal100bars, testsrc and testsrc2 with FFmpeg, as inputs
 (`-f lavfi -i`) and at the start of filter graphs.
 
 Usage: python3 tests/sources.py /absolute/path/to/bmpeg
@@ -19,6 +19,8 @@ FADED = {} if graphs.SAME_ROUNDING else {"chroma": 1}
 
 SOURCES = [
     ("color", "color=d=1"), ("color_red", "color=c=red:s=64x48:r=10:d=1"), ("color_code", "color=0x336699:64x48:30:0.5"),
+    ("pal75", "pal75bars=s=64x48:r=10:d=0.3"), ("pal75_narrow", "pal75bars=s=34x32:d=0.2"),
+    ("pal100", "pal100bars=s=638x360:d=0.2"), ("pal100_small", "pal100bars=s=18x32:d=0.2"),
     ("bars", "smptebars=d=0.4"), ("bars_small", "smptebars=s=64x48:d=0.4"), ("bars_wide", "smptebars=s=638x360:d=0.2"),
     ("test", "testsrc=d=2"), ("test_small", "testsrc=s=64x48:r=10:d=3"), ("test_wide", "testsrc=s=640x360:r=30000/1001:d=1.2"),
     ("test_digits", "testsrc=s=320x180:r=30:d=1.5:n=3"), ("test_tall", "testsrc=size=180x320:rate=50:duration=0.7"),
@@ -83,7 +85,7 @@ def graph():
 
 
 def refusals():
-    bad = ["nosuch=d=1", "testsrc=s=161x96:d=1", "testsrc=s=8x8:d=1", "testsrc=s=5000x96:d=1", "testsrc=s=x:d=1", "testsrc=r=0:d=1",
+    bad = ["pal75bars=c=red:d=1", "pal100bars=s=12x12:d=1", "nosuch=d=1", "testsrc=s=161x96:d=1", "testsrc=s=8x8:d=1", "testsrc=s=5000x96:d=1", "testsrc=s=x:d=1", "testsrc=r=0:d=1",
            "testsrc=r=x:d=1", "testsrc=d=0", "testsrc=n=18:d=1", "testsrc=bogus=1:d=1", "color=c=nosuch:d=1", "testsrc2=alpha=128:d=1",
            "color=sar=2:d=1", "testsrc=d=100000", "testsrc=d=1,hflip", ""]
     for spec in bad:
