@@ -69,3 +69,10 @@ sizes. Both SRT input suites passed as well.
 | ID | Family | Operation | Executable comparison |
 |---|---|---|---|
 | N19 | P038 SRT | Serve unencrypted MPEG-TS to a single SRT caller on Linux | `tests/srt_streams.py` |
+| N20 | P124 probing | Print packet hex and ASCII with `-show_data` | `tests/ffprobe_payload.py` |
+| N21 | P124 probing | Print packet MD5 or SHA256 with `-show_data_hash` | `tests/ffprobe_payload.py` |
+
+Revision `49668038` refused N20 and N21. The `ff4f3644` build passed
+24 packet comparisons and four refusals, plus 731 existing ffprobe checks.
+The new fixtures cover MP4 with H.264 and AAC, two PCM WAV files, FLAC,
+MP3 and ADTS AAC. Ogg payloads and stream extradata remain unsupported.

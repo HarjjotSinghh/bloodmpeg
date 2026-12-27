@@ -89,6 +89,15 @@ Options that ask for what bmpeg does anyway, such as `-strict experimental`, `-a
 
 `-show_streams`, `-show_format` and `-show_packets` print what ffprobe prints, as `json`, `csv` or `default`. `-select_streams` and `-show_entries` narrow the output. Cover art and HLS input are left out.
 
+To inspect the first three packets of a video track, select the stream before limiting the packet count. The first command prints SHA-256 hashes. The second shows the first packet in hex and ASCII.
+
+```sh
+bmpeg -select_streams v:0 -read_intervals '%+#3' -show_entries packet=pts,size,data_hash -show_data_hash sha256 -of json clip.mp4
+bmpeg -select_streams v:0 -read_intervals '%+#1' -show_packets -show_data clip.mp4
+```
+
+Packet inspection works with MP4, MOV, M4A, WAV, FLAC, MP3 and ADTS AAC. Use `-show_data_hash md5` or `-show_data_hash sha256` for packets up to 32 MiB. Hex dumps support packets up to 4 MiB. These options require packet output and cannot be combined with stream output.
+
 ### Use MOV, MKV and MPEG-TS
 
 ```sh
