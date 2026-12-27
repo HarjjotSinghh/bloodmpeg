@@ -1,0 +1,247 @@
+namespace app
+
+// acompressor, agate and alimiter, after FFmpeg's filters of the same names. All three compute in double
+// precision at a scale of 1 and follow the level of all channels together.
+
+// Shared by the compressor and the gate. The knee values are natural logarithms of levels, of squared
+// levels for the gate's rms mode. `edge` is the level where the gain starts to act.
+struct DynPlan {
+    gate: bool, level_in: f64, upward: bool, ratio: f64, attack: f64, release: f64, makeup: f64,
+    loudest: bool, rms: bool, mix: f64, range: f64,
+    threshold: f64, knee: f64, start: f64, stop: f64, edge: f64
+}
+
+priv fn dyn_parse(name: str, body: str) -> DynPlan fails { Problem } {
+    let a = fx_args(name, body)?
+    let gate = name == "agate"
+    let longest = if gate { 9000.0 } else { 2000.0 }
+    let threshold = a.real("threshold", if gate { 0.0 } else { 0.000976563 }, 1.0, 0.125)?
+    let knee = a.real("knee", 1.0, 8.0, 2.82843)?
+    let rms = a.choice("detection", ["peak", "rms"], 1)? == 1
+    let upward = a.choice("mode", ["downward", "upward"], 0)? == 1
+    let plain = if gate && rms { threshold * threshold } else { threshold }
+    let start = plain / std.f64.sqrt(knee)
+    let stop = plain * std.f64.sqrt(knee)
+    let edge = if gate != upward { stop } else { start }
+    // FFmpeg has this gain for a side chain, which these filters do not take. It is checked and has no effect.
+    let _ = a.real("level_sc", 0.015625, 64.0, 1.0)?
+    DynPlan {
+        gate, level_in: a.real("level_in", 0.015625, 64.0, 1.0)?, upward,
+        ratio: a.real("ratio", 1.0, if gate { 9000.0 } else { 20.0 }, 2.0)?,
+        attack: a.real("attack", 0.01, longest, 20.0)?, release: a.real("release", 0.01, 9000.0, 250.0)?,
+        makeup: a.real("makeup", 1.0, 64.0, 1.0)?, loudest: a.choice("link", ["average", "maximum"], 0)? == 1, rms,
+        mix: if gate { 1.0 } else { a.real("mix", 0.0, 1.0, 1.0)? },
+        range: if gate { a.real("range", 0.0, 1.0, 0.06125)? } else { 0.0 },
+        threshold: dyn_ln(plain), knee, start: dyn_ln(start), stop: dyn_ln(stop),
+        edge: if !gate && rms { edge * edge } else { edge }
+    }
+}
+
+// The logarithm of a level. Zero becomes a number below every sample's.
+priv fn dyn_ln(x: f64) -> f64 { if x <= 0.0 { -1000.0 } else { std.f64.ln(x) } }
+
+// A cubic from (x0, p0) with slope m0 to (x1, p1) with slope m1.
+@derive(Copy)
+struct DynCurve { x0: f64, x1: f64, p0: f64, p1: f64, m0: f64, m1: f64 }
+
+fn DynCurve.at(c: DynCurve, x: f64) -> f64 {
+    let width = c.x1 - c.x0
+    let t = (x - c.x0) / width
+    let m0 = c.m0 * width
+    let m1 = c.m1 * width
+    let square = -3.0 * c.p0 - 2.0 * m0 + 3.0 * c.p1 - m1
+    let cube = 2.0 * c.p0 + m0 - 2.0 * c.p1 + m1
+    cube * t * t * t + square * t * t + m0 * t + c.p0
+}
+
+// The gain for a followed level above zero.
+fn DynPlan.gain(p: DynPlan, level: f64) -> f64 {
+    let slope = std.f64.ln(level) * (if p.rms && !p.gate { 0.5 } else { 1.0 })
+    let steep = if p.gate { p.ratio } else { 1.0 / p.ratio }
+    let bent = (slope - p.threshold) * steep + p.threshold
+    let soft = p.knee > 1.0
+    if p.gate != p.upward {
+        // A gate acts below the threshold, and so does an upward compressor.
+        let low = (p.start - p.threshold) * steep + p.threshold
+        if soft && slope > p.start {
+            bent = DynCurve { x0: p.stop, x1: p.start, p0: p.stop, p1: low, m0: 1.0, m1: steep }.at(slope)
+        }
+    } else {
+        let high = (p.stop - p.threshold) * steep + p.threshold
+        if soft && slope < p.stop {
+            bent = DynCurve { x0: p.start, x1: p.stop, p0: p.start, p1: high, m0: 1.0, m1: steep }.at(slope)
+        }
+    }
+    std.num.max(p.range, std.f64.exp(bent - slope))
+}
+
+priv fn dyn_run(p: DynPlan, mut samples: Vec<f32>, rate: u64, channels: u64) {
+    let rise = std.num.min(1.0, 1.0 / (p.attack * rate.to_f64() / 4000.0))
+    let fall = std.num.min(1.0, 1.0 / (p.release * rate.to_f64() / 4000.0))
+    let below = p.gate != p.upward
+    let level = 0.0
+    for i in 0..samples.len() / channels {
+        let size = 0.0
+        for c in 0..channels {
+            let x = std.f64.abs(samples[i * channels + c].to_f64() / 32768.0 * p.level_in)
+            size = if p.loudest { std.num.max(size, x) } else { size + x }
+        }
+        if !p.loudest { size /= channels.to_f64() }
+        if p.rms { size *= size }
+        level += (size - level) * (if size > level { rise } else { fall })
+        // Flush a decayed level to zero before it turns into slow subnormals.
+        if level < 1.0e-200 { level = 0.0 }
+        let acts = level > 0.0 && (if below { level < p.edge } else { level > p.edge })
+        let gain = if acts { p.gain(level) } else { 1.0 }
+        let scale = p.level_in * (gain * p.makeup * p.mix + (1.0 - p.mix))
+        for c in 0..channels {
+            let at = i * channels + c
+            samples[at] = (samples[at].to_f64() * scale).to_f32()
+        }
+    }
+}
+
+struct LimitPlan {
+    level_in: f64, level_out: f64, limit: f64, attack: f64, release: f64, asc: bool, asc_level: f64,
+    level: bool, latency: bool
+}
+
+priv fn limit_parse(body: str) -> LimitPlan fails { Problem } {
+    let a = fx_args("alimiter", body)?
+    LimitPlan {
+        level_in: a.real("level_in", 0.015625, 64.0, 1.0)?, level_out: a.real("level_out", 0.015625, 64.0, 1.0)?,
+        limit: a.real("limit", 0.0625, 1.0, 1.0)?, attack: a.real("attack", 0.1, 80.0, 5.0)?,
+        release: a.real("release", 1.0, 8000.0, 50.0)?, asc: a.flag("asc", false)?,
+        asc_level: a.real("asc_level", 0.0, 1.0, 0.5)?, level: a.flag("level", true)?, latency: a.flag("latency", false)?
+    }
+}
+
+// A look-ahead limiter. `ring` holds the coming `frames` frames of `channels` values and `peaks` their
+// sizes. `spots` and `slopes` are a ring of the loud frames ahead and the gain's slope after each.
+struct Limiter {
+    limit: f64
+    channels: u64
+    frames: u64
+    ring: Vec<f64>
+    peaks: Vec<f64>
+    at: u64
+    gain: f64
+    slope: f64
+    spots: Vec<u64>
+    slopes: Vec<f64>
+    head: u64
+    count: u64
+    span: f64
+    asc: bool
+    asc_scale: f64
+    asc_sum: f64
+    asc_count: i64
+}
+
+// How fast the gain returns to 1 from `gain`. `soft` lets the automatic level control slow it down.
+fn Limiter.recovery(l: Limiter, gain: f64, soft: bool) -> f64 {
+    let slope = (1.0 - gain) / l.span
+    if soft && l.asc && l.asc_count > 0 {
+        let mean = l.limit / (l.asc_scale * l.asc_sum) * l.asc_count.to_f64()
+        if mean > gain { return std.num.min(slope, std.num.max((mean - gain) / l.span, slope / 10.0)) }
+    }
+    slope
+}
+
+// Plans the gain for a frame over the limit that just entered the ring.
+fn Limiter.plan(mut l: Limiter, peak: f64) {
+    let after = l.recovery(l.limit / peak, false)
+    let slope = (l.limit / peak - l.gain) / l.frames.to_f64()
+    if slope < l.slope {
+        l.slope = slope
+        l.head = 0
+        l.count = 1
+        l.spots[0] = l.at
+        l.slopes[0] = after
+        return
+    }
+    for i in 0..l.count {
+        let j = (l.head + i) % l.frames
+        let spot = l.spots[j]
+        let away = (l.frames + l.at - spot) % l.frames
+        if away == 0 { continue }
+        let toward = (l.limit / peak - l.limit / l.peaks[spot]) / away.to_f64()
+        if toward < l.slopes[j] {
+            l.slopes[j] = toward
+            l.count = std.num.min(i + 2, l.frames)
+            let next = (l.head + i + 1) % l.frames
+            l.spots[next] = l.at
+            l.slopes[next] = after
+            return
+        }
+    }
+}
+
+// The slope from the loud frame that leaves the ring now to the next one.
+fn Limiter.pass(mut l: Limiter, oldest: u64) {
+    if !l.asc {
+        l.slope = l.slopes[l.head]
+        l.gain = l.limit / l.peaks[oldest]
+    } else {
+        l.slope = l.recovery(l.gain, true)
+        if l.count > 1 {
+            let spot = l.spots[(l.head + 1) % l.frames]
+            let away = (l.frames + spot - oldest) % l.frames
+            if away > 0 { l.slope = std.num.min(l.slope, (l.limit / l.peaks[spot] - l.gain) / away.to_f64()) }
+        }
+    }
+    l.count -= 1
+    l.head = (l.head + 1) % l.frames
+}
+
+// Takes the frame at `at` of the ring, already stored, and answers the gain of the oldest frame.
+fn Limiter.step(mut l: Limiter) -> f64 {
+    let peak = l.peaks[l.at]
+    if peak > l.limit {
+        if l.asc { l.asc_sum += peak; l.asc_count += 1 }
+        l.plan(peak)
+    }
+    let oldest = (l.at + 1) % l.frames
+    if l.asc && l.peaks[oldest] > l.limit { l.asc_sum -= l.peaks[oldest]; l.asc_count -= 1 }
+    l.gain += l.slope
+    let gain = l.gain
+    if l.count > 0 && l.spots[l.head] == oldest { l.pass(oldest) }
+    if l.gain > 1.0 { l.gain = 1.0; l.slope = 0.0; l.head = 0; l.count = 0 }
+    if l.gain <= 0.0 { l.gain = 1.0e-13; l.slope = (1.0 - l.gain) / l.span }
+    if l.gain != 1.0 && 1.0 - l.gain < 1.0e-13 { l.gain = 1.0 }
+    if std.f64.abs(l.slope) < 1.0e-14 { l.slope = 0.0 }
+    gain
+}
+
+// The output is late by the look-ahead, as FFmpeg's is, unless `latency` asks to take that out.
+priv fn limit_run(p: LimitPlan, mut samples: Vec<f32>, rate: u64, channels: u64) fails { Problem } {
+    let frames = (rate.to_f64() * (p.attack / 1000.0) * channels.to_f64()).to_u64() / channels
+    if frames == 0 { fail Problem { message: "alimiter: attack is shorter than one sample" } }
+    let l = Limiter {
+        limit: p.limit, channels, frames, ring: [0.0 for _ in 0..frames * channels], peaks: [0.0 for _ in 0..frames],
+        at: 0, gain: 1.0, slope: 0.0, spots: [0 for _ in 0..frames], slopes: [0.0 for _ in 0..frames],
+        head: 0, count: 0, span: rate.to_f64() * (p.release / 1000.0), asc: p.asc,
+        asc_scale: -2.0 * std.f64.pow(0.5, p.asc_level - 0.5), asc_sum: 0.0, asc_count: 0
+    }
+    let scale = p.level_out * (if p.level { 1.0 / p.limit } else { 1.0 }) * 32768.0
+    let total = samples.len() / channels
+    let late = if p.latency { frames - 1 } else { 0 }
+    for i in 0..total + late {
+        let peak = 0.0
+        for c in 0..channels {
+            let x = if i < total { samples[i * channels + c].to_f64() / 32768.0 * p.level_in } else { 0.0 }
+            l.ring[l.at * channels + c] = x
+            peak = std.num.max(peak, std.f64.abs(x))
+        }
+        l.peaks[l.at] = peak
+        let gain = l.step()
+        let oldest = (l.at + 1) % frames
+        if i >= late {
+            for c in 0..channels {
+                let y = std.f64.clamp(l.ring[oldest * channels + c] * gain, -p.limit, p.limit)
+                samples[(i - late) * channels + c] = (y * scale).to_f32()
+            }
+        }
+        l.at = oldest
+    }
+}

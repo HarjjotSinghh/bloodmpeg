@@ -1,0 +1,181 @@
+namespace app
+
+// atempo: changes the speed and keeps the pitch, after FFmpeg's filter. Fragments of one window overlap
+// by half. Each one moves to where it correlates best with the one before, and a Hann window blends them.
+
+struct TempoFrag {
+    // Position of the first sample in the input and in the output. Both start at minus half a window.
+    from: i64,
+    to: i64,
+    data: Vec<f32>,
+    // Spectrum of the loudest channel per frame, zero-padded to two windows.
+    re: Vec<f64>,
+    im: Vec<f64>,
+}
+
+fn TempoFrag.new() -> TempoFrag { TempoFrag { from: 0, to: 0, data: [], re: [], im: [] } }
+
+struct Tempo {
+    tempo: f64,
+    window: u64,
+    channels: u64,
+    whole: bool,
+    hann: Vec<f32>,
+    // Twiddle factors of the transform.
+    cos: Vec<f64>,
+    sin: Vec<f64>,
+}
+
+// The fragment at `f.from`, with silence before the input. After the end it is short.
+fn Tempo.load(t: Tempo, mut f: TempoFrag, samples: [f32]) {
+    let frames = (samples.len() / t.channels).to_i64()
+    let window = t.window.to_i64()
+    let have = std.num.clamp(frames - f.from, 0, window)
+    f.data.clear()
+    for i in 0..have {
+        for c in 0..t.channels {
+            f.data.push(if f.from + i < 0 { 0.0 } else { samples[(f.from + i).to_u64() * t.channels + c] })
+        }
+    }
+    f.re = [0.0 for _ in 0..2 * t.window]
+    f.im = [0.0 for _ in 0..2 * t.window]
+    for i in 0..have.to_u64() {
+        let most = f.data[i * t.channels].to_f64()
+        for c in 1..t.channels {
+            let v = f.data[i * t.channels + c].to_f64()
+            if std.f64.abs(most) < std.f64.abs(v) { most = v }
+        }
+        f.re[i] = most / 32768.0
+    }
+    t.transform(mut f.re, mut f.im)
+}
+
+// In-place radix-2 transform of two windows.
+fn Tempo.transform(t: Tempo, mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n = re.len()
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n / 2
+        while j & bit != 0 {
+            j = j ^ bit
+            bit /= 2
+        }
+        j = j | bit
+        if i < j {
+            re.swap(i, j)
+            im.swap(i, j)
+        }
+    }
+    let half: u64 = 1
+    while half < n {
+        let stride = n / (2 * half)
+        let from: u64 = 0
+        while from < n {
+            for k in 0..half {
+                let c = t.cos[k * stride]
+                let s = t.sin[k * stride]
+                let a = from + k
+                let b = a + half
+                let x = re[b] * c + im[b] * s
+                let y = im[b] * c - re[b] * s
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] += x
+                im[a] += y
+            }
+            from += 2 * half
+        }
+        half *= 2
+    }
+}
+
+// How far to move `f` back so that it lines up with `prev`.
+fn Tempo.align(t: Tempo, prev: TempoFrag, f: TempoFrag) -> i64 {
+    let window = t.window.to_i64()
+    let half = window / 2
+    let ahead = (prev.to + half).to_f64() * t.tempo - (prev.from + half).to_f64()
+    let drift = std.f64.trunc(ahead).to_i64()
+    // The inverse transform is the forward one of the conjugate; only the real part matters.
+    let re = Vec.with_capacity<f64>(2 * t.window)
+    let im = Vec.with_capacity<f64>(2 * t.window)
+    for i in 0..2 * t.window {
+        re.push(prev.re[i] * f.re[i] + prev.im[i] * f.im[i])
+        im.push(prev.re[i] * f.im[i] - prev.im[i] * f.re[i])
+    }
+    t.transform(mut re, mut im)
+    let low = std.num.clamp(-drift, 0, window)
+    let high = std.num.max(std.num.min(window - drift, window - window / 16), 0)
+    let best = -drift
+    let top = -1.0e300
+    for i in low..high {
+        let metric = re[i.to_u64()] * (drift + i).to_f64() * (i - low).to_f64() * (high - i).to_f64()
+        if metric > top {
+            top = metric
+            best = i - half
+        }
+    }
+    best
+}
+
+// Appends the blend of the two fragments up to output position `stop`; `at` is the next position.
+fn Tempo.blend(t: Tempo, mut out: Vec<f32>, at: i64, stop: i64, prev: TempoFrag, f: TempoFrag) {
+    let first = std.num.max(at, f.to)
+    for p in first..stop {
+        let ia = (p - prev.to).to_u64()
+        let ib = (p - f.to).to_u64()
+        for c in 0..t.channels {
+            let a = prev.data[ia * t.channels + c]
+            let b = f.data[ib * t.channels + c]
+            // The first fragment is not faded before the start of the input.
+            if f.from + p - first < 0 { out.push(a) } else { out.push(store((a * t.hann[ia] + b * t.hann[ib]).to_f64(), t.whole)) }
+        }
+    }
+}
+
+fn TempoFrag.frames(f: TempoFrag, channels: u64) -> i64 { (f.data.len() / channels).to_i64() }
+
+/// The sound at `tempo` times its speed (0.5 to 100). Output over the program's size limit is refused.
+/// FFmpeg may align the last fragment twice, depending on the size of the packets it is fed, so its
+/// last two windows (under 100 ms) can differ from these.
+priv fn tempo_run(tempo: f64, move samples: Vec<f32>, rate: u64, channels: u64, whole: bool) -> Vec<f32> fails { Problem } {
+    let window: u64 = 1
+    while window < rate / 24 { window *= 2 }
+    if window < 32 { fail Problem { message: "atempo: sample rate $rate Hz is too low" } }
+    if samples.is_empty() { return samples }
+    let size = samples.len().to_f64() / tempo
+    if size + 4.0 * (window * channels).to_f64() > ((LIMIT - 44) / 2).to_f64() { fail Problem { message: "atempo: output exceeds 256 MiB" } }
+    let turn = std.f64.PI / window.to_f64()
+    let t = Tempo { tempo, window, channels, whole,
+        hann: [(0.5 * (1.0 - std.f64.cos(2.0 * std.f64.PI * (i.to_f64() / (window - 1).to_f64())))).to_f32() for i in 0..window],
+        cos: [std.f64.cos(turn * i.to_f64()) for i in 0..window], sin: [std.f64.sin(turn * i.to_f64()) for i in 0..window] }
+    let frames = (samples.len() / channels).to_i64()
+    let half = (window / 2).to_i64()
+    let step = std.f64.trunc(tempo * half.to_f64()).to_i64()
+    let out = Vec.with_capacity<f32>(std.f64.trunc(size).to_u64() + 2 * window * channels)
+    let prev = TempoFrag.new()
+    let f = TempoFrag.new()
+    f.from = -half
+    f.to = -half
+    t.load(mut f, samples)
+    while f.from + f.frames(channels) < frames {
+        let next = TempoFrag.new()
+        next.from = f.from + step
+        next.to = f.to + half
+        prev = f
+        f = next
+        t.load(mut f, samples)
+        let back = t.align(prev, f)
+        if back != 0 {
+            f.from -= back
+            t.load(mut f, samples)
+        }
+        let at = (out.len() / channels).to_i64()
+        t.blend(mut out, at, f.to + std.num.min(half, f.frames(channels)), prev, f)
+    }
+    // The rest of the last fragment has nothing to blend with.
+    let at = (out.len() / channels).to_i64()
+    for p in std.num.max(at - f.to, 0)..f.frames(channels) {
+        for c in 0..channels { out.push(f.data[p.to_u64() * channels + c]) }
+    }
+    out
+}

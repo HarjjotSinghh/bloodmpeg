@@ -1,0 +1,209 @@
+namespace app
+
+// Loudness measurement after EBU R128 as FFmpeg's loudnorm does it: K-weighted energy of 400 ms blocks
+// every 100 ms and of 3 s blocks every second, each kept in a histogram of 1000 steps of 0.1 LU.
+const LOUD_BINS: u64 = 1000
+const LOUD_NONE: f64 = -1.0e300
+
+// The K filter: a shelf (p) and a highpass (r) whose numerator is 1, -2, 1.
+@derive(Copy)
+struct LoudK { pb0: f64, pb1: f64, pb2: f64, pa1: f64, pa2: f64, ra1: f64, ra2: f64 }
+
+priv fn loud_tan(x: f64) -> f64 { std.f64.sin(x) / std.f64.cos(x) }
+
+// The filters and their resamplers work at the same rates as the rest of the program.
+priv fn loud_rate(name: str, rate: u64) fails { Problem } {
+    if rate < RESAMPLE_MIN || rate > RESAMPLE_MAX {
+        fail Problem { message: "$name: sample rate must be $RESAMPLE_MIN to $RESAMPLE_MAX Hz" }
+    }
+}
+
+fn LoudK.new(rate: u64) -> LoudK {
+    let k = loud_tan(std.f64.PI * 1681.974450955533 / rate.to_f64())
+    let q = 0.7071752369554196
+    let vh = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / q + k * k
+    let j = loud_tan(std.f64.PI * 38.13547087602444 / rate.to_f64())
+    let p = 0.5003270373238773
+    let c0 = 1.0 + j / p + j * j
+    LoudK { pb0: (vh + vb * k / q + k * k) / a0, pb1: 2.0 * (k * k - vh) / a0, pb2: (vh - vb * k / q + k * k) / a0,
+        pa1: 2.0 * (k * k - 1.0) / a0, pa2: (1.0 - k / q + k * k) / a0,
+        ra1: 2.0 * (j * j - 1.0) / c0, ra2: (1.0 - j / p + j * j) / c0 }
+}
+
+// Four delay values of one channel's K filter.
+@derive(Copy)
+struct LoudLane { a1: f64, a2: f64, b1: f64, b2: f64 }
+
+@inline
+fn LoudLane.step(mut s: LoudLane, k: LoudK, x: f64) -> f64 {
+    let v = x - k.pa1 * s.a1 - k.pa2 * s.a2
+    let y = k.pb0 * v + k.pb1 * s.a1 + k.pb2 * s.a2
+    s.a2 = s.a1
+    // Flush a decayed tail to zero before it turns into slow subnormals.
+    s.a1 = if std.f64.abs(v) < 1.0e-30 { 0.0 } else { v }
+    let w = y - k.ra1 * s.b1 - k.ra2 * s.b2
+    let z = w - 2.0 * s.b1 + s.b2
+    s.b2 = s.b1
+    s.b1 = if std.f64.abs(w) < 1.0e-30 { 0.0 } else { w }
+    z
+}
+
+// Energy lands in `blocks`, a ring of 30 sums of 100 ms (`hop` frames). `ring` holds the same energy by
+// frame, for a 3 s window that does not end on a block.
+struct LoudMeter {
+    channels: u64
+    hop: u64
+    weight: f64
+    k: LoudK
+    lanes: Vec<LoudLane>
+    ring: Vec<f64>
+    blocks: Vec<f64>
+    at: u64
+    sum: f64
+    hops: u64
+    momentary: Vec<u64>
+    short: Vec<u64>
+    energies: Vec<f64>
+    bounds: Vec<f64>
+    peak: f64
+}
+
+priv fn loud_energy(loudness: f64) -> f64 { std.f64.pow(10.0, (loudness + 0.691) / 10.0) }
+
+priv fn loud_level(energy: f64) -> f64 {
+    if energy <= 0.0 { LOUD_NONE } else { 10.0 * std.f64.log10(energy) - 0.691 }
+}
+
+fn LoudMeter.new(rate: u64, channels: u64, dual: bool) -> LoudMeter {
+    let hop = (rate + 5) / 10
+    LoudMeter {
+        channels, hop, weight: if dual && channels == 1 { 2.0 } else { 1.0 }, k: LoudK.new(rate),
+        lanes: [LoudLane { a1: 0.0, a2: 0.0, b1: 0.0, b2: 0.0 } for _ in 0..channels],
+        ring: [0.0 for _ in 0..hop * 30], blocks: [0.0 for _ in 0..30], at: 0, sum: 0.0, hops: 0,
+        momentary: [0 for _ in 0..LOUD_BINS], short: [0 for _ in 0..LOUD_BINS],
+        energies: [loud_energy(i.to_f64() / 10.0 - 69.95) for i in 0..LOUD_BINS],
+        bounds: [loud_energy(i.to_f64() / 10.0 - 70.0) for i in 0..LOUD_BINS + 1], peak: 0.0
+    }
+}
+
+// The histogram step of an energy that is not below the first bound.
+fn LoudMeter.bin(m: LoudMeter, energy: f64) -> u64 {
+    let low: u64 = 0
+    let high = LOUD_BINS
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if energy >= m.bounds[middle] { low = middle } else { high = middle }
+    }
+    low
+}
+
+// The mean energy of the last `count` blocks. It ends at the last finished block.
+fn LoudMeter.recent(m: LoudMeter, count: u64) -> f64 {
+    let sum = 0.0
+    for i in 1..count + 1 { sum += m.blocks[(m.hops + 300 - i) % 30] }
+    sum / (count * m.hop).to_f64()
+}
+
+fn LoudMeter.finish_hop(mut m: LoudMeter) {
+    m.blocks[m.hops % 30] = m.sum
+    m.sum = 0.0
+    m.hops += 1
+    if m.hops >= 4 {
+        let e = m.recent(4)
+        if e >= m.bounds[0] { m.momentary[m.bin(e)] += 1 }
+    }
+    if m.hops >= 30 && m.hops % 10 == 0 {
+        let e = m.recent(30)
+        if e >= m.bounds[0] { m.short[m.bin(e)] += 1 }
+    }
+}
+
+// Interleaved samples at a scale of 1.
+fn LoudMeter.add(mut m: LoudMeter, samples: [f64]) {
+    for i in 0..samples.len() / m.channels {
+        let energy = 0.0
+        for c in 0..m.channels {
+            let x = samples[i * m.channels + c]
+            let size = std.f64.abs(x)
+            if size > m.peak { m.peak = size }
+            let y = m.lanes[c].step(m.k, x)
+            energy += y * y
+        }
+        energy *= m.weight
+        m.ring[m.at] = energy
+        m.sum += energy
+        m.at += 1
+        if m.at % m.hop == 0 {
+            m.finish_hop()
+            if m.at == m.ring.len() { m.at = 0 }
+        }
+    }
+}
+
+// Loudness of the last 3 s, counting silence before the start.
+fn LoudMeter.shortterm(m: LoudMeter) -> f64 {
+    if m.at % m.hop == 0 { return loud_level(m.recent(30)) }
+    let sum = 0.0
+    for e in m.ring { sum += e }
+    loud_level(sum / m.ring.len().to_f64())
+}
+
+// A tenth of the mean energy of the blocks above -70 LUFS, or 0 without any.
+fn LoudMeter.gate(m: LoudMeter) -> f64 {
+    let sum = 0.0
+    let count: u64 = 0
+    for i in 0..LOUD_BINS {
+        sum += m.momentary[i].to_f64() * m.energies[i]
+        count += m.momentary[i]
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f64() / 10.0 }
+}
+
+fn LoudMeter.threshold(m: LoudMeter) -> f64 {
+    let gate = m.gate()
+    if gate <= 0.0 { -70.0 } else { loud_level(gate) }
+}
+
+// The first histogram step at or above a gate.
+fn LoudMeter.from(m: LoudMeter, gate: f64) -> u64 {
+    if gate < m.bounds[0] { return 0 }
+    let at = m.bin(gate)
+    if gate > m.energies[at] { at + 1 } else { at }
+}
+
+fn LoudMeter.global(m: LoudMeter) -> f64 {
+    let gate = m.gate()
+    if gate <= 0.0 { return LOUD_NONE }
+    let sum = 0.0
+    let count: u64 = 0
+    for i in m.from(gate)..LOUD_BINS {
+        sum += m.momentary[i].to_f64() * m.energies[i]
+        count += m.momentary[i]
+    }
+    if count == 0 { LOUD_NONE } else { loud_level(sum / count.to_f64()) }
+}
+
+// Loudness range: the spread between the 10th and the 95th percentile of the 3 s blocks.
+fn LoudMeter.range(m: LoudMeter) -> f64 {
+    let sum = 0.0
+    let count: u64 = 0
+    for i in 0..LOUD_BINS {
+        sum += m.short[i].to_f64() * m.energies[i]
+        count += m.short[i]
+    }
+    if count == 0 { return 0.0 }
+    let first = m.from(sum / count.to_f64() * 0.01)
+    count = 0
+    for i in first..LOUD_BINS { count += m.short[i] }
+    if count == 0 { return 0.0 }
+    let low = std.f64.floor((count - 1).to_f64() * 0.1 + 0.5).to_u64()
+    let high = std.f64.floor((count - 1).to_f64() * 0.95 + 0.5).to_u64()
+    let seen: u64 = 0
+    let at = first
+    while seen <= low { seen += m.short[at]; at += 1 }
+    let quiet = m.energies[at - 1]
+    while seen <= high { seen += m.short[at]; at += 1 }
+    loud_level(m.energies[at - 1]) - loud_level(quiet)
+}
