@@ -1,0 +1,553 @@
+namespace app
+
+// The video filters of a graph. Each takes reels and gives a new one, with recipes for its
+// pictures on the board.
+
+/// Takes option `key` out of filter options, for options that belong to the graph.
+fn video_take(text: str, key: str) -> (str, Option<str>) fails { Problem } {
+    if !text.contains(key) { return (text.clone(), .None) }
+    let rest = ""
+    let found: Option<str> = .None
+    for part in split_top(text, 58)? {
+        if part.starts_with("$key=") { found = .Some(unescape(part[key.len() + 1..part.len()].clone())); continue }
+        rest = if rest.is_empty() { part.clone() } else { "$rest:$part" }
+    }
+    (rest, found)
+}
+
+priv fn video_geometry(name: str, r: Reel) -> Geometry fails { Problem } {
+    if r.w % 2 != 0 || r.h % 2 != 0 || r.w < 16 || r.h < 16 {
+        fail Problem { message: "$name needs an even picture size of at least 16x16, not ${r.w}x${r.h}" }
+    }
+    geometry(r.w, r.h)?
+}
+
+/// The filters that FFmpeg lets `enable` switch off and that bmpeg can switch.
+priv fn video_switches(name: str) -> bool {
+    graph_among(["boxblur", "colorchannelmixer", "curves", "drawbox", "eq", "gblur", "hue", "lutyuv", "negate", "rotate",
+        "unsharp", "vignette"], name)
+}
+
+/// Evaluates `enable` for shot `n` at `t` of a link of `r`.
+priv fn video_enabled(text: str, r: Reel, n: u64, t: i64) -> bool fails { Problem } {
+    let vars = Vars.new()
+    vars.set("t", reel_seconds(t, r.tb))
+    vars.set("n", n.to_f64())
+    vars.set("w", r.w.to_f64())
+    vars.set("h", r.h.to_f64())
+    let v = evaluate(text, vars)?
+    v.abs() >= 0.5
+}
+
+/// A filter with one input and one output.
+fn build_single(mut board: Board, item: str, move r: Reel) -> Reel fails { Problem } {
+    let (name, given) = build_item(item)
+    if name == "null" && given.is_empty() { return move r }
+    if name == "scale" { return video_scale(mut board, given, move r)? }
+    if name == "format" && video_alpha_format(mut board, given, mut r)? { return move r }
+    if name == "fps" {
+        let stage = timing_parse_fps(given, Geometry { w: r.w, h: r.h })?
+        return reel_fps(r, stage.rate, stage.round)?
+    }
+    if name == "setpts" { return reel_setpts(r, parse_args(name, given, ["expr"])?.text("expr", "PTS"))? }
+    if name == "trim" { return reel_trim(r, video_cut(given)?) }
+    if name == "fade" { return video_fade(mut board, given, r)? }
+    if name == "select" { return reel_select(r, video_select(given)?)? }
+    if name == "reverse" && given.is_empty() { return reel_reverse(r)? }
+    if name == "loop" { return video_loop(given, r)? }
+    if name == "tpad" { return video_tpad(mut board, given, r)? }
+    if name == "tile" { return video_tile(mut board, given, r)? }
+    if name == "zoompan" { return video_zoompan(mut board, given, r)? }
+    if name == "hqdn3d" { return video_denoise(mut board, given, r)? }
+    let (text, enable) = video_take(given, "enable")?
+    if enable.is_some() && !video_switches(name) { fail Problem { message: "$name does not support enable" } }
+    if name == "rotate" {
+        let src = video_geometry(name, r)?
+        let turn = rotate_parse(text, src)?
+        if turn.moves(src) {
+            if enable.is_some() { fail Problem { message: "rotate with a moving angle does not support enable" } }
+            return video_turn(mut board, turn, src, r)?
+        }
+    }
+    video_each(mut board, name, if text.is_empty() { name.clone() } else { "$name=$text" }, enable, r)?
+}
+
+/// The filters of `filter.blood`, which treat every picture alike.
+priv fn video_each(mut board: Board, name: str, item: str, enable: Option<str>, r: Reel) -> Reel fails { Problem } {
+    // Filters that only look at the format or shape work at any size.
+    let passive = graph_among(["setsar", "setdar", "setrange", "yadif", "format"], name) && item != "format=gray"
+    let src = if passive { Geometry { w: r.w, h: r.h } } else { video_geometry(name, r)? }
+    let steps = plan(item, src)?
+    let made = reel_clone(r)
+    let from = src
+    for filter in steps.filters {
+        let same = match filter { .Crop { .. } => false, .Pad { .. } => false, .Transpose(_) => false,
+            .Scale { .. } => false, .Rotate { .. } => false, _ => true }
+        // Only size changing filters change the size, and none of those come in groups.
+        let to = if same { from } else { steps.dst }
+        if filter is .Eq { .. } || filter is .Unsharp { .. } { made.alpha = false }
+        let op = board.op(.Each { filter: filter.clone(), from, to })
+        let shots = board.map(made, op)?
+        made.shots = move shots
+        from = to
+    }
+    if name == "colorchannelmixer" && r.alpha {
+        let share = rgb_parse_mixer(build_item(item).1)?.1
+        if share != 1.0 {
+            let veil = board.op(.Veil)
+            for i in 0..made.shots.len() {
+                let pic = board_plain(veil, made.shots[i].pic)
+                pic.p = share
+                made.shots[i].pic = board.pic(pic)?
+            }
+        }
+    }
+    made.w = from.w
+    made.h = from.h
+    if enable is .Some(text) {
+        if made.w != r.w || made.h != r.h { fail Problem { message: "enable cannot switch a filter that changes the size" } }
+        for i in 0..made.shots.len() { if !video_enabled(text, r, i, r.shots[i].t)? { made.shots[i].pic = r.shots[i].pic } }
+    }
+    made
+}
+
+priv fn video_scale(mut board: Board, text: str, move r: Reel) -> Reel fails { Problem } {
+    let (w, h, kernel) = scale_target(text, Geometry { w: r.w, h: r.h })?
+    if w < 1 || h < 1 || w > 4096 || h > 4096 { fail Problem { message: "scale to ${w}x$h: sizes in a graph are 1 to 4096" } }
+    if w.to_u64() == r.w && h.to_u64() == r.h { return move r }
+    let made = reel_clone(r)
+    made.w = w.to_u64()
+    made.h = h.to_u64()
+    let op = board.op(.Resize { w: made.w, h: made.h, kernel })
+    made.shots = board.map(r, op)?
+    made
+}
+
+// Handles the formats that differ only in alpha. The colours stay in 4:2:0 planes in either case.
+priv fn video_alpha_format(mut board: Board, text: str, mut r: Reel) -> bool fails { Problem } {
+    let first = parse_args("format", text, ["pix_fmts"])?.text("pix_fmts", "").split("|")[0].trim().clone()
+    if graph_among(["yuva420p", "rgba", "argb", "bgra", "abgr"], first) { r.alpha = true; return true }
+    if r.alpha && first == "yuv420p" {
+        let op = board.op(.Veil)
+        let before = REEL_NONE
+        let made = REEL_NONE
+        for i in 0..r.shots.len() {
+            if r.shots[i].pic != before {
+                before = r.shots[i].pic
+                let pic = board_plain(op, before)
+                pic.p = -1.0
+                made = board.pic(pic)?
+            }
+            r.shots[i].pic = made
+        }
+        r.alpha = false
+        return true
+    }
+    false
+}
+
+priv fn video_cut(text: str) -> ReelCut fails { Problem } {
+    let keys = ["start|starti", "end|endi", "start_pts", "end_pts", "duration|durationi", "start_frame", "end_frame"]
+    let a = parse_args("trim", text, keys)?
+    if a.get("start_pts").is_some() || a.get("end_pts").is_some() {
+        fail Problem { message: "trim does not support start_pts or end_pts; use start, end or duration" }
+    }
+    let cut = ReelCut { start: -1, end: -1, span: -1, start_frame: -1, end_frame: -1 }
+    if a.get("start") is .Some(v) { cut.start = timing_us(v, "trim start")? }
+    if a.get("end") is .Some(v) { cut.end = timing_us(v, "trim end")? }
+    if a.get("duration") is .Some(v) { cut.span = timing_us(v, "trim duration")? }
+    // FFmpeg reads a duration of 0 as no limit.
+    if cut.span == 0 { cut.span = -1 }
+    if a.get("start_frame") is .Some(v) { cut.start_frame = timing_count(v, "trim start_frame")? }
+    if a.get("end_frame") is .Some(v) { cut.end_frame = timing_count(v, "trim end_frame")? }
+    cut
+}
+
+// The factor of every picture follows FFmpeg's fade: it waits, runs, and stays at the end.
+priv fn video_fade(mut board: Board, given: str, r: Reel) -> Reel fails { Problem } {
+    let (text, alpha) = video_take(given, "alpha")?
+    let veil = (alpha ?? "0") == "1"
+    if veil && !r.alpha { fail Problem { message: "fade alpha=1 needs a picture with alpha, add format=yuva420p" } }
+    let f = timing_parse_fade(text, Geometry { w: r.w, h: r.h }, r.rate)?
+    let c = f.fade_color
+    let op = board.op(.Fade { y: c.y, u: c.u, v: c.v, alpha: veil })
+    let made = reel_clone(r)
+    let state: u64 = 0
+    let from = f.fade_start_us.to_f64() / 1000000.0
+    let length = f.fade_duration_us.to_f64() / 1000000.0
+    let begin = f.fade_start_frame
+    let factor: i64 = 0
+    for i in 0..r.shots.len() {
+        let count = i.to_i64()
+        let ts = reel_seconds(r.shots[i].t, r.tb)
+        if state == 0 && ts >= from && count >= f.fade_start_frame {
+            state = 1
+            if f.fade_start_us == 0 && f.fade_start_frame != 0 { from = ts }
+            if f.fade_start_us != 0 && f.fade_start_frame == 0 { begin = count }
+        }
+        if state == 1 {
+            if f.fade_duration_us == 0 {
+                factor = (count - begin) * f.fade_step
+                if count > begin + f.fade_frames { state = 2 }
+            } else {
+                factor = std.f64.trunc((ts - from) * 65535.0 / length).to_i64()
+                if ts > from + length { state = 2 }
+            }
+        }
+        if state == 2 { factor = 65535 }
+        factor = std.num.clamp(factor, 0, 65535)
+        let share = if f.fade_out { 65535 - factor } else { factor }
+        if share < 65535 {
+            let pic = board_plain(op, r.shots[i].pic)
+            pic.p = share.to_f64()
+            made.shots[i].pic = board.pic(pic)?
+        }
+    }
+    made
+}
+
+priv fn video_select(text: str) -> str fails { Problem } {
+    let args = parse_args("select", text, ["expr|e", "outputs|n"])?
+    if args.text("outputs", "1") != "1" { fail Problem { message: "select supports one output" } }
+    let expr = args.text("expr", "1")
+    for word in ["scene", "pict_type", "interlace_type", "key", "concatdec_select", "consumed_samples"] {
+        if expr.contains(word) { fail Problem { message: "select does not support '$word'" } }
+    }
+    expr
+}
+
+priv fn video_loop(text: str, r: Reel) -> Reel fails { Problem } {
+    let args = parse_args("loop", text, ["loop", "size", "start", "time"])?
+    if args.get("time").is_some() { fail Problem { message: "loop does not support time, use start" } }
+    let times = args.text("loop", "0")
+    let count: i64 = if times == "-1" { -1 } else { timing_count(times, "loop")? }
+    let size = timing_count(args.text("size", "0"), "loop size")?.to_u64()
+    reel_loop(r, count, size, timing_count(args.text("start", "0"), "loop start")?.to_u64())?
+}
+
+priv fn video_pads(args: Args, count: str, span: str, r: Reel) -> i64 fails { Problem } {
+    let text = args.text(count, "0")
+    if text == "-1" && count == "stop" { return -1 }
+    let n = timing_count(text, "tpad $count")?
+    if args.get(span) is .Some(d) {
+        let us = timing_us(d, "tpad $span")?
+        if us > 0 {
+            if r.rate.num == 0 { fail Problem { message: "tpad $span needs a constant frame rate, add fps" } }
+            n = reel_near(us, reel_micro(), TimingRate { num: r.rate.den, den: r.rate.num })
+        }
+    }
+    n
+}
+
+priv fn video_tpad(mut board: Board, text: str, r: Reel) -> Reel fails { Problem } {
+    let keys = ["start", "stop", "start_mode", "stop_mode", "start_duration", "stop_duration", "color"]
+    let args = parse_args("tpad", text, keys)?
+    let before = video_pads(args, "start", "start_duration", r)?
+    let after = video_pads(args, "stop", "stop_duration", r)?
+    if before.to_u64() > REEL_FRAMES { fail Problem { message: "too many frames" } }
+    let color = parse_color(args.text("color", "black"))?
+    let ends: Vec<u64> = []
+    for side in ["start_mode", "stop_mode"] {
+        let mode = args.text(side, "add")
+        if mode == "clone" {
+            ends.push(if side == "start_mode" { r.shots[0].pic } else { r.shots[r.shots.len() - 1].pic })
+        } else if mode == "add" {
+            let op = board.op(.Blank { w: r.w, h: r.h, y: color.y, u: color.u, v: color.v })
+            ends.push(board.pic(board_plain(op, REEL_NONE))?)
+        } else { fail Problem { message: "tpad $side must be add or clone, not '$mode'" } }
+    }
+    reel_tpad(r, before, after, ends[0], ends[1])?
+}
+
+priv fn video_ratio(num: u64, den: u64) -> TimingRate {
+    let g = timing_gcd(num, den)
+    TimingRate { num: num / g, den: den / g }
+}
+
+priv fn video_tile(mut board: Board, text: str, r: Reel) -> Reel fails { Problem } {
+    let args = parse_args("tile", text, ["layout", "nb_frames", "margin", "padding", "color", "overlap", "init_padding"])?
+    if args.text("overlap", "0") != "0" || args.text("init_padding", "0") != "0" {
+        fail Problem { message: "tile does not support overlap or init_padding" }
+    }
+    let layout = args.text("layout", "6x5").split("x")
+    if layout.len() != 2 { fail Problem { message: "tile layout must look like 6x5" } }
+    let cols = number(layout[0])?
+    let rows = number(layout[1])?
+    if cols < 1 || rows < 1 || cols > 256 || rows > 256 { fail Problem { message: "tile layout is 1x1 to 256x256" } }
+    let count = number(args.text("nb_frames", "0"))?
+    if count == 0 { count = cols * rows }
+    if count > cols * rows { fail Problem { message: "tile nb_frames is more than ${cols}x$rows" } }
+    let margin = number(args.text("margin", "0"))?
+    let padding = number(args.text("padding", "0"))?
+    if margin > 1024 || padding > 1024 || margin % 2 != 0 || padding % 2 != 0 {
+        fail Problem { message: "tile margin and padding must be even and at most 1024" }
+    }
+    if r.w % 2 != 0 || r.h % 2 != 0 { fail Problem { message: "tile needs an even picture size" } }
+    let grid = CelGrid { cols, rows, w: r.w, h: r.h, margin, padding, color: parse_color(args.text("color", "black"))? }
+    if grid.width() > 4096 || grid.height() > 4096 { fail Problem { message: "tile makes a picture larger than 4096x4096" } }
+    if r.endless { fail Problem { message: "tile needs an input that ends" } }
+    let op = board.op(.Tile { grid, count })
+    let made = reel_like(r, [], r.end)
+    made.w = grid.width()
+    made.h = grid.height()
+    if r.rate.num > 0 { made.rate = video_ratio(r.rate.num, r.rate.den * count) }
+    let i: u64 = 0
+    while i < r.shots.len() {
+        let first = board.links.len()
+        for k in 0..count { board.links.push(if i + k < r.shots.len() { r.shots[i + k].pic } else { REEL_NONE }) }
+        made.shots.push(Shot { t: r.shots[i].t, dur: r.shots[i].dur, pic: board.pic(board_plain(op, first))? })
+        i += count
+    }
+    made
+}
+
+priv fn video_denoise(mut board: Board, text: str, r: Reel) -> Reel fails { Problem } {
+    let op = board.op(.Denoise { tables: parse_denoise(text)? })
+    let made = reel_clone(r)
+    let before = REEL_NONE
+    for i in 0..r.shots.len() {
+        let pic = board_plain(op, r.shots[i].pic)
+        pic.b = before
+        before = board.pic(pic)?
+        made.shots[i].pic = before
+    }
+    made
+}
+
+priv fn video_turn(mut board: Board, turn: Rotate, src: Geometry, r: Reel) -> Reel fails { Problem } {
+    let op = board.op(.Turn { from: src, to: turn.size, fill: turn.fill, smooth: turn.smooth })
+    let made = reel_clone(r)
+    for i in 0..r.shots.len() {
+        let pic = board_plain(op, r.shots[i].pic)
+        pic.p = turn.at(src, i, reel_seconds(r.shots[i].t, r.tb))?
+        made.shots[i].pic = board.pic(pic)?
+    }
+    made.w = turn.size.w
+    made.h = turn.size.h
+    made
+}
+
+// Keeps a zoompan value within its range; a value that is no number counts as the lower end.
+priv fn video_clip(v: f64, low: f64, high: f64) -> f64 { if v > low { std.num.min(v, std.num.max(low, high)) } else { low } }
+
+priv fn video_zoompan(mut board: Board, text: str, r: Reel) -> Reel fails { Problem } {
+    let args = parse_args("zoompan", text, ["zoom|z", "x", "y", "d", "s", "fps"])?
+    let size = args.text("s", "hd720")
+    let wh: Vec<str> = if size == "hd720" { ["1280", "720"] } else if size == "hd1080" { ["1920", "1080"] } else { size.split("x") }
+    if wh.len() != 2 { fail Problem { message: "zoompan size must look like 1280x720" } }
+    let w = number(wh[0])?
+    let h = number(wh[1])?
+    geometry(w, h)?
+    if r.w % 2 != 0 || r.h % 2 != 0 || r.w < 2 || r.h < 2 { fail Problem { message: "zoompan needs an even picture size" } }
+    let rate = timing_rate(args.text("fps", "25"))?
+    let made = Reel { shots: [], tb: TimingRate { num: rate.den, den: rate.num }, rate, end: 0, endless: r.endless, w, h, alpha: false }
+    let op = board.op(.Zoom { w, h })
+    let unit = rate.den.to_f64() / rate.num.to_f64()
+    let vars = Vars.new()
+    let iw = r.w.to_f64()
+    let ih = r.h.to_f64()
+    let fixed = [("in_w", iw), ("iw", iw), ("in_h", ih), ("ih", ih), ("out_w", w.to_f64()), ("ow", w.to_f64()),
+        ("out_h", h.to_f64()), ("oh", h.to_f64()), ("a", iw / ih), ("dar", iw / ih), ("sar", 1.0), ("hsub", 2.0), ("vsub", 2.0)]
+    for pair in fixed { vars.set(pair.0, pair.1) }
+    for name in ["x", "y", "px", "py", "pduration"] { vars.set(name, 0.0) }
+    for name in ["zoom", "pzoom"] { vars.set(name, 1.0) }
+    let total: u64 = 0
+    for i in 0..r.shots.len() {
+        vars.set("in", (i + 1).to_f64())
+        vars.set("on", total.to_f64())
+        for name in ["in_time", "it", "out_time", "time", "ot"] { vars.set(name, total.to_f64() * unit) }
+        let d = evaluate(args.text("d", "90"), vars)?
+        if !(d >= 1.0 && d <= REEL_FRAMES.to_f64()) { fail Problem { message: "zoompan d must be 1 to $REEL_FRAMES" } }
+        let count = d.to_u64()
+        vars.set("duration", count.to_f64())
+        let last: (f64, f64, f64) = (1.0, 0.0, 0.0)
+        for k in 0..count {
+            if total >= REEL_FRAMES {
+                if r.endless { break }
+                fail Problem { message: "too many frames" }
+            }
+            vars.set("on", total.to_f64())
+            for name in ["out_time", "time", "ot"] { vars.set(name, total.to_f64() * unit) }
+            let zoom = video_clip(evaluate(args.text("zoom", "1"), vars)?, 1.0, 10.0)
+            vars.set("zoom", zoom)
+            let cw = std.f64.trunc(iw / zoom)
+            let ch = std.f64.trunc(ih / zoom)
+            let x = video_clip(evaluate(args.text("x", "0"), vars)?, 0.0, iw - cw)
+            vars.set("x", x)
+            let y = video_clip(evaluate(args.text("y", "0"), vars)?, 0.0, ih - ch)
+            vars.set("y", y)
+            let pic = board_plain(op, r.shots[i].pic)
+            pic.p = zoom
+            pic.x = x.to_i64() / 2 * 2
+            pic.y = y.to_i64() / 2 * 2
+            reel_push(mut made.shots, Shot { t: total.to_i64(), dur: 1, pic: board.pic(pic)? })?
+            total += 1
+            last = (zoom, x, y)
+        }
+        vars.set("pzoom", last.0)
+        vars.set("px", last.1)
+        vars.set("py", last.2)
+        vars.set("pduration", count.to_f64())
+        if total >= REEL_FRAMES && r.endless { break }
+    }
+    made.end = total.to_i64()
+    made
+}
+
+priv fn video_flag(args: Args, key: str) -> bool fails { Problem } {
+    let v = args.text(key, "0")
+    if v != "0" && v != "1" { fail Problem { message: "option '$key' must be 0 or 1" } }
+    v == "1"
+}
+
+/// Side by side or on top of each other.
+fn build_stack(mut board: Board, name: str, text: str, reels: [Reel]) -> Reel fails { Problem } {
+    let args = parse_args(name, text, ["inputs", "shortest"])?
+    let shortest = video_flag(args, "shortest")?
+    let across = name == "hstack"
+    let w: u64 = 0
+    let h: u64 = 0
+    let rate = reels[0].rate
+    let how: Vec<ReelSync> = []
+    for r in reels {
+        if across && r.h != reels[0].h { fail Problem { message: "hstack inputs must have the same height" } }
+        if !across && r.w != reels[0].w { fail Problem { message: "vstack inputs must have the same width" } }
+        if r.w % 2 != 0 || r.h % 2 != 0 { fail Problem { message: "$name needs even picture sizes" } }
+        w += r.w
+        h += r.h
+        if r.rate.num != rate.num || r.rate.den != rate.den { rate = TimingRate { num: 0, den: 1 } }
+        how.push(ReelSync { before: .Stop, after: if shortest { .Stop } else { .Hold }, sync: 1 })
+    }
+    if across { h = reels[0].h } else { w = reels[0].w }
+    if w > 4096 || h > 4096 { fail Problem { message: "$name makes a picture larger than 4096x4096" } }
+    let join = reel_join(reels, how)?
+    let op = board.op(.Stack { across, count: reels.len() })
+    let made = Reel { shots: [], tb: join.tb, rate, end: join.end, endless: join.endless, w, h, alpha: false }
+    let dur = reel_frame(rate, join.tb)
+    for meet in join.meets {
+        let first = board.links.len()
+        for k in 0..reels.len() { board.links.push(reels[k].shots[meet.at[k]].pic) }
+        reel_push(mut made.shots, Shot { t: meet.t, dur, pic: board.pic(board_plain(op, first))? })?
+    }
+    made
+}
+
+// FFmpeg cuts an overlay offset to an integer and then to the chroma grid. NaN hides the picture.
+priv fn video_offset(v: f64) -> i64 {
+    if !(v.abs() < 1000000000.0) { return 1000000000 }
+    let whole = std.f64.trunc(v).to_i64()
+    whole - ((whole % 2 + 2) % 2)
+}
+
+/// `overlay`: draws the second input on the first.
+fn build_overlay(mut board: Board, text: str, reels: [Reel]) -> Reel fails { Problem } {
+    let args = parse_args("overlay", text, ["x", "y", "eof_action", "eval", "shortest", "format", "repeatlast", "alpha", "enable"])?
+    let format = args.text("format", "yuv420")
+    if format != "yuv420" && format != "auto" { fail Problem { message: "overlay supports format=yuv420 only, not '$format'" } }
+    if args.text("alpha", "straight") != "straight" { fail Problem { message: "overlay supports straight alpha only" } }
+    let eval = args.text("eval", "frame")
+    if eval != "frame" && eval != "init" { fail Problem { message: "overlay eval must be init or frame" } }
+    let action = args.text("eof_action", "repeat")
+    if !graph_among(["repeat", "endall", "pass"], action) { fail Problem { message: "unsupported eof_action '$action'" } }
+    let shortest = video_flag(args, "shortest")?
+    if shortest && args.get("eof_action").is_some() && action != "endall" {
+        fail Problem { message: "shortest=1 conflicts with eof_action=$action" }
+    }
+    let repeat = args.text("repeatlast", "1")
+    if repeat != "0" && repeat != "1" { fail Problem { message: "option 'repeatlast' must be 0 or 1" } }
+    let main = ReelSync { before: .Stop, after: .Hold, sync: 2 }
+    let top = ReelSync { before: .Null, after: .Hold, sync: 1 }
+    if repeat == "0" || action == "pass" { top.after = .Null; top.sync = 0 }
+    if shortest || action == "endall" { main.after = .Stop; top.after = .Stop }
+    let join = reel_join(reels, [main, top])?
+    let r = reel_like(reels[0], [], reel_near(join.end, join.tb, reels[0].tb))
+    r.endless = join.endless
+
+    let vars = Vars.new()
+    let sizes = [("main_w", reels[0].w), ("W", reels[0].w), ("main_h", reels[0].h), ("H", reels[0].h),
+        ("overlay_w", reels[1].w), ("w", reels[1].w), ("overlay_h", reels[1].h), ("h", reels[1].h), ("hsub", 2), ("vsub", 2)]
+    for pair in sizes { vars.set(pair.0, pair.1.to_f64()) }
+    let nan = std.f64.sqrt(-1.0)
+    for name in ["x", "y", "n", "t"] { vars.set(name, nan) }
+    let xtext = args.text("x", "0")
+    let ytext = args.text("y", "0")
+    let place = video_place(xtext, ytext, mut vars)?
+    let enable = args.get("enable")
+    let op = board.op(.Overlay)
+    for i in 0..join.meets.len() {
+        let meet = join.meets[i]
+        let below = reels[0].shots[meet.at[0]]
+        let t = reel_near(meet.t, join.tb, r.tb)
+        let shot = Shot { t, dur: below.dur, pic: below.pic }
+        let on = if enable is .Some(e) { video_enabled(e, reels[0], i, t)? } else { true }
+        if on && meet.at[1] != REEL_NONE {
+            if eval == "frame" {
+                vars.set("n", i.to_f64())
+                vars.set("t", reel_seconds(t, r.tb))
+                place = video_place(xtext, ytext, mut vars)?
+            }
+            shot.pic = board.pic(BoardPic { op, a: below.pic, b: reels[1].shots[meet.at[1]].pic, p: 0.0, x: place.0, y: place.1 })?
+        }
+        reel_push(mut r.shots, shot)?
+    }
+    r
+}
+
+// `x` may use `y`, so it is worked out a second time, like FFmpeg does.
+priv fn video_place(x: str, y: str, mut vars: Vars) -> (i64, i64) fails { Problem } {
+    vars.set("x", evaluate(x, vars)?)
+    vars.set("y", evaluate(y, vars)?)
+    let again = evaluate(x, vars)?
+    vars.set("x", again)
+    (video_offset(again), video_offset(vars.get("y") ?? 0.0))
+}
+
+/// `xfade`: the first input, the transition and the rest of the second input.
+fn build_xfade(mut board: Board, text: str, reels: [Reel]) -> Reel fails { Problem } {
+    let args = parse_args("xfade", text, ["transition", "duration", "offset", "expr"])?
+    if args.get("expr").is_some() { fail Problem { message: "xfade does not support expr" } }
+    let kind = cel_xfade_kind(args.text("transition", "fade"))?
+    let span = timing_us(args.text("duration", "1"), "xfade duration")?
+    let offset = timing_us(args.text("offset", "0"), "xfade offset")?
+    if span > 60000000 { fail Problem { message: "xfade duration is at most 60 seconds" } }
+    let a = reels[0]
+    let b = reels[1]
+    if a.w != b.w || a.h != b.h { fail Problem { message: "xfade inputs must have the same size: ${a.w}x${a.h} and ${b.w}x${b.h}" } }
+    if a.w % 2 != 0 || a.h % 2 != 0 { fail Problem { message: "xfade needs an even picture size" } }
+    if a.rate.num == 0 || b.rate.num == 0 { fail Problem { message: "xfade needs a constant frame rate, add fps" } }
+    if a.rate.num != b.rate.num || a.rate.den != b.rate.den {
+        fail Problem { message: "xfade inputs must have the same frame rate, add fps to both" }
+    }
+    if a.tb.num * b.tb.den != b.tb.num * a.tb.den {
+        fail Problem { message: "xfade inputs must have the same time base, add fps or settb to both" }
+    }
+    let op = board.op(.Cross { kind })
+    let start = a.shots[0].t + reel_near(offset, reel_micro(), a.tb)
+    let length = reel_near(span, reel_micro(), a.tb)
+    let out = reel_like(a, [], a.end)
+    out.endless = false
+    let next: u64 = 0
+    let shift: Option<i64> = .None
+    let finished = false
+    for shot in a.shots {
+        if shot.t < start { reel_push(mut out.shots, shot)?; continue }
+        // The second input ran out during the transition: the output ends here.
+        if next >= b.shots.len() { out.end = shot.t; return move out }
+        if shift is .None { shift = .Some(shot.t - b.shots[0].t) }
+        let part = if length > 0 { (shot.t - start).to_f64() / length.to_f64() } else { 1.0 }
+        let progress = std.f64.clamp(1.0 - part, 0.0, 1.0)
+        let pic = board.pic(BoardPic { op, a: shot.pic, b: b.shots[next].pic, p: progress, x: 0, y: 0 })?
+        reel_push(mut out.shots, Shot { t: shot.t, dur: shot.dur, pic })?
+        next += 1
+        if shot.t - start > length { finished = true; break }
+    }
+    if shift is .None { fail Problem { message: "xfade offset is past the end of the first input" } }
+    let move_ = shift ?? 0
+    if a.endless && !finished { fail Problem { message: "too many frames in a looped input" } }
+    for i in next..b.shots.len() {
+        reel_push(mut out.shots, Shot { t: b.shots[i].t + move_, dur: b.shots[i].dur, pic: b.shots[i].pic })?
+    }
+    out.end = b.end + move_
+    out.endless = b.endless
+    out
+}

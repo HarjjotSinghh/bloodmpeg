@@ -1,0 +1,321 @@
+namespace app
+
+// Turns the text of a filter graph into reels and sound tracks. Every filter reads its links and
+// makes new ones. Video filters only plan pictures here (graph_board.blood draws them later), while
+// sound is worked out at once (graph_sound.blood).
+
+/// True when `names` has `name`.
+fn graph_among(names: [str], name: str) -> bool {
+    for known in names { if known == name { return true } }
+    false
+}
+
+/// One link of the graph. `at` counts into the reels or the tracks. A link is read once.
+struct BuildPad { name: str, sound: bool, at: u64, used: bool }
+
+struct GraphBuild {
+    board: Board
+    reels: Vec<Reel>
+    tracks: Vec<GraphTrack>
+    pads: Vec<BuildPad>
+    /// Which inputs the graph or a `-map` reads.
+    read: Vec<bool>
+}
+
+/// How many links a filter reads and makes, and which of them carry sound.
+struct GraphArity { inputs: u64, outputs: u64, video: u64, sound: u64 }
+
+/// Splits `name=text`.
+fn build_item(item: str) -> (str, str) {
+    let eq = item.find("=") ?? item.len()
+    let text: str = if eq < item.len() { item[eq + 1..item.len()].clone() } else { "" }
+    (item[0..eq].trim().clone(), text)
+}
+
+/// Filters that work on sound: the ones that join tracks and every filter that `-af` knows.
+fn build_is_sound(item: str) -> bool {
+    let (name, _) = build_item(item)
+    if name == "amix" || name == "asplit" || name == "acrossfade" || name == "anull" { return true }
+    try { audio_plan(item)?; true } catch { Problem { message } => !message.starts_with("unknown audio filter") }
+}
+
+priv fn build_count(name: str, text: str, keys: [str], key: str, low: u64) -> u64 fails { Problem } {
+    let args = parse_args(name, text, keys)?
+    let n = number(args.text(key, "2"))?
+    if n < low || n > 16 { fail Problem { message: "$name needs a count between $low and 16" } }
+    n
+}
+
+priv fn build_concat(text: str) -> (u64, u64, u64) fails { Problem } {
+    let args = parse_args("concat", text, ["n", "v", "a", "unsafe"])?
+    let n = number(args.text("n", "2"))?
+    let v = number(args.text("v", "1"))?
+    let a = number(args.text("a", "0"))?
+    if n < 2 || n > 16 { fail Problem { message: "concat needs a count between 2 and 16" } }
+    if v > 1 || a > 1 || v + a == 0 { fail Problem { message: "concat supports one video and one audio stream" } }
+    (n, v, a)
+}
+
+fn build_arity(item: str) -> GraphArity fails { Problem } {
+    let (name, text) = build_item(item)
+    if name == "overlay" || name == "xfade" { return GraphArity { inputs: 2, outputs: 1, video: 1, sound: 0 } }
+    if name == "hstack" || name == "vstack" {
+        return GraphArity { inputs: build_count(name, text, ["inputs", "shortest"], "inputs", 2)?, outputs: 1, video: 1, sound: 0 }
+    }
+    if name == "split" { return GraphArity { inputs: 1, outputs: build_count(name, text, ["outputs"], "outputs", 1)?, video: 1, sound: 0 } }
+    if name == "asplit" { return GraphArity { inputs: 1, outputs: build_count(name, text, ["outputs"], "outputs", 1)?, video: 0, sound: 1 } }
+    if name == "acrossfade" { return GraphArity { inputs: 2, outputs: 1, video: 0, sound: 1 } }
+    if name == "amix" {
+        let keys = ["inputs", "duration", "dropout_transition", "weights", "normalize"]
+        return GraphArity { inputs: build_count(name, text, keys, "inputs", 2)?, outputs: 1, video: 0, sound: 1 }
+    }
+    if name == "concat" {
+        let (n, v, a) = build_concat(text)?
+        return GraphArity { inputs: n * (v + a), outputs: v + a, video: v, sound: a }
+    }
+    if build_is_sound(item) { return GraphArity { inputs: 1, outputs: 1, video: 0, sound: 1 } }
+    GraphArity { inputs: 1, outputs: 1, video: 1, sound: 0 }
+}
+
+/// Whether link `i` of a filter carries sound. The links of concat go video, audio, video, audio.
+fn GraphArity.is_sound(a: GraphArity, i: u64) -> bool { i % (a.video + a.sound) >= a.video }
+
+/// Link names starting with "[" are made up here, so they cannot meet a label of the user.
+/// "[in" stands for an input stream that no label names.
+priv const BUILD_FREE: str = "[in"
+
+/// Splits a graph into filters with a name for every link.
+fn build_parse(spec: str) -> Vec<GraphNode> fails { Problem } {
+    let nodes: Vec<GraphNode> = []
+    let chains = split_top(spec, 59)?
+    for c in 0..chains.len() {
+        // A trailing semicolon is fine.
+        if c > 0 && c + 1 == chains.len() && chains[c].trim().is_empty() { break }
+        let open: Vec<str> = []
+        let items = split_top(chains[c].clone(), 44)?
+        for f in 0..items.len() {
+            if nodes.len() >= GRAPH_STEPS { fail Problem { message: "at most $GRAPH_STEPS filters in a graph" } }
+            let item = items[f].trim().clone()
+            let inputs: Vec<str> = []
+            let start = graph_labels(item, 0, mut inputs)?
+            let end = graph_label_start(item, start)
+            let text = item[start..end].trim().clone()
+            if text.is_empty() { fail Problem { message: "missing filter in graph" } }
+            let outputs: Vec<str> = []
+            if graph_labels(item, end, mut outputs)? != item.len() {
+                fail Problem { message: "unexpected text after link label in '$item'" }
+            }
+            let arity = build_arity(text)?
+            for link in open { inputs.push(link.clone()) }
+            if inputs.len() > arity.inputs { fail Problem { message: "'$text' needs ${arity.inputs} inputs, got ${inputs.len()}" } }
+            while inputs.len() < arity.inputs { inputs.push(BUILD_FREE.clone()) }
+            if outputs.len() > arity.outputs { fail Problem { message: "'$text' has only ${arity.outputs} outputs" } }
+            open = []
+            while outputs.len() < arity.outputs {
+                let link = "[$c.$f.${outputs.len()}"
+                outputs.push(link.clone())
+                open.push(link)
+            }
+            nodes.push(GraphNode { text, inputs, outputs })
+        }
+    }
+    nodes
+}
+
+/// Reads `K`, `K:v`, `K:v:0`, `K:a` and `K:a:0`: the input and whether its sound is meant.
+fn build_stream(label: str, sound: bool) -> Option<(u64, bool)> {
+    let parts = label.split(":")
+    if parts.len() > 3 || parts[0].is_empty() || parts[0].len() > 4 { return .None }
+    let input = try { std.num.parse_u64(parts[0])? } catch { _ => { return .None } }
+    if parts.len() == 1 { return .Some((input, sound)) }
+    if parts.len() == 3 && parts[2] != "0" { return .None }
+    if parts[1] == "v" { return .Some((input, false)) }
+    if parts[1] == "a" { return .Some((input, true)) }
+    .None
+}
+
+/// A graph with nothing read yet. The pictures of input `k` get the numbers from its `base` on.
+fn build_new(mut inputs: Vec<GraphInput>) -> GraphBuild fails { Problem } {
+    let board = Board.new()
+    for k in 0..inputs.len() {
+        let op = board.op(.Source { input: k })
+        inputs[k].base = board.pics.len()
+        for n in 0..inputs[k].pictures() { board.pic(board_plain(op, n))? }
+    }
+    GraphBuild { board, reels: [], tracks: [], pads: [], read: Vec.filled<bool>(inputs.len(), false) }
+}
+
+fn GraphBuild.reel(mut b: GraphBuild, name: str, move r: Reel) {
+    b.pads.push(BuildPad { name: name.clone(), sound: false, at: b.reels.len(), used: false })
+    b.reels.push(move r)
+}
+
+fn GraphBuild.track(mut b: GraphBuild, name: str, move t: GraphTrack) {
+    b.pads.push(BuildPad { name: name.clone(), sound: true, at: b.tracks.len(), used: false })
+    b.tracks.push(move t)
+}
+
+/// Makes a link that reads input `k`. An input may be read more than once.
+fn GraphBuild.open(mut b: GraphBuild, inputs: [GraphInput], k: u64, sound: bool) -> u64 fails { Problem } {
+    if k >= inputs.len() { fail Problem { message: "there is no input $k" } }
+    b.read[k] = true
+    if sound {
+        b.track("[$k:a", GraphTrack { input: k, wav: inputs[k].sound()?, filters: [], late: false })
+    } else {
+        let .Some(r) = inputs[k].reel else { fail Problem { message: "input $k has no video stream" } }
+        let base = inputs[k].base
+        let shots = [Shot { t: s.t, dur: s.dur, pic: s.pic + base } for s in r.shots]
+        b.reel("[$k:v", reel_like(r, move shots, r.end))
+    }
+    b.pads[b.pads.len() - 1].used = true
+    b.pads.len() - 1
+}
+
+/// The number of the open link `name`, or none when no filter made it yet.
+fn GraphBuild.find(b: GraphBuild, name: str) -> Option<u64> {
+    for i in 0..b.pads.len() { if b.pads[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn reel_nothing() -> Reel {
+    let one = TimingRate { num: 1, den: 1 }
+    Reel { shots: [], tb: one, rate: one, end: 0, endless: false, w: 0, h: 0, alpha: false }
+}
+
+fn GraphBuild.take_reel(mut b: GraphBuild, pad: u64) -> Reel { std.mem.replace(mut b.reels[b.pads[pad].at], reel_nothing()) }
+
+fn GraphBuild.take_track(mut b: GraphBuild, pad: u64) -> GraphTrack {
+    std.mem.replace(mut b.tracks[b.pads[pad].at], GraphTrack { input: 0, wav: [], filters: [], late: false })
+}
+
+/// Gives every "[in" link the first stream of its kind that no label names, like FFmpeg.
+priv fn build_free(mut nodes: Vec<GraphNode>, inputs: [GraphInput]) fails { Problem } {
+    let video = Vec.filled<bool>(inputs.len(), false)
+    let sound = Vec.filled<bool>(inputs.len(), false)
+    for node in nodes {
+        let arity = build_arity(node.text)?
+        for i in 0..node.inputs.len() {
+            if build_stream(node.inputs[i], arity.is_sound(i)) is .Some(found) && found.0 < inputs.len() {
+                if found.1 { sound[found.0] = true } else { video[found.0] = true }
+            }
+        }
+    }
+    for n in 0..nodes.len() {
+        let arity = build_arity(nodes[n].text)?
+        for i in 0..nodes[n].inputs.len() {
+            if nodes[n].inputs[i] != BUILD_FREE { continue }
+            let heard = arity.is_sound(i)
+            let found = false
+            for k in 0..inputs.len() {
+                if heard && !sound[k] && inputs[k].has_sound() {
+                    sound[k] = true; found = true; nodes[n].inputs[i] = "$k:a"; break
+                }
+                if !heard && !video[k] && inputs[k].reel.is_some() {
+                    video[k] = true; found = true; nodes[n].inputs[i] = "$k:v"; break
+                }
+            }
+            if !found { fail Problem { message: "'${nodes[n].text}' has an input without a label and no stream is left for it" } }
+        }
+    }
+}
+
+/// Builds every filter of `spec`, each one as soon as its inputs exist.
+fn build_graph(mut b: GraphBuild, spec: str, inputs: [GraphInput]) fails { Problem } {
+    let nodes = build_parse(spec)?
+    let made: Vec<str> = []
+    for node in nodes {
+        for out in node.outputs {
+            if build_stream(out, false).is_some() { fail Problem { message: "output label [$out] names the input" } }
+            if made.contains(out) { fail Problem { message: "link label [$out] is used twice" } }
+            made.push(out.clone())
+        }
+    }
+    build_free(mut nodes, inputs)?
+    let done = Vec.filled<bool>(nodes.len(), false)
+    let left = nodes.len()
+    while left > 0 {
+        let before = left
+        for n in 0..nodes.len() {
+            if done[n] { continue }
+            let ready = true
+            for name in nodes[n].inputs {
+                if made.contains(name) { if b.find(name) is .None { ready = false } }
+                else if build_stream(name, false) is .None { fail Problem { message: "link label [$name] is not defined" } }
+            }
+            if !ready { continue }
+            build_node(mut b, nodes[n], inputs)?
+            done[n] = true
+            left -= 1
+        }
+        if left == before { fail Problem { message: "filter graph has a cycle" } }
+    }
+}
+
+priv fn build_node(mut b: GraphBuild, node: GraphNode, inputs: [GraphInput]) fails { Problem } {
+    let arity = build_arity(node.text)?
+    let from: Vec<u64> = []
+    for i in 0..node.inputs.len() {
+        let name = node.inputs[i]
+        let sound = arity.is_sound(i)
+        let pad: u64 = if b.find(name) is .Some(p) {
+            if b.pads[p].used { fail Problem { message: "link label [$name] is used twice, add split" } }
+            b.pads[p].used = true
+            p
+        } else {
+            let .Some(found) = build_stream(name, sound) else { fail Problem { message: "link label [$name] is not defined" } }
+            b.open(inputs, found.0, found.1)?
+        }
+        if b.pads[pad].sound != sound {
+            let want: str = if sound { "sound" } else { "video" }
+            fail Problem { message: "'${node.text}' needs $want, but [$name] is not" }
+        }
+        from.push(pad)
+    }
+    let (name, text) = build_item(node.text)
+    if name == "concat" { build_join(mut b, text, from, node.outputs)?; return }
+    if arity.sound > 0 { sound_node(mut b, node.text, from, node.outputs)?; return }
+    let reels: Vec<Reel> = []
+    for pad in from { reels.push(b.take_reel(pad)) }
+    if name == "split" {
+        for out in node.outputs { b.reel(out, reel_clone(reels[0])) }
+        return
+    }
+    let made = if name == "overlay" { build_overlay(mut b.board, text, reels)? }
+        else if name == "xfade" { build_xfade(mut b.board, text, reels)? }
+        else if name == "hstack" || name == "vstack" { build_stack(mut b.board, name, text, reels)? }
+        else { build_single(mut b.board, node.text, reels.try_remove(0) ?? reel_nothing())? }
+    if made.shots.is_empty() { fail Problem { message: "'${node.text}' leaves no pictures" } }
+    b.reel(node.outputs[0], move made)
+}
+
+// Joins segments of pictures, sound or both.
+priv fn build_join(mut b: GraphBuild, text: str, from: [u64], outputs: [str]) fails { Problem } {
+    let (n, v, a) = build_concat(text)?
+    let width = v + a
+    let sounds: Vec<i64> = Vec.filled<i64>(n, 0)
+    let tracks: Vec<sound.Pcm> = []
+    if a > 0 {
+        for s in 0..n {
+            let pcm = read_wav(track_wav(b.take_track(from[s * width + v]))?)?
+            if s > 0 && (pcm.rate != tracks[0].rate || pcm.channels != tracks[0].channels) {
+                fail Problem { message: "concat audio inputs must share one sample rate and channel count" }
+            }
+            let samples = pcm.bytes.len() / (pcm.channels * 2)
+            sounds[s] = ((samples * 1000000 + pcm.rate / 2) / pcm.rate).to_i64()
+            tracks.push(move pcm)
+        }
+    }
+    let starts: Vec<i64> = []
+    if v > 0 {
+        let reels: Vec<Reel> = []
+        for s in 0..n {
+            let r = b.take_reel(from[s * width])
+            if s > 0 && (r.w != reels[0].w || r.h != reels[0].h) {
+                fail Problem { message: "concat inputs must have the same size: ${reels[0].w}x${reels[0].h} and ${r.w}x${r.h}" }
+            }
+            reels.push(move r)
+        }
+        b.reel(outputs[0], reel_concat(reels, sounds, mut starts)?)
+    }
+    if a > 0 { b.track(outputs[v], sound_concat(tracks, starts)?) }
+}
