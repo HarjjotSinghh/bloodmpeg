@@ -76,3 +76,12 @@ Revision `49668038` refused N20 and N21. The `ff4f3644` build passed
 24 packet comparisons and four refusals, plus 731 existing ffprobe checks.
 The new fixtures cover MP4 with H.264 and AAC, two PCM WAV files, FLAC,
 MP3 and ADTS AAC. Ogg payloads and stream extradata remain unsupported.
+
+## Combined verification
+
+The Linux build of `ff4f3644` (SHA-256
+`0b81c9f5492a07d9503095706159c06a068732adc581559e333a785c02330f5a`) passed all 21 added
+operations against FFmpeg and ffprobe 9.1-3+b1. The two runs used the
+same executable and covered 15 test groups, including only the playlist
+marker case from the HLS group. This is a focused check. The 127 original
+rows and the benchmark inventory above remain unchanged.
