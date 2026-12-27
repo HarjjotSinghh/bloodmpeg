@@ -81,7 +81,7 @@ static void load_srt(void) {
 
 // RCVTIMEO bounds reads, not accept. Wait once on an SRT poll set and
 // keep accept itself nonblocking even if the pending caller disappears.
-static uint32_t accept_one(int s, const struct sockaddr *addr, int size, int timeout, int read_ms, uint64_t *handle) {
+static uint32_t accept_one(int s, const struct sockaddr *addr, int size, int timeout, int io_ms, int receive, uint64_t *handle) {
     int off = 0, on = 1, events = SRT_IN | SRT_ERR;
     if (api.setsockflag(s, RCVSYN, &off, sizeof off) ||
         api.bind(s, addr, size) || api.listen(s, 1)) return LISTEN_FAILED;
@@ -98,7 +98,7 @@ static uint32_t accept_one(int s, const struct sockaddr *addr, int size, int tim
     int peer = api.accept(s, NULL, NULL);
     if (peer < 0) return LISTEN_FAILED;
     if (api.setsockflag(peer, RCVSYN, &on, sizeof on) ||
-        api.setsockflag(peer, RCVTIMEO, &read_ms, sizeof read_ms)) {
+        api.setsockflag(peer, receive ? RCVTIMEO : SNDTIMEO, &io_ms, sizeof io_ms)) {
         api.close(peer);
         return LISTEN_FAILED;
     }
@@ -128,7 +128,9 @@ uint32_t bmpeg_sock_srt_open(const uint8_t *host, size_t length, uint64_t port,
     if (!api.ready) return MISSING;
     int s = api.create_socket();
     if (s < 0) return CONNECT_FAILED;
-    int receive = mode != 0;
+    // 0 and 1 call out (send, receive). 2 and 3 accept a peer (receive, send).
+    int receive = mode == 1 || mode == 2;
+    int listen = mode == 2 || mode == 3;
     int sender = !receive, connect_wait = (int)connect_ms, wait = (int)io_ms;
     // A file publisher can close as soon as it sends the last message.
     // Read in order without holding the tail for a playback clock.
@@ -140,12 +142,12 @@ uint32_t bmpeg_sock_srt_open(const uint8_t *host, size_t length, uint64_t port,
         (receive && api.setsockflag(s, TSBPDMODE, &playback, sizeof playback)) ||
         api.setsockflag(s, CONNTIMEO, &connect_wait, sizeof connect_wait) ||
         api.setsockflag(s, receive ? RCVTIMEO : SNDTIMEO, &wait, sizeof wait) ||
-        (mode != 2 && api.connect(s, addr, size))) {
+        (!listen && api.connect(s, addr, size))) {
         api.close(s);
         return CONNECT_FAILED;
     }
-    if (mode == 2) {
-        uint32_t result = accept_one(s, addr, size, connect_wait, wait, handle);
+    if (listen) {
+        uint32_t result = accept_one(s, addr, size, connect_wait, wait, receive, handle);
         api.close(s);
         return result;
     }
