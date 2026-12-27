@@ -573,6 +573,7 @@ def timeline():
 
 def workflows():
     suite("workflows.py")
+    suite("subtitle_lrc.py")
 
 
 def audio_expansion():
