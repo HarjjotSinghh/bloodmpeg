@@ -11,6 +11,40 @@ def run(*args, data=None):
     return p.stdout
 
 
+def mismatch_422(got, want, w, h, layout):
+    """Describe the first difference using zero-based output coordinates."""
+    pairs = (w + 1) // 2
+    differences = (i for i, (a, b) in enumerate(zip(got, want)) if a != b)
+    offset = next(differences, min(len(got), len(want)))
+    if offset == len(got) == len(want):
+        return "identical bytes"
+    padding_only = False
+    if layout == "yuv422p":
+        frame, pos = divmod(offset, (w + 2*pairs)*h)
+        if pos < w*h:
+            row, x = divmod(pos, w)
+            pair, role = x//2, f"Y{x%2}"
+        else:
+            plane, pos = divmod(pos - w*h, pairs*h)
+            row, pair = divmod(pos, pairs)
+            role = "UV"[plane]
+    else:
+        roles = {"yuyv422": ("Y0", "U", "Y1", "V"), "yvyu422": ("Y0", "V", "Y1", "U"),
+                 "uyvy422": ("U", "Y0", "V", "Y1")}[layout]
+        stride = 4*pairs
+        line, pos = divmod(offset, stride)
+        frame, row = divmod(line, h)
+        pair, slot = divmod(pos, 4)
+        role = roles[slot]
+        if w % 2 and pair == pairs - 1 and role == "Y1":
+            role = "unused Y"
+            padding_only = len(got) == len(want) and all(i % stride == pos for i in differences)
+    expected = want[offset] if offset < len(want) else "EOF"
+    actual = got[offset] if offset < len(got) else "EOF"
+    return (f"{layout} offset={offset} frame={frame} row={row} pair={pair} role={role} "
+            f"expected={expected} actual={actual} padding_only={padding_only}")
+
+
 def fixtures(w, h, padded):
     # Generate each plane first, independently of bmpeg's packed offsets.
     frames = {name: bytearray() for name in ("yvyu422", "yuyv422", "uyvy422", "yuv422p")}
@@ -46,7 +80,8 @@ def verify(binary, folder):
             source.write_bytes(data)
             front = ["-f", "rawvideo", "-pixel_format", src, "-video_size", f"{w}x{h}", "-i"]
             if src == "yvyu422":
-                assert run(binary, *front, "-", "-f", "rawvideo", "-", data=data) == data, (w, h, src)
+                implicit = run(binary, *front, "-", "-f", "rawvideo", "-", data=data)
+                assert implicit == data, (w, h, src, mismatch_422(implicit, data, w, h, src))
                 cases += 1
             for dst in inputs:
                 if "yvyu422" not in (src, dst):
@@ -55,13 +90,16 @@ def verify(binary, folder):
                 back = ["-pix_fmt", dst, "-f", "rawvideo"]
                 expected = data if src == dst else canonical[dst]
                 reference = run("ffmpeg", "-v", "error", *front, "-", *back, "-", data=data)
-                assert reference == expected, ("FFmpeg byte order and padding", label)
+                assert reference == expected, (
+                    "FFmpeg byte order and padding", label, mismatch_422(reference, expected, w, h, dst))
                 got = run(binary, *front, "pipe:0", *back, "pipe:1", data=data)
-                assert got == reference, ("pipe", label)
+                assert got == reference, ("pipe", label, mismatch_422(got, reference, w, h, dst))
                 run(binary, "-y", *front, source, *back, output)
-                assert output.read_bytes() == reference, ("file", label)
+                saved = output.read_bytes()
+                assert saved == reference, ("file", label, mismatch_422(saved, reference, w, h, dst))
                 first = run(binary, *front, "-", "-frames:v", "1", *back, "-", data=data)
-                assert first == reference[:len(reference)//3], ("first frame", label)
+                one = reference[:len(reference)//3]
+                assert first == one, ("first frame", label, mismatch_422(first, one, w, h, dst))
                 cases += 4
     return cases
 
