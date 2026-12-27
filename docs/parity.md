@@ -29,7 +29,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | FLV input and output | partial | `flv.py` | H.264, HEVC, AAC and MP3, copied or converted, also through pipes. Output always holds video. See RTMP for live publishing |
 | Ogg video input | partial | `ogv.py` | Theora in `.ogv` files, 4:2:0 with even sizes, with Vorbis sound. Up to 256 MiB. No copy and no output |
 | PNG, JPEG, BMP, PPM, PGM and PAM, single and numbered | partial | `images.py` | Any size, 16 bits and transparency between lossless pictures. Video and JPEG need even sizes from 16 to 4096. JPEG is within 0.75 dB of FFmpeg |
-| TIFF input | partial | `images.py` | Raw, PackBits, LZW and Deflate. No fax, JPEG, CMYK or float files |
+| TIFF input | partial | `images.py` | Reads raw, PackBits, LZW and Deflate. No fax, JPEG, CMYK or float files. See [N23](parity-baseline.md#n23--tiff-output) for output |
 | WebP input | done | `webp.py`, `images.py`, `vp8_decode.py` | Lossless, lossy and animated, with transparency. Lossy stills use x86 FFmpeg rounding for RGB on every CPU |
 | WebP output | partial | `webp.py` | Lossless, lossy and animated. Lossy files are smaller than libwebp's but can be up to 2.8 dB lower on smooth gradients. No `-cr_threshold`, `-cr_size` or `-noise` |
 | GIF input and output | partial | `gif_input.py`, `images.py` | `-ss` and `-t` apply before `fps` filters |
