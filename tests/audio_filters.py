@@ -140,6 +140,9 @@ def refuse(label, source, spec):
 def exact_cases():
     stereo, mono, negative = work / "s44.wav", work / "m22.wav", work / "neg.wav"
     cases = [
+        (stereo, "asetrate=48000"), (mono, "asetrate=r=32000"), (mono, "asetrate"),
+        (stereo, "asetrate=sample_rate=22050,atrim=end=0.2"),
+        (mono, "asetrate=16000,apad=pad_dur=0.01"),
         (stereo, "apad=pad_len=7"), (mono, "apad=whole_len=34000"),
         (stereo, "apad=whole_len=10"), (mono, "apad=packet_size=3:pad_len=0"),
         (stereo, "apad=pad_dur=15ms"), (mono, "apad=whole_dur=1.505"),
@@ -397,6 +400,8 @@ def refusals():
         ("atrim=nonsense=1", "atrim"), ("adelay=abc", "adelay"),
         ("adelay=-3", "adelay"), ("adelay=", "adelay"), ("adelay", "adelay"), ("adelay=5:all=2", "adelay"),
         ("adelay=1.5S", "adelay"),
+        ("asetrate=0", "asetrate"), ("asetrate=384001", "asetrate"),
+        ("asetrate=r=bad", "asetrate"), ("asetrate=sample_rate=8000:r=4000", "asetrate"),
         ("apad", "apad"), ("apad=pad_len=-2", "apad"), ("apad=packet_size=0:pad_len=5", "apad"),
         ("apad=pad_dur=bogus", "apad"), ("apad=whole_len=6:pad_len=1", "apad"),
         ("apad=pad_len=9223372036854775807", "apad"),
