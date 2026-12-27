@@ -176,6 +176,16 @@ assert not failed, "\n".join(failed)
 assert shown("-show_format", "-of", "json", "-i", "av.mp4") == shown("-of", "json", "-show_format", "av.mp4")
 checks += 1
 
+# The limit applies across selected streams, not to every stream separately.
+for selection in ([], ["-select_streams", "a"], ["-select_streams", "v:0"]):
+    for n in (0, 1, 5, 1000):
+        interval = ["-read_intervals", f"%+#{n}", *selection]
+        same_text("av.mp4", *interval, "-show_packets", "-show_streams", "-of", "json")
+        same_text("av.mp4", *interval, "-count_packets", "-show_entries", "stream=index,nb_read_packets", "-of", "csv")
+for bad in ("%+#", "%+#no", "%+#-1", "1%+#3", "%+#4,%+#2", "%+#2147483648"):
+    refuse("-show_packets", "-read_intervals", bad, "av.mp4", say=b"read_intervals")
+assert not failed, "\n".join(failed)
+
 # ---- `--probe` on the files that had no probe before
 
 for name, codec in [("a.mp3", "mp3"), ("a.opus", "opus"), ("vp9.webm", "vp9"), ("vp9.ivf", "vp9"), ("a.png", "png"),
