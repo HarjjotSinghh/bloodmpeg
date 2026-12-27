@@ -38,8 +38,23 @@ def inputs():
         run("-i", "bad.aiff", "invalid.wav", reject=True)
 
 
+def outputs():
+    for channels, rate, codec, blob in examples():
+        args = ["-i", "source.wav", "-c:a", "pcm_" + codec]
+        run("-y", *args, "ours.aif")
+        assert info("ours.aif") == info("ref.aiff"), (channels, rate, codec)
+        assert Path("ours.aif").read_bytes() == blob, codec
+        assert run(*args, "-f", "aiff", "-") == blob, codec
+        if codec == "s16be":
+            run("-y", "-i", "source.wav", "default.aiff")
+            assert Path("default.aiff").read_bytes() == blob
+    for codec in ("pcm_s16le", "pcm_f32be", "copy", "aac"):
+        run("-i", "source.wav", "-c:a", codec, "invalid.aif", reject=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         os.chdir(folder)
         inputs()
-        print("AIFF signed PCM inputs and malformed chunks passed")
+        outputs()
+        print("AIFF signed PCM files, pipes and malformed chunks passed")
