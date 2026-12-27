@@ -1,0 +1,115 @@
+namespace app
+
+// aecho, channelmap and stereotools, after FFmpeg's filters of the same names.
+
+struct EchoPlan { gain_in: f64, gain_out: f64, delays: Vec<f64>, decays: Vec<f64> }
+
+priv fn echo_parse(body: str) -> EchoPlan fails { Problem } {
+    let a = fx_args("aecho", body)?
+    let delays = a.text("delays")
+    let decays = a.text("decays")
+    let plan = EchoPlan { gain_in: a.real("in_gain", 0.0, 1.0, 0.6)?, gain_out: a.real("out_gain", 0.0, 1.0, 0.3)?,
+        delays: echo_list("delays", if delays.is_empty() { "1000" } else { delays }, 90000.0)?,
+        decays: echo_list("decays", if decays.is_empty() { "0.5" } else { decays }, 1.0)? }
+    if plan.delays.len() != plan.decays.len() {
+        fail Problem { message: "aecho: ${plan.delays.len()} delays for ${plan.decays.len()} decays" }
+    }
+    plan
+}
+
+priv fn echo_list(key: str, text: str, most: f64) -> Vec<f64> fails { Problem } {
+    let out = Vec.new<f64>()
+    for item in text.split("|") {
+        let value = decimal("aecho", item)?
+        if value <= 0.0 || value > most { fail Problem { message: "aecho: $key '$item' is outside 0 to ${fx_plain(most)}" } }
+        out.push(value)
+    }
+    if out.len() > 64 { fail Problem { message: "aecho: more than 64 $key" } }
+    out
+}
+
+// Every echo repeats the input, not the output. The sound grows by the longest delay.
+priv fn echo_run(p: EchoPlan, samples: [f32], rate: u64, channels: u64, whole: bool) -> FxTrack fails { Problem } {
+    let shifts: Vec<u64> = []
+    let longest: u64 = 0
+    for d in p.delays {
+        let n = std.f64.trunc(d * rate.to_f64() / 1000.0).to_u64()
+        shifts.push(n)
+        longest = std.num.max(longest, n)
+    }
+    if longest == 0 { fail Problem { message: "aecho: delays are shorter than one sample" } }
+    if longest > LIMIT || samples.len() / channels + longest > (LIMIT - 44) / (2 * channels) {
+        fail Problem { message: "aecho: output exceeds 256 MiB" }
+    }
+    let total = samples.len() + longest * channels
+    let out = Vec.with_capacity<f32>(total)
+    for i in 0..total {
+        let sum = if i < samples.len() { samples[i].to_f64() * p.gain_in } else { 0.0 }
+        for j in 0..shifts.len() {
+            let back = shifts[j] * channels
+            if i >= back && i - back < samples.len() { sum += samples[i - back].to_f64() * p.decays[j] }
+        }
+        out.push(store(if whole { sum * p.gain_out } else { std.f64.clamp(sum * p.gain_out, -32768.0, 32768.0) }, whole))
+    }
+    FxTrack { rate, channels, samples: move out }
+}
+
+// For each output channel, the input channel it copies. A name other than an index stands for a channel
+// of the mono (FC) or stereo (FL, FR) layout.
+struct MapPlan { from: Vec<str>, to: Vec<str>, layout: str }
+
+priv fn map_parse(body: str) -> MapPlan fails { Problem } {
+    let a = fx_args("channelmap", body)?
+    let text = a.text("map")
+    let layout = a.text("channel_layout")
+    if !layout.is_empty() && layout != "mono" && layout != "stereo" {
+        fail Problem { message: "channelmap: unsupported channel_layout '$layout', expected mono or stereo" }
+    }
+    let plan = MapPlan { from: [], to: [], layout }
+    if text.is_empty() { return plan }
+    for item in text.split("|") {
+        let pair = item.split("-")
+        if pair.len() > 2 { fail Problem { message: "channelmap: invalid map '$text'" } }
+        for word in pair {
+            if word != "0" && word != "1" && word != "FL" && word != "FR" && word != "FC" {
+                fail Problem { message: "channelmap: unsupported channel '$word'" }
+            }
+        }
+        plan.from.push(pair[0].clone())
+        if pair.len() == 2 { plan.to.push(pair[1].clone()) }
+    }
+    if plan.from.len() > 2 { fail Problem { message: "channelmap: at most 2 output channels" } }
+    if plan.to.len() != 0 && plan.to.len() != plan.from.len() {
+        fail Problem { message: "channelmap: '$text' mixes entries with and without an output channel" }
+    }
+    plan
+}
+
+priv fn map_channel(name: str, channels: u64) -> u64 fails { Problem } {
+    let at: u64 = if name == "0" || name == "FC" || name == "FL" { 0 } else { 1 }
+    if at >= channels || (name == "FC" && channels != 1) || (name == "FL" && channels != 2) {
+        fail Problem { message: "channelmap: channel '$name' is not in a $channels-channel layout" }
+    }
+    at
+}
+
+priv fn map_run(p: MapPlan, samples: [f32], rate: u64, channels: u64) -> FxTrack fails { Problem } {
+    let named = p.to.contains("FC")
+    let count = if p.layout == "mono" { 1 } else if p.layout == "stereo" { 2 }
+        else if named { 1 } else if p.from.is_empty() { channels } else { p.from.len() }
+    if !p.from.is_empty() && p.from.len() != count {
+        fail Problem { message: "channelmap: ${p.from.len()} entries for $count output channels" }
+    }
+    let source: Vec<u64> = [channels for _ in 0..count]
+    for i in 0..count {
+        let to = if p.to.is_empty() { i } else { map_channel(p.to[i], count)? }
+        if source[to] != channels { fail Problem { message: "channelmap: output channel $to is mapped twice" } }
+        source[to] = if p.from.is_empty() { i } else { map_channel(p.from[i], channels)? }
+        if source[to] >= channels { fail Problem { message: "channelmap: input channel $i is not in a $channels-channel input" } }
+    }
+    let out = Vec.with_capacity<f32>(samples.len() / channels * count)
+    for i in 0..samples.len() / channels {
+        for c in source { out.push(samples[i * channels + c]) }
+    }
+    FxTrack { rate, channels: count, samples: move out }
+}

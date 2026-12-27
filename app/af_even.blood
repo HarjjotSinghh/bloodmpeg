@@ -1,0 +1,230 @@
+namespace app
+
+// dynaudnorm, after FFmpeg's af_dynaudnorm: a gain for each frame of the sound, taken from its peak or
+// its RMS, then smoothed over the neighbouring frames by a minimum filter and a Gaussian.
+const EVEN_TINY: f64 = 2.220446049250313e-16
+
+struct EvenPlan {
+    length: f64, size: u64, peak: f64, most: f64, rms: f64, coupled: bool, dc: bool, alt: bool, squeeze: f64
+}
+
+priv fn even_parse(body: str) -> EvenPlan fails { Problem } {
+    let a = fx_args("dynaudnorm", body)?
+    a.refuse(["threshold", "channels", "overlap", "curve"])?
+    let size = a.whole("gausssize", 3.0, 301.0, 31.0)?
+    EvenPlan {
+        length: a.whole("framelen", 10.0, 8000.0, 500.0)?.to_f64(), size: size | 1,
+        peak: a.real("peak", 0.0, 1.0, 0.95)?, most: a.real("maxgain", 1.0, 100.0, 10.0)?,
+        rms: a.real("targetrms", 0.0, 1.0, 0.0)?, coupled: a.flag("coupling", true)?,
+        dc: a.flag("correctdc", false)?, alt: a.flag("altboundary", false)?, squeeze: a.real("compress", 0.0, 30.0, 0.0)?
+    }
+}
+
+// The error function of a number that is not negative. All terms of the series are positive.
+priv fn even_erf(x: f64) -> f64 {
+    if x >= 6.0 { return 1.0 }
+    let term: f64 = x
+    let sum: f64 = x
+    let n: f64 = 1.0
+    while term > sum * 0.00000000000000001 && n < 400.0 {
+        term *= 2.0 * x * x / (2.0 * n + 1.0)
+        sum += term
+        n += 1.0
+    }
+    std.num.min(1.0, sum * 1.1283791670955126 * std.f64.exp(-x * x))
+}
+
+// Bends `value` so that it stays below `limit`.
+priv fn even_bound(limit: f64, value: f64) -> f64 {
+    if limit <= 0.0 { return 0.0 }
+    even_erf(0.886226925452758 * (value / limit)) * limit
+}
+
+// Moves from `prior` to `next` over `length` samples.
+@inline
+priv fn even_fade(prior: f64, next: f64, at: u64, length: u64) -> f64 {
+    let f = 1.0 - (at.to_f64() + 1.0) / length.to_f64()
+    f * prior + (1.0 - f) * next
+}
+
+// The gain history of one lane: raw gains, their running minimum and the smoothed result.
+struct EvenLane { raw: Vec<f64>, least: Vec<f64>, smooth: Vec<f64>, first: f64 }
+
+fn EvenLane.push(mut e: EvenLane, gain: f64, alt: bool, weights: [f64]) {
+    let size = weights.len()
+    let half = size / 2
+    if e.raw.is_empty() {
+        e.first = if alt { gain } else { std.num.min(1.0, gain) }
+        for _ in 0..half { e.raw.push(e.first) }
+    }
+    e.raw.push(gain)
+    while e.raw.len() >= size {
+        if e.least.is_empty() && e.smooth.is_empty() {
+            let value = if alt { e.raw[0] } else { 1.0 }
+            for i in 0..half {
+                value = std.num.min(value, e.raw[half + 1 + i])
+                e.least.push(value)
+            }
+        }
+        let value = e.raw[0]
+        for x in e.raw { value = std.num.min(value, x) }
+        e.least.push(value)
+        e.raw = e.raw.view_of()[1..e.raw.len()].to_vec()
+    }
+    while e.least.len() >= size {
+        let sum = 0.0
+        for i in 0..size { sum += e.least[i] * weights[i] }
+        e.smooth.push(std.num.min(sum, e.raw[0]))
+        e.least = e.least.view_of()[1..e.least.len()].to_vec()
+    }
+}
+
+struct Even { plan: EvenPlan, channels: u64, lanes: Vec<EvenLane>, weights: Vec<f64>, bias: Vec<f64>, knee: Vec<f64>, last: Vec<f64> }
+
+fn Even.new(p: EvenPlan, channels: u64) -> Even {
+    let sigma = ((p.size.to_f64() / 2.0) - 1.0) / 3.0 + 1.0 / 3.0
+    let weights = Vec.with_capacity<f64>(p.size)
+    let total = 0.0
+    for i in 0..p.size {
+        let x = i.to_f64() - (p.size / 2).to_f64()
+        weights.push(std.f64.exp(-(x * x) / (2.0 * sigma * sigma)))
+        total += weights[i]
+    }
+    for elem in mut weights { elem = elem / total }
+    Even { plan: p.clone(), channels, weights: move weights, bias: [0.0 for _ in 0..channels], knee: [0.0 for _ in 0..channels], last: [1.0 for _ in 0..channels],
+        lanes: [EvenLane { raw: [], least: [], smooth: [], first: 1.0 } for _ in 0..channels] }
+}
+
+// Takes the slowly followed mean out of each channel.
+fn Even.center(mut e: Even, mut frame: Vec<f64>) {
+    let n = frame.len() / e.channels
+    let first = e.lanes[0].raw.is_empty()
+    for c in 0..e.channels {
+        let mean = 0.0
+        for i in 0..n { mean += frame[i * e.channels + c] / n.to_f64() }
+        let prior = if first { mean } else { e.bias[c] }
+        e.bias[c] = if first { mean } else { 0.1 * mean + 0.9 * e.bias[c] }
+        for i in 0..n { frame[i * e.channels + c] -= even_fade(prior, e.bias[c], i, n) }
+    }
+}
+
+// The limit whose curve lets a full-scale sample through at `target`.
+priv fn even_limit(target: f64) -> f64 {
+    if target <= EVEN_TINY || target >= 1.0 - EVEN_TINY { return target }
+    let value = target
+    let step = 1.0
+    while step > EVEN_TINY {
+        while value + step > value && value + step < 1.0 && even_bound(value + step, 1.0) <= target { value += step }
+        step /= 2.0
+    }
+    value
+}
+
+// Compresses samples beyond `squeeze` standard deviations, for one channel or for all with `lane` at `channels`.
+fn Even.compress(mut e: Even, mut frame: Vec<f64>, lane: u64) {
+    let all = lane == e.channels
+    let n = frame.len() / e.channels
+    let sum = 0.0
+    for i in 0..frame.len() { if all || i % e.channels == lane { sum += frame[i] * frame[i] } }
+    let count = if all { frame.len() } else { n }
+    let deviation = std.num.max(EVEN_TINY, std.f64.sqrt(sum / std.num.max(1, count - 1).to_f64()))
+    let now = std.num.min(1.0, e.plan.squeeze * deviation)
+    // FFmpeg solves for the limit twice when every channel has its own.
+    if !all { now = even_limit(now) }
+    let slot = if all { 0 } else { lane }
+    let first = e.lanes[0].raw.is_empty()
+    let prior = if first { now } else { e.knee[slot] }
+    e.knee[slot] = if first { now } else { now / 3.0 + (1.0 - 1.0 / 3.0) * e.knee[slot] }
+    let from = even_limit(prior)
+    let to = even_limit(e.knee[slot])
+    for i in 0..frame.len() {
+        if !all && i % e.channels != lane { continue }
+        let size = even_bound(even_fade(from, to, i / e.channels, n), std.f64.abs(frame[i]))
+        frame[i] = if frame[i] < 0.0 { -size } else { size }
+    }
+}
+
+// The gain that brings one channel, or all with `lane` at `channels`, to the wanted peak or RMS.
+fn Even.wanted(e: Even, frame: [f64], lane: u64) -> f64 {
+    let all = lane == e.channels
+    let peak = EVEN_TINY
+    let sum = 0.0
+    for i in 0..frame.len() {
+        if !all && i % e.channels != lane { continue }
+        peak = std.num.max(peak, std.f64.abs(frame[i]))
+        sum += frame[i] * frame[i]
+    }
+    let gain = e.plan.peak / peak
+    if e.plan.rms > EVEN_TINY {
+        let count = if all { frame.len() } else { frame.len() / e.channels }
+        gain = std.num.min(gain, e.plan.rms / std.num.max(EVEN_TINY, std.f64.sqrt(sum / count.to_f64())))
+    }
+    even_bound(e.plan.most, gain)
+}
+
+fn Even.study(mut e: Even, mut frame: Vec<f64>) {
+    if e.plan.dc { e.center(mut frame) }
+    if e.plan.squeeze > EVEN_TINY {
+        if e.plan.coupled { e.compress(mut frame, e.channels) } else { for c in 0..e.channels { e.compress(mut frame, c) } }
+    }
+    for c in 0..e.channels {
+        let gain = e.wanted(frame, if e.plan.coupled { e.channels } else { c })
+        e.last[c] = gain
+        e.lanes[c].push(gain, e.plan.alt, e.weights)
+    }
+}
+
+// What FFmpeg feeds in after the end, so that the last gains can be smoothed.
+fn Even.filler(e: Even, frames: u64) -> Vec<f64> {
+    let p = e.plan
+    let size = if p.rms > EVEN_TINY { std.num.min(p.peak, p.rms) } else { p.peak }
+    let out = Vec.with_capacity<f64>(frames * e.channels)
+    for i in 0..frames {
+        for c in 0..e.channels {
+            out.push(if p.dc { (if i % 2 == 1 { -size } else { size }) + e.bias[c] } else { size })
+        }
+    }
+    out
+}
+
+priv fn even_run(p: EvenPlan, mut samples: Vec<f32>, rate: u64, channels: u64) {
+    let whole = std.f64.round_ties_even(rate.to_f64() * (p.length / 1000.0)).to_u64()
+    let step = std.num.max(2, whole + whole % 2) * channels
+    let count = (samples.len() + step - 1) / step
+    let e = Even.new(p, channels)
+    for k in 0..count {
+        let end = std.num.min((k + 1) * step, samples.len())
+        let frame = norm_block(samples.view_of()[k * step..end])
+        e.study(mut frame)
+        for i in 0..frame.len() { samples[k * step + i] = (frame[i] * 32768.0).to_f32() }
+    }
+    // Sound with fewer frames than the window is made up to a full one: with the first gain when the boundary mode
+    // is on, otherwise with gains of 1 and a repeat of the last gain.
+    for k in count..p.size {
+        for c in 0..channels {
+            let gain = if p.alt { e.lanes[c].first } else if k + 1 < p.size { 1.0 } else { e.last[c] }
+            e.lanes[c].push(gain, p.alt, e.weights)
+        }
+    }
+    while e.lanes[0].smooth.len() < count {
+        if p.alt {
+            // Silence after the end takes the largest gain, so that it never lowers the gains before it.
+            for c in 0..channels { e.lanes[c].push(p.most, true, e.weights) }
+        } else {
+            let frame = e.filler(step / channels)
+            e.study(mut frame)
+        }
+    }
+    for c in 0..channels {
+        let prior = e.lanes[c].first
+        for k in 0..count {
+            let frames = std.num.min(step, samples.len() - k * step) / channels
+            let next = e.lanes[c].smooth[k]
+            for i in 0..frames {
+                let at = k * step + i * channels + c
+                samples[at] = (samples[at].to_f64() * even_fade(prior, next, i, frames)).to_f32()
+            }
+            prior = next
+        }
+    }
+}
