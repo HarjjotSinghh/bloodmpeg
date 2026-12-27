@@ -1,0 +1,293 @@
+namespace mpeg4
+
+// Motion compensation: whole macroblocks, four blocks with a vector each, and the two fields of an
+// interlaced macroblock, in half samples or, with the eight-tap filter, in quarter samples.
+
+/// How the vectors of a macroblock are shared out.
+const WHOLE: u64 = 0
+const FOUR: u64 = 1
+const FIELDS: u64 = 2
+
+/// The motion of a macroblock from one reference picture.
+@derive(Copy)
+struct Motion {
+    shape: u64
+    /// x and y of up to four vectors; with `FIELDS`, those of the top and the bottom field.
+    v: [i32; 8]
+    /// Bit i is set when field i is predicted from the bottom field of the reference.
+    select: u64
+}
+
+fn whole_motion(x: i32, y: i32) -> Motion {
+    Motion { shape: WHOLE, v: [x, y, x, y, x, y, x, y], select: 0 }
+}
+
+/// What stays the same for all predictions of a picture.
+@derive(Copy)
+struct Mover {
+    columns: u64
+    rows: u64
+    /// The size to show, which limits where the vectors of single blocks may point.
+    width: i64
+    height: i64
+    quarter: bool
+    down: bool
+    /// DivX rounded the chroma vectors of fields (1), and of quarter samples (2 and 4), its own way.
+    quirks: u32
+}
+
+/// A plane of the reference, or one of its fields.
+@derive(Copy)
+struct Plane3 {
+    s: mpeg2.Source
+    field: bool
+    select: u64
+}
+
+/// Plane `i` of a picture with whole macroblocks.
+fn Mover.plane(m: Mover, i: u64) -> mpeg2.Source {
+    let luma = m.columns * m.rows * 256
+    if i == 0 { return mpeg2.Source { offset: 0, stride: m.columns * 16, width: m.columns * 16, height: m.rows * 16 } }
+    mpeg2.Source { offset: luma + (i - 1) * luma / 4, stride: m.columns * 8, width: m.columns * 8, height: m.rows * 8 }
+}
+
+fn frame_of(s: mpeg2.Source) -> Plane3 {
+    Plane3 { s, field: false, select: 0 }
+}
+
+fn field_of(s: mpeg2.Source, select: u64) -> Plane3 {
+    Plane3 {
+        s: mpeg2.Source { offset: s.offset + select * s.stride, stride: s.stride * 2, width: s.width, height: s.height / 2 },
+        field: true, select
+    }
+}
+
+/// Copies `w` by `h` samples from (x, y) into rows of 24 bytes. Past the edges of the picture its
+/// last samples repeat. For a field these are the last lines of the frame, as FFmpeg has it, even
+/// where they belong to the other field.
+fn reach(mut out: [u8; 576], src: [u8], p: Plane3, x: i64, y: i64, w: u64, h: u64) {
+    let s = p.s
+    if mpeg2.inside(s, x, y, w, h) {
+        for r in 0..h {
+            let from = s.offset + (y.to_u64() + r) * s.stride + x.to_u64()
+            let row = src[from..from + w]
+            for c in 0..w { out[r * 24 + c] = row[c] }
+        }
+        return
+    }
+    if !p.field {
+        mpeg2.fetch_edge(mut out, src, s, x, y, w, h)
+        return
+    }
+    let stride = s.stride / 2
+    let right = s.width.to_i64() - 1
+    let bottom = s.height.to_i64() * 2 - 1
+    for r in 0..h {
+        let line = std.num.clamp((y + r.to_i64()) * 2 + p.select.to_i64(), 0, bottom).to_u64()
+        let row = s.offset - p.select * stride + line * stride
+        for c in 0..w { out[r * 24 + c] = src[row + std.num.clamp(x + c.to_i64(), 0, right).to_u64()] }
+    }
+}
+
+/// Predicts a block from (x, y) in half samples into rows of 16 bytes.
+fn half_block(mut out: [u8; 256], src: [u8], p: Plane3, x: i64, y: i64, k: mpeg2.Shape) {
+    let half = ((x & 1) | ((y & 1) << 1)).to_u64()
+    let w = k.w + (half & 1)
+    let h = k.h + (half >> 1)
+    if !p.field || mpeg2.inside(p.s, x >> 1, y >> 1, w, h) {
+        mpeg2.gather(mut out, src, p.s, x, y, k)
+        return
+    }
+    let edge: [u8; 576] = [0; 576]
+    reach(mut edge, src, p, x >> 1, y >> 1, w, h)
+    mpeg2.interpolate(mut out, edge, 0, 24, half, k)
+}
+
+@overflow(wrap)
+@inline(always)
+fn tap(a: i32, b: i32, c: i32, d: i32, round: i32) -> u8 {
+    std.num.clamp((20 * a - 6 * b + 3 * c - d + round) >> 5, 0, 255).to_u8()
+}
+
+/// The sample a filter over `n` + 1 samples takes for position i - 3: the block mirrors at its ends.
+@inline
+fn mirrored(i: u64, n: u64) -> u64 {
+    if i < 3 { 2 - i } else if i <= n + 3 { i - 3 } else { 2 * n + 4 - i }
+}
+
+/// Filters rows of 24 bytes to the half samples between their columns, into rows of 16.
+@overflow(wrap)
+fn across(mut out: [u8; 272], e: [u8; 576], n: u64, rows: u64, round: i32) {
+    let t: [i32; 24] = [0; 24]
+    for r in 0..rows {
+        for i in 0..n + 7 + 1 { t[i] = e[r * 24 + mirrored(i, n)].to_i32() }
+        for c in 0..n {
+            out[r * 16 + c] = tap(t[c + 3] + t[c + 4], t[c + 2] + t[c + 5], t[c + 1] + t[c + 6], t[c] + t[c + 7], round)
+        }
+    }
+}
+
+/// Filters `n` + 1 rows of 16 bytes to the half samples between them.
+@overflow(wrap)
+fn downward(mut out: [u8; 256], m: [u8; 272], n: u64, round: i32) {
+    for r in 0..n {
+        let at: [u64; 8] = [0; 8]
+        for i in 0u64..8 { at[i] = mirrored(r + i, n) * 16 }
+        for c in 0..n {
+            let a = m[at[3] + c].to_i32() + m[at[4] + c].to_i32()
+            let b = m[at[2] + c].to_i32() + m[at[5] + c].to_i32()
+            let e = m[at[1] + c].to_i32() + m[at[6] + c].to_i32()
+            let f = m[at[0] + c].to_i32() + m[at[7] + c].to_i32()
+            out[r * 16 + c] = tap(a, b, e, f, round)
+        }
+    }
+}
+
+/// Predicts `n` by `n` samples, 8 or 16, from (x, y) in quarter samples into rows of 16 bytes.
+@overflow(wrap)
+fn quarter_block(mut out: [u8; 256], src: [u8], p: Plane3, x: i64, y: i64, n: u64, down: bool) {
+    let e: [u8; 576] = [0; 576]
+    let m: [u8; 272] = [0; 272]
+    let dx = (x & 3).to_u64()
+    let dy = (y & 3).to_u64()
+    let round: i32 = if down { 15 } else { 16 }
+    let up: u32 = if down { 0 } else { 1 }
+    let rows = if dy == 0 { n } else { n + 1 }
+    reach(mut e, src, p, x >> 2, y >> 2, if dx == 0 { n } else { n + 1 }, rows)
+    if dx != 0 { across(mut m, e, n, rows, round) }
+    if dx != 2 {
+        let side = dx >> 1
+        for r in 0..rows {
+            for c in 0..n {
+                let whole = e[r * 24 + c + side].to_u32()
+                m[r * 16 + c] = if dx == 0 { whole.to_u8() } else { ((m[r * 16 + c].to_u32() + whole + up) >> 1).to_u8() }
+            }
+        }
+    }
+    if dy == 0 {
+        for i in 0..n * 16 { out[i] = m[i] }
+        return
+    }
+    downward(mut out, m, n, round)
+    if dy == 2 { return }
+    let side = (dy >> 1) * 16
+    for i in 0..n * 16 { out[i] = ((out[i].to_u32() + m[i + side].to_u32() + up) >> 1).to_u8() }
+}
+
+/// Predicts one luma block from (x, y) in the unit of the vectors and writes it at `at`.
+fn Mover.luma(m: Mover, mut dst: [u8], at: u64, stride: u64, src: [u8], p: Plane3, x: i64, y: i64, k: mpeg2.Shape) {
+    let out: [u8; 256] = [0; 256]
+    if !m.quarter {
+        half_block(mut out, src, p, x, y, k)
+        mpeg2.store(mut dst, at, stride, out, k)
+        return
+    }
+    quarter_block(mut out, src, p, x, y, k.w, m.down)
+    if k.h == k.w {
+        mpeg2.store(mut dst, at, stride, out, k)
+        return
+    }
+    // A field of a macroblock: 16 by 8, filtered as two blocks of 8 by 8.
+    let half = mpeg2.Shape { w: 8, h: 8, average: k.average, down: k.down }
+    for i in 0u64..2 {
+        quarter_block(mut out, src, p, x + i.to_i64() * 32, y, 8, m.down)
+        mpeg2.store(mut dst, at + i * 8, stride, out, half)
+    }
+}
+
+/// Predicts one block in each chroma plane, `h` lines high, from (x, y) in half samples.
+fn Mover.chroma(m: Mover, mut dst: [u8], at: u64, src: [u8], field: Option<(u64, u64)>, x: i64, y: i64, k: mpeg2.Shape) {
+    let out: [u8; 256] = [0; 256]
+    for i in 1u64..3 {
+        let s = m.plane(i)
+        if field is .Some((line, select)) {
+            half_block(mut out, src, field_of(s, select), x, y, k)
+            mpeg2.store(mut dst, s.offset + at + line * s.stride, s.stride * 2, out, k)
+        } else {
+            half_block(mut out, src, frame_of(s), x, y, k)
+            mpeg2.store(mut dst, s.offset + at, s.stride, out, k)
+        }
+    }
+}
+
+/// Half a chroma vector, where any fraction counts as a half sample.
+@inline
+fn halved(v: i32) -> i32 {
+    (v >> 1) | (v & 1)
+}
+
+const QUIRK_FIELD: u32 = 1
+const QUIRK_ODD: u32 = 2
+const QUIRK_TABLE: u32 = 4
+
+/// The chroma vector, in half samples, that goes with the luma vector (x, y).
+fn Mover.chroma_vector(m: Mover, x: i32, y: i32, field: bool) -> (i64, i64) {
+    if !m.quarter {
+        let down = if field && m.quirks & QUIRK_FIELD != 0 { y >> 1 } else { halved(y) }
+        return (halved(x).to_i64(), down.to_i64())
+    }
+    if field { return (halved(x / 2).to_i64(), halved(y >> 1).to_i64()) }
+    if m.quirks & QUIRK_TABLE != 0 {
+        let extra: [i32; 8] = [0, 0, 1, 1, 0, 0, 0, 1]
+        return (halved((x >> 1) + extra[(x & 7).to_u64()]).to_i64(), halved((y >> 1) + extra[(y & 7).to_u64()]).to_i64())
+    }
+    if m.quirks & QUIRK_ODD != 0 { return (halved(halved(x)).to_i64(), halved(halved(y)).to_i64()) }
+    (halved(x / 2).to_i64(), halved(y / 2).to_i64())
+}
+
+/// Rounds the sum of four luma vectors in half samples to a chroma vector in half samples.
+fn quarter_sum(v: i32) -> i64 {
+    let a = v.abs()
+    let r = a & 15
+    let whole = ((a >> 3) & -2) + if r > 13 { 2 } else if r > 2 { 1 } else { 0 }
+    if v < 0 { -whole.to_i64() } else { whole.to_i64() }
+}
+
+/// Limits a position, in units of 1 / 2^shift samples, to the size to show, as FFmpeg does for the
+/// vectors of single blocks.
+@inline
+fn limited(v: i64, shift: i64, top: i64) -> i64 {
+    if v >> shift >= top { top << shift } else { v }
+}
+
+/// Predicts the macroblock at (x, y) of `dst` from `src`, averaged with what is there when `average`.
+fn Mover.predict(m: Mover, mut dst: [u8], src: [u8], x: u64, y: u64, g: Motion, average: bool) {
+    let s = m.plane(0)
+    let at = y * 16 * s.stride + x * 16
+    let small = y * 8 * (s.stride / 2) + x * 8
+    let unit: i64 = if m.quarter { 4 } else { 2 }
+    let left = x.to_i64()
+    let top = y.to_i64()
+    if g.shape == WHOLE {
+        let k = mpeg2.Shape { w: 16, h: 16, average, down: m.down }
+        m.luma(mut dst, at, s.stride, src, frame_of(s), left * 16 * unit + g.v[0].to_i64(), top * 16 * unit + g.v[1].to_i64(), k)
+        let (cx, cy) = m.chroma_vector(g.v[0], g.v[1], false)
+        m.chroma(mut dst, small, src, .None, left * 16 + cx, top * 16 + cy, mpeg2.Shape { w: 8, h: 8, average, down: m.down })
+        return
+    }
+    if g.shape == FIELDS {
+        for i in 0u64..2 {
+            let select = (g.select >> i) & 1
+            let (vx, vy) = (g.v[i * 2], g.v[i * 2 + 1])
+            let k = mpeg2.Shape { w: 16, h: 8, average, down: m.down }
+            m.luma(mut dst, at + i * s.stride, s.stride * 2, src, field_of(s, select), left * 16 * unit + vx.to_i64(), top * 8 * unit + vy.to_i64(), k)
+            let (cx, cy) = m.chroma_vector(vx, vy, true)
+            m.chroma(mut dst, small, src, .Some((i, select)), left * 16 + cx, top * 8 + cy, mpeg2.Shape { w: 8, h: 4, average, down: m.down })
+        }
+        return
+    }
+    let k = mpeg2.Shape { w: 8, h: 8, average, down: m.down }
+    let shift: i64 = if m.quarter { 2 } else { 1 }
+    let (sx, sy): (i32, i32) = (0, 0)
+    for i in 0u64..4 {
+        let (vx, vy) = (g.v[i * 2], g.v[i * 2 + 1])
+        let px = limited((left * 16 + (i & 1).to_i64() * 8) * unit + vx.to_i64(), shift, m.width)
+        let py = limited((top * 16 + (i >> 1).to_i64() * 8) * unit + vy.to_i64(), shift, m.height)
+        m.luma(mut dst, at + (i & 1) * 8 + (i >> 1) * 8 * s.stride, s.stride, src, frame_of(s), px, py, k)
+        sx += if m.quarter { vx / 2 } else { vx }
+        sy += if m.quarter { vy / 2 } else { vy }
+    }
+    let cx = limited(left * 16 + quarter_sum(sx), 1, m.width >> 1)
+    let cy = limited(top * 16 + quarter_sum(sy), 1, m.height >> 1)
+    m.chroma(mut dst, small, src, .None, cx, cy, k)
+}
