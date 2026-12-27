@@ -134,16 +134,16 @@ def benchmark_svg(data, hd=False):
         f'<rect width="700" height="{height}" rx="12" fill="#f6f8fb"/>',
         '<g font-family="system-ui, sans-serif" fill="#192438" font-size="18" style="font-variant-numeric:tabular-nums">',
         f'<text x="18" y="33" font-weight="600">{title}</text>',
-        f'<text x="414" y="33" text-anchor="end" fill="{blue}">bmpeg</text>',
-        f'<text x="530" y="33" text-anchor="end" fill="{grey}">FFmpeg</text>',
+        f'<text x="402" y="33" text-anchor="end" fill="{blue}">bmpeg</text>',
+        f'<text x="515" y="33" text-anchor="end" fill="{grey}">FFmpeg</text>',
         '<text x="682" y="33" text-anchor="end">Clear lead</text>',
     ]
     for index, (name, x, y, lead) in enumerate(rows):
         top = 50 + index * 56
         items.append(f'<path d="M18 {top}H682" stroke="#dce2eb"/>')
         items.append(f'<text x="18" y="{top+34}">{name}</text>')
-        for value, offset, right, color in ((x, 16, 414, blue), (y, 30, 530, grey)):
-            items.append(f'<rect x="162" y="{top+offset}" width="{142*value/peak:.2f}" height="10" rx="2" fill="{color}"/>')
+        for value, offset, right, color in ((x, 16, 402, blue), (y, 30, 515, grey)):
+            items.append(f'<rect x="162" y="{top+offset}" width="{127*value/peak:.2f}" height="10" rx="2" fill="{color}"/>')
             items.append(f'<text x="{right}" y="{top+34}" text-anchor="end" fill="{color}">{value:.2f} ms</text>')
         items.append(f'<text x="682" y="{top+34}" text-anchor="end" font-weight="600">{lead or "—"}</text>')
     items.append('</g></svg>')
