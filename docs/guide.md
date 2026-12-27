@@ -462,6 +462,15 @@ bmpeg -hwaccel videotoolbox -i out/source.mp4 -vf hflip \
 
 The two switches work independently. `-hwaccel videotoolbox` requests hardware H.264 decoding from MP4. `-c:v h264_videotoolbox` requests hardware H.264 encoding with a default target of 4 Mb/s. Both fail if the requested hardware is unavailable. Filters and audio still run on the CPU.
 
+### Keep every Nth frame
+
+```sh
+bmpeg -i clip.y4m -vf framestep=3 sampled.y4m
+bmpeg -i clip.mp4 -filter_complex "[0:v]framestep=step=3[v]" -map "[v]" -an -c:v ffv1 sampled.mkv
+```
+
+`framestep=3` keeps frames 0, 3, 6 and so on. A 30 fps input becomes 10 fps. The filter keeps the original timestamps and counts from the first frame it receives, so a preceding `trim` changes where the count starts. The default step is 1. Use a positive integer. Timeline expressions with `enable` are unsupported.
+
 ### Other video workflows
 
 ```sh
@@ -472,7 +481,7 @@ bmpeg -i out/archive.mkv -vf gray -c:v ffv1 out/gray.mkv
 
 Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska output is H.264 unless `-c:v` names another encoder, as in FFmpeg. `-c:v ffv1` writes lossless FFV1 v3 video. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
 
-Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lut`, `lutyuv`, `lutrgb`, `geq`, `colorkey`, `chromakey`, `noise`, `lenscorrection`, `perspective`, `deshake`, `tblend`, `showinfo`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif`, `bwdif`, `interlace`, `tinterlace`, `setfield`, `fieldorder`, `framerate`, `minterpolate`, `thumbnail`, `cropdetect` (`mode=black`), `blackdetect`, `blackframe`, `freezedetect`, `mpdecimate`, `decimate`, `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
+Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lut`, `lutyuv`, `lutrgb`, `geq`, `colorkey`, `chromakey`, `noise`, `lenscorrection`, `perspective`, `deshake`, `tblend`, `showinfo`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `framestep`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif`, `bwdif`, `interlace`, `tinterlace`, `setfield`, `fieldorder`, `framerate`, `minterpolate`, `thumbnail`, `cropdetect` (`mode=black`), `blackdetect`, `blackframe`, `freezedetect`, `mpdecimate`, `decimate`, `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
 
 Draw text or burn in a subtitle file with `-vf`:
 

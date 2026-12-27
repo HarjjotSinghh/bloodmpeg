@@ -115,7 +115,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |
 | fps, setpts, fade, trim | partial | `timing_filters.py`, `graphs.py` | In `-vf` and in graphs. Fades to black, or in alpha |
 | xfade and acrossfade | done | `xfade.py` | Every transition and `custom` expressions. Pictures equal FFmpeg |
-| reverse, loop, tpad, select, tile, zoompan | done | `xfade.py` | A graph holds up to 1 GiB of pictures |
+| reverse, loop, tpad, select, tile, zoompan | done | `xfade.py` | A graph holds up to 1 GiB of pictures. See [N25](parity-baseline.md#n25--select-every-nth-frame) for `framestep` and its limits |
 | curves, colorchannelmixer, vignette, hqdn3d | done | `more_filters.py`, `xfade.py` | Within a few levels, as they work on RGB in FFmpeg |
 | rotate | done | `more_filters.py`, `graphs.py` | Transparent `fillcolor` too |
 | lut, lutrgb, lutyuv, geq, colorkey, chromakey, noise, lenscorrection, perspective, deshake | done | `pixel_filters.py` | `perspective` with `eval=frame` is refused |
