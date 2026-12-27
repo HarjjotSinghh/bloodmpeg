@@ -294,8 +294,8 @@ def main():
             failed += 1
             print("FAIL", name, status)
     if not results:
-        failed = 1
         print("FAIL no case matches --only", only)
+        return 1
     print("FAIL" if failed else "PASS", f"{len(results) - failed}/{len(results)}")
     return 1 if failed else 0
 
