@@ -120,3 +120,22 @@ file and refused a conflicting codec. Verified inputs cover 8-bit and 16-bit
 gray and RGB with and without alpha. Output uses little-endian classic TIFF
 with interleaved samples. Other compression methods, tiles, multiple pages
 and arbitrary metadata preservation are outside this check.
+
+## N24 · Whole-stream SHA-256 output
+
+`-f hash` uses SHA-256 by default. An explicit `-hash sha256` selects the
+same algorithm. Blood’s `std.crypto.Sha256` consumes decoded samples or
+frames incrementally, excluding file headers and metadata.
+
+On Linux, `2d9562bb` refused both forms on FLAC and Y4M. Revision
+`bf9dcbfb` passed [the checksum comparison](../tests/md5_output.py)
+against FFmpeg and ffprobe 9.1-3+b1. All 20 SHA-256 outputs and 15 MD5
+regression outputs matched, along with five stream descriptions. The
+test also checks the digests independently against decoded bytes. Both
+tools rejected the hyphenated algorithm name `SHA-256`.
+
+Coverage is one local WAV or FLAC decoded to signed 16-bit little-endian
+PCM, or one progressive 8-bit YUV420 Y4M stream. Output goes to `-`,
+`pipe:1` or a local file. Other hash algorithms under `-f hash`, stream
+copy, cuts, filters and mixed streams remain unsupported. This addition
+leaves the frozen benchmark and original 127 feature rows unchanged.
