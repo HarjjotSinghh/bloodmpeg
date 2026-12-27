@@ -914,6 +914,7 @@ def made_tags():
 def raw_sound():
     suite("raw_sound.py")
     suite("au.py")
+    suite("aiff.py")
 
 
 def colour_tags():
