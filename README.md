@@ -14,6 +14,18 @@ bmpeg -i clip.mp4 -vn audio.wav
 bmpeg -show_streams -of json clip.mp4
 ```
 
+## FFmpeg coverage
+
+<!-- coverage:start -->
+**71 of 127 tracked features are complete (55.9%)** with **56 partial**. Each row counts once, regardless of size. FFmpeg also has features and libraries outside this list, so its overall porting percentage is unknown.
+
+[![Files and containers 15 done, 12 partial. Streaming 5 done, 6 partial. Video codecs 7 done, 15 partial. Audio codecs 10 done, 6 partial. Filters 25 done, 8 partial. Command line 9 done, 9 partial](docs/parity.svg)](docs/parity.md)
+<!-- coverage:end -->
+
+[The parity list](docs/parity.md) names the test and scope of each feature. **Complete** means the default suite compares that scope against FFmpeg. **Partial** means the tested cases work with documented limits.
+
+[24 additional operations](docs/parity-baseline.md#previously-absent-commands) passed focused comparisons across several Linux builds. These overlap existing features, so they are counted separately. Recent additions include packet dumps, whole-stream MD5 and SHA-256, and 8-bit and 16-bit TIFF output.
+
 ## What works
 
 | Area | Supported today |
@@ -22,19 +34,38 @@ bmpeg -show_streams -of json clip.mp4
 | Video | H.264 and HEVC decoding and encoding with CRF, presets and B-frames. Theora, VP8, VP9 and AV1 decoding. MPEG-1, MPEG-2, MPEG-4, ProRes, Motion JPEG and FFV1 both ways |
 | Audio | AAC, AC-3, ALAC, FLAC, MP2, Vorbis and WAV both ways. HE-AAC and E-AC-3 decoding |
 | Filters | Scaling, overlays, crossfades, text, subtitles, color, speed, mixing and loudness, in chains or in `-filter_complex` graphs |
-| Pictures and text | PNG, JPEG, WebP, GIF, BMP and PPM both ways, TIFF input, and SRT, WebVTT and ASS subtitles |
+| Pictures and text | PNG, JPEG, WebP, GIF, BMP, QOI, PPM and TIFF input and output. SRT, WebVTT and ASS subtitles, plus LRC export |
 
 Optional libraries add MP3, Opus, VP9 and AV1 encoding. On a Mac, VideoToolbox adds hardware H.264 and HEVC.
 
-This is a prototype for trusted files, and it covers part of FFmpeg. H.264 and HEVC encoding write 8-bit 4:2:0 only. The [parity list](docs/parity.md) names every tracked feature, its state and the test that proves it. The [guide](docs/guide.md#compatibility-and-limits) lists the limits. An existing output file is never replaced unless you pass `-y`.
+Use this prototype with trusted files. Existing files are protected unless you pass `-y`.
 
-## Short clips vs FFmpeg
+## What still needs work
 
-[![Elapsed time for MP4 copy, Y4M flip, H.264 trim and decode](docs/benchmarks.svg)](docs/benchmarks.md)
+| Area | Current limit |
+| --- | --- |
+| Video | H.264 and HEVC encoders write 8-bit 4:2:0. ProRes encoding stops at 422 HQ. |
+| Streaming | DASH input accepts one static period with unencrypted MP4 segments. SRT listener mode handles one client. |
+| Audio and subtitles | E-AC-3 decoding lacks 7.1 extension streams. Text rendering lacks ligatures and right-to-left layout. |
+| CLI and checksums | bmpeg chooses its own thread counts. `-f hash` handles SHA-256 for one local WAV, FLAC or progressive 8-bit YUV420 Y4M stream. |
 
-These two-second jobs include startup. [See the checks and raw timings](docs/benchmarks.md) or run `make benchmark` on your machine.
+See [all documented limits](docs/guide.md#compatibility-and-limits) and the [roadmap](docs/roadmap.md). Apple VideoToolbox still needs verification on a Mac.
 
-Longer jobs look different. On 720p and 1080p video, FFmpeg decodes H.264 and HEVC about 2 to 3 times faster. x264 encodes a 720p clip 1.6 times faster with `ultrafast` and 4.3 times faster with `veryfast`, while `slow` is level. bmpeg decodes MPEG-2, MPEG-4 and Motion JPEG faster than FFmpeg does. Copying MP4 to MKV is still much faster in bmpeg, and encoding five minutes of WAV to AAC or FLAC is level or faster.
+## Performance against FFmpeg
+
+<!-- benchmarks:start -->
+**Median elapsed time, lower is better.** 2026-12-27 · Intel Core Ultra 9 285K · Linux x86_64 · FFmpeg 9.1-3+b1 · bmpeg binary `e428a4f5317b`
+
+Each tool ran 8 times per job after warmup. All packet or pixel checks passed. The two charts use separate scales.
+
+[![Median ms, bmpeg vs FFmpeg. Copy MP4 1.89 vs 42.95. Flip Y4M 4.79 vs 44.92. Trim H.264 6.64 vs 50.62. Decode H.264 14.59 vs 52.78](docs/benchmarks.svg)](docs/benchmarks.json)
+
+[![Median ms, bmpeg vs FFmpeg. H.264 720p 204.53 vs 121.77. H.264 1080p 438.85 vs 207.52](docs/benchmarks-hd.svg)](docs/benchmarks-hd.json)
+
+bmpeg finished first on all four 320×180 jobs. FFmpeg was faster decoding 100 frames at both 720p and 1080p. Startup can dominate a short command.
+<!-- benchmarks:end -->
+
+[How we measured](docs/benchmarks.md) · [Short-job samples](docs/benchmarks.json) · [HD samples](docs/benchmarks-hd.json)
 
 ## Build
 

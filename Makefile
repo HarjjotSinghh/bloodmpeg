@@ -27,6 +27,7 @@ benchmark: build
 	python3 tools/benchmark.py $(BIN) docs/benchmarks.json
 	python3 tools/benchmark.py --hd $(BIN) docs/benchmarks-hd.json
 	python3 tools/progress.py
+	python3 -B tools/readme.py
 
 benchmark-live:
 	python3 tools/benchmark.py --if-current $(BIN) out/benchmarks.json
@@ -34,11 +35,13 @@ benchmark-live:
 
 progress:
 	python3 tools/progress.py
+	python3 -B tools/readme.py
 
 progress-live:
 	python3 tools/progress.py --live
 
 progress-check:
 	python3 tools/progress.py --check
+	python3 -B tools/readme.py --check
 	python3 tests/progress.py
 	python3 -B tests/benchmark.py
