@@ -25,6 +25,7 @@ test: build
 .PHONY: benchmark benchmark-live progress progress-live progress-check
 benchmark: build
 	python3 tools/benchmark.py $(BIN) docs/benchmarks.json
+	python3 tools/benchmark.py --hd $(BIN) docs/benchmarks-hd.json
 	python3 tools/progress.py
 
 benchmark-live:
