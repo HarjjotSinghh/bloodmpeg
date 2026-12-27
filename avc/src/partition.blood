@@ -1,0 +1,202 @@
+namespace avc
+
+// Macroblock and sub-macroblock partitions with their reference indices and vector differences, 7.3.5.1
+// and 7.3.5.2.
+
+/// A partition. Positions and sizes count 4x4 blocks. Sub-partitions of one 8x8 block share a
+/// `group`, and with it the reference indices. Bit n of `mask` tells whether list n is used.
+/// Without any, the partition is an 8x8 or 16x16 block with direct prediction.
+@derive(Copy)
+struct Part {
+    x: u8 = 0
+    y: u8 = 0
+    w: u8 = 4
+    h: u8 = 4
+    group: u8 = 0
+    mask: u8 = 0
+}
+
+/// The first word of a partition: 2 bits each for `x`, `y`, `w` - 1 and `h` - 1, 2 for the mask, then
+/// 6 for the index into list 0 and 6 for list 1.
+fn part_word(part: Part) -> i32 {
+    part.x.to_i32() | (part.y.to_i32() << 2) | ((part.w.to_i32() - 1) << 4) | ((part.h.to_i32() - 1) << 6)
+        | (part.mask.to_i32() << 8)
+}
+
+/// The partitions of an inter macroblock, and how many there are.
+fn partitions(mut p: Parser, c: Syntax, s: avchead.Slice, kind: u64) -> ([Part; 16], u64)
+    fails { Error, cabac.Error } {
+    let out: [Part; 16] = [Part {}; 16]
+    let n: u64 = 0
+    if (s.is_b && kind == 22) || (!s.is_b && kind >= 3) {
+        for i in 0..4u64 {
+            let sub = if c.cabac { cabac.sub_type(mut p.r, s.data, s.is_b)? } else { ue(s.data, mut p.pos)? }
+            if sub > (if s.is_b { 12u64 } else { 3 }) { fail Error { reason: "invalid sub-macroblock type" } }
+            let mask = if !s.is_b { 1u64 } else if sub <= 3 { sub }
+                else if sub < 10 { 1 + (sub - 4) / 2 } else { sub - 9 }
+            let shape = if !s.is_b { sub } else if sub <= 3 { 0u64 }
+                else if sub < 10 { 1 + sub % 2 } else { 3u64 }
+            let w = 2 - shape / 2
+            let h = 2 - shape % 2
+            for k in 0..(4 / (w * h)) {
+                let (col, row) = if w == 2 { (0u64, k) } else { (k % 2, k / 2) }
+                out[n & 15] = Part {
+                    x: (i % 2 * 2 + col * w).to_u8(), y: (i / 2 * 2 + row * h).to_u8()
+                    w: w.to_u8(), h: h.to_u8(), group: i.to_u8(), mask: mask.to_u8()
+                }
+                n += 1
+            }
+        }
+        return (out, n)
+    }
+    if kind == 0 || (s.is_b && kind < 4) {
+        out[0].mask = if s.is_b { kind.to_u8() } else { 1 }
+        return (out, 1)
+    }
+    // Table 7-14 lists the pairs of prediction modes, each as 16x8 and then as 8x16.
+    let first: [u8; 9] = [1, 2, 1, 2, 1, 2, 3, 3, 3]
+    let last: [u8; 9] = [1, 2, 2, 1, 3, 3, 1, 2, 3]
+    let wide = if s.is_b { kind % 2 == 0 } else { kind == 1 }
+    let k = if s.is_b { (kind - 4) / 2 } else { 0u64 }
+    let w: u8 = if wide { 4 } else { 2 }
+    let h: u8 = if wide { 2 } else { 4 }
+    out[0] = Part { w, h, mask: first[k] }
+    out[1] = Part { x: 4 - w, y: 4 - h, w, h, group: 1, mask: last[k] }
+    (out, 2)
+}
+
+/// One vector difference of a CAVLC macroblock. Anything wider than the range of vectors is wrong.
+fn difference(data: [u8], mut pos: u64) -> i32 fails { Error } {
+    let v = ue(data, mut pos)?.to_i32()
+    if v > 65536 { fail Error { reason: "motion difference out of range" } }
+    if v % 2 == 0 { -(v / 2) } else { (v + 1) / 2 }
+}
+
+/// The sizes of the differences around the macroblock for one list, 2 axes to a cell.
+@inline
+fn load_sizes(mut near: [u8; 128], p: Parser, a: Near, b: Near, list: u64) {
+    for i in 0..4u64 {
+        for axis in 0..2u64 {
+            let from = (list * 8 + i * 2 + axis) & 15
+            if p.in_a { near[((i + 1) * 16 + axis) & 127] = a.mvd[from] }
+            if p.in_b { near[((i + 1) * 2 + axis) & 127] = b.mvd[from] }
+        }
+    }
+}
+
+@inline
+fn small(v: i32) -> u8 { std.num.min(v.unsigned_abs(), 64u32).to_u8() }
+
+/// Reads the differences of all partitions that use `list` into their words.
+fn read_sizes(mut p: Parser, c: Syntax, data: [u8], a: Near, b: Near, parts: [Part; 16], n: u64, at: [u64; 16],
+              list: u64) fails { Error, cabac.Error } {
+    if !c.cabac {
+        for i in 0..n {
+            if (parts[i & 15].mask >> list.to_u8()) & 1 == 0 { continue }
+            let to = at[i & 15] + 1 + list * 2
+            p.words[to] = difference(data, mut p.pos)?
+            p.words[to + 1] = difference(data, mut p.pos)?
+        }
+        return
+    }
+    let near: [u8; 128] = [0; 128]
+    load_sizes(mut near, p, a, b, list)
+    for i in 0..n {
+        let part = parts[i & 15]
+        if (part.mask >> list.to_u8()) & 1 == 0 { continue }
+        let k = cell(part.x.to_u64(), part.y.to_u64()) * 2
+        let to = at[i & 15] + 1 + list * 2
+        let size: [u8; 2] = [0; 2]
+        for axis in 0..2u64 {
+            let sum = near[(k + axis - 2) & 127].to_u64() + near[(k + axis - 16) & 127].to_u64()
+            let v = cabac.mvd(mut p.r, data, axis == 1, sum)?.to_i32()
+            p.words[to + axis] = v
+            size[axis] = small(v)
+        }
+        if size[0] == 0 && size[1] == 0 { continue }
+        for row in 0..part.h.to_u64() {
+            for col in 0..part.w.to_u64() {
+                near[(k + row * 16 + col * 2) & 127] = size[0]
+                near[(k + row * 16 + col * 2 + 1) & 127] = size[1]
+            }
+        }
+    }
+    for i in 0..4u64 {
+        for axis in 0..2u64 {
+            let to = (list * 8 + i * 2 + axis) & 15
+            p.side.mvd[to] = near[(cell(3, i) * 2 + axis) & 127]
+            p.foot.mvd[to] = near[(cell(i, 3) * 2 + axis) & 127]
+        }
+    }
+}
+
+/// ctxIdxInc of ref_idx, 9.3.3.1.1.6: the block above counts twice.
+@inline
+fn near_refs(near: [bool; 16], k: u64) -> u64 {
+    (if near[(k - 1) & 15] { 1u64 } else { 0 }) + (if near[(k - 4) & 15] { 2 } else { 0 })
+}
+
+/// Reads the reference index into `list` of each group of partitions, and adds it to their words.
+/// `n` is the number of partitions and `active` the number of pictures in the list.
+fn read_refs(mut p: Parser, c: Syntax, data: [u8], a: Near, b: Near, parts: [Part; 16], n: u64, at: [u64; 16],
+             list: u64, active: u64) fails { Error, cabac.Error } {
+    // Whether each 8x8 block uses an index above 0, with the neighbours in row 0 and column 0.
+    let near: [bool; 16] = [false; 16]
+    for i in 0..2u64 {
+        near[(i + 1) * 4] = p.in_a && a.refs[list * 2 + i]
+        near[i + 1] = p.in_b && b.refs[list * 2 + i]
+    }
+    let group: u8 = 4
+    let idx: u64 = 0
+    for i in 0..n {
+        let part = parts[i & 15]
+        if (part.mask >> list.to_u8()) & 1 == 0 { continue }
+        if part.group != group {
+            group = part.group
+            let k = ((part.y / 2 + 1) * 4 + part.x / 2 + 1).to_u64()
+            idx = if active == 1 { 0u64 }
+                else if c.cabac { cabac.ref_idx(mut p.r, data, near_refs(near, k))? }
+                else if active == 2 { 1 - bits(data, mut p.pos, 1)? }
+                else { ue(data, mut p.pos)? }
+            if idx >= active { fail Error { reason: "out-of-range reference $idx of $active" } }
+            if idx > 0 {
+                near[k & 15] = true
+                if part.w == 4 { near[(k + 1) & 15] = true }
+                if part.h == 4 { near[(k + 4) & 15] = true }
+                if part.w == 4 && part.h == 4 { near[(k + 5) & 15] = true }
+            }
+        }
+        p.words[at[i & 15]] |= idx.to_i32() << (10 + 6 * list.to_i32())
+    }
+    for i in 0..2u64 {
+        p.side.refs[list * 2 + i] = near[(i + 1) * 4 + 2]
+        p.foot.refs[list * 2 + i] = near[9 + i]
+    }
+}
+
+/// Reads the motion of an inter macroblock that is not skipped. Returns whether it may use the 8x8
+/// transform, which no partition smaller than 8x8 allows.
+fn differences(mut p: Parser, c: Syntax, s: avchead.Slice, kind: u64, a: Near, b: Near, mut head: Head) -> bool
+    fails { Error, cabac.Error } {
+    let (parts, n) = partitions(mut p, c, s, kind)?
+    let at: [u64; 16] = [0; 16]
+    let whole = true
+    let used: u8 = 0
+    for i in 0..n {
+        let part = parts[i & 15]
+        at[i & 15] = p.used
+        p.words[p.used] = part_word(part)
+        p.used += if part.mask == 0 { 1 } else { 5 }
+        for k in at[i & 15] + 1..p.used { p.words[k] = 0 }
+        if part.w < 2 || part.h < 2 { whole = false }
+        used |= part.mask
+    }
+    head.parts = n.to_u8()
+    // P_8x8ref0 stands for index 0 everywhere.
+    let given = s.is_b || kind != 4
+    if used & 1 != 0 && given { read_refs(mut p, c, s.data, a, b, parts, n, at, 0, s.refs0)? }
+    if used & 2 != 0 { read_refs(mut p, c, s.data, a, b, parts, n, at, 1, s.refs1)? }
+    if used & 1 != 0 { read_sizes(mut p, c, s.data, a, b, parts, n, at, 0)? }
+    if used & 2 != 0 { read_sizes(mut p, c, s.data, a, b, parts, n, at, 1)? }
+    whole
+}
