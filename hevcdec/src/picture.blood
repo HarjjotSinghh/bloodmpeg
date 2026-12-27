@@ -1,0 +1,128 @@
+namespace hevcdec
+
+/// A decoded 4:2:0 picture, cropped to what the stream wants shown.
+pub struct Picture {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Bits per sample: 8 or 10.
+    pub bits: u64 = 8
+    pub full_range: bool = false
+    /// The sample aspect ratio, 0:0 when the stream does not give one.
+    pub sar_w: u64 = 0
+    pub sar_h: u64 = 0
+    /// What the caller passed along with the slices of this picture.
+    pub tag: u64 = 0
+    // Luma, then both chroma planes, in `narrow` for 8 bits and in `wide` for 10.
+    narrow: Vec<u8> = []
+    wide: Vec<u16> = []
+    order: i64 = 0
+}
+
+/// Bytes of the picture as `write` stores it.
+pub fn Picture.size(p: Picture) -> u64 {
+    let samples = p.width * p.height * 3 / 2
+    if p.bits > 8 { samples * 2 } else { samples }
+}
+
+/// Appends the samples at the depth of the stream; 10-bit samples take two bytes, low byte first.
+pub fn Picture.write(p: Picture, mut out: Vec<u8>) {
+    if p.bits == 8 {
+        out.push_bytes(p.narrow)
+        return
+    }
+    let at = out.len()
+    let n = p.wide.len()
+    out.resize_u8(at + n * 2, 0)
+    split_bytes(mut out.slice_mut(at, at + n * 2), p.wide)
+}
+
+@overflow(wrap)
+fn split_bytes(mut out: [u8], src: [u16]) {
+    for i in 0..src.len() {
+        out[2 * i] = src[i].to_u8()
+        out[2 * i + 1] = (src[i] >> 8).to_u8()
+    }
+}
+
+/// Takes the samples out at 8 bits each. A 10-bit picture is converted as `ffmpeg -pix_fmt yuv420p`
+/// does it, dither included.
+pub fn Picture.take_8bit(mut p: Picture) -> Vec<u8> {
+    if p.bits == 8 { return std.mem.replace(mut p.narrow, []) }
+    let out = Vec.filled<u8>(p.wide.len(), 0)
+    let at: u64 = 0
+    for c in 0..3 {
+        let w = if c == 0 { p.width } else { p.width / 2 }
+        let h = if c == 0 { p.height } else { p.height / 2 }
+        for y in 0..h {
+            dither_row(mut out.slice_mut(at, at + w), p.wide[at..at + w], y & 1 == 1, c == 0 && p.full_range)
+            at += w
+        }
+    }
+    out
+}
+
+// Drops two bits from a row of samples. Before that it adds 1, 2, 1, 2... on even rows and 3, 0, 3,
+// 0... on odd ones, the ordered dither of FFmpeg's scaler. Limited range keeps its levels, so only a
+// sum that reaches 256 is pulled back; `full` range luma is squeezed so that 1023 becomes 255.
+@overflow(wrap)
+fn dither_row(mut out: [u8], src: [u16], odd: bool, full: bool) {
+    let n = out.len()
+    let s = src[0..n]
+    let a = if odd { 3u16 } else { 1u16 }
+    let b = if odd { 0u16 } else { 2u16 }
+    if full {
+        for i in 0..n { out[i] = ((s[i] - (s[i] >> 8) + (if i & 1 == 0 { a } else { b })) >> 2).to_u8() }
+        return
+    }
+    for i in 0..n {
+        let v = (s[i] + (if i & 1 == 0 { a } else { b })) >> 2
+        out[i] = (v - (v >> 8)).to_u8()
+    }
+}
+
+/// The Y4M file header for pictures like this one, as FFmpeg writes it.
+pub fn Picture.y4m_header(p: Picture, num: u64, den: u64) -> str {
+    let aspect = if p.sar_w == 0 || p.sar_h == 0 { "0:0" } else { "${p.sar_w}:${p.sar_h}" }
+    let kind = if p.bits > 8 { "420p10 XYSCSS=420P10" } else { "420jpeg" }
+    let range = if p.full_range { " XCOLORRANGE=FULL" } else if p.bits > 8 { " XCOLORRANGE=LIMITED" } else { "" }
+    "YUV4MPEG2 W${p.width} H${p.height} F$num:$den Ip A$aspect C$kind$range\n"
+}
+
+// Copies the shown part of the decoded picture into `p`, reusing its buffers.
+fn Dec.show(d: Dec, mut p: Picture) fails { Error } {
+    let left = d.sps.crop_left
+    let top = d.sps.crop_top
+    refuse(left + d.sps.crop_right >= d.w || top + d.sps.crop_bottom >= d.h, "bad conformance window")?
+    let w = d.w - left - d.sps.crop_right
+    let h = d.h - top - d.sps.crop_bottom
+    refuse(w % 2 != 0 || h % 2 != 0 || left % 2 != 0 || top % 2 != 0, "odd cropped picture size")?
+    p.width = w
+    p.height = h
+    p.bits = d.bits
+    p.full_range = d.sps.full_range
+    p.sar_w = d.sps.sar_w
+    p.sar_h = d.sps.sar_h
+    let need = w * h * 3 / 2
+    let narrow = if d.deep { 0 } else { need }
+    if p.narrow.len() != narrow { p.narrow = Vec.filled<u8>(narrow, 0) }
+    if p.wide.len() != need - narrow { p.wide = Vec.filled<u16>(need - narrow, 0) }
+    let to: u64 = 0
+    for c in 0..3 {
+        let sub: u64 = if c == 0 { 1 } else { 2 }
+        let stride = d.stride(c)
+        let from = d.base(c) + top / sub * stride + left / sub
+        if d.deep {
+            show_plane(mut p.wide, to, d.wide, from, stride, w / sub, h / sub)
+        } else {
+            show_plane(mut p.narrow, to, d.planes, from, stride, w / sub, h / sub)
+        }
+        to += w / sub * (h / sub)
+    }
+}
+
+fn show_plane<S: std.Copy>(mut dst: Vec<S>, to: u64, src: [S], from: u64, stride: u64, w: u64, h: u64) {
+    for y in 0..h {
+        let at = from + y * stride
+        let _ = std.slice.copy_from(mut dst.slice_mut(to + y * w, to + (y + 1) * w), src[at..at + w])
+    }
+}
