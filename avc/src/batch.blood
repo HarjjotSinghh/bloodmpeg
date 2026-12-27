@@ -2,6 +2,7 @@ namespace avc
 
 // Decodes several pictures together. Slices are read at the same time, then motion is traced and
 // samples are painted in steps: a picture's step comes after the steps of the pictures it uses.
+// A chain of pictures leaves workers idle while it is painted, so they read the slices of the next batch.
 // The task pool bounds how much runs at once.
 
 /// Pictures in decoding order. With a `failure`, the images are those before the picture that failed.
@@ -10,12 +11,46 @@ pub struct Batch {
     pub failure: Option<str>
 }
 
-/// A slice to read.
+/// A slice to read: `slice` of picture `shot`.
 struct Reading {
     shot: u64
     slice: u64
     parsed: Parsed
     failure: Option<str> = .None
+}
+
+fn Reading.run(mut r: Reading, syntax: Syntax, slices: [avchead.Slice]) {
+    try { r.parsed = parse_slice(syntax, slices[r.slice])? } catch { Error { reason } => { r.failure = .Some(reason) } }
+}
+
+/// Adds the slices of picture `shot` to the slices to read.
+fn want_slices(mut jobs: Vec<Reading>, shot: u64, count: u64) {
+    for slice in 0..count { jobs.push(Reading { shot, slice, parsed: Parsed { first: 0, heads: [], words: [] } }) }
+}
+
+/// A picture of the next batch, read ahead of its turn. It is used when the same bytes come in the same
+/// place, right after the batch it was read with.
+struct Coming {
+    sample: Vec<u8>
+    syntax: Syntax
+    slices: Vec<avchead.Slice>
+    parsed: Vec<Parsed> = []
+}
+
+/// The headers of the pictures `next`, up to the first that is damaged. Its failure is found again, and
+/// reported, when its turn comes.
+fn open_ahead(config: avchead.Config, next: [Vec<u8>]) -> Vec<Coming> {
+    let out: Vec<Coming> = []
+    let c = config.clone()
+    for sample in next {
+        let before = out.len()
+        try {
+            if avchead.follow(c, sample)? is .Some(n) { c = n }
+            out.push(Coming { sample: sample.clone(), syntax: syntax_of(c), slices: avchead.slices(c, sample)? })
+        } catch { avchead.Error { .. } => {} }
+        if out.len() == before { break }
+    }
+    out
 }
 
 /// A picture whose motion is to be traced.
@@ -31,12 +66,13 @@ fn Tracing.run(mut t: Tracing, s: Shot, frames: [Frame]) fails { Error } {
     trace(mut t.heads, mut t.cells, mut t.edges, s.config.syntax.cols, s.plans, s.parsed, frames)?
 }
 
-/// A plane to paint.
+/// A plane to paint, or a slice of the next batch to read.
 struct Canvas {
-    shot: u64
-    channel: u64
-    plane: Vec<u8>
+    shot: u64 = 0
+    channel: u64 = 0
+    plane: Vec<u8> = []
     failure: Option<str> = .None
+    reading: Vec<Reading> = []
 }
 
 /// Rows of macroblocks in the smallest band that is worth a task.
@@ -77,21 +113,22 @@ fn Stop.note(mut s: Stop, at: u64, failure: Option<str>) {
     }
 }
 
-/// Reads all slices, and puts their macroblocks in place.
-fn read_all(mut shots: Vec<Shot>, mut stop: Stop) needs { std.tasks.Tasks } {
-    let jobs: Vec<Reading> = []
-    for i in 0..shots.len() {
-        for n in 0..shots[i].slices.len() {
-            jobs.push(Reading { shot: i, slice: n, parsed: Parsed { first: 0, heads: [], words: [] } })
-        }
+/// Reads the slices that were not read ahead, and puts the macroblocks of all of them in place.
+fn read_all(mut shots: Vec<Shot>, samples: [Vec<u8>], move early: Vec<Coming>, mut stop: Stop) needs { std.tasks.Tasks } {
+    let groups: Vec<Vec<Parsed>> = []
+    for c in move early {
+        let i = groups.len()
+        if i == shots.len() { break }
+        let Coming { sample, slices, parsed, .. } = move c
+        groups.push(if parsed.len() == slices.len() && std.bytes.eq(sample, samples[i]) { parsed } else { [] })
     }
+    while groups.len() < shots.len() { groups.push([]) }
+    let jobs: Vec<Reading> = []
+    for i in 0..shots.len() { if groups[i].is_empty() { want_slices(mut jobs, i, shots[i].slices.len()) } }
     std.tasks.par_for_chunks_mut(mut jobs, 1, |_, mut c| {
         let shot = shots[c[0].shot]
-        try { c[0].parsed = parse_slice(shot.config.syntax, shot.slices[c[0].slice])? }
-        catch { Error { reason } => { c[0].failure = .Some(reason) } }
+        c[0].run(shot.config.syntax, shot.slices)
     })
-    let groups: Vec<Vec<Parsed>> = []
-    for _ in 0..shots.len() { groups.push([]) }
     for job in move jobs {
         let Reading { shot, parsed, failure, .. } = move job
         stop.note(shot, failure)
@@ -152,22 +189,36 @@ fn paint_bands(mut plane: [u8], channel: u64, frames: [Frame], shot: Shot, width
     })
 }
 
-/// Paints the first `stop.at` pictures.
-fn Decoder.paint_all(mut d: Decoder, shots: [Shot], mut stop: Stop) needs { std.tasks.Tasks } {
+/// Paints the first `stop.at` pictures. The slices of the pictures `coming` are read next to that.
+fn Decoder.paint_all(mut d: Decoder, shots: [Shot], mut stop: Stop, mut coming: Vec<Coming>)
+    needs { std.tasks.Tasks } {
     let steps = steps_of(shots, false)
     let width = std.tasks.Tasks.width()
-    for step in 0..shots.len() {
+    let ahead: Vec<Reading> = []
+    for i in 0..coming.len() { want_slices(mut ahead, i, coming[i].slices.len()) }
+    ahead.reverse()
+    let end: u64 = 0
+    for i in 0..stop.at { end = std.num.max(end, steps[i] + 1) }
+    for step in 0..end {
         let jobs: Vec<Canvas> = []
         for channel in 0..3u64 {
             for i in 0..stop.at {
                 if steps[i] == step { jobs.push(Canvas { shot: i, channel, plane: d.take_plane(shots[i].slot, channel) }) }
             }
         }
-        if jobs.is_empty() { break }
         // With fewer pictures than workers, the workers share the planes.
         let bands = jobs.len() / 3 < width
+        for _ in 0..(ahead.len() + end - step - 1) / (end - step) {
+            try { jobs.push(Canvas { reading: [ahead.pop()?] }) } catch { std.NotFound { .. } => {} }
+        }
         let frames: [Frame] = d.frames
+        let next: [Coming] = coming
         std.tasks.par_for_chunks_mut(mut jobs, 1, |_, mut c| {
+            if !c[0].reading.is_empty() {
+                let k = next[c[0].reading[0].shot]
+                c[0].reading[0].run(k.syntax, k.slices)
+                return
+            }
             let s = shots[c[0].shot]
             let channel = c[0].channel
             if bands { paint_bands(mut c[0].plane, channel, frames, s, width) }
@@ -175,7 +226,12 @@ fn Decoder.paint_all(mut d: Decoder, shots: [Shot], mut stop: Stop) needs { std.
             catch { Error { reason } => { c[0].failure = .Some(reason) } }
         })
         for job in move jobs {
-            let Canvas { shot, channel, plane, failure } = move job
+            let Canvas { shot, channel, plane, failure, reading } = move job
+            if !reading.is_empty() {
+                // A picture with a slice missing is read again in its turn.
+                for r in move reading { if r.failure.is_none() { coming[r.shot].parsed.push(r.parsed) } }
+                continue
+            }
             stop.note(shot, failure)
             d.put_plane(shots[shot].slot, channel, move plane)
         }
@@ -185,7 +241,10 @@ fn Decoder.paint_all(mut d: Decoder, shots: [Shot], mut stop: Stop) needs { std.
 /// Decodes the next pictures of the stream, as `Decoder.decode` does one by one. `Decoder.batch` says
 /// how many to give at once; more take more memory but not more time. After a failure, the
 /// references are as before the picture that failed, but newer parameter sets may be in force.
-pub fn Decoder.decode_batch(mut d: Decoder, samples: [Vec<u8>]) -> Batch needs { std.tasks.Tasks } {
+/// `next` is what the call after this one will bring, as far as it is known. Workers with nothing else to
+/// do start on it. It may be empty, and something else may come.
+pub fn Decoder.decode_batch(mut d: Decoder, samples: [Vec<u8>], next: [Vec<u8>]) -> Batch needs { std.tasks.Tasks } {
+    let early = std.mem.replace(mut d.coming, [])
     let taken = d.taken()
     let shots: Vec<Shot> = []
     let stores: Vec<Store> = []
@@ -196,9 +255,10 @@ pub fn Decoder.decode_batch(mut d: Decoder, samples: [Vec<u8>]) -> Batch needs {
         catch { Error { reason } => stop.note(i, .Some(reason)) }
         if stop.at == i { break }
     }
-    read_all(mut shots, mut stop)
+    read_all(mut shots, samples, move early, mut stop)
     d.trace_all(mut shots, mut stop)
-    d.paint_all(shots, mut stop)
+    let coming = if stop.reason.is_none() && std.tasks.Tasks.width() > 1 { open_ahead(d.config, next) } else { [] }
+    d.paint_all(shots, mut stop, mut coming)
     let images: Vec<Vec<u8>> = []
     for _ in 0..stop.at { images.push([]) }
     let frames: [Frame] = d.frames
@@ -206,6 +266,8 @@ pub fn Decoder.decode_batch(mut d: Decoder, samples: [Vec<u8>]) -> Batch needs {
     std.tasks.par_for_chunks_mut(mut images, 1, |i, mut c| { c[0] = visible(config, frames[shots[i].slot]) })
     if stop.at < stores.len() {
         std.mem.swap(mut d.store, mut stores[stop.at])
+    } else {
+        d.coming = coming
     }
     Batch { images, failure: stop.reason }
 }
