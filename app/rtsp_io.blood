@@ -4,8 +4,10 @@ namespace app
 // arrive in the same read, including while a keep-alive is outstanding.
 priv struct rtsp_Link {
     socket: netio.Socket
-    udp: bool
+    mode: rtsp.Transport
     allowed: rtsp.MediaTypes
+    reorder_size: Option<rtsp.ReorderSize>
+    max_delay: Option<rtsp.MaxDelay>
     agent: rtsp.UserAgent
     pairs: Vec<netio.DatagramPair> = []
     turn: u64 = 0
@@ -25,7 +27,7 @@ priv fn rtsp_bad(reason: str) -> Problem { Problem { message: "RTSP: $reason" } 
 
 priv fn rtsp_send(mut link: rtsp_Link, method: str, url: str, channel: u64) needs { netio.Native } fails { Problem, rtsp.Error } {
     link.seq += 1
-    let wire = link.agent.wire(method, url, link.seq, link.session, channel, link.udp)?
+    let wire = link.agent.wire(method, url, link.seq, link.session, channel, link.mode == .Udp)?
     try { link.socket.write(wire, link.wait)? } catch { e => fail net_problem(e) }
 }
 
@@ -34,7 +36,7 @@ priv fn rtsp_send(mut link: rtsp_Link, method: str, url: str, channel: u64) need
 priv fn rtsp_next(mut link: rtsp_Link, end: u64) -> Option<rtsp.Item> needs { netio.Native } fails { Problem, rtsp.Error } {
     while true {
         if link.reader.next()? is .Some(item) {
-            if link.udp && item.channel != rtsp.RESPONSE { fail rtsp_bad("unexpected interleaved packet in UDP session") }
+            if link.mode == .Udp && item.channel != rtsp.RESPONSE { fail rtsp_bad("unexpected interleaved packet in UDP session") }
             return .Some(move item)
         }
         let now = netio.clock_ms()
@@ -53,12 +55,49 @@ priv fn rtsp_next(mut link: rtsp_Link, end: u64) -> Option<rtsp.Item> needs { ne
     .None
 }
 
-priv fn rtsp_ask(mut link: rtsp_Link, method: str, url: str, channel: u64) -> rtsp.Item
+priv fn rtsp_exchange(mut link: rtsp_Link, method: str, url: str, channel: u64) -> rtsp.Item
     needs { netio.Native } fails { Problem, rtsp.Error } {
     rtsp_send(mut link, method, url, channel)?
     let .Some(item) = rtsp_next(mut link, netio.clock_ms() + link.wait)? else { fail rtsp_bad("$method timed out or closed") }
+    item
+}
+
+priv fn rtsp_ask(mut link: rtsp_Link, method: str, url: str, channel: u64) -> rtsp.Item
+    needs { netio.Native } fails { Problem, rtsp.Error } {
+    let item = rtsp_exchange(mut link, method, url, channel)?
     item.expect(link.seq)?
     item
+}
+
+// Register each UDP pair for cleanup before sending its request.
+priv fn rtsp_setup_channel(mut link: rtsp_Link, track: u64) -> u64
+    needs { netio.Native } fails { Problem } {
+    if link.mode == .Tcp { return track * 2 }
+    let pair = try { link.socket.datagrams()? } catch { e => fail net_problem(e) }
+    let port = pair.port
+    link.pairs.push(move pair)
+    port
+}
+
+// Resolve the preference to a single wire transport before SETUP. Any
+// retry uses the next CSeq on the same connection and commits to that transport.
+priv fn rtsp_setup(mut link: rtsp_Link, url: str, track: u64) -> rtsp.Item
+    needs { netio.Native } fails { Problem, rtsp.Error } {
+    let mode = link.mode
+    if mode == .PreferUdp { link.mode = .Udp }
+    if mode == .PreferTcp { link.mode = .Tcp }
+    let channel = rtsp_setup_channel(mut link, track)?
+    let item = rtsp_exchange(mut link, "SETUP", url, channel)?
+    if !item.retry_setup(link.seq, mode, track)? { return item }
+    if link.mode == .Udp {
+        let rejected = link.pairs.pop() ?? fail rtsp_bad("missing UDP port pair")
+        rejected.close()
+        link.mode = .Tcp
+    } else {
+        link.mode = .Udp
+    }
+    let fallback_channel = rtsp_setup_channel(mut link, track)?
+    rtsp_ask(mut link, "SETUP", url, fallback_channel)?
 }
 
 priv fn rtsp_start(mut link: rtsp_Link, target: rtsp.Target) -> rtsp.Description
@@ -71,13 +110,7 @@ priv fn rtsp_start(mut link: rtsp_Link, target: rtsp.Target) -> rtsp.Description
     link.aggregate = rtsp.resolve(target, base, desc.control)?
     for i in 0..desc.tracks.len() {
         let url = rtsp.resolve(target, base, desc.tracks[i].control)?
-        let channel = i * 2
-        if link.udp {
-            let pair = try { link.socket.datagrams()? } catch { e => fail net_problem(e) }
-            channel = pair.port
-            link.pairs.push(move pair)
-        }
-        let setup = rtsp_ask(mut link, "SETUP", url, channel)?
+        let setup = rtsp_setup(mut link, url, i)?
         let session = setup.field("session")
         if session.is_empty() { fail rtsp_bad("missing Session") }
         let id = session.split(";")[0].trim().clone()
@@ -89,8 +122,8 @@ priv fn rtsp_start(mut link: rtsp_Link, target: rtsp.Target) -> rtsp.Description
             if seconds == 0 || seconds > 86400 { fail rtsp_bad("bad session timeout") }
             link.interval = std.num.min(link.interval, seconds * 500)
         }
-        if link.udp {
-            let port = rtsp.server_port(setup.field("transport"), channel)?
+        if link.mode == .Udp {
+            let port = rtsp.server_port(setup.field("transport"), link.pairs[i].port)?
             try { link.pairs[i].connect(link.socket, port)? } catch { e => fail net_problem(e) }
             // connect() filters future datagrams, but a socket can still have
             // packets queued from before its source was established.
@@ -98,6 +131,9 @@ priv fn rtsp_start(mut link: rtsp_Link, target: rtsp.Target) -> rtsp.Description
                 rtsp_datagram(link.pairs[i].odd, mut link.room, 1)?.is_some() {
                 fail rtsp_bad("unexpected UDP data before PLAY")
             }
+            // SETUP may have switched a preferred TCP connection to UDP.
+            if link.max_delay is .Some(delay) { desc.tracks[i].max_delay = delay }
+            if link.reorder_size is .Some(size) { desc.tracks[i].reorder_size = size }
             desc.tracks[i].channel = i * 2
             continue
         }
@@ -116,7 +152,7 @@ priv fn rtsp_start(mut link: rtsp_Link, target: rtsp.Target) -> rtsp.Description
 /// On a failed transfer, preserve the original diagnostic if the peer is gone.
 priv fn rtsp_abort(link: rtsp_Link) needs { netio.Native } {
     if link.session.is_empty() { return }
-    let wire = try { link.agent.wire("TEARDOWN", link.aggregate, link.seq + 1, link.session, 0, link.udp)? }
+    let wire = try { link.agent.wire("TEARDOWN", link.aggregate, link.seq + 1, link.session, 0, link.mode == .Udp)? }
         catch { rtsp.Error { .. } => return }
     try { link.socket.write(wire, 250)? } catch { netio.Error { .. } => return }
 }
