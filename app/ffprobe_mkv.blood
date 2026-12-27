@@ -1,0 +1,584 @@
+namespace app
+
+// Matroska and WebM for ffprobe's output. This walks the file itself because FFmpeg reports where
+// each block starts, and because it lists WebM and live files that `mkvread` does not open.
+//
+// Limits: 16 MiB for each header element, 1000 tracks and FFP_PACKET_LIMIT packets. Packet bytes stay
+// on disk. A file that is cut short is listed up to the cut, as ffprobe does.
+
+const FFP_MKV_HEADER: u64 = 16777216
+/// Times are capped at this many nanoseconds, about 36 years, so that sums cannot overflow.
+const FFP_MKV_TIME: u64 = 1152921504606846976
+
+/// An element inside `d`: its id and where its contents start and end.
+@derive(Copy)
+priv struct FfpElement { id: u64, start: u64, end: u64 }
+
+/// The element at `at`, or none when it does not fit before `to`.
+priv fn ffp_element(d: [u8], at: u64, to: u64) -> Option<FfpElement> {
+    if at >= to || to > d.len() { return .None }
+    let (id, n) = ffp_vint(d, at, to, false)
+    if n == 0 { return .None }
+    let (size, m) = ffp_vint(d, at + n, to, true)
+    if m == 0 || size > to - at - n - m { return .None }
+    .Some(FfpElement { id, start: at + n + m, end: at + n + m + size })
+}
+
+/// A number of variable width and the bytes it takes, 0 when it is damaged. A size loses its marker.
+priv fn ffp_vint(d: [u8], at: u64, to: u64, size: bool) -> (u64, u64) {
+    if at >= to { return (0, 0) }
+    let first = d[at].to_u64()
+    let n: u64 = 1
+    let mark: u64 = 128
+    while n <= 8 && first & mark == 0 { n += 1; mark = mark >> 1 }
+    if n > 8 || n > to - at { return (0, 0) }
+    let v = ffp_be(d, at, n)
+    (if size { v & ((1 << (7 * n)) - 1) } else { v }, n)
+}
+
+priv fn ffp_uint(d: [u8], e: FfpElement) -> u64 {
+    if e.end - e.start > 8 { 0 } else { ffp_be(d, e.start, e.end - e.start) }
+}
+
+/// A float as a whole number of nanoseconds, given nanoseconds in each unit.
+priv fn ffp_float_ns(d: [u8], e: FfpElement, scale: u64) -> u64 {
+    let n = e.end - e.start
+    if n != 4 && n != 8 { return 0 }
+    let v = ffp_be(d, e.start, n)
+    let bits: u64 = if n == 8 { 52 } else { 23 }
+    let top: u64 = if n == 8 { 0x7FF } else { 0xFF }
+    let middle = top / 2
+    let power = (v >> bits) & top
+    let whole = (v & ((1 << bits) - 1)) | (1 << bits)
+    if v >> (n * 8 - 1) == 1 || power == 0 || power == top || power > middle + 50 || power + 64 < middle + bits { return 0 }
+    let out = whole.to_f64() * scale.to_f64()
+    let shift = power.to_i64() - middle.to_i64() - bits.to_i64()
+    while shift < 0 { out = out / 2.0; shift += 1 }
+    while shift > 0 { out = out * 2.0; shift -= 1 }
+    if out > 1000000000000000000.0 { 0 } else { (out + 0.5).to_u64() }
+}
+
+/// What the headers say about a track beyond what `mkvread` keeps.
+priv struct FfpMkvTrack {
+    number: u64 = 0
+    uid: u64 = 0
+    default: bool = true
+    forced: bool = false
+    language: str = "eng"
+    name: str = ""
+    wide: u64 = 0
+    high: u64 = 0
+    unit: u64 = 0
+    interlaced: u64 = 0
+    field_order: u64 = 2
+    range: u64 = 0
+    matrix: u64 = 2
+    transfer: u64 = 2
+    primaries: u64 = 2
+    across: u64 = 0
+    down: u64 = 0
+    depth: u64 = 0
+    /// What the packets need, in the form the rest of the program knows.
+    base: mkvread.MkvTrack
+    /// Where the block of each frame starts, after its size.
+    places: Vec<u64> = []
+}
+
+priv struct FfpMkv { scale: u64 = 1000000, length: u64 = 0, title: str = "", made: str = "", tracks: Vec<FfpMkvTrack> = [], tags: Vec<(u64, str, str)> = [], cluster: u64 = 0, order: Vec<u64> = [] }
+
+priv fn ffp_mkv_track(d: [u8], entry: FfpElement) -> FfpMkvTrack fails { Problem } {
+    let t = FfpMkvTrack { base: mkvread.MkvTrack {
+        number: 0, kind: 0, codec: "", private: [], width: 0, height: 0, rate: 8000, out_rate: 0, channels: 1, bit_depth: 0,
+        default_ns: 0, delay_ns: 0, preroll_ns: 0, strip: [], frames: [],
+    } }
+    let at = entry.start
+    while ffp_element(d, at, entry.end) is .Some(e) {
+        match e.id {
+            0xD7 => { t.number = ffp_uint(d, e); t.base.number = t.number },
+            0x83 => { t.base.kind = ffp_uint(d, e) },
+            0x86 => { t.base.codec = ffp_text(d[e.start..e.end]) },
+            0x63A2 => { t.base.private = std.slice.to_vec(d[e.start..e.end]) },
+            0x23E383 => { t.base.default_ns = std.num.min(ffp_uint(d, e), FFP_MKV_TIME) },
+            0x56AA => { t.base.delay_ns = std.num.min(ffp_uint(d, e), FFP_MKV_TIME) },
+            0x56BB => { t.base.preroll_ns = std.num.min(ffp_uint(d, e), FFP_MKV_TIME) },
+            0xE1 => { ffp_mkv_audio(mut t, d, e) },
+            0x6D80 => { ffp_mkv_strip(mut t, d, e)? },
+            0x73C5 => { t.uid = ffp_uint(d, e) },
+            0x88 => { t.default = ffp_uint(d, e) != 0 },
+            0x55AA => { t.forced = ffp_uint(d, e) != 0 },
+            0x22B59C => { t.language = ffp_text(d[e.start..e.end]) },
+            0x536E => { t.name = ffp_text(d[e.start..e.end]) },
+            0xE0 => { ffp_mkv_video(mut t, d, e) },
+            _ => {},
+        }
+        at = e.end
+    }
+    t
+}
+
+priv fn ffp_mkv_audio(mut t: FfpMkvTrack, d: [u8], audio: FfpElement) {
+    let at = audio.start
+    while ffp_element(d, at, audio.end) is .Some(e) {
+        match e.id {
+            0xB5 => { t.base.rate = ffp_float_ns(d, e, 1) },
+            0x78B5 => { t.base.out_rate = ffp_float_ns(d, e, 1) },
+            0x9F => { t.base.channels = ffp_uint(d, e) },
+            0x6264 => { t.base.bit_depth = ffp_uint(d, e) },
+            _ => {},
+        }
+        at = e.end
+    }
+}
+
+/// Bytes left out in front of every frame. Other ways to pack or lock a track are refused.
+priv fn ffp_mkv_strip(mut t: FfpMkvTrack, d: [u8], all: FfpElement) fails { Problem } {
+    let at = all.start
+    while ffp_element(d, at, all.end) is .Some(one) {
+        let q = one.start
+        while ffp_element(d, q, one.end) is .Some(e) {
+            if e.id == 0x5035 { fail Problem { message: "Matroska: encrypted tracks are not supported" } }
+            if e.id == 0x5034 {
+                let way: u64 = 0
+                let r = e.start
+                while ffp_element(d, r, e.end) is .Some(f) {
+                    if f.id == 0x4254 { way = ffp_uint(d, f) }
+                    if f.id == 0x4255 { t.base.strip = std.slice.to_vec(d[f.start..f.end]) }
+                    r = f.end
+                }
+                if way != 3 { fail Problem { message: "Matroska: compressed tracks are not supported" } }
+            }
+            q = e.end
+        }
+        at = one.end
+    }
+}
+
+priv fn ffp_mkv_video(mut t: FfpMkvTrack, d: [u8], video: FfpElement) {
+    let at = video.start
+    while ffp_element(d, at, video.end) is .Some(e) {
+        match e.id {
+            0xB0 => { t.base.width = ffp_uint(d, e) },
+            0xBA => { t.base.height = ffp_uint(d, e) },
+            0x54B0 => { t.wide = ffp_uint(d, e) },
+            0x54BA => { t.high = ffp_uint(d, e) },
+            0x54B2 => { t.unit = ffp_uint(d, e) },
+            0x9A => { t.interlaced = ffp_uint(d, e) },
+            0x9D => { t.field_order = ffp_uint(d, e) },
+            0x55B0 => {
+                let q = e.start
+                while ffp_element(d, q, e.end) is .Some(f) {
+                    let v = ffp_uint(d, f)
+                    match f.id {
+                        0x55B1 => { t.matrix = v }, 0x55B9 => { t.range = v }, 0x55BA => { t.transfer = v }, 0x55BB => { t.primaries = v },
+                        0x55B7 => { t.across = v }, 0x55B8 => { t.down = v }, 0x55B2 => { t.depth = v }, _ => {},
+                    }
+                    q = f.end
+                }
+            },
+            _ => {},
+        }
+        at = e.end
+    }
+}
+
+/// One Tag element: texts for the whole file (uid 0) or for one track.
+priv fn ffp_mkv_tag(mut m: FfpMkv, d: [u8], tag: FfpElement) {
+    let uid: u64 = 0
+    let other = false
+    let at = tag.start
+    while ffp_element(d, at, tag.end) is .Some(e) {
+        if e.id == 0x63C0 {
+            let q = e.start
+            while ffp_element(d, q, e.end) is .Some(f) {
+                if f.id == 0x63C5 { uid = ffp_uint(d, f) }
+                // Tags of editions, chapters and attachments belong to neither.
+                if (f.id == 0x63C4 || f.id == 0x63C6 || f.id == 0x63C9) && ffp_uint(d, f) != 0 { other = true }
+                q = f.end
+            }
+        }
+        at = e.end
+    }
+    if other { return }
+    at = tag.start
+    while ffp_element(d, at, tag.end) is .Some(e) {
+        if e.id == 0x67C8 && m.tags.len() < 100000 {
+            let key = ""
+            let value = ""
+            let q = e.start
+            while ffp_element(d, q, e.end) is .Some(f) {
+                if f.id == 0x45A3 { key = ffp_text(d[f.start..f.end]) }
+                if f.id == 0x4487 { value = ffp_text(d[f.start..f.end]) }
+                q = f.end
+            }
+            if !key.is_empty() { m.tags.push((uid, key, value)) }
+        }
+        at = e.end
+    }
+}
+
+/// The element at `at` in the file: its id, where its contents start and end, and whether its size
+/// is unknown. None at the end of the file or where the bytes make no sense.
+priv fn ffp_mkv_peek(fd: std.os.Fd, at: u64, end: u64) -> Option<(FfpElement, bool)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at >= end { return .None }
+    let head = std.bytes.Bytes.with_capacity(12)
+    let got = std.sys.Fs.read_at(fd, at, std.num.min(12, end - at), mut head)?
+    let h = head.view_of()
+    let (id, n) = ffp_vint(h, 0, got, false)
+    if n == 0 || n > 4 { return .None }
+    let (size, k) = ffp_vint(h, n, got, true)
+    if k == 0 { return .None }
+    let start = at + n + k
+    let unknown = size == (1 << (7 * k)) - 1
+    if unknown { return .Some((FfpElement { id, start, end }, true)) }
+    // Past the end of the file: the caller sees `end` below the size it needs.
+    if size > end - start { return if id == 0x18538067 || id == 0x1F43B675 { .Some((FfpElement { id, start, end }, false)) } else { .None } }
+    .Some((FfpElement { id, start, end: start + size }, false))
+}
+
+/// The sizes of the frames in a block whose lace starts at `d[at]`. `room` is what the block holds
+/// from there on. Returns the sizes and the bytes that say them.
+priv fn ffp_mkv_lace(d: [u8], way: u64, room: u64) -> (Vec<u64>, u64) fails { Problem } {
+    let bad = Problem { message: "Matroska: damaged lacing" }
+    if d.is_empty() { fail bad }
+    let count = d[0].to_u64() + 1
+    let sizes: Vec<u64> = []
+    let at: u64 = 1
+    let total: u64 = 0
+    if way == 2 {
+        if room == 0 || (room - 1) % count != 0 { fail bad }
+        return (Vec.from_fn<u64>(count, { _ => (room - 1) / count }), 1)
+    }
+    for i in 0..count - 1 {
+        let size: u64 = 0
+        if way == 1 {
+            while true {
+                if at >= d.len() { fail bad }
+                let v = d[at].to_u64()
+                at += 1
+                size += v
+                if v != 255 { break }
+            }
+        } else {
+            let (v, n) = ffp_vint(d, at, d.len(), true)
+            if n == 0 { fail bad }
+            at += n
+            if i == 0 { size = v } else {
+                // Later sizes are differences, stored around the middle of their range.
+                let sum = sizes[i - 1] + v
+                let middle = (1 << (7 * n - 1)) - 1
+                if sum < middle { fail bad }
+                size = sum - middle
+            }
+        }
+        total += size
+        if total > room { fail bad }
+        sizes.push(size)
+    }
+    if at + total > room { fail bad }
+    sizes.push(room - at - total)
+    (sizes, at)
+}
+
+/// Adds the frames of one block. `span` is the length the block group gives, in ticks.
+priv fn ffp_mkv_block(mut m: FfpMkv, fd: std.os.Fd, e: FfpElement, simple: bool, group_key: bool, span: Option<u64>, drop: u64) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let size = e.end - e.start
+    let head = std.bytes.Bytes.with_capacity(16)
+    let _ = std.sys.Fs.read_at(fd, e.start, std.num.min(size, 12), mut head)?
+    let h = head.view_of()
+    let (number, n) = ffp_vint(h, 0, h.len(), true)
+    if n == 0 || h.len() < n + 3 { return }
+    let which: Option<u64> = .None
+    for i in 0..m.tracks.len() { if m.tracks[i].number == number { which = .Some(i); break } }
+    let .Some(i) = which else { return }
+    let shift = ffp_be(h, n, 2)
+    let time = m.cluster + shift
+    // A signed distance from the cluster. Times before zero are kept at zero, as `mkvread` does.
+    if shift >= 32768 { time -= std.num.min(time, 65536) }
+    let flags = h[n + 2].to_u64()
+    let key = if simple { flags & 128 != 0 } else { group_key }
+    let way = (flags >> 1) & 3
+    let at = e.start + n + 3
+    let sizes: Vec<u64> = [e.end - at]
+    if way != 0 {
+        // 256 sizes of at most 8 bytes, or Xiph sizes for frames up to 60 KB in total for each.
+        let lace = std.bytes.Bytes.with_capacity(65536)
+        let _ = std.sys.Fs.read_at(fd, at, std.num.min(e.end - at, 65536), mut lace)?
+        let (found, used) = ffp_mkv_lace(lace.view_of(), way, e.end - at)?
+        sizes = found
+        at += used
+    }
+    let count = sizes.len()
+    let each = if span is .Some(ticks) { ffp_mkv_ns(ticks, m.scale) / count } else { m.tracks[i].base.default_ns }
+    if m.order.len() + count > FFP_PACKET_LIMIT { fail Problem { message: "the file has too many packets to list" } }
+    let start_ns = ffp_mkv_ns(time, m.scale)
+    for k in 0..count {
+        m.tracks[i].base.frames.push(mkvread.MkvFrame { at, size: sizes[k], time_ns: start_ns + each * k, duration_ns: each, key, discard_ns: if k + 1 == count { drop } else { 0 } })
+        m.tracks[i].places.push(e.start)
+        m.order.push(i)
+        at += sizes[k]
+    }
+}
+
+/// Ticks as nanoseconds, held below FFP_MKV_TIME.
+priv fn ffp_mkv_ns(ticks: u64, scale: u64) -> u64 {
+    if scale > 0 && ticks > FFP_MKV_TIME / scale { FFP_MKV_TIME } else { ticks * scale }
+}
+
+/// A block group: one block with its length, whether it depends on others, and what to drop.
+priv fn ffp_mkv_group(mut m: FfpMkv, fd: std.os.Fd, group: FfpElement) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let block: Option<FfpElement> = .None
+    let span: Option<u64> = .None
+    let key = true
+    let drop: u64 = 0
+    let at = group.start
+    while ffp_mkv_peek(fd, at, group.end)? is .Some((e, _)) {
+        if e.id == 0xA1 { block = .Some(e) }
+        if e.id == 0xFB { key = false }
+        if (e.id == 0x9B || e.id == 0x75A2) && e.end - e.start <= 8 && e.end > e.start {
+            let raw = std.bytes.Bytes.with_capacity(8)
+            let n = std.sys.Fs.read_at(fd, e.start, e.end - e.start, mut raw)?
+            let v = ffp_be(raw.view_of(), 0, n)
+            // A negative length to drop asks for silence at the front, which FFmpeg does not do.
+            if e.id == 0x9B { span = .Some(v) } else if raw.view_of()[0] < 128 { drop = std.num.min(v, FFP_MKV_TIME) }
+        }
+        at = e.end
+    }
+    if block is .Some(e) { ffp_mkv_block(mut m, fd, e, false, key, span, drop)? }
+}
+
+/// Reads Info, Tracks and Tags and notes where every frame lies.
+priv fn ffp_mkv_headers(fd: std.os.Fd, file: u64) -> FfpMkv needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let m = FfpMkv {}
+    let at: u64 = 0
+    let end = file
+    let raw_length: Vec<u8> = []
+    while ffp_mkv_peek(fd, at, end)? is .Some((e, unknown)) {
+        let id = e.id
+        // The segment and its clusters are stepped into, so that an unknown size does not matter.
+        if id == 0x18538067 { at = e.start; end = e.end; continue }
+        if id == 0x1F43B675 { at = e.start; m.cluster = 0; continue }
+        if unknown { break }
+        if id == 0xE7 && e.end - e.start <= 8 {
+            let raw = std.bytes.Bytes.with_capacity(8)
+            let n = std.sys.Fs.read_at(fd, e.start, e.end - e.start, mut raw)?
+            m.cluster = std.num.min(ffp_be(raw.view_of(), 0, n), FFP_MKV_TIME)
+        } else if id == 0xA3 { ffp_mkv_block(mut m, fd, e, true, true, .None, 0)? }
+        else if id == 0xA0 { ffp_mkv_group(mut m, fd, e)? }
+        else if id == 0x1549A966 || id == 0x1654AE6B || id == 0x1254C367 {
+            let size = e.end - e.start
+            if size > FFP_MKV_HEADER { fail Problem { message: "Matroska: a header is larger than 16 MiB" } }
+            let body = std.bytes.Bytes.with_capacity(size)
+            if std.sys.Fs.read_at(fd, e.start, size, mut body)? != size { fail Problem { message: "Matroska: the file is cut short" } }
+            let d = body.view_of()
+            let p: u64 = 0
+            while ffp_element(d, p, d.len()) is .Some(f) {
+                if id == 0x1549A966 {
+                    if f.id == 0x2AD7B1 { m.scale = ffp_uint(d, f) }
+                    if f.id == 0x4489 { raw_length = std.slice.to_vec(d[f.start..f.end]) }
+                    if f.id == 0x7BA9 { m.title = ffp_text(d[f.start..f.end]) }
+                    // Nanoseconds since 2001, here as seconds since 1904.
+                    if f.id == 0x4461 && f.end - f.start == 8 && d[f.start] < 128 { m.made = ffp_created(ffp_uint(d, f) / 1000000000 + 3061152000) }
+                } else if id == 0x1654AE6B { if f.id == 0xAE && m.tracks.len() < 1000 { m.tracks.push(ffp_mkv_track(d, f)?) } }
+                else if f.id == 0x7373 { ffp_mkv_tag(mut m, d, f) }
+                p = f.end
+            }
+        }
+        at = e.end
+    }
+    if m.scale == 0 || m.scale > 1000000000 { fail Problem { message: "Matroska: bad time scale" } }
+    if !raw_length.is_empty() { m.length = ffp_float_ns(raw_length, FfpElement { id: 0, start: 0, end: raw_length.len() }, m.scale) }
+    m
+}
+
+priv fn ffp_mkv_codec(t: mkvread.MkvTrack) -> str fails { Problem } {
+    let id = t.codec
+    if id == MKV_AVC { return "h264" }
+    if id == MKV_HEVC { return "hevc" }
+    if id == MKV_FFV1 || id == MKV_VFW && t.private.len() >= 20 && t.private[16..20] == b"FFV1" { return "ffv1" }
+    if id == "V_VP9" { return "vp9" }
+    if id == MKV_AAC || id.starts_with("A_AAC/") { return "aac" }
+    if id == MKV_OPUS { return "opus" }
+    if id == MKV_MP3 { return "mp3" }
+    if id == MKV_FLAC { return "flac" }
+    if id == "A_PCM/INT/LIT" { return if t.bit_depth == 8 { "pcm_u8" } else { "pcm_s${t.bit_depth}le" } }
+    if id == "A_PCM/INT/BIG" { return "pcm_s${t.bit_depth}be" }
+    if id == "A_PCM/FLOAT/IEEE" { return "pcm_f${t.bit_depth}le" }
+    if id == "S_TEXT/UTF8" { return "subrip" }
+    if id == "S_TEXT/WEBVTT" || id == "D_WEBVTT/SUBTITLES" { return "webvtt" }
+    if id == "S_TEXT/ASS" || id == "S_ASS" || id == "S_TEXT/SSA" { return "ass" }
+    fail Problem { message: "Matroska codec $id is not supported" }
+}
+
+/// Samples in a FLAC frame, from its header, or 0.
+fn ffp_flac_samples(d: [u8]) -> u64 {
+    if d.len() < 6 || d[0] != 255 || d[1] & 0xFC != 0xF8 { return 0 }
+    let code = (d[2] >> 4).to_u64()
+    if code == 1 { return 192 }
+    if code >= 2 && code <= 5 { return 576 << (code - 2) }
+    if code >= 8 { return 256 << (code - 8) }
+    if code != 6 && code != 7 { return 0 }
+    // The frame number before it takes as many bytes as its first byte says.
+    let first = d[4]
+    let at: u64 = 5
+    if first >= 0xC0 { let mark: u8 = 64; while mark > 0 && first & mark != 0 { at += 1; mark = mark >> 1 } }
+    if at + 2 > d.len() { return 0 }
+    ffp_be(d, at, if code == 6 { 1 } else { 2 }) + 1
+}
+
+/// The first bytes of packet `i`, enough for any header read here.
+priv fn ffp_mkv_start(fd: std.os.Fd, t: mkvread.MkvTrack, i: u64, want: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = t.frames[i]
+    let out = std.bytes.Bytes.with_capacity(t.strip.len() + want)
+    out.push_bytes(t.strip)
+    let _ = std.sys.Fs.read_at(fd, f.at, std.num.min(f.size, want), mut out)?
+    out.into_vec()
+}
+
+priv fn ffp_mkv_picture(mut s: FfpStream, t: mkvread.MkvTrack, h: FfpMkvTrack, fd: std.os.Fd) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    s.width = t.width
+    s.height = t.height
+    s.coded_w = t.width
+    s.coded_h = t.height
+    if s.codec == "h264" || s.codec == "hevc" {
+        if t.private.is_empty() { fail Problem { message: "Matroska: ${s.codec} track without a decoder configuration" } }
+        if s.codec == "h264" {
+            if !ffp_avc_config(mut s, t.private)? {
+                let times = [f.time_ns.to_i64() for f in t.frames]
+                s.reorder = ffp_depth(times)
+            }
+        } else { ffp_hevc_config(mut s, t.private)? }
+    } else if s.codec == "vp9" {
+        if t.frames.is_empty() { fail Problem { message: "no video frames" } }
+        ffp_vp9(mut s, ffp_mkv_start(fd, t, 0, 64)?)?
+    } else {
+        let config = if t.codec == MKV_VFW && t.private.len() > 40 { std.slice.to_vec(t.private[40..t.private.len()]) } else { t.private.clone() }
+        ffp_ffv1(mut s, config)
+        s.extradata = config.len()
+        s.range = "tv"
+    }
+    // An unset display size means square pixels.
+    let wide = if h.wide > 0 { h.wide } else { t.width }
+    let high = if h.high > 0 { h.high } else { t.height }
+    if h.unit < 4 && wide <= 0xFFFF_FFFF && high <= 0xFFFF_FFFF { s.sar = ffp_reduce(t.height * wide, t.width * high, 255) }
+    if h.matrix != 2 || h.transfer != 2 || h.primaries != 2 { s.colours(h.primaries, h.transfer, h.matrix) }
+    if h.range == 1 { s.range = "tv" } else if h.range == 2 { s.range = "pc" }
+    if h.across == 1 && h.down == 2 { s.chroma = "left" } else if h.across == 2 && h.down == 2 { s.chroma = "center" } else if h.across == 1 && h.down == 1 { s.chroma = "topleft" }
+    if h.interlaced == 2 { s.order = "progressive" }
+    else if h.interlaced == 1 { s.order = match h.field_order { 0 => "progressive", 1 => "tt", 6 => "bb", 9 => "tb", 14 => "bt", _ => s.order.clone() } }
+    let times = [mkv_ms(f.time_ns) for f in t.frames]
+    let step = mkv_frame_ns(t, times)
+    if step > 0 {
+        s.r_rate = ffp_reduce(1000000000, step, 30000)
+        s.avg_rate = s.r_rate
+    }
+}
+
+/// Fills in a sound track and returns the samples in each packet, 0 when each packet says it.
+priv fn ffp_mkv_sound(mut s: FfpStream, t: mkvread.MkvTrack, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    s.channels = t.channels
+    let each: u64 = 0
+    if s.codec == "aac" {
+        if t.private.is_empty() { fail Problem { message: "Matroska: AAC track without a decoder configuration" } }
+        ffp_aac(mut s, t.private)?
+        each = 1024
+    } else if s.codec == "opus" {
+        let _ = ffp_opus(mut s, t.private)
+        s.preroll = ffp_scaled(t.preroll_ns, 48000, 1000000000)
+    } else if s.codec == "flac" {
+        // The configuration may or may not start with the file marker and a block header.
+        let at: u64 = if t.private.len() >= 42 && t.private[0..4] == b"fLaC" { 8 } else { 0 }
+        if t.private.len() < at + 34 { fail Problem { message: "FLAC: invalid stream information" } }
+        let _ = ffp_flac(mut s, t.private[at..at + 34])?
+    } else if s.codec == "mp3" {
+        if t.frames.is_empty() { fail Problem { message: "no audio frames" } }
+        let .Some(f) = ffp_mp3(ffp_mkv_start(fd, t, 0, 4)?, 0) else { fail Problem { message: "MP3: bad frame header" } }
+        s.mp3(f)
+        each = f.samples
+    } else {
+        if ffp_long_name(s.codec) == s.codec || t.channels > 64 { fail Problem { message: "Matroska sound with ${t.bit_depth} bits is not supported" } }
+        s.pcm(s.codec[4..s.codec.len()], t.rate, t.channels)
+    }
+    if s.rate == 0 { fail Problem { message: "audio without a sampling frequency" } }
+    s.padding = ffp_scaled(t.delay_ns, s.rate, 1000000000)
+    each
+}
+
+/// Adds the packets of a track with the times FFmpeg gives them.
+priv fn ffp_mkv_packets(mut s: FfpStream, t: mkvread.MkvTrack, places: [u64], each: u64, scale: u64, fd: std.os.Fd) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let delay = ffp_scaled(t.delay_ns, 1, scale).to_i64()
+    let recent: Vec<i64> = []
+    for i in 0..t.frames.len() {
+        let f = t.frames[i]
+        let shown = (f.time_ns / scale).to_i64() - delay
+        let p = FfpPacket { pts: .Some(shown), dts: .Some(shown), duration: ffp_scaled(f.duration_ns, 1, scale), size: f.size + t.strip.len(), at: .Some(places[i]), key: f.key }
+        if s.kind == "video" && s.reorder > 0 {
+            // Decoding times are the shown times put in order, once enough have been seen.
+            let k = recent.len()
+            recent.push(shown)
+            while k > 0 && recent[k - 1] > recent[k] { let x = recent[k - 1]; recent[k - 1] = recent[k]; recent[k] = x; k -= 1 }
+            p.dts = .None
+            if recent.len() > s.reorder { p.dts = .Some(recent.remove(0) ?? 0) }
+        }
+        if s.kind == "audio" {
+            if p.duration == 0 || (s.codec == "mp3" && each > 0) {
+                let n = if each > 0 { each } else if s.codec == "opus" { ffp_opus_samples(ffp_mkv_start(fd, t, i, 2)?) }
+                    else if s.codec == "flac" { ffp_flac_samples(ffp_mkv_start(fd, t, i, 16)?) } else { p.size * 8 / std.num.max(s.bits * s.channels, 1) }
+                p.duration = (n.to_f64() * 1000000000.0 / s.rate.to_f64() / scale.to_f64()).to_u64()
+            }
+            if i == 0 { p.skip = s.padding }
+            p.drop = ffp_scaled(f.discard_ns, s.rate, 1000000000)
+        }
+        s.packet(p)?
+    }
+    if !s.packets.is_empty() {
+        let first = s.packets[0].pts ?? 0
+        s.start = .Some(if s.kind == "audio" && s.padding > 0 { first + ffp_scaled(s.padding, 1000000000 / scale, s.rate).to_i64() } else { first })
+    }
+}
+
+/// Reads a Matroska or WebM file.
+fn ffp_mkv(path: str, file: u64) -> FfpFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = ffp_mkv_headers(fd, file)?
+    let c = FfpFile { name: "matroska,webm", long: "Matroska / WebM", streams: [], length: .Some(head.length / 1000) }
+    if head.length == 0 { c.length = .None }
+    if head.tracks.is_empty() { fail Problem { message: "Matroska: no tracks" } }
+    if !head.title.is_empty() { ffp_put_tag(mut c.tags, "title", head.title) }
+    if !head.made.is_empty() { ffp_put_tag(mut c.tags, "creation_time", head.made) }
+    for one in head.tags { if one.0 == 0 { ffp_put_tag(mut c.tags, one.1, one.2) } }
+    for h in head.tracks {
+        let t = h.base
+        let kind = match t.kind { 1 => "video", 2 => "audio", 17 => "subtitle", _ => "" }
+        if kind.is_empty() { fail Problem { message: "Matroska track type ${t.kind} is not supported" } }
+        let s = ffp_stream(kind, ffp_mkv_codec(t)?)
+        s.tick = ffp_reduce(head.scale, 1000000000, 0x7FFF_FFFF)
+        let each: u64 = 0
+        s.default = h.default
+        s.forced = h.forced
+        if h.language != "und" && !h.language.is_empty() { s.tag_text("language", h.language) }
+        if !h.name.is_empty() { s.tag_text("title", h.name) }
+        for one in head.tags { if one.0 != 0 && one.0 == h.uid { ffp_put_tag(mut s.tags, one.1, one.2) } }
+        if kind == "video" { ffp_mkv_picture(mut s, t, h, fd)? }
+        if kind == "audio" { each = ffp_mkv_sound(mut s, t, fd)? }
+        if kind == "subtitle" { s.extradata = t.private.len() }
+        ffp_mkv_packets(mut s, t, h.places, each, head.scale, fd)?
+        c.streams.push(move s)
+    }
+    ffp_mkv_text(mut c, head.length, head.scale)
+    c.order = std.mem.replace(mut head.order, [])
+    c
+}
+
+/// Subtitles next to pictures or sound: FFmpeg stops looking before it reaches one and gives the
+/// stream the start and length of the file.
+priv fn ffp_mkv_text(mut c: FfpFile, length: u64, scale: u64) {
+    let least: Option<i64> = .None
+    for s in c.streams { if s.kind != "subtitle" { if s.start is .Some(at) { least = .Some(std.num.min(least ?? at, at)) } } }
+    let .Some(at) = least else { return }
+    for i in 0..c.streams.len() {
+        if c.streams[i].kind != "subtitle" { continue }
+        c.streams[i].start = .Some(at)
+        if length > 0 { c.streams[i].length = .Some(length / scale) }
+    }
+}
