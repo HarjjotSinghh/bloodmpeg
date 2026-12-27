@@ -129,6 +129,26 @@ def both(tmp, name, src, *flags):
 
 # ---------------------------------------------------------------- tests
 
+def test_playlist_markers(tmp):
+    src = tmp / "markers.mp4"
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=96x64:r=10:d=3.6", *X264, "-g", "10", "-bf", "0", src)
+    for kind in ("mpegts", "fmp4"):
+        for size in (0, 2):
+            ours, theirs = both(tmp, f"markers-{kind}-{size}", src, "-c", "copy", "-hls_time", "1",
+                                "-hls_segment_type", kind, "-hls_flags", "discont_start", "-start_number", "7",
+                                "-hls_list_size", size, "-hls_segment_filename", "DIR/s%d." + ("ts" if kind == "mpegts" else "m4s"))
+            def tags(path):
+                return [line.split(":", 1)[0] if line.startswith("#EXT-X-MAP:") else line
+                        for line in path.read_text().splitlines()
+                        if line.startswith(("#EXT-X-MEDIA-SEQUENCE:", "#EXT-X-DISCONTINUITY", "#EXT-X-MAP:", "#EXTINF:"))]
+            assert tags(ours) == tags(theirs), (tags(ours), tags(theirs))
+            assert tags(ours).count("#EXT-X-DISCONTINUITY") == int(size == 0)
+            assert decoded(ours) == decoded(theirs)
+    out = tmp / "invalid.m3u8"
+    bmpeg("-i", src, "-c", "copy", "-hls_flags", "discont_start+append_list", out, reject="discont_start")
+    assert not out.exists()
+
+
 def test_copy_as_fragmented_mp4(tmp):
     for kind in ("h264", "hevc"):
         for ext in ("mp4", "ts", "mkv"):
