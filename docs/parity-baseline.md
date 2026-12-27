@@ -57,4 +57,15 @@ The original binary rejected all six.
 With FFmpeg 9.1-3+b1, the release build of `b30a457d` passed N02–N18.
 The N01 test failed on the second MP4 segment with two AAC tracks and
 `-reset_timestamps 1`. The compressed packets matched but the decoded
-audio differed. Count N01 only after the entire segment comparison passes.
+audio differed. With the MP4 clock fix in `49668038`, all 30 segment
+comparisons and 19 output and refusal checks passed. This brings the
+verified total across these two builds to **18 of 18**.
+
+The next gap was reproduced against `b30a457d`. The previous binary
+refused listener output. With `49668038`, the FFmpeg caller received
+matching packets, video frames and audio samples at both tested packet
+sizes. Both SRT input suites passed as well.
+
+| ID | Family | Operation | Executable comparison |
+|---|---|---|---|
+| N19 | P038 SRT | Serve unencrypted MPEG-TS to a single SRT caller on Linux | `tests/srt_streams.py` |
