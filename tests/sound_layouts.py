@@ -163,9 +163,9 @@ def omitted_and_replicated_eval():
         exprs = "|".join(f"({'-' if i % 2 else ''}(n+{i + 1})/16)" for i in range(channels))
         cases.append((f"aeval_inferred_{channels}ch", lavfi(f"aevalsrc={exprs}:s=8000:n=3:d=1ms")))
     # Expression replication: 1 <= exprs <= channels repeats the last expression.
-    for layout_name, channels in (("3.0", 3), ("quad", 4), ("5.0", 5), ("5.1(side)", 6), ("6.1", 7), ("7.1", 8)):
+    for layout_name, channels in (("2.1", 3), ("3.0", 3), ("quad", 4), ("5.0", 5), ("5.1(side)", 6), ("6.1", 7), ("7.1", 8)):
         slug = safe_label(layout_name)
-        for count in (1, 2, channels - 1, channels):
+        for count in sorted({1, 2, channels - 1, channels}):
             exprs = "|".join(f"(n+{i + 1})/16" for i in range(count))
             cases.append((f"aeval_rep_{slug}_{count}", lavfi(f"aevalsrc={exprs}:c={layout_name}:s=8000:n=3:d=1ms")))
     # Full 8 distinct expressions on 7.1 with time-varying functions.
