@@ -1,0 +1,341 @@
+namespace app
+
+// Files with one stream of pictures or text for ffprobe's output: Y4M, IVF, raw H.264 and HEVC,
+// single images, SubRip and WebVTT.
+
+/// The clock FFmpeg gives raw H.264 and HEVC, which have no times.
+priv const FFP_RAW_CLOCK: u64 = 1200000
+
+priv fn ffp_one(name: str, long: str, score: u64, move s: FfpStream) -> FfpFile {
+    FfpFile { name: name.clone(), long: long.clone(), score, streams: [s] }
+}
+
+priv fn ffp_shape(mut s: FfpStream, width: u64, height: u64) {
+    s.width = width
+    s.height = height
+    s.coded_w = width
+    s.coded_h = height
+}
+
+// ---- Y4M and IVF
+
+/// Shows a Y4M file from its header and size, without reading the pictures.
+fn ffp_y4m_file(path: str, size: u64) -> FfpFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.with_capacity(Y4M_HEADER_MAX)
+    std.sys.Fs.read_at(fd, 0, std.num.min(size, Y4M_HEADER_MAX), mut head)?
+    let v = y4m_header(head.into_vec())?
+    let s = ffp_stream("video", "rawvideo")
+    ffp_shape(mut s, v.size.w, v.size.h)
+    s.tag = ffp_tag("I420")
+    s.pix = "yuv420p"
+    s.sar = ProbeRatio { num: 1, den: 1 }
+    s.chroma = "left"
+    s.order = "progressive"
+    s.tick = probe_ratio(v.fps_den, v.fps_num)
+    s.r_rate = probe_ratio(v.fps_num, v.fps_den)
+    s.avg_rate = s.r_rate
+    let frame = v.size.w * v.size.h + (v.size.w + 1) / 2 * ((v.size.h + 1) / 2) * 2
+    let at = v.first
+    while at + 6 + frame <= size {
+        let now = s.packets.len().to_i64()
+        s.packet(FfpPacket { pts: .Some(now), dts: .Some(now), duration: 1, size: frame, at: .Some(at + 6) })?
+        at += 6 + frame
+    }
+    s.start = .Some(0)
+    s.length = .Some(s.packets.len())
+    ffp_one("yuv4mpegpipe", "YUV4MPEG pipe", 100, s)
+}
+
+/// Shows an IVF file with VP9. FFmpeg gives only some packets a duration, depending on how far it
+/// read ahead, so they are left out here.
+fn ffp_ivf_file(data: [u8]) -> FfpFile fails { Problem } {
+    if data.len() < 32 || !ffp_named(data, 0, "DKIF") { fail Problem { message: "IVF: the header is cut short" } }
+    if !ffp_named(data, 8, "VP90") { fail Problem { message: "IVF: only VP9 is supported" } }
+    let rate = ffp_le32(data, 16)
+    let scale = ffp_le32(data, 20)
+    if rate == 0 || scale == 0 { fail Problem { message: "IVF: invalid time base" } }
+    let s = ffp_stream("video", "vp9")
+    let at = std.num.max(ffp_le32(data, 4) >> 16, 32)
+    let step: i64 = 0
+    let last: i64 = 0
+    while at + 12 <= data.len() {
+        let size = ffp_le32(data, at)
+        let high = ffp_le32(data, at + 8)
+        if size == 0 || size > data.len() - at - 12 || high > 0xFFFF { fail Problem { message: "IVF: damaged frame at byte $at" } }
+        let now = (ffp_le32(data, at + 4) | (high << 32)).to_i64()
+        let d = data[at + 12..at + 12 + size]
+        if s.packets.is_empty() { ffp_vp9(mut s, d)?; s.start = .Some(now) }
+        else if now > last && (step == 0 || now - last < step) { step = now - last }
+        last = now
+        s.packet(FfpPacket { pts: .Some(now), dts: .Some(now), size, at: .Some(at), key: ffp_vp9_key(d[0]) })?
+        at += 12 + size
+    }
+    if s.packets.is_empty() { fail Problem { message: "IVF: the file has no pictures" } }
+    s.tag = ffp_tag("VP90")
+    s.tick = probe_ratio(scale, rate)
+    s.sar = ProbeRatio { num: 0, den: 1 }
+    s.frames = ffp_le32(data, 24)
+    if s.frames > 0 { s.length = .Some(s.frames) }
+    if step > 0 { s.avg_rate = ffp_reduce(rate, scale * step.to_u64(), 60000) }
+    s.r_rate = s.avg_rate
+    ffp_one("ivf", "On2 IVF", 98, s)
+}
+
+/// Whether the first byte of a VP9 frame starts a key frame.
+priv fn ffp_vp9_key(first: u8) -> bool {
+    if (first >> 4) & 3 == 3 { return first & 6 == 0 }
+    first & 12 == 0
+}
+
+// ---- Raw H.264 and HEVC
+
+/// Whether this NAL unit starts a picture, once the one before it has a slice.
+priv fn ffp_nal_starts(kind: u64, next: u8, hevc: bool) -> bool {
+    if hevc { return (kind >= 32 && kind <= 35) || kind == 39 || (kind >= 41 && kind <= 44) || (kind >= 48 && kind <= 55) || (kind < 32 && next & 0x80 != 0) }
+    (kind >= 6 && kind <= 9) || ((kind == 1 || kind == 5) && next & 0x80 != 0)
+}
+
+priv fn ffp_nal_slice(kind: u64, hevc: bool) -> bool { if hevc { kind < 32 } else { kind == 1 || kind == 5 } }
+
+/// Whether raw data looks like HEVC: its first parameter set tells the two apart.
+fn ffp_raw_hevc(d: [u8]) -> bool {
+    for at in ffp_marks(d) {
+        if at + 1 >= d.len() { return false }
+        if ffp_nal_kind(d[at], true) == 32 && d[at + 1] == 1 { return true }
+        if ffp_nal_kind(d[at], false) == 7 { return false }
+    }
+    false
+}
+
+/// Shows a raw H.264 or HEVC file. Like FFmpeg this gives packets no times.
+fn ffp_raw_file(data: [u8], hevc: bool) -> FfpFile fails { Problem } {
+    let name = if hevc { "hevc" } else { "h264" }
+    let marks = ffp_marks(data)
+    let s = ffp_stream("video", name)
+    let described = false
+    let one: u64 = FFP_RAW_CLOCK / 25
+    let from: u64 = 0
+    let begun: u64 = 0
+    let slice = false
+    for i in 0..marks.len() + 1 {
+        let at = if i < marks.len() { marks[i] } else { data.len() }
+        if i < marks.len() {
+            if at + 2 >= data.len() { continue }
+            let kind = ffp_nal_kind(data[at], hevc)
+            let starts = ffp_nal_starts(kind, data[at + (if hevc { 2u64 } else { 1 })], hevc)
+            if !slice || !starts { if ffp_nal_slice(kind, hevc) { slice = true }; continue }
+            slice = ffp_nal_slice(kind, hevc)
+        } else if !slice { break }
+        // A start code may have a zero before it, which belongs to the picture it starts.
+        let end = if i == marks.len() { at } else if at >= 4 && data[at - 4] == 0 { at - 4 } else { at - 3 }
+        let p = ffp_picture(data, marks, from, i, hevc)
+        if !described && p.sps > 0 {
+            let (_, rate) = ffp_annexb(mut s, data, p, hevc)?
+            described = true
+            if rate.num > 0 {
+                one = FFP_RAW_CLOCK * rate.den / rate.num
+                s.r_rate = if hevc { rate } else { probe_ratio(rate.num * 2, rate.den) }
+            }
+        }
+        s.packet(FfpPacket { duration: one, size: end - begun, at: .Some(begun), key: p.key })?
+        from = i
+        begun = end
+    }
+    if !described { fail Problem { message: "raw $name: no picture with a sequence header found" } }
+    s.tick = ProbeRatio { num: 1, den: FFP_RAW_CLOCK }
+    s.avg_rate = ProbeRatio { num: 25, den: 1 }
+    if s.r_rate.num == 0 { s.r_rate = ProbeRatio { num: if hevc { 25 } else { 50 }, den: 1 } }
+    if hevc { s.order = "" }
+    let c = ffp_one(name, if hevc { "raw HEVC video" } else { "raw H.264 video" }, 51, s)
+    c.timed = false
+    c
+}
+
+// ---- Images
+
+/// Fills in what every single image has and wraps it up.
+priv fn ffp_image(name: str, long: str, score: u64, move s: FfpStream, size: u64) -> FfpFile fails { Problem } {
+    let whole = name == "image2"
+    s.tick = ProbeRatio { num: 1, den: 25 }
+    s.r_rate = ProbeRatio { num: 25, den: 1 }
+    s.avg_rate = s.r_rate
+    s.packet(FfpPacket { pts: .Some(0), dts: .Some(0), duration: 1, size, at: if whole { .None } else { .Some(0) } })?
+    if whole { s.start = .Some(0); s.length = .Some(1) }
+    ffp_one(name, long, score, s)
+}
+
+fn ffp_png_file(data: [u8]) -> FfpFile fails { Problem } {
+    if data.len() < 33 || !ffp_named(data, 12, "IHDR") { fail Problem { message: "PNG: the header is missing" } }
+    let s = ffp_stream("video", "png")
+    ffp_shape(mut s, ffp_be(data, 16, 4), ffp_be(data, 20, 4))
+    if s.width == 0 || s.height == 0 || s.width > 0x7FFF_FFFF || s.height > 0x7FFF_FFFF { fail Problem { message: "PNG: invalid size" } }
+    let depth = data[24].to_u64()
+    let kind = data[25].to_u64()
+    let clear = false
+    let at: u64 = 33
+    while at + 12 <= data.len() && !ffp_named(data, at + 4, "IDAT") {
+        let size = ffp_be(data, at, 4)
+        if size > data.len() - at - 12 { fail Problem { message: "PNG: damaged chunk" } }
+        let d = data[at + 8..at + 8 + size]
+        if ffp_named(data, at + 4, "tRNS") { clear = true }
+        if ffp_named(data, at + 4, "pHYs") && size == 9 && ffp_be(d, 0, 4) > 0 && ffp_be(d, 4, 4) > 0 { s.sar = ffp_reduce(ffp_be(d, 0, 4), ffp_be(d, 4, 4), 0x7FFF_FFFF) }
+        if ffp_named(data, at + 4, "sRGB") { s.primaries = "bt709"; s.transfer = "iec61966-2-1" }
+        at += 12 + size
+    }
+    s.pix = match (kind, depth) {
+        (0, 1) => if clear { "ya8" } else { "monob" },
+        (0, 2) | (0, 4) | (0, 8) => if clear { "ya8" } else { "gray" },
+        (0, 16) => if clear { "ya16be" } else { "gray16be" },
+        (2, 8) => if clear { "rgba" } else { "rgb24" },
+        (2, 16) => if clear { "rgba64be" } else { "rgb48be" },
+        (3, 1) | (3, 2) | (3, 4) | (3, 8) => "pal8",
+        (4, 8) => "ya8",
+        (4, 16) => "ya16be",
+        (6, 8) => "rgba",
+        (6, 16) => "rgba64be",
+        _ => fail Problem { message: "PNG: invalid colour type" },
+    }
+    s.range = "pc"
+    s.space = "gbr"
+    ffp_image("png_pipe", "piped png sequence", 99, s, data.len())?
+}
+
+fn ffp_jpeg_file(data: [u8]) -> FfpFile fails { Problem } {
+    let s = ffp_stream("video", "mjpeg")
+    let at: u64 = 2
+    while s.width == 0 {
+        while at < data.len() && data[at] == 0xFF { at += 1 }
+        if at + 3 > data.len() { fail Problem { message: "JPEG: the header is missing" } }
+        let kind = data[at]
+        let size = ffp_be(data, at + 1, 2)
+        if size < 2 || size > data.len() - at - 1 { fail Problem { message: "JPEG: damaged header" } }
+        let d = data[at + 3..at + 1 + size]
+        at += 1 + size
+        if at < data.len() && data[at] != 0xFF { fail Problem { message: "JPEG: damaged header" } }
+        if kind == 0xE0 && d.len() >= 12 && ffp_named(d, 0, "JFIF") {
+            let across = ffp_be(d, 8, 2)
+            let down = ffp_be(d, 10, 2)
+            if across > 0 && down > 0 { s.sar = probe_ratio(across, down) }
+        }
+        if kind == 0xDA { fail Problem { message: "JPEG: the frame header is missing" } }
+        if kind == 0xC0 || kind == 0xC1 || kind == 0xC2 { ffp_jpeg_frame(mut s, kind, d)? }
+        else if kind >= 0xC3 && kind <= 0xCF && kind != 0xC4 && kind != 0xC8 && kind != 0xCC { fail Problem { message: "JPEG: this kind of coding is not supported" } }
+    }
+    ffp_image("image2", "image2 sequence", 50, s, data.len())?
+}
+
+priv fn ffp_jpeg_frame(mut s: FfpStream, kind: u8, d: [u8]) fails { Problem } {
+    let parts = if d.len() < 6 { 0u64 } else { d[5].to_u64() }
+    if (parts != 1 && parts != 3) || d.len() < 6 + parts * 3 || d[0] != 8 { fail Problem { message: "JPEG: only 8-bit grey and YCbCr are supported" } }
+    ffp_shape(mut s, ffp_be(d, 3, 2), ffp_be(d, 1, 2))
+    if s.width == 0 || s.height == 0 { fail Problem { message: "JPEG: invalid size" } }
+    s.profile = if kind == 0xC0 { "Baseline" } else if kind == 0xC1 { "Sequential" } else { "Progressive" }
+    s.range = "pc"
+    s.space = "bt470bg"
+    s.chroma = "center"
+    s.raw_bits = 8
+    if parts == 1 { s.pix = "gray"; return }
+    // Only the ratio of the brightness factors to the colour ones matters.
+    let across = (d[7] >> 4, d[10] >> 4)
+    let down = (d[7] & 15, d[10] & 15)
+    if d[10] != d[13] || across.1 == 0 || down.1 == 0 || across.0 % across.1 != 0 || down.0 % down.1 != 0 {
+        fail Problem { message: "JPEG: this chroma sampling is not supported" }
+    }
+    s.pix = match (across.0 / across.1) * 16 + down.0 / down.1 {
+        0x22 => "yuvj420p", 0x21 => "yuvj422p", 0x12 => "yuvj440p", 0x11 => "yuvj444p", 0x41 => "yuvj411p",
+        _ => fail Problem { message: "JPEG: this chroma sampling is not supported" },
+    }
+}
+
+fn ffp_bmp_file(data: [u8]) -> FfpFile fails { Problem } {
+    if data.len() < 54 || ffp_le32(data, 14) < 40 { fail Problem { message: "BMP: unsupported header" } }
+    let s = ffp_stream("video", "bmp")
+    let down = ffp_le32(data, 22)
+    ffp_shape(mut s, ffp_le32(data, 18), if down > 0x7FFF_FFFF { 0x1_0000_0000 - down } else { down })
+    if s.width == 0 || s.height == 0 || s.width > 0x7FFF_FFFF { fail Problem { message: "BMP: invalid size" } }
+    s.pix = match ffp_le32(data, 28) & 0xFFFF {
+        1 | 4 | 8 => "pal8", 16 => if ffp_le32(data, 30) == 0 || (data.len() >= 62 && ffp_le32(data, 58) == 0x3E0) { "rgb555le" } else { "rgb565le" },
+        24 => "bgr24", 32 => "bgra",
+        _ => fail Problem { message: "BMP: unsupported bit depth" },
+    }
+    ffp_image("bmp_pipe", "piped bmp sequence", 51, s, data.len())?
+}
+
+/// The next number of a PNM header, after spaces and comments, and where it ends.
+priv fn ffp_pnm_number(d: [u8], at: u64) -> (u64, u64) fails { Problem } {
+    let i = at
+    while i < d.len() && (d[i] <= 32 || d[i] == 35) {
+        if d[i] == 35 { while i < d.len() && d[i] != 10 { i += 1 } } else { i += 1 }
+    }
+    let value: u64 = 0
+    let from = i
+    while i < d.len() && d[i] >= 48 && d[i] <= 57 && i - from < 9 { value = value * 10 + (d[i] - 48).to_u64(); i += 1 }
+    if i == from || value == 0 { fail Problem { message: "PNM: invalid header" } }
+    (value, i)
+}
+
+fn ffp_pnm_file(data: [u8]) -> FfpFile fails { Problem } {
+    let kind = data[1]
+    let grey = kind == 50 || kind == 53
+    let name = if grey { "pgm" } else { "ppm" }
+    let (width, a) = ffp_pnm_number(data, 2)?
+    let (height, b) = ffp_pnm_number(data, a)?
+    let (most, _) = ffp_pnm_number(data, b)?
+    let s = ffp_stream("video", name)
+    ffp_shape(mut s, width, height)
+    s.pix = if most > 255 { if grey { "gray16be" } else { "rgb48be" } } else if grey { "gray" } else { "rgb24" }
+    ffp_image("${name}_pipe", "piped $name sequence", 52, s, data.len())?
+}
+
+// ---- Subtitles
+
+/// The line that starts at `at`, without its end, and where the next one starts.
+priv fn ffp_line(d: [u8], at: u64) -> (u64, u64) {
+    let end = at
+    while end < d.len() && d[end] != 10 { end += 1 }
+    let next = std.num.min(end + 1, d.len())
+    if end > at && d[end - 1] == 13 { end -= 1 }
+    (end, next)
+}
+
+/// Shows a SubRip or WebVTT file. The settings and names of WebVTT cues are not shown.
+fn ffp_text_file(data: [u8], vtt: bool) -> FfpFile fails { Problem } {
+    let s = ffp_stream("subtitle", if vtt { "webvtt" } else { "subrip" })
+    let at: u64 = 0
+    while at < data.len() {
+        let begun = at
+        let (end, next) = ffp_line(data, at)
+        at = next
+        let line = ffp_text(data[begun..end])
+        let .Some(cue) = sub_timing(line) else { continue }
+        let size: u64 = 0
+        let first = at
+        while at < data.len() {
+            let (stop, after) = ffp_line(data, at)
+            if stop == at { at = after; break }
+            size += stop - at + (if at > first { 1u64 } else { 0 })
+            at = after
+        }
+        if cue.end < cue.start || cue.end > 0xFFFF_FFFF_FFFF { fail Problem { message: "subtitles: invalid times at byte $begun" } }
+        let now = cue.start.to_i64()
+        s.packet(FfpPacket { pts: .Some(now), dts: .Some(now), duration: cue.end - cue.start, size, at: .Some(if vtt { at } else { begun }) })?
+    }
+    if s.packets.is_empty() { fail Problem { message: "subtitles: no cues found" } }
+    s.packets = ffp_by_time(s.packets)
+    s.start = s.packets[0].pts
+    let c = ffp_one(if vtt { "webvtt" } else { "srt" }, if vtt { "WebVTT subtitle" } else { "SubRip subtitle" }, 100, s)
+    c.timed = false
+    c
+}
+
+/// Cues in order of time, and in the file's order when they start together.
+priv fn ffp_by_time(packets: [FfpPacket]) -> Vec<FfpPacket> {
+    let keys: Vec<u64> = []
+    for i in 0..packets.len() { keys.push((std.num.min((packets[i].pts ?? 0).to_u64(), 0xFF_FFFF_FFFF) << 24) | i) }
+    keys.sort_u64()
+    let out: Vec<FfpPacket> = []
+    for k in keys { out.push(packets[k & 0xFF_FFFF]) }
+    out
+}
