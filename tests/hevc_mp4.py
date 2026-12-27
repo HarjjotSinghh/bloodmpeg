@@ -265,6 +265,21 @@ def check_trailing_units(work, stream, source):
         assert pixels(out) == pixels(source), f"{name}: pixels differ"
 
 
+def check_vps_rate(work, stream):
+    """The VPS says 30 pictures a second and the SPS 25. FFmpeg believes the VPS."""
+    fast = work / "vps_fast.hevc"
+    ffmpeg("-i", str(stream), "-c", "copy", "-bsf:v", "hevc_metadata=tick_rate=30:num_ticks_poc_diff_one=1", "-f", "hevc", str(fast))
+    slow_sps = next(u for u in nal_units(stream.read_bytes()) if u[0] >> 1 == 33)
+    units = [slow_sps if u[0] >> 1 == 33 else u for u in nal_units(fast.read_bytes())]
+    path, out, ref = work / "vps_rate.hevc", work / "vps_rate.mp4", work / "vps_rate.ref.mp4"
+    path.write_bytes(b"".join(b"\0\0\0\1" + u for u in units))
+    bmpeg("-i", str(path), "-c", "copy", str(out))
+    ffmpeg("-i", str(path), "-c", "copy", str(ref))
+    mine, theirs = [p["duration"] for p in probe(out)[1]], [p["duration"] for p in probe(ref)[1]]
+    assert close(mine, theirs), (mine[:3], theirs[:3])
+    assert abs(theirs[0] - Fraction(1, 30)) < Fraction(1, 10000), "fixture does not have the rate in its VPS"
+
+
 def ffprobe_ok(path):
     command("ffprobe", "-v", "error", str(path))
 
@@ -411,6 +426,7 @@ def tests(work):
 
     yield "Annex B copy with a separate audio file", stream_with_audio
     yield "Annex B copy with units after the last picture", lambda: check_trailing_units(work, streams["s_bframes"], ordered)
+    yield "Annex B copy with the rate in the VPS", lambda: check_vps_rate(work, streams["s_plain"])
     yield "refusals", lambda: check_refusals(work, ordered, hvc1, streams["s_bframes"])
 
 
