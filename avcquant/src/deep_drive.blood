@@ -31,7 +31,10 @@ pub fn Encoder.push_tasks(mut e: Encoder, pixels: [u8], time: i64) -> Vec<Coded>
     if e.deep.depth == 0 { return e.push(pixels, time)? }
     if pixels.len() != e.width * e.height * 3 / 2 { fail Error { reason: "picture size does not match the H.264 encoder" } }
     let source = pad(pixels, e.width, e.height, e.w, e.h)
-    e.deep.ahead.waiting.push(DeepView { source: move source, time, small: DeepFrame.none().luma, offsets: [], intra: [], inter: [], sides: [], past: [], future: [] })
+    e.deep.ahead.waiting.push(DeepView {
+        source: move source, time, small: DeepFrame.none().luma, offsets: [], intra: [], inter: [], sides: [], past: [], future: []
+        one: DeepFound.none(), second: DeepFound.none(), mid: DeepFound.none()
+    })
     let out: Vec<Coded> = []
     e.advance(false, mut out)?
     out
@@ -72,10 +75,11 @@ priv fn Encoder.gather(mut e: Encoder, last: bool) -> bool needs { std.tasks.Tas
     let taken: Vec<DeepView> = []
     let rest: Vec<DeepView> = []
     for v in move std.mem.take(mut e.deep.ahead.waiting) { if taken.len() < n { taken.push(move v) } else { rest.push(move v) } }
-    if taken[n - 1].intra.is_empty() {
-        let fresh = std.tasks.par_map_dynamic(taken, 1, |v| spec.view(v.source.clone(), v.time, aq))
-        taken = move fresh
-    }
+    let blank: Vec<u64> = []
+    for i in 0..n { if taken[i].intra.is_empty() { blank.push(i) } }
+    let fresh = std.tasks.par_map_dynamic(blank, 1, |i| spec.view(taken[i].source.clone(), taken[i].time, aq))
+    let next: u64 = 0
+    for v in move fresh { taken[blank[next]] = move v; next += 1 }
     if key {
         e.deep.ahead.waiting = move rest
         e.deep.ahead.anchor = std.mem.replace(mut taken[0].small, move DeepFrame.none().luma)
@@ -84,11 +88,12 @@ priv fn Encoder.gather(mut e: Encoder, last: bool) -> bool needs { std.tasks.Tas
         e.deep.ahead.groups.push(DeepGroup { key: true, views: move taken })
         return true
     }
-    let end = e.sort(mut taken)
+    let scene = e.scene(mut taken)
+    let end = if scene == 4 && e.deep.depth > 1 { e.span(mut taken) } else { scene }
+    if end > 0 && (end != 4 || e.deep.depth < 2) { e.sort(mut taken, end) }
     e.deep.ahead.since += end
+    e.deep.ahead.due = scene < n
     if end < n {
-        // A new scene starts inside the group.
-        e.deep.ahead.due = true
         let after: Vec<DeepView> = []
         let before: Vec<DeepView> = []
         for v in move taken { if before.len() < end { before.push(move v) } else { after.push(move v) } }
@@ -113,38 +118,98 @@ priv fn deep_foreign(v: DeepView, f: DeepFound) -> bool {
     inter * 10 > intra * 9 && intra > v.intra.len().to_i64() * 16
 }
 
-/// Compares the pictures of a group with their references. Returns how many belong to the scene.
-priv fn Encoder.sort(e: Encoder, mut taken: Vec<DeepView>) -> u64 needs { std.tasks.Tasks } {
-    let n = taken.len()
+/// Eighths of its cost in the look ahead that a B picture counts for.
+const DEEP_BETWEEN: i64 = 7
+
+/// One prediction to try: a picture of the group from others, where 0 is the last anchor.
+@derive(Copy)
+struct DeepPair {
+    at: u64
+    past: u64
+    future: Option<u64>
+}
+
+priv fn DeepAhead.half(a: DeepAhead, taken: [DeepView], n: u64) -> view Planes { if n == 0 { a.anchor } else { taken[n - 1].small } }
+
+priv fn Encoder.try_pairs(e: Encoder, taken: [DeepView], pairs: [DeepPair]) -> Vec<DeepFound> needs { std.tasks.Tasks } {
     let spec = e.deep.spec
-    let first = spec.compare(taken[n - 1], e.deep.ahead.anchor, e.deep.ahead.anchor, false)
-    let end = n
-    if deep_foreign(taken[n - 1], first) {
-        // Find the picture that differs from the one before it.
-        for i in 0..n {
-            let f = if i == 0 { spec.compare(taken[0], e.deep.ahead.anchor, e.deep.ahead.anchor, false) } else { spec.compare(taken[i], taken[i - 1].small, taken[i - 1].small, false) }
-            if deep_foreign(taken[i], f) { end = i; break }
-        }
-        if end == 0 { return 0 }
-        if end < n { first = spec.compare(taken[end - 1], e.deep.ahead.anchor, e.deep.ahead.anchor, false) }
-    }
-    let places: Vec<u64> = []
-    for i in 0..end - 1 { places.push(i) }
-    let found = std.tasks.par_map_dynamic(places, 1, |i| {
-        let future = if end == 4 && i == 0 { 1u64 } else { end - 1 }
-        if end == 4 && i == 2 { spec.compare(taken[i], taken[1].small, taken[future].small, true) }
-        else { spec.compare(taken[i], e.deep.ahead.anchor, taken[future].small, true) }
+    std.tasks.par_map_dynamic(pairs, 1, |p| {
+        if p.future is .Some(f) { spec.compare(taken[p.at], e.deep.ahead.half(taken, p.past), e.deep.ahead.half(taken, f), true) }
+        else { spec.compare(taken[p.at], e.deep.ahead.half(taken, p.past), e.deep.ahead.half(taken, p.past), false) }
     })
-    found.push(move first)
+}
+/// Returns how many pictures of a group belong to the scene of the last anchor.
+priv fn Encoder.scene(e: Encoder, mut taken: Vec<DeepView>) -> u64 needs { std.tasks.Tasks } {
+    let n = taken.len()
+    if e.deep.depth < 2 {
+        let whole = e.try_pairs(taken, [DeepPair { at: n - 1, past: 0, future: .None }])
+        if !deep_foreign(taken[n - 1], whole[0]) { return n }
+    }
+    let pairs: Vec<DeepPair> = []
+    for i in 0..n { if taken[i].one.inter.is_empty() { pairs.push(DeepPair { at: i, past: i, future: .None }) } }
     let i: u64 = 0
-    for f in move found {
-        taken[i].inter = f.inter
-        taken[i].sides = f.sides
-        taken[i].past = f.past
-        taken[i].future = f.future
+    for f in move e.try_pairs(taken, pairs) {
+        taken[pairs[i].at].one = move f
         i += 1
     }
-    end
+    for k in 0..n { if deep_foreign(taken[k], taken[k].one) { return k } }
+    n
+}
+
+/// Decides how far the next anchor is from the last one, from what four pictures cost with three
+/// B pictures, with one between two anchors, or with none.
+priv fn Encoder.span(e: Encoder, mut taken: Vec<DeepView>) -> u64 needs { std.tasks.Tasks } {
+    let pairs: Vec<DeepPair> = [DeepPair { at: 3, past: 0, future: .None }, DeepPair { at: 1, past: 0, future: .Some(4) }]
+    for i in [1u64, 3] { if taken[i].second.inter.is_empty() { pairs.push(DeepPair { at: i, past: i - 1, future: .None }) } }
+    for i in [0u64, 2] { if taken[i].mid.inter.is_empty() { pairs.push(DeepPair { at: i, past: i, future: .Some(i + 2) }) } }
+    let far = DeepFound.none()
+    let middle = DeepFound.none()
+    let i: u64 = 0
+    for f in move e.try_pairs(taken, pairs) {
+        let at = pairs[i].at
+        if i == 0 { far = move f } else if i == 1 { middle = move f } else if at % 2 == 1 { taken[at].second = move f } else { taken[at].mid = move f }
+        i += 1
+    }
+    // B pictures are coded with fewer bits than they seem to cost.
+    let sides = (taken[0].mid.total() + taken[2].mid.total()) * DEEP_BETWEEN / 8
+    let three = far.total() + middle.total() * DEEP_BETWEEN / 8 + sides
+    let single = taken[1].second.total() + taken[3].second.total() + sides
+    let none = taken[0].one.total() + taken[1].one.total() + taken[2].one.total() + taken[3].one.total()
+    if none < three && none < single {
+        let f = taken[0].one.clone()
+        taken[0].take(move f)
+        return 1
+    }
+    let first = taken[0].mid.clone()
+    taken[0].take(move first)
+    if single < three {
+        let f = taken[1].second.clone()
+        taken[1].take(move f)
+        return 2
+    }
+    let third = taken[2].mid.clone()
+    taken[2].take(move third)
+    taken[1].take(move middle)
+    taken[3].take(move far)
+    4
+}
+
+/// Compares the first `end` pictures of a group with their references.
+priv fn Encoder.sort(e: Encoder, mut taken: Vec<DeepView>, end: u64) needs { std.tasks.Tasks } {
+    if end == 1 && !taken[0].one.inter.is_empty() {
+        let f = taken[0].one.clone()
+        taken[0].take(move f)
+        return
+    }
+    let pairs: Vec<DeepPair> = [DeepPair { at: end - 1, past: 0, future: .None }]
+    for i in 0..end - 1 {
+        pairs.push(DeepPair { at: i, past: if end == 4 && i == 2 { 2 } else { 0 }, future: .Some(if end == 4 && i == 0 { 2 } else { end }) })
+    }
+    let i: u64 = 0
+    for f in move e.try_pairs(taken, pairs) {
+        taken[pairs[i].at].take(move f)
+        i += 1
+    }
 }
 
 /// The QP of a kind of picture before its macroblocks change it.
