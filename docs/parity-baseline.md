@@ -1,0 +1,39 @@
+# Bloodmpeg breadth baseline, 27 December 2026
+
+Use revision `1d16d4fa555552ce4bd3f154daa0548f56c2c731` for all row numbers.
+Number from one in file order at that revision. The inventories overlap, so
+they have separate denominators. The local baseline binary SHA-256 was
+`0da8672990ebb6c49fc74751279db00b9eac5e639d17ea072f4fcb0a4ae55846`.
+The reference was FFmpeg 9.1-3+b1 on Linux.
+
+| Inventory | Stable IDs | What was measured |
+|---|---|---|
+| [Feature list](parity.md) | P001–027 files, P028–038 streaming, P039–060 video codecs, P061–076 audio codecs, P077–109 filters, P110–127 CLI | 71 declared done and 56 partial out of 127. No missing row. |
+| [Workflows](workflows.json) | W001–036 video, W037–054 audio, W055–081 files and streams | 81 labels point to test groups. Some groups cover multiple labels. W006 VideoToolbox has platform-specific code and remains unverified here. |
+| [Recorded benchmarks](benchmarks.json) | B001 copy MP4, B002 flip Y4M, B003 trim H.264, B004 decode H.264 | Four recorded pairs of workloads with eight samples per tool, dated 24 December. The recorded binary differs from this baseline. |
+| Local wider benchmark | X001–007 decode, X008–010 encode, X011–013 filter, X014–016 audio, X017 copy | All 17 produced Bloodmpeg results. Equal recorded digests for X001–004 and X012–013. The X007 ProRes reference failed. Timing or differing digests alone cannot establish parity for the others. |
+
+No entire original task was confirmed to have zero implementation. A test
+group, a refusal or a completed timing run alone cannot establish support.
+These counts describe the inventory, **not a percentage of all FFmpeg functionality**.
+
+## Previously absent commands
+
+The baseline rejected each of the following operations that FFmpeg accepted.
+These are extra checks nested in or adjacent to the families above. Keep
+them separate from the frozen rows, even if the parent row says done.
+
+| ID | Family | Operation | Executable comparison |
+|---|---|---|---|
+| N01 | P015 segmentation | Split a video by reference frame numbers with `-segment_frames` | `tests/segments.py` |
+| N02–03 | P087 audio filters | Add finite silence with `apad` or reinterpret a sample rate with `asetrate` | `tests/audio_filters.py` |
+| N04–05 | P078 video filters | Draw a grid or swap U and V planes | `tests/filters.py` |
+| N06 | P125 subtitles | Export plain SRT or WebVTT captions as LRC | `tests/subtitle_lrc.py` |
+| N07–08 | P066 audio files | Read and write Sun AU audio | `tests/au.py` |
+| N09–10 | P028 HLS | Mark the first discontinuity or write whole-second durations | `tests/hls_fmp4.py` with `playlist_markers` |
+| N11–12 | P023 still pictures | Decode and encode RGB and RGBA QOI files | Pending |
+
+At baseline **0 of these 12** passed. To promote a new result, run the
+comparison against the newly built binary with FFmpeg present. Check the
+decoded data and metadata, including rejection cases. Type checks and
+reference-only runs do not change this count.
