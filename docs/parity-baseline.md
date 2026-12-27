@@ -37,3 +37,17 @@ At baseline **0 of these 12** passed. To promote a new result, run the
 comparison against the newly built binary with FFmpeg present. Check the
 decoded data and metadata, including rejection cases. Type checks and
 reference-only runs do not change this count.
+
+## Additional gaps confirmed against the same baseline
+
+These later probes use the same revision and leave the original inventories
+and first twelve checks unchanged.
+
+| ID | Family | Operation | Executable comparison |
+|---|---|---|---|
+| N13 | P124 probing | Read the first N selected packets with `-read_intervals %+#N` | `tests/ffprobe_output.py` |
+| N14 | P117–118 metadata | Export global tags and movie chapter times with `-f ffmetadata` | `tests/ffmetadata.py` |
+| N15–16 | P096 video sources | Generate 75% and 100% PAL colour bars | `tests/sources.py` |
+| N17–18 | P066 audio files | Read and write uncompressed signed PCM AIFF | `tests/aiff.py` |
+
+The original binary rejected all six. No new binary has been measured yet.
