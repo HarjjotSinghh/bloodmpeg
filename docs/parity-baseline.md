@@ -31,7 +31,7 @@ them separate from the frozen rows, even if the parent row says done.
 | N06 | P125 subtitles | Export plain SRT or WebVTT captions as LRC | `tests/subtitle_lrc.py` |
 | N07–08 | P066 audio files | Read and write Sun AU audio | `tests/au.py` |
 | N09–10 | P028 HLS | Mark the first discontinuity or write whole-second durations | `tests/hls_fmp4.py` with `playlist_markers` |
-| N11–12 | P023 still pictures | Decode and encode RGB and RGBA QOI files | Pending |
+| N11–12 | P023 still pictures | Decode and encode RGB and RGBA QOI files | `tests/qoi.py` |
 
 At baseline **0 of these 12** passed. To promote a new result, run the
 comparison against the newly built binary with FFmpeg present. Check the
