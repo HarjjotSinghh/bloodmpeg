@@ -664,6 +664,7 @@ def rate_filters():
 
 
 def measure_filters():
+    suite("bbox.py")
     suite("measure_filters.py")
 
 
