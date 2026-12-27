@@ -87,6 +87,16 @@ Options that ask for what bmpeg does anyway, such as `-strict experimental`, `-a
 
 `-f null -` reads and filters the input and keeps nothing. Use it to measure with `silencedetect`, `volumedetect`, `ebur128` or `showinfo`, to check that a file decodes, or for the first of two passes.
 
+Use `-f md5` to compare the decoded content of two files. The command writes one checksum for the whole stream. WAV and FLAC samples become signed 16-bit little-endian PCM. Progressive 8-bit YUV420 Y4M contributes only the picture bytes. File headers, tags and frame markers are excluded.
+
+```sh
+bmpeg -i recording.flac -f md5 -
+bmpeg -i recording.wav -f md5 -
+bmpeg -i frames.y4m -f md5 frames.md5
+```
+
+Use one local file and one stream, without cuts, filters or stream copy. Write to a local file, `-` or `pipe:1`. Use the packet options below to inspect compressed packets individually.
+
 `-show_streams`, `-show_format` and `-show_packets` print what ffprobe prints, as `json`, `csv` or `default`. `-select_streams` and `-show_entries` narrow the output. Cover art and HLS input are left out.
 
 To inspect the first three packets of a video track, select the stream before limiting the packet count. The first command prints SHA-256 hashes. The second shows the first packet in hex and ASCII.

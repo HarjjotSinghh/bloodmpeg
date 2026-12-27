@@ -85,3 +85,20 @@ operations against FFmpeg and ffprobe 9.1-3+b1. The two runs used the
 same executable and covered 15 test groups, including only the playlist
 marker case from the HLS group. This is a focused check. The 127 original
 rows and the benchmark inventory above remain unchanged.
+
+## N22 · Decoded-stream checksum muxing
+
+`-f md5` writes one digest for the decoded stream. This is a separate
+output family from the per-packet inspection in N20–21. The original
+127 rows and the benchmark inventory are unchanged.
+
+The `ff4f3644` binary rejected both FLAC and Y4M with
+`unsupported pipe format`. On Linux the `d1548a19` binary passed
+[the MD5 comparison](../tests/md5_output.py) against FFmpeg and ffprobe
+9.1-3+b1. All 15 results across stdout, `pipe:1` and local files matched.
+The test also checks the hashes of raw decoded bytes, five stream
+descriptions, overwrite behavior and eight refusals. A tagged WAV and a
+FLAC with identical samples produced the same digest.
+
+Coverage is limited to a single unfiltered local WAV, FLAC or progressive
+8-bit YUV420 Y4M stream. Stream copy and mixed audio/video are unsupported.
