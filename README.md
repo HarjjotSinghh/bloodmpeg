@@ -10,6 +10,7 @@
 bmpeg -i clip.mov -c copy clip.mkv
 bmpeg -i clip.mp4 -ss 2 -t 5 -vf scale=640:-2 -crf 23 -preset medium small.mp4
 bmpeg -i clip.mp4 -i logo.png -filter_complex "overlay=20:20" out.mp4
+bmpeg -i clip.mp4 -vf framestep=3 -an -c:v ffv1 sampled.mkv
 bmpeg -i clip.mp4 -vn audio.wav
 bmpeg -show_streams -of json clip.mp4
 ```
@@ -24,7 +25,7 @@ bmpeg -show_streams -of json clip.mp4
 
 [The parity list](docs/parity.md) names the test and scope of each feature. **Complete** means the default suite compares that scope against FFmpeg. **Partial** means the tested cases work with documented limits.
 
-[24 additional operations](docs/parity-baseline.md#previously-absent-commands) passed focused comparisons across several Linux builds. These overlap existing features, so they are counted separately. Recent additions include packet dumps, whole-stream MD5 and SHA-256, and 8-bit and 16-bit TIFF output.
+[25 additional operations](docs/parity-baseline.md#previously-absent-commands) passed focused comparisons across several Linux builds. These overlap existing features, so they are counted separately. Recent additions include whole-stream MD5 and SHA-256, 8-bit and 16-bit TIFF output, and [frame selection with `framestep`](docs/parity-baseline.md#n25--select-every-nth-frame).
 
 ## What works
 

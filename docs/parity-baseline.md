@@ -139,3 +139,24 @@ PCM, or one progressive 8-bit YUV420 Y4M stream. Output goes to `-`,
 `pipe:1` or a local file. Other hash algorithms under `-f hash`, stream
 copy, cuts, filters and mixed streams remain unsupported. This addition
 leaves the frozen benchmark and original 127 feature rows unchanged.
+
+## N25 · Select every Nth frame
+
+The frame selection family (P090) gains `framestep`. Revision `bf9dcbfb`
+refused all three original Y4M commands with an unknown filter error.
+On Linux, `3f5a6839` passed [nine comparisons](../tests/framestep.py)
+against FFmpeg and ffprobe 9.1-3+b1. Every decoded frame matched both the
+reference and the expected input frame. The checks also compared stream
+rates, time bases, packet timestamps and durations.
+
+Seven Y4M cases cover positional and named steps, the default, a step
+longer than the clip, fractional rates, chained steps and trimming.
+A 30000/1001 fps source with step 4 produced 7500/1001 fps. Both `-vf`
+and `-filter_complex` converted an H.264 MP4 to FFV1 in Matroska.
+Both programs rejected zero, a negative step, a malformed value and an
+unknown option.
+
+Use a positive integer up to 2147483647. A reduced output rate denominator
+above 1000000 and timeline `enable` expressions are unsupported. The tests
+cover constant-rate inputs. This addition leaves the 127 rows and the
+benchmark workloads unchanged.
