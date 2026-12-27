@@ -660,6 +660,7 @@ def more_filters():
 
 def rate_filters():
     suite("rate_filters.py")
+    suite("framestep.py")
 
 
 def measure_filters():
