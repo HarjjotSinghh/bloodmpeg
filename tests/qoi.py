@@ -51,6 +51,14 @@ def main(tmp):
         decoded = source.with_suffix(".png")
         run(source, decoded)
         check(decoded, "png", fmt, w, h, pixels)
+        encoded = tmp / ("out-" + source.name)
+        run(decoded, encoded)
+        check(encoded, "qoi", fmt, w, h, pixels)
+        assert encoded.read_bytes()[:14] == source.read_bytes()[:14]
+
+    gray = tmp / "gray.pgm"
+    gray.write_bytes(b"P5\n1 1\n255\nA")
+    run(gray, tmp / "gray.qoi", reject=True)
 
     one = (tmp / "rgb24-0.qoi").read_bytes()
     for i, bad in enumerate([one[:13], one[:-1], one[:-8] + bytes(8), one[:4] + bytes(4) + one[8:],
@@ -61,7 +69,7 @@ def main(tmp):
         src = tmp / f"bad-{i}.qoi"
         src.write_bytes(bad)
         run(src, src.with_suffix(".png"), reject=True)
-    print("QOI decoded pixels, metadata and malformed files passed")
+    print("QOI round-trip pixels, metadata and malformed files passed")
 
 
 if __name__ == "__main__":
