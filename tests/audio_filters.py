@@ -140,6 +140,10 @@ def refuse(label, source, spec):
 def exact_cases():
     stereo, mono, negative = work / "s44.wav", work / "m22.wav", work / "neg.wav"
     cases = [
+        (stereo, "apad=pad_len=7"), (mono, "apad=whole_len=34000"),
+        (stereo, "apad=whole_len=10"), (mono, "apad=packet_size=3:pad_len=0"),
+        (stereo, "apad=pad_dur=15ms"), (mono, "apad=whole_dur=1.505"),
+        (stereo, "atrim=end_sample=73,apad=whole_len=80,areverse"),
         # adelay: the output is as long as the input plus the longest delay, in every channel.
         (stereo, "adelay=1000|500"), (stereo, "adelay=100S|0"), (stereo, "adelay=500:all=1"),
         (stereo, "adelay=1000"), (stereo, "adelay=0"), (stereo, "adelay=0.04|0.04"),
@@ -393,6 +397,9 @@ def refusals():
         ("atrim=nonsense=1", "atrim"), ("adelay=abc", "adelay"),
         ("adelay=-3", "adelay"), ("adelay=", "adelay"), ("adelay", "adelay"), ("adelay=5:all=2", "adelay"),
         ("adelay=1.5S", "adelay"),
+        ("apad", "apad"), ("apad=pad_len=-2", "apad"), ("apad=packet_size=0:pad_len=5", "apad"),
+        ("apad=pad_dur=bogus", "apad"), ("apad=whole_len=6:pad_len=1", "apad"),
+        ("apad=pad_len=9223372036854775807", "apad"),
         ("asetpts=PTS+1", "asetpts"), ("asetpts", "asetpts"), ("aresample=0", "aresample"),
         ("aresample=fast", "aresample"), ("aresample=resampler=soxr", "aresample"),
         ("pan", "pan"), ("pan=stereo|c0=c7", "pan"), ("pan=5.1|c0=c0", "pan"), ("pan=mono|c0=c0*", "pan"),
