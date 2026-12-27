@@ -266,7 +266,7 @@ bmpeg -i talk.mp3 -c copy -f segment -segment_time 60 -segment_list parts.csv ta
 
 Use `-segment_wrap 5` to reuse five filenames and `-segment_list_size 5` to keep only the last five entries in the final list. Zero disables either limit. The prefix in `-segment_list_entry_prefix clips/` changes the listed names only. Existing files still require `-y` on the first pass.
 
-A piece starts at the first key picture at or after each multiple of `-segment_time`, or at the times in `-segment_times 5,12.5`. Without `-c copy` the film is encoded once into a temporary file next to the output and then cut.
+A piece starts at the first key picture at or after each multiple of `-segment_time`, or at the times in `-segment_times 5,12.5`. To split by video frame number, use `-segment_frames 60,120` instead. Each cut waits for a keyframe at or after the requested frame. Without `-c copy` the film is encoded once into a temporary file next to the output and then cut.
 
 A graph can also make only sound, for a sound file or a film file without pictures:
 
@@ -406,12 +406,13 @@ HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory
 
 DASH output is a static manifest that appears when everything is written, with fragmented MP4 segments for each stream. `udp://`, `rtp://` and `tcp://` addresses carry MPEG-TS, and a TCP input may also be Matroska or MP4. A UDP or RTP input ends after five seconds of silence. These MPEG-TS outputs are made in full before the first byte is sent.
 
-On x86-64 and arm64 Linux with the system `libsrt-gnutls.so.1.5`, bmpeg sends and receives unencrypted MPEG-TS over SRT. In caller mode it connects to a listener to send or receive. In listener mode it accepts one incoming stream. Start the listener first. Use a numeric IPv4 or bracketed IPv6 address, or `localhost`. Passphrases and rendezvous mode are unsupported.
+On x86-64 and arm64 Linux with the system `libsrt-gnutls.so.1.5`, bmpeg sends and receives unencrypted MPEG-TS over SRT. In caller mode it connects to a listener to send or receive. In listener mode it accepts one caller to send or receive a stream. Start the listener first. Use a numeric IPv4 or bracketed IPv6 address, or `localhost`. Passphrases and rendezvous mode are unsupported.
 
 ```sh
 bmpeg -re -i out/source.mp4 -c copy -f mpegts 'srt://127.0.0.1:9000?mode=caller&pkt_size=1316'
 bmpeg -i 'srt://127.0.0.1:9001?mode=caller&timeout=3000000' -c copy out/received.ts
 bmpeg -i 'srt://127.0.0.1:9002?mode=listener&listen_timeout=5000000' -c copy out/capture.ts
+bmpeg -re -i out/source.mp4 -c copy -f mpegts 'srt://127.0.0.1:9003?mode=listener&listen_timeout=5000000'
 ```
 
 Input is recorded to a temporary file of up to 16 GiB before conversion. By default, recording ends when the peer closes or after five seconds of silence following the first message. Output is prepared in full before sending. Use `pkt_size` or `payload_size` for output in multiples of 188 bytes up to 1316.
