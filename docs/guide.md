@@ -236,6 +236,7 @@ bmpeg -i one.mp4 -i music.wav -filter_complex "[0:v]hflip[v];[0:a][1:a]amix=inpu
 bmpeg -i silent.mp4 -f lavfi -i anullsrc=r=48000:cl=stereo -shortest -c:v copy -c:a aac quiet.mp4
 bmpeg -f lavfi -i testsrc2=s=640x360:d=5 -f lavfi -i sine=440:r=48000:d=5 -c:a aac test.mp4
 bmpeg -f lavfi -i 'aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1' tone.wav
+bmpeg -f lavfi -i 'anoisesrc=color=white:seed=42:amplitude=0.2:d=1' noise.wav
 ```
 
 A list of files joins them without a graph. With `-c copy` nothing is encoded again:
@@ -274,7 +275,7 @@ bmpeg -i one.wav -i two.wav -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1[a]" -m
 bmpeg -i talk.mp4 -i music.wav -filter_complex "[1:a]volume=0.2[m];[0:a][m]amix=inputs=2[a]" -map "[a]" talk.m4a
 ```
 
-Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. The sound sources `sine`, `anullsrc` and `aevalsrc` work in the same two places. bmpeg writes their sound to a temporary WAV file next to the output and removes it afterwards. A source without `d` needs `-t`, `-to` or `-shortest`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
+Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. The sound sources `sine`, `anullsrc`, `aevalsrc` and `anoisesrc` work in the same two places. For repeatable mono white noise, give `anoisesrc` an explicit seed from 0 to 4294967295. The default rate is 48000 Hz and the amplitude ranges from 0 to 1. bmpeg writes their sound to a temporary WAV file next to the output and removes it afterwards. A source without `d` needs `-t`, `-to` or `-shortest`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 To convert to limited range, use `-vf scale=out_range=tv -pix_fmt yuv420p`. The scaler reads the input range from stream metadata and preceding filters. Use `in_range=pc` to override missing or incorrect metadata for full-range samples.
 
@@ -357,9 +358,14 @@ bmpeg -i talk.mp4 -f rawvideo -pix_fmt rgb24 -s 640x360 pipe:1
 bmpeg -framerate 25 -f image2pipe -c:v png -i pipe:0 slides.mp4
 bmpeg -i talk.mp4 -r 1 -f image2pipe -c:v mjpeg pipe:1
 bmpeg -f image2pipe -c:v bmp -framerate 10 -i pipe:0 -c:v ppm -f image2pipe pipe:1
+bmpeg -f image2pipe -c:v pbm -i pipe:0 -pix_fmt gray -f rawvideo pipe:1
 ```
 
+For binary PBM (P4) input, use `-c:v pbm` or let bmpeg detect the format. Each row starts on a byte boundary. The default raw output is 8-bit gray. PBM output and text PBM (P1) input are unavailable in picture pipes.
+
 For concatenated PAM images, use `-f image2pipe -c:v pam` before `-i` or before the output name. Direct PAM copies preserve alpha and 16-bit samples. Keep the same dimensions, channel count and bit depth throughout. Each header can be up to 64 KiB and a complete picture up to 256 MiB.
+
+For one-bit raw input, use `monow` if a zero bit means white or `monob` if it means black. Each row starts at the most significant bit of a new byte. Unfiltered raw copies keep padding bits. Use `-pix_fmt gray` or `-pix_fmt rgb24` for 8-bit output.
 
 The 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. You can also copy packed camera frames in `yuyv422`, `yvyu422` and `uyvy422`, swap their byte order or convert to and from planar `yuv422p`. An odd-width packed row still uses four bytes for its last pair. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
 
@@ -376,16 +382,23 @@ HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory
 
 DASH output is a static manifest that appears when everything is written, with fragmented MP4 segments for each stream. `udp://`, `rtp://` and `tcp://` addresses carry MPEG-TS, and a TCP input may also be Matroska or MP4. A UDP or RTP input ends after five seconds of silence. These MPEG-TS outputs are made in full before the first byte is sent.
 
-On x86-64 and arm64 Linux with the system `libsrt-gnutls.so.1.5`, bmpeg can call an SRT listener to send or receive MPEG-TS. Start the listener first. Use a numeric IPv4 or bracketed IPv6 address, or `localhost`. Only unencrypted caller mode is supported. Listener mode and passphrases are refused.
+On x86-64 and arm64 Linux with the system `libsrt-gnutls.so.1.5`, bmpeg sends and receives unencrypted MPEG-TS over SRT. In caller mode it connects to a listener to send or receive. In listener mode it accepts one incoming stream. Start the listener first. Use a numeric IPv4 or bracketed IPv6 address, or `localhost`. Passphrases and rendezvous mode are unsupported.
 
 ```sh
 bmpeg -re -i out/source.mp4 -c copy -f mpegts 'srt://127.0.0.1:9000?mode=caller&pkt_size=1316'
 bmpeg -i 'srt://127.0.0.1:9001?mode=caller&timeout=3000000' -c copy out/received.ts
+bmpeg -i 'srt://127.0.0.1:9002?mode=listener&listen_timeout=5000000' -c copy out/capture.ts
 ```
 
-Input is recorded to a temporary file of up to 16 GiB before conversion. By default, recording ends when the peer closes or after five seconds of silence following the first message. Output is prepared in full before sending. Use `pkt_size` or `payload_size` for output in multiples of 188 bytes up to 1316. The connection timeout (`connect_timeout`) is in milliseconds. The read or write timeout (`timeout` or `rw_timeout`) is in microseconds. Both have a 10-second maximum. Sending to a peer with latency above two seconds is refused.
+Input is recorded to a temporary file of up to 16 GiB before conversion. By default, recording ends when the peer closes or after five seconds of silence following the first message. Output is prepared in full before sending. Use `pkt_size` or `payload_size` for output in multiples of 188 bytes up to 1316.
+
+Callers use `connect_timeout` in milliseconds. Listeners use `listen_timeout` in microseconds to limit the wait for a caller. The read or write timeout (`timeout` or `rw_timeout`) is in microseconds. Each timeout has a 10-second maximum. Sending to a peer with latency above two seconds is refused.
 
 RTMP sends packets as they are read or encoded. Use `-re` for real-time pacing. Packet copy supports H.264 and HEVC. Live H.264 encoding needs an indexed H.264 MP4 source. RTMP input records a temporary FLV before conversion, up to 16 GiB. Set `-t` for a live source. Put `-listen 1` before the input or output URL to accept a connection. RTMPS is unavailable.
+
+An RTSP camera can advertise up to 16 payload types for each track in its session description. Bloodmpeg uses the first supported type in the advertised order. The camera must send that payload throughout the recording. Bloodmpeg can reassemble an AAC-hbr frame split across several RTP packets.
+
+To request just the picture or sound, put `-allowed_media_types video` or `-allowed_media_types audio` before `-i`. Bloodmpeg skips RTSP SETUP for the other track. The default requests both, as do `audio+video` and `video+audio`.
 
 For a camera that sends H.264 or HEVC with AAC over RTSP, use `bmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/movie -t 5 -c copy out.mp4`. The input is recorded to a temporary file before conversion. Use a local output file. TCP is the default. For unicast UDP use `-rtsp_transport udp` before `-i`. The camera must send each track from the same host as the control connection, using consecutive RTP and RTCP ports. For UDP, bmpeg can put packets back in order and ignore identical duplicates. Each track can hold 32 waiting packets up to 512 KiB in total. Recording stops if a gap lasts 200 ms or a duplicate carries different data. Login and publishing are unavailable.
 
