@@ -11,9 +11,7 @@ from hls_fmp4 import ENV, decoded, same
 from srt_streams import port, source, wait_bound
 
 
-def publish(path, size, receive):
-    n = port()
-    url = f"srt://127.0.0.1:{n}"
+def publish(path, size, url, on_start=None):
     # FFmpeg can close a live SRT output with messages still queued. Send
     # the original TS unchanged via its data muxer, then leave stdin open
     # briefly so the listener drains before closing. Only pad with TS null
@@ -22,39 +20,37 @@ def publish(path, size, receive):
     assert len(data) % 188 == 0
     null = b"\x47\x1f\xff\x10" + b"\xff" * 184
     padding = (-len(data) % size + 2 * size) // 188
-    listener = subprocess.Popen([
+    sender = subprocess.Popen([
         "ffmpeg", "-nostdin", "-v", "error", "-probesize", "32", "-f", "data",
         "-raw_packet_size", str(size), "-i", "pipe:0", "-map", "0:0",
         "-c", "copy", "-flush_packets", "1", "-f", "data",
-        url + f"?mode=listener&listen_timeout=5000000&pkt_size={size}"],
+        url + f"&pkt_size={size}"],
         stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def feed():
-        with listener.stdin as stream:
+        with sender.stdin as stream:
             stream.write(data + null * padding)
             stream.flush()
             time.sleep(0.5)
 
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            writer = pool.submit(feed)
-            try:
-                wait_bound(listener, n)
-                output = path.with_name(f"received-{size}.ts")
-                receive(url, output)
-                writer.result(timeout=3)
-                assert listener.wait(timeout=6) == 0, listener.stderr.read()
-            finally:
-                if listener.poll() is None:
-                    listener.kill()
-                    listener.wait()
-        # same compares packet hashes, flags and relative timestamps, allowing
-        # 1.5 ms for remux time-base rounding. Decoded audio and video are exact.
-        same(output, path)
-        for kind in ("v", "a"):
-            assert decoded(output, kind) == decoded(path, kind), kind
-    finally:
-        listener.stderr.close()
+    with sender, ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(feed)
+        try:
+            if on_start is not None:
+                on_start(sender)
+            assert sender.wait(timeout=8) == 0, sender.stderr.read()
+            writer.result(timeout=3)
+        finally:
+            if sender.poll() is None:
+                sender.kill()
+
+
+def compare(output, path):
+    # Compare every packet and relative timestamp, allowing 1.5 ms for
+    # time-base rounding. Decoded audio and video must match exactly.
+    same(output, path)
+    for kind in ("v", "a"):
+        assert decoded(output, kind) == decoded(path, kind), kind
 
 
 def verify(binary, folder):
@@ -63,7 +59,7 @@ def verify(binary, folder):
                               env=ENV, capture_output=True, timeout=10)
 
     missing = folder / "missing.ts"
-    for query in ("mode=listener", "mode=rendezvous", "passphrase=hidden",
+    for query in ("mode=invalid", "mode=rendezvous", "passphrase=hidden",
                   "timeout=0", "connect_timeout=10001", "unknown=1"):
         result = invoke(f"srt://127.0.0.1:{port()}?{query}", missing)
         assert result.returncode == 1 and b"network" in result.stderr, result
@@ -79,13 +75,19 @@ def verify(binary, folder):
         return
     assert b"cannot connect" in result.stderr, result
 
-    def receive(url, output):
-        result = invoke(url + "?mode=caller&connect_timeout=2000&timeout=3000000", output)
-        assert result.returncode == 0, result
-
     path = source(folder)
     for size in (1316, 376):
-        publish(path, size, receive)
+        n = port()
+        url = f"srt://127.0.0.1:{n}"
+        output = folder / f"received-{size}.ts"
+
+        def receive(listener):
+            wait_bound(listener, n)
+            result = invoke(url + "?mode=caller&connect_timeout=2000&timeout=3000000", output)
+            assert result.returncode == 0, result
+
+        publish(path, size, url + "?mode=listener&listen_timeout=5000000", receive)
+        compare(output, path)
     print("SRT caller input audio/video, absent listener and invalid options passed")
 
 
