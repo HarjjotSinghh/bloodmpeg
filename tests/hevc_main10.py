@@ -331,3 +331,6 @@ print(f"{passed} passed, {len(failures)} failed")
 if failures:
     print("failed:", ", ".join(failures))
     sys.exit(1)
+if not passed:
+    print("no case has a name with any of:", ", ".join(only))
+    sys.exit(1)
