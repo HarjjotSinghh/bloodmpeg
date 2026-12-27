@@ -908,6 +908,7 @@ def stream_choice():
 
 def made_tags():
     suite("made_tags.py")
+    suite("ffmetadata.py")
 
 
 def raw_sound():
