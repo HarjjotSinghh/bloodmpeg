@@ -124,7 +124,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | `-f lavfi` sources | partial | `sources.py`, `sound_sources.py`, `sound_layouts.py` | Pictures: `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2`. Sound sources include `sine`, `anullsrc` and `aevalsrc` with sample number, time and rate. `anullsrc` and `aevalsrc` support all 30 standard 1 to 8 channel FFmpeg layouts with named layouts, `1c` to `8c` counts, speaker lists or decimal/hex masks. The last expression fills any remaining channels of the requested layout. `anoisesrc` generates mono white, pink, brown, blue or violet noise with an explicit seed. No stateful expressions, loops or combined picture and sound in one source text |
 | yadif, bwdif, interlace, tinterlace, setfield, fieldorder | done | `interlace.py` | Exact on yuv420p. `interlace` refuses interlaced input, `fieldorder` refuses odd heights |
 | framerate, thumbnail | done | `rate_filters.py` | Exact on yuv420p |
-| cropdetect, blackdetect, blackframe, freezedetect | done | `measure_filters.py` | `cropdetect`: `mode=black` only |
+| cropdetect, blackdetect, blackframe, freezedetect | done | `measure_filters.py` | `cropdetect` supports `mode=black` only. See [N26](parity-baseline.md#n26--find-bright-regions-with-bbox) for `bbox` reports |
 | psnr, ssim, identity | done | `measure_filters.py` | `ssim` from 15x15 |
 | mpdecimate, decimate | partial | `measure_filters.py` | Inputs that end. No `ppsrc` |
 | showwaves, showwavespic | partial | `measure_filters.py` | Mono and stereo, even sizes up to 4096 |

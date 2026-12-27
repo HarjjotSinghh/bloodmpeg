@@ -160,3 +160,28 @@ Use a positive integer up to 2147483647. A reduced output rate denominator
 above 1000000 and timeline `enable` expressions are unsupported. The tests
 cover constant-rate inputs. This addition leaves the 127 rows and the
 benchmark workloads unchanged.
+
+## N26 · Find bright regions with bbox
+
+The video analysis family (P099) gains `bbox`. For each frame, it reports
+the smallest rectangle around all luma samples strictly above `min_val`
+(default 16). The coordinates include both endpoints. If no sample
+qualifies, the report contains only the frame number and timestamps.
+
+```sh
+bmpeg -i in.mkv -vf bbox=min_val=64 -an -c:v ffv1 out.mkv
+```
+
+Revision `3f5a6839` rejected the filter. On Linux, `4b4b1c75` passed
+[four comparisons](../tests/bbox.py) against FFmpeg and ffprobe 9.1-3+b1.
+The default, `min_val=64`, positional threshold 256 and a graph enabled
+only on frames 1 through 3 matched the reference reports, including
+`crop` and `drawbox` suggestions. The five-frame clip covers empty frames,
+opposite corners and a single bright pixel. Both programs rejected
+thresholds of −1 and 65536 and an unknown option.
+
+The fixture uses 8-bit YUV420 H.264 in Matroska at 25 fps. The FFV1 output
+preserved all decoded pixels. Stream rates, time base, packet timestamps
+and durations matched the reference. The measurements cover stderr reports.
+Y4M graph input and output, higher bit depths and frame metadata export
+are outside this check. The feature count and benchmark workloads stay fixed.
