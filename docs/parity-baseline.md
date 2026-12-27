@@ -102,3 +102,21 @@ FLAC with identical samples produced the same digest.
 
 Coverage is limited to a single unfiltered local WAV, FLAC or progressive
 8-bit YUV420 Y4M stream. Stream copy and mixed audio/video are unsupported.
+
+## N23 · TIFF output
+
+P024 covered TIFF input. N23 adds a writer for a single PackBits-compressed
+picture. The frozen benchmark and the 127 feature rows retain their counts.
+
+The `d1548a19` executable refused all seven original PNG-to-TIFF cases with
+`unknown output format, specify -f`. On Linux, the `2d9562bb` executable
+passed [19 comparisons](../tests/tiff_output.py) against FFmpeg and ffprobe
+9.1-3+b1, including those seven. Decoding both outputs recovered the exact
+source bytes. Stream fields and image tags matched, excluding encoder name
+and storage offsets and lengths. The test checks strip bounds separately.
+
+Both tools rejected a truncated PNG. Bloodmpeg also protected an existing
+file and refused a conflicting codec. Verified inputs cover 8-bit and 16-bit
+gray and RGB with and without alpha. Output uses little-endian classic TIFF
+with interleaved samples. Other compression methods, tiles, multiple pages
+and arbitrary metadata preservation are outside this check.

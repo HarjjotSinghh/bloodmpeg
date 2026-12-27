@@ -175,10 +175,11 @@ bmpeg -i sticker.gif -crf 20 sticker.mp4
 bmpeg -i photo.png -quality 80 photo.webp
 bmpeg -i clip.mp4 -vf fps=10 -loop 0 clip.webp
 bmpeg -i scan.tiff scan.png
+bmpeg -i photo.png -frames:v 1 photo.tiff
 bmpeg -pattern_type glob -framerate 5 -i 'shots/*.png' shots.mp4
 ```
 
-PNG, JPEG, WebP, BMP, PPM, PGM, PAM and GIF work in both directions. TIFF is input only. `palettegen` and `paletteuse` give a GIF its best 256 colors. WebP output takes `-lossless 1`, `-quality` from 0 to 100 and `-compression_level` from 0 to 6, and `-loop 0` repeats an animation without end. Lossless pictures convert to each other at any size and keep 16-bit samples and transparency where the output format can hold them. Video and JPEG need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg. `-frames:v` also ends a video made from pictures.
+PNG, JPEG, WebP, BMP, PPM, PGM, PAM and GIF work in both directions. TIFF output (`.tif` or `.tiff`) uses PackBits compression. Direct PNG conversions preserve 8-bit or 16-bit gray and RGB samples, including alpha. `palettegen` and `paletteuse` give a GIF its best 256 colors. WebP output takes `-lossless 1`, `-quality` from 0 to 100 and `-compression_level` from 0 to 6, and `-loop 0` repeats an animation without end. Lossless pictures convert to each other at any size and keep 16-bit samples and transparency where the output format can hold them. Video and JPEG need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg. `-frames:v` also ends a video made from pictures.
 
 ### Work with other codecs
 
