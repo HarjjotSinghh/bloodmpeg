@@ -1,0 +1,263 @@
+namespace hevcwrite
+
+// One row of coding tree units: every unit is decided on the bench, then written as tokens. A row
+// follows the one above it by two units, as the substreams of the format allow.
+
+/// What a finished unit hands to the row below: its last samples, its last spots and the contexts.
+struct Link {
+    y: Vec<u8>
+    cb: Vec<u8>
+    cr: Vec<u8>
+    spots: Vec<Spot>
+    ctx: [u8; 156]
+}
+
+/// A coded row before the loop filters.
+struct RowOut {
+    y: Vec<u8>
+    cb: Vec<u8>
+    cr: Vec<u8>
+    /// One entry per 8x8 block, row by row.
+    spots: Vec<Spot>
+    /// Filter strengths of the left and top edge of each 8x8 block, two bits per four samples.
+    left: Vec<u8>
+    top: Vec<u8>
+    tokens: Vec<u16>
+    /// Where the tokens of each unit end.
+    ends: Vec<u64>
+    /// The contexts after the second unit, and the row's price in bits times 1024.
+    second: [u8; 156]
+    bits: u64
+}
+
+/// The samples and spots above a row, and the row's place.
+struct Above {
+    y: Vec<u8>
+    cb: Vec<u8>
+    cr: Vec<u8>
+    spots: Vec<Spot>
+}
+
+const NO_PICTURE: i64 = -1000000
+
+/// The picture a motion's list refers to, by its order count.
+@inline
+fn Plan.target(p: Plan, m: Motion, l: u64) -> i64 {
+    if m.r[l] < 0 { NO_PICTURE } else { p.pocs[l][m.r[l].to_u64()] }
+}
+
+@inline
+priv fn far(a: Motion, la: u64, b: Motion, lb: u64) -> bool {
+    std.i64.abs(a.x[la].to_i64() - b.x[lb].to_i64()) >= 4 || std.i64.abs(a.y[la].to_i64() - b.y[lb].to_i64()) >= 4
+}
+
+/// Whether two blocks move differently enough for their edge to be filtered, 8.7.2.4.
+priv fn Plan.moves_apart(p: Plan, a: Motion, b: Motion) -> bool {
+    let a0 = p.target(a, 0)
+    let a1 = p.target(a, 1)
+    let b0 = p.target(b, 0)
+    let b1 = p.target(b, 1)
+    if !((a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0)) { return true }
+    let straight = far(a, 0, b, 0) || far(a, 1, b, 1)
+    let crossed = far(a, 0, b, 1) || far(a, 1, b, 0)
+    if a0 == a1 { return straight && crossed }
+    if a0 == b0 { straight } else { crossed }
+}
+
+/// The strength of two pieces of an edge between the spots `a` and `b`. `bits` are the 4x4 blocks
+/// that meet: of `a` and of `b` for the first piece, then for the second.
+priv fn Plan.strength(p: Plan, a: Spot, b: Spot, bits: [u8; 4]) -> u8 {
+    if a.intra || b.intra { return 0b1010 }
+    if p.moves_apart(a.motion, b.motion) { return 0b0101 }
+    let first: u8 = if (a.full & bits[0]) != 0 || (b.full & bits[1]) != 0 { 1 } else { 0 }
+    let second: u8 = if (a.full & bits[2]) != 0 || (b.full & bits[3]) != 0 { 4 } else { 0 }
+    first | second
+}
+
+const ACROSS: [u8; 4] = [2, 1, 8, 4]
+const DOWN: [u8; 4] = [4, 1, 8, 2]
+
+/// Notes the filter strengths of the edges of every unit.
+priv fn Work.edges(w: Work, p: Plan, mut out: RowOut) {
+    let wide = w.w / 8
+    for u in w.units {
+        let n = (1u64 << u.log2) / 8
+        let half = if u.four && u.log2 > 3 { n / 2 } else { n }
+        for i in 0..n {
+            for k in [0u64, half] {
+                if k == n { continue }
+                let x = u.x + k * 8
+                let y = u.y + i * 8
+                if w.cx + x > 0 {
+                    let q = w.near[spot_at(x.to_i64(), y.to_i64())]
+                    let a = w.near[spot_at(x.to_i64() - 1, y.to_i64())]
+                    out.left[(y / 8) * wide + (w.cx + x) / 8] = p.strength(a, q, ACROSS)
+                }
+                let x = u.x + i * 8
+                let y = u.y + k * 8
+                if w.cy + y > 0 {
+                    let q = w.near[spot_at(x.to_i64(), y.to_i64())]
+                    let a = w.near[spot_at(x.to_i64(), y.to_i64() - 1)]
+                    out.top[(y / 8) * wide + (w.cx + x) / 8] = p.strength(a, q, DOWN)
+                }
+            }
+        }
+    }
+}
+
+/// The quantizer a decoder expects for the group at (x, y), 8.6.1.
+priv fn Work.guess_qp(w: Work, x: u64, y: u64, before: i64) -> i64 {
+    let a = if x > 0 { w.near[spot_at(x.to_i64() - 1, y.to_i64())].qp.to_i64() } else { before }
+    let b = if y > 0 { w.near[spot_at(x.to_i64(), y.to_i64() - 1)].qp.to_i64() } else { before }
+    (a + b + 1) >> 1
+}
+
+/// Writes the block at (x, y) with everything below it as tokens. `next` counts the units.
+priv fn Work.write(mut w: Work, t: Tables, r: Rules, x: u64, y: u64, log2: u64, mut next: u64, mut q: QpState) {
+    if w.cx + x >= w.w || w.cy + y >= w.h { return }
+    let n = 1u64 << log2
+    let fits = w.cx + x + n <= w.w && w.cy + y + n <= w.h
+    if log2 >= 5 {
+        q.guess = w.guess_qp(x, y, q.now)
+        q.told = false
+    }
+    let split = !fits || w.units[next].log2 < log2
+    let (skips, smaller) = w.beside(x, y, 6 - log2)
+    if fits && log2 > 3 { w.coder.bin(C_SPLIT_CU + smaller, if split { 1 } else { 0 }) }
+    if split {
+        let half = n / 2
+        for i in 0..4 { w.write(t, r, x + (i & 1) * half, y + (i >> 1) * half, log2 - 1, mut next, mut q) }
+        return
+    }
+    if log2 >= 5 || (x & 31 == 0 && y & 31 == 0) { q.now = q.guess }
+    let u = w.units[next]
+    w.coder.head(u, r, skips)
+    w.coder.tree(t, w.lev, u, r, mut q, true)
+    for j in 0..n / 8 {
+        for i in 0..n / 8 { w.near[spot_at((x + i * 8).to_i64(), (y + j * 8).to_i64())].qp = q.now.to_i8() }
+    }
+    next += 1
+}
+
+/// Copies `n` samples of `from` at `i` to `to` at `o`, as many as `from` has.
+priv fn bring(from: Vec<u8>, i: u64, mut to: Vec<u8>, o: u64, n: u64) {
+    if i >= from.len() { return }
+    let n = std.num.min(n, from.len() - i)
+    let _ = std.slice.copy_bytes(mut to[o..o + n], from[i..i + n])
+}
+
+/// Puts the source of a unit, and what lies around it, on the bench.
+priv fn Work.enter(mut w: Work, plan: Plan, above: Above, cx: u64) {
+    w.cx = cx
+    w.units.truncate(0)
+    for y in 0..std.num.min(w.h - w.cy, 64) {
+        bring(plan.y, (w.cy + y) * w.w + cx, mut w.src, place(0, 0, y), std.num.min(w.w - cx, 64))
+    }
+    for y in 0..std.num.min((w.h - w.cy) / 2, 32) {
+        let i = (w.cy / 2 + y) * (w.w / 2) + cx / 2
+        let n = std.num.min((w.w - cx) / 2, 32)
+        bring(plan.cb, i, mut w.src, place(1, 0, y), n)
+        bring(plan.cr, i, mut w.src, place(2, 0, y), n)
+    }
+    // The last column of the unit before becomes the one left of this unit.
+    for y in 0..64 { w.rec[LUMA_AT + y * 128 - 1] = w.rec[LUMA_AT + y * 128 + 63] }
+    for c in 1..3 {
+        let at = place(c, 0, 0)
+        for y in 0..32 { w.rec[at + y * 64 - 1] = w.rec[at + y * 64 + 31] }
+    }
+    bring(above.y, cx, mut w.rec, LUMA_AT - 129, 97)
+    bring(above.cb, cx / 2, mut w.rec, CHROMA_AT - 65, 49)
+    bring(above.cr, cx / 2, mut w.rec, CHROMA_AT + CHROMA_NEXT - 65, 49)
+    for y in 0..8 { w.near[(y + 1) * 10] = w.near[(y + 1) * 10 + 8] }
+    for i in 0..10 {
+        w.near[i] = if cx / 8 + i < above.spots.len() { above.spots[cx / 8 + i] } else { NO_SPOT }
+    }
+    for y in 0..16 { w.modes[(y + 1) * 17] = w.modes[(y + 1) * 17 + 16] }
+}
+
+/// Copies the finished unit into the row.
+priv fn Work.leave(w: Work, mut out: RowOut) {
+    let wide = std.num.min(w.w - w.cx, 64)
+    let high = std.num.min(w.h - w.cy, 64)
+    for y in 0..high {
+        let i = place(0, 0, y)
+        let o = y * w.w + w.cx
+        std.slice.copy_bytes(mut out.y[o..o + wide], w.rec[i..i + wide])
+    }
+    for y in 0..high / 2 {
+        let o = y * (w.w / 2) + w.cx / 2
+        let i = place(1, 0, y)
+        std.slice.copy_bytes(mut out.cb[o..o + wide / 2], w.rec[i..i + wide / 2])
+        let i = place(2, 0, y)
+        std.slice.copy_bytes(mut out.cr[o..o + wide / 2], w.rec[i..i + wide / 2])
+    }
+    for y in 0..high / 8 {
+        for x in 0..wide / 8 {
+            out.spots[y * (w.w / 8) + w.cx / 8 + x] = w.near[spot_at((x * 8).to_i64(), (y * 8).to_i64())]
+        }
+    }
+}
+
+/// What the row below needs of the unit on the bench.
+priv fn Work.link(w: Work) -> Link {
+    let i = place(0, 0, 63)
+    let cb = place(1, 0, 31)
+    let cr = place(2, 0, 31)
+    let spots: Vec<Spot> = Vec.with_capacity(8)
+    for x in 0..8 { spots.push(w.near[81 + x]) }
+    Link { y: w.rec[i..i + 64].to_vec(), cb: w.rec[cb..cb + 32].to_vec(), cr: w.rec[cr..cr + 32].to_vec(), spots, ctx: w.coder.ctx }
+}
+
+/// Notes a unit of the row above. Entry 0 of each line is the one left of the picture.
+priv fn Above.add(mut a: Above, l: Link, cx: u64) {
+    bring(l.y, 0, mut a.y, cx + 1, 64)
+    bring(l.cb, 0, mut a.cb, cx / 2 + 1, 32)
+    bring(l.cr, 0, mut a.cr, cx / 2 + 1, 32)
+    for i in 0..8 { a.spots[cx / 8 + 1 + i] = l.spots[i] }
+}
+
+/// Codes row `row` of the picture. `up` brings the units of the row above, `down` takes this row's.
+fn code_row(t: Tables, plan: Plan, up: std.sync.Channel<Link>, down: std.sync.Channel<Link>, row: u64) -> RowOut {
+    let w = Work.make(plan.w, plan.h)
+    w.cy = row * 64
+    let high = std.num.min(plan.h - w.cy, 64)
+    let cells = (plan.w / 8) * (high / 8)
+    let out = RowOut {
+        y: Vec.filled(plan.w * high, 0), cb: Vec.filled(plan.w * high / 4, 0), cr: Vec.filled(plan.w * high / 4, 0),
+        spots: Vec.filled(cells, NO_SPOT), left: Vec.filled(cells, 0), top: Vec.filled(cells, 0), tokens: [], ends: [],
+        second: [0u8; 156], bits: 0
+    }
+    let above = Above {
+        y: Vec.filled(plan.w + 193, 0), cb: Vec.filled(plan.w / 2 + 97, 0), cr: Vec.filled(plan.w / 2 + 97, 0),
+        spots: Vec.filled(plan.w / 8 + 26, NO_SPOT)
+    }
+    let columns = (plan.w + 63) / 64
+    let ctx = first_contexts(plan.rules.kind, plan.slice_qp)
+    let q = QpState { guess: 0, told: false, now: plan.slice_qp }
+    let came: u64 = 0
+    for i in 0..columns {
+        while row > 0 && came < std.num.min(i + 2, columns) {
+            try {
+                let l = std.sync.Channel.recv(up)?
+                above.add(l, came * 64)
+                if came == 1 { ctx = l.ctx }
+            } catch { std.sync.ChannelClosed => { return out } }
+            came += 1
+        }
+        w.enter(plan, above, i * 64)
+        w.coder = Coder.with(ctx, false)
+        let _ = w.decide(t, plan, 0, 0, 6)
+        w.coder = Coder.with(ctx, true)
+        let next: u64 = 0
+        w.write(t, plan.rules, 0, 0, 6, mut next, mut q)
+        ctx = w.coder.ctx
+        out.bits += w.coder.bits
+        for v in w.coder.tokens { out.tokens.push(v) }
+        out.ends.push(out.tokens.len())
+        if i == 1 { out.second = ctx }
+        w.edges(plan, mut out)
+        w.leave(mut out)
+        let _ = std.sync.Channel.send(down, w.link())
+    }
+    out
+}
