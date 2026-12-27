@@ -927,6 +927,7 @@ def raw_video():
 
 def ffprobe_output():
     suite("ffprobe_output.py")
+    suite("ffprobe_payload.py")
 
 
 def sound_copies():
