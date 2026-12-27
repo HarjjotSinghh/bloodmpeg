@@ -226,4 +226,11 @@ refuse("-i", "av.mp4", "-c", "copy", "-frames:v", "5", "bad.mkv", output="bad.mk
 refuse("-i", "av.mp4", "-ss", "18446744073709551615", "bad.mp4", output="bad.mp4")
 refuse("-ss", "999999999", "-i", "av.mp4", "-ss", "999999999", "bad.mp4", output="bad.mp4")
 
+# A bare HEVC stream runs at the rate it gives itself.
+for rate in ["24", "30000/1001", "50"]:
+    name = "hevc" + rate.split("/")[0]
+    ffmpeg("-f", "lavfi", "-i", f"color=gray:s=160x96:r={rate}:d=1,format=yuv420p,geq=lum='16+2.8*N':cb=128:cr=128",
+           "-c:v", "libx265", "-x265-params", "log-level=error", f"{name}.hevc")
+    assert abs(video(same(name, ["-i", f"{name}.hevc"], audio=False))[-1] - (1 - 1 / eval(rate))) < 0.05, rate
+
 print(f"ok: {checks} command line checks")
