@@ -36,20 +36,23 @@ def check():
     subprocess.run(["ffmpeg", "-v", "error", "-f", "u8", "-ar", "8000", "-i", "-", "-c:a", "pcm_u8", "all.wav"],
                    input=bytes(range(256)) + b"end", check=True)
     for name in ("tone.wav", "tone.flac", "tone.aac", "tone.mp3", "film.mp4", "all.wav"):
-        for algorithm in ("md5", "SHA256"):
+        for algorithm in ("md5", "Sha160", "SHA256", "sha384", "SHA512"):
             same(name, "-show_packets", "-show_data_hash", algorithm, "-of", "json")
         same(name, "-show_packets", "-show_data", "-read_intervals", "%+#2", "-of", "json")
     for form in ("default", "csv=p=0", "json"):
         same("film.mp4", "-show_entries", "packet=pts,size,data_hash", "-select_streams", "a:0",
              "-show_data_hash", "sha256", "-read_intervals", "%+#3", "-of", form)
         same("all.wav", "-show_entries", "packet=data,data_hash", "-show_data", "-show_data_hash", "MD5", "-of", form)
+    for tool in ("ffprobe", binary):
+        bad = call(tool, "-show_packets", "-show_data_hash", "sha1", "tone.wav")
+        assert bad.returncode != 0 and bad.stderr, tool
     for args in (["-show_packets", "-show_data_hash", "invalid", "tone.wav"],
                  ["-show_packets", "-show_data", "tone.ogg"],
                  ["-show_packets", "-show_data_hash", "md5", "tone.ogg"],
                  ["-show_packets", "film.mp4", "-show_data_hash"]):
         got = call(binary, *args)
         assert got.returncode == 1 and got.stderr and not got.stdout, (args, got.stderr)
-    print("PASS 24 packet dump and hash comparisons plus 4 refusals")
+    print("PASS 42 packet dump and hash comparisons plus 5 refusals")
 
 
 if __name__ == "__main__":
