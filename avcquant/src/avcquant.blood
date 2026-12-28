@@ -56,6 +56,8 @@ pub struct Encoder {
     keys: u64
     /// Pictures from one IDR picture to the next.
     gop: u64
+    /// Nanoseconds of a picture, or 0 if unknown.
+    frame_ns: u64
     /// Picks the QP of each picture. Otherwise all have the QP `qp`, which is also the PPS's.
     adaptive: bool
     /// Constant rate factor, or -1. Pictures get the QP of the factor, a little less for key
@@ -98,7 +100,7 @@ pub fn Encoder.new(width: u64, height: u64, qp: u64) -> Encoder fails { Error } 
     Encoder {
         width, height, w: cols * 16, h: rows * 16, qp: q
         config: avcc(width, height, cols, rows, level_for(cols, rows), q, false, false)
-        since: 0, keys: 0, gop: KEY_INTERVAL, adaptive: false, crf: -1, aq: 0, cabac: false, effort: 1, rate: Rate.new(1, 1), pic: Picture.new(cols, rows, q)
+        since: 0, keys: 0, gop: KEY_INTERVAL, frame_ns: 0, adaptive: false, crf: -1, aq: 0, cabac: false, effort: 1, rate: Rate.new(1, 1), pic: Picture.new(cols, rows, q)
         level: level_for(cols, rows), bframes: 0, pending: [], count: 0, refnum: 0, poc_ref: 0, poc_old: 0, deep: DeepEngine.idle()
     }
 }
@@ -120,7 +122,7 @@ pub fn Encoder.with_bitrate(width: u64, height: u64, bitrate: u64, frame_ns: u64
     Encoder {
         width, height, w: cols * 16, h: rows * 16, qp: MIDDLE_QP
         config: avcc(width, height, cols, rows, level, MIDDLE_QP, false, false)
-        since: 0, keys: 0, gop: KEY_INTERVAL, adaptive: true, crf: -1, aq: 0, cabac: false, effort: 1, rate: Rate.new(bitrate, frame_ns)
+        since: 0, keys: 0, gop: KEY_INTERVAL, frame_ns, adaptive: true, crf: -1, aq: 100, cabac: false, effort: 1, rate: Rate.new(bitrate, frame_ns)
         pic: Picture.new(cols, rows, MIDDLE_QP)
         level, bframes: 0, pending: [], count: 0, refnum: 0, poc_ref: 0, poc_old: 0, deep: DeepEngine.idle()
     }
@@ -138,8 +140,8 @@ pub fn Encoder.with_crf(width: u64, height: u64, crf: u64) -> Encoder fails { Er
     e
 }
 
-/// Sets the strength of adaptive quantization in an encoder made by `with_crf`, in percent of
-/// x264's default. 0 turns it off.
+/// Sets the strength of adaptive quantization in percent of x264's default. 0 turns it off. It has
+/// an effect in an encoder made by `with_crf`, and in one made by `with_bitrate` after `set_depth`.
 pub fn Encoder.set_aq(mut e: Encoder, percent: u64) fails { Error } {
     if percent > 300 { fail Error { reason: "H.264 AQ strength must be from 0 to 300 percent" } }
     e.aq = percent
@@ -171,34 +173,56 @@ priv fn pad(pixels: [u8], width: u64, height: u64, w: u64, h: u64) -> Vec<u8> {
     out
 }
 
+/// Whether the encoder has got a picture.
+fn Encoder.started(e: Encoder) -> bool { e.count > 0 || e.deep.serial > 0 || !e.deep.ahead.waiting.is_empty() || !e.deep.ahead.groups.is_empty() }
+
+/// Writes the parameter sets for the settings made so far.
+fn Encoder.configure(mut e: Encoder) {
+    let cols = e.w / 16
+    let rows = e.h / 16
+    let b = e.bframes > 0
+    if e.deep.depth == 0 {
+        e.config = avcc(e.width, e.height, cols, rows, e.level, e.qp, b, e.cabac)
+        return
+    }
+    e.deep.reorder = b
+    let room = e.deep.room(e.bframes)
+    e.config = avcc_with(e.width, e.height, cols, rows, level_keeping(e.level, cols * rows, room), e.qp, true, StreamTools {
+        profile: if e.deep.spec.high { 100 } else { 77 }, refs: room
+        delay: if e.bframes > 2 { 2 } else if b { 1 } else { 0 }
+    })
+}
+
 /// Sets the number of B pictures between anchor pictures, from 0 to 3. B pictures turn the stream
 /// into Main profile with reordered output, so pictures come out later than they go in, and
-/// `finish` must end the stream. They need a constant quantizer or rate factor. Call it before the
+/// `finish` must end the stream. With a bitrate they need `set_depth` first. Call it before the
 /// first picture.
 pub fn Encoder.set_bframes(mut e: Encoder, frames: u64) fails { Error } {
     if frames > MOST_BFRAMES { fail Error { reason: "H.264 B pictures between anchors must be from 0 to 3" } }
-    if frames > 0 && e.adaptive { fail Error { reason: "H.264 B pictures need a constant quantizer or rate factor" } }
-    if e.count > 0 { fail Error { reason: "H.264 B pictures must be set before the first picture" } }
+    if frames > 0 && e.adaptive && e.deep.depth == 0 { fail Error { reason: "H.264 B pictures need a constant quantizer or rate factor" } }
+    if e.started() { fail Error { reason: "H.264 B pictures must be set before the first picture" } }
     e.bframes = frames
-    e.config = avcc(e.width, e.height, e.w / 16, e.h / 16, e.level, e.qp, frames > 0, e.cabac)
+    e.configure()
 }
 
 /// Raises the level where pictures of `frame_ns` nanoseconds need a higher one than 60 pictures per
-/// second do. 0 is an unknown rate. Call it before the first picture and before `set_depth`.
+/// second do. 0 is an unknown rate. Call it before the first picture.
 pub fn Encoder.set_rate(mut e: Encoder, frame_ns: u64) fails { Error } {
     if frame_ns == 0 { return }
-    if e.count > 0 || e.deep.depth > 0 { fail Error { reason: "H.264 picture rate must be set before the first picture" } }
+    if e.started() { fail Error { reason: "H.264 picture rate must be set before the first picture" } }
     let cols = e.w / 16
     let rows = e.h / 16
+    e.frame_ns = frame_ns
     e.level = std.num.max(e.level, level_at(cols, rows, cols * rows * 1000000000 / frame_ns, 0))
-    e.config = avcc(e.width, e.height, cols, rows, e.level, e.qp, e.bframes > 0, e.cabac)
+    e.configure()
 }
 
 /// Switches between CAVLC and CABAC, which is Main profile. Call it before the first picture.
 pub fn Encoder.set_cabac(mut e: Encoder, on: bool) fails { Error } {
-    if e.count > 0 { fail Error { reason: "H.264 entropy coding must be set before the first picture" } }
+    if e.started() { fail Error { reason: "H.264 entropy coding must be set before the first picture" } }
+    if !on && e.deep.depth > 0 { fail Error { reason: "H.264 with set_depth needs CABAC" } }
     e.cabac = on
-    e.config = avcc(e.width, e.height, e.w / 16, e.h / 16, e.level, e.qp, e.bframes > 0, on)
+    e.configure()
 }
 
 /// Writes the header of a slice that is a whole picture.
