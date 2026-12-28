@@ -1,4 +1,4 @@
-"""Compare whole-stream MD5, SHA-256, SHA-384 and SHA-512 output and input metadata with FFmpeg and ffprobe."""
+"""Compare whole-stream MD5 and SHA output and input metadata with FFmpeg and ffprobe."""
 import hashlib
 import json
 import os
@@ -22,6 +22,9 @@ def ff(*args):
     return subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-xerror", *args], timeout=30)
 
 
+HASHES = ("md5", "sha160", "sha256", "sha384", "sha512")
+
+
 def compare(path, video=False):
     fields = "codec_name,width,height,pix_fmt" if video else "codec_name,sample_rate,channels"
     probe = ["-show_entries", "stream=" + fields, "-of", "json", path]
@@ -30,12 +33,12 @@ def compare(path, video=False):
     raw = ff("-i", path, "-f", "rawvideo" if video else "s16le", "-")
     extra = ["-map", "0:v:0", "-an", "-c:v", "rawvideo"] if video else ["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le"]
     digests = {}
-    for muxer, algorithm in (("md5", "md5"), ("hash", "sha256"), ("hash", "sha384"), ("hash", "sha512")):
+    for muxer, algorithm in [("md5", "md5")] + [("hash", a) for a in HASHES]:
         base = ["-i", path, "-f", muxer]
-        if algorithm in ("sha384", "sha512"):
+        if muxer == "hash" and algorithm != "sha256":
             base += ["-hash", algorithm]
         expected = ff(*base, "-")
-        assert raw and expected == (algorithm.upper() + "=" + hashlib.new(algorithm, raw).hexdigest() + "\n").encode()
+        assert raw and expected == (algorithm.upper() + "=" + hashlib.new("sha1" if algorithm == "sha160" else algorithm, raw).hexdigest() + "\n").encode()
         assert invoke(*base, "-") == expected, path
         args = ["-i", path, *extra, "-f", muxer]
         if algorithm == "sha256":
@@ -44,7 +47,7 @@ def compare(path, video=False):
         if muxer == "hash":
             args += ["-hash", algorithm.capitalize()]
         assert invoke(*args, "pipe:1") == ff(*args, "pipe:1") == expected, args
-        dest = Path(path + "." + algorithm)
+        dest = Path(f"{path}.{muxer}.{algorithm}")
         assert not invoke(*args, dest)
         assert dest.read_bytes() == expected
         digests[algorithm] = expected
@@ -54,14 +57,14 @@ def compare(path, video=False):
 
 def guards(muxer, algorithm):
     output = ["-f", muxer]
-    if algorithm in ("sha384", "sha512"):
+    if muxer == "hash" and algorithm != "sha256":
         output += ["-hash", algorithm]
     dest = Path("protected." + algorithm)
     dest.write_bytes(b"keep")
     invoke("-i", "tone.flac", *output, dest, fail=True)
     assert dest.read_bytes() == b"keep"
     assert not invoke("-y", "-i", "tone.flac", *output, dest)
-    assert dest.read_bytes() == Path("tone.flac." + algorithm).read_bytes()
+    assert dest.read_bytes() == Path(f"tone.flac.{muxer}.{algorithm}").read_bytes()
     original = Path("same.wav").read_bytes()
     invoke("-y", "-i", "same.wav", *output, "same.wav", fail=True)
     assert Path("same.wav").read_bytes() == original
@@ -88,9 +91,9 @@ def check():
     Path("broken.y4m").write_bytes(Path("film.y4m").read_bytes()[:-1])
     Path("broken.flac").write_bytes(Path("tone.flac").read_bytes()[:-32])
     guards("md5", "md5")
-    for algorithm in ("sha256", "sha384", "sha512"):
+    for algorithm in HASHES:
         guards("hash", algorithm)
-    for name in ("SHA-256", "SHA-384", "SHA-512"):
+    for name in ("sha1", "SHA-256", "SHA-384", "SHA-512"):
         invalid = ["-i", "tone.flac", "-f", "hash", "-hash", name, "-"]
         ref = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *invalid], capture_output=True, timeout=30)
         assert ref.returncode != 0 and not ref.stdout, ref
@@ -98,7 +101,7 @@ def check():
     for option in (["-hash", "sha224"], ["-hash", "sha256", "-hash", "sha512"]):
         invoke("-i", "tone.flac", "-f", "hash", *option, "bad.sha256", fail=True)
         assert not Path("bad.sha256").exists()
-    print("PASS 15 SHA384, 15 SHA512, 20 SHA256 and 15 MD5 outputs, 5 stream probes, overwrite and refusal checks")
+    print("PASS 15 SHA160, 15 SHA384, 15 SHA512, 20 SHA256 and 30 MD5 outputs, 5 stream probes, overwrite and refusal checks")
 
 
 if __name__ == "__main__":
