@@ -1,4 +1,4 @@
-"""Compare whole-stream MD5, SHA-256 and SHA-512 output and input metadata with FFmpeg and ffprobe."""
+"""Compare whole-stream MD5, SHA-256, SHA-384 and SHA-512 output and input metadata with FFmpeg and ffprobe."""
 import hashlib
 import json
 import os
@@ -30,9 +30,9 @@ def compare(path, video=False):
     raw = ff("-i", path, "-f", "rawvideo" if video else "s16le", "-")
     extra = ["-map", "0:v:0", "-an", "-c:v", "rawvideo"] if video else ["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le"]
     digests = {}
-    for muxer, algorithm in (("md5", "md5"), ("hash", "sha256"), ("hash", "sha512")):
+    for muxer, algorithm in (("md5", "md5"), ("hash", "sha256"), ("hash", "sha384"), ("hash", "sha512")):
         base = ["-i", path, "-f", muxer]
-        if algorithm == "sha512":
+        if algorithm in ("sha384", "sha512"):
             base += ["-hash", algorithm]
         expected = ff(*base, "-")
         assert raw and expected == (algorithm.upper() + "=" + hashlib.new(algorithm, raw).hexdigest() + "\n").encode()
@@ -54,7 +54,7 @@ def compare(path, video=False):
 
 def guards(muxer, algorithm):
     output = ["-f", muxer]
-    if algorithm == "sha512":
+    if algorithm in ("sha384", "sha512"):
         output += ["-hash", algorithm]
     dest = Path("protected." + algorithm)
     dest.write_bytes(b"keep")
@@ -88,18 +88,17 @@ def check():
     Path("broken.y4m").write_bytes(Path("film.y4m").read_bytes()[:-1])
     Path("broken.flac").write_bytes(Path("tone.flac").read_bytes()[:-32])
     guards("md5", "md5")
-    guards("hash", "sha256")
-
-    guards("hash", "sha512")
-    for name in ("SHA-256", "SHA-512"):
+    for algorithm in ("sha256", "sha384", "sha512"):
+        guards("hash", algorithm)
+    for name in ("SHA-256", "SHA-384", "SHA-512"):
         invalid = ["-i", "tone.flac", "-f", "hash", "-hash", name, "-"]
         ref = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *invalid], capture_output=True, timeout=30)
         assert ref.returncode != 0 and not ref.stdout, ref
         invoke(*invalid, fail=True)
-    for option in (["-hash", "sha384"], ["-hash", "sha256", "-hash", "sha512"]):
+    for option in (["-hash", "sha224"], ["-hash", "sha256", "-hash", "sha512"]):
         invoke("-i", "tone.flac", "-f", "hash", *option, "bad.sha256", fail=True)
         assert not Path("bad.sha256").exists()
-    print("PASS 15 SHA512, 20 SHA256 and 15 MD5 outputs, 5 stream probes, overwrite and refusal checks")
+    print("PASS 15 SHA384, 15 SHA512, 20 SHA256 and 15 MD5 outputs, 5 stream probes, overwrite and refusal checks")
 
 
 if __name__ == "__main__":
