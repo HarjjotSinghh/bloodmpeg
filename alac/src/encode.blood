@@ -1,0 +1,297 @@
+namespace alac
+
+/// The samples per channel in each packet but the last.
+pub const FRAME: u64 = 4096
+const STEP: u64 = 40
+const START: u64 = 10
+const LONGEST: u64 = 14
+/// Weights are sent in units of 1/512.
+const WEIGHT_SHIFT: u64 = 9
+const ORDERS: [u64; 3] = [4, 8, 12]
+const MOST_ORDER: u64 = 12
+/// Weights beyond this could leave 16 bits as they adapt, which decoders treat differently.
+const MOST_WEIGHT: f64 = 24000.0
+
+/// The elements of each number of channels: 0 is one channel, 1 a pair and 3 the LFE channel.
+const ELEMENTS: [[u64; 5]; 8] = [
+    [0, 0, 0, 0, 0],
+    [1, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0],
+    [0, 1, 0, 0, 0],
+    [0, 1, 1, 0, 0],
+    [0, 1, 1, 3, 0],
+    [0, 1, 1, 0, 3],
+    [0, 1, 1, 1, 3],
+]
+
+/// Collects bits, first bit highest, or only counts them.
+struct Writer { data: Vec<u8>, word: u64, held: u64, dry: bool, count: u64 }
+
+priv fn writer(dry: bool) -> Writer { Writer { data: [], word: 0, held: 0, dry, count: 0 } }
+
+/// Appends the lowest `count` bits of `value`, at most 32, which must fit in them.
+@inline
+priv fn put(mut w: Writer, value: u64, count: u64) {
+    w.count += count
+    if w.dry { return }
+    w.word = w.word << count | value
+    w.held += count
+    while w.held >= 8 {
+        w.held -= 8
+        w.data.push((w.word >> w.held).to_u8())
+        w.word = w.word & ((1u64 << w.held) - 1)
+    }
+}
+
+/// The lowest `bits` bits of `x`.
+@inline
+priv fn cut(x: i64, bits: u64) -> u64 { (x & ((1i64 << bits.to_i64()) - 1)).to_u64() }
+
+/// Encodes a track of 16 or 24-bit samples, packet by packet.
+pub struct Encoder {
+    priv format: Format
+    priv largest: u64
+    priv bytes: u64
+    priv samples: u64
+}
+
+/// Fails for a layout ALAC does not have and for samples of other than 16 or 24 bits.
+pub fn Encoder.new(rate: u64, channels: u64, bits: u64) -> Encoder fails { Error } {
+    if channel_mask(channels) == 0 { fail Error { reason: "ALAC of $channels channels is not supported" } }
+    if bits != 16 && bits != 24 { fail Error { reason: "ALAC encoding takes 16 or 24 bits, not $bits" } }
+    if rate == 0 || rate > 384000 { fail Error { reason: "bad ALAC sample rate $rate" } }
+    let format = Format { frame: FRAME, bits, channels, rate, history_step: STEP, history_start: START, longest: LONGEST }
+    Encoder { format, largest: 0, bytes: 0, samples: 0 }
+}
+
+/// The 24 bytes that describe the track to a decoder. The sizes in it cover the packets so far.
+pub fn Encoder.config(e: Encoder) -> Vec<u8> {
+    let bitrate = if e.samples == 0 { 0 } else { e.bytes * 8 * e.format.rate / e.samples }
+    write_format(e.format, e.largest, bitrate)
+}
+
+/// Encodes 1 to 4096 samples per channel, interleaved in the order of WAV, which must fit the bits
+/// of the format. Every packet but the last must hold 4096.
+pub fn Encoder.encode(mut e: Encoder, samples: [i32]) -> Vec<u8> {
+    let channels = e.format.channels
+    let count = samples.len() / channels
+    assert count >= 1 && count <= FRAME && count * channels == samples.len()
+    let w = writer(false)
+    let seen: [u64; 4] = [0, 0, 0, 0]
+    let done: u64 = 0
+    for kind in ELEMENTS[channels - 1] {
+        if done == channels { break }
+        let width: u64 = if kind == 1 { 2 } else { 1 }
+        let parts = [[samples[i * channels + PLACES[channels - 1][done + c]].to_i64() for i in 0..count] for c in 0..width]
+        put(mut w, kind, 3)
+        put(mut w, seen[kind], 4)
+        seen[kind] += 1
+        write_element(mut w, parts, e.format.bits)
+        done += width
+    }
+    put(mut w, 7, 3)
+    if w.held > 0 { put(mut w, 0, 8 - w.held) }
+    e.largest = std.num.max(e.largest, w.data.len())
+    e.bytes += w.data.len()
+    e.samples += count
+    w.data
+}
+
+/// How a pair is combined: the shift and weight that are sent, and how loud the result seems.
+@derive(Copy)
+struct Stereo { shift: u64, weight: i64, cost: u64 }
+
+/// Chooses between left and right, and their difference with left, with right or with their mean.
+priv fn choose_stereo(left: [i64], right: [i64]) -> Stereo {
+    let sums: [u64; 4] = [0, 0, 0, 0]
+    for i in 2..left.len() {
+        let l = left[i] - 2 * left[i - 1] + left[i - 2]
+        let r = right[i] - 2 * right[i - 1] + right[i - 2]
+        sums[0] += l.abs().to_u64()
+        sums[1] += r.abs().to_u64()
+        sums[2] += (l - r).abs().to_u64()
+        sums[3] += (l + r >> 1).abs().to_u64()
+    }
+    let best = Stereo { shift: 0, weight: 0, cost: sums[0] + sums[1] }
+    for other in [
+        Stereo { shift: 1, weight: 1, cost: sums[3] + sums[2] },
+        Stereo { shift: 0, weight: 1, cost: sums[0] + sums[2] },
+        // The difference shifted this far is 0 or -1, so this is almost the right channel.
+        Stereo { shift: 31, weight: 1, cost: sums[1] + sums[2] },
+    ] { if other.cost < best.cost { best = other } }
+    best
+}
+
+/// Writes one or two channels of `whole` bits after their element's type.
+priv fn write_element(mut w: Writer, parts: Vec<Vec<i64>>, whole: u64) {
+    let count = parts[0].len()
+    let width = parts.len()
+    // Half of the lowest byte of 24-bit samples is noise at best, so it is sent as it is.
+    let low: u64 = if whole == 24 { 8 } else { 0 }
+    let high = [[x >> low.to_i64() for x in part] for part in parts]
+    let bits = whole - low + width - 1
+    let stereo = Stereo { shift: 0, weight: 0, cost: 0 }
+    if width == 2 {
+        stereo = choose_stereo(high[0], high[1])
+        if stereo.weight != 0 {
+            for i in 0..count {
+                let side = high[0][i] - high[1][i]
+                high[0][i] = high[1][i] + (side >> stereo.shift.to_i64())
+                high[1][i] = side
+            }
+        }
+    }
+    let plans = [predict(part, bits) for part in high]
+    let sized: u64 = if count == FRAME { 0 } else { 1 }
+    let size = 16 + low * width * count
+    for plan in plans { size += 16 + 16 * plan.weights.len() + plan.size }
+    put(mut w, 0, 12)
+    put(mut w, sized, 1)
+    let plain = size >= whole * width * count
+    put(mut w, if plain { 0 } else { low / 8 }, 2)
+    put(mut w, if plain { 1 } else { 0 }, 1)
+    if sized == 1 { put(mut w, count, 32) }
+    if plain {
+        for i in 0..count {
+            for part in parts { put(mut w, cut(part[i], whole), whole) }
+        }
+        return
+    }
+    put(mut w, stereo.shift, 8)
+    put(mut w, cut(stereo.weight, 8), 8)
+    for plan in plans {
+        put(mut w, 0, 4)
+        put(mut w, WEIGHT_SHIFT, 4)
+        put(mut w, 4, 3)
+        put(mut w, plan.weights.len(), 5)
+        for weight in plan.weights { put(mut w, cut(weight, 16), 16) }
+    }
+    if low > 0 {
+        for i in 0..count {
+            for part in parts { put(mut w, cut(part[i], low), low) }
+        }
+    }
+    for plan in plans { write_errors(mut w, plan.errors, bits) }
+}
+
+/// A predictor for one channel, the errors it leaves and the bits they take.
+struct Plan { weights: Vec<i64>, errors: Vec<i64>, size: u64 }
+
+/// Tries predictors of a few orders and keeps the one that takes the fewest bits.
+priv fn predict(x: Vec<i64>, bits: u64) -> Plan {
+    let best = plan_with(x, bits, [])
+    if x.len() <= 2 * MOST_ORDER { return best }
+    for weights in find_weights(x) {
+        let next = plan_with(x, bits, weights)
+        if next.size + 16 * next.weights.len() < best.size + 16 * best.weights.len() { best = next }
+    }
+    best
+}
+
+priv fn plan_with(x: Vec<i64>, bits: u64, weights: Vec<i64>) -> Plan {
+    // Coding moves the weights, and the packet holds them as they were before.
+    let moving = weights.clone()
+    let errors = if weights.is_empty() { x.clone() } else { errors_of(x, bits, mut moving) }
+    let counter = writer(true)
+    write_errors(mut counter, errors, bits)
+    Plan { weights: weights.clone(), errors, size: counter.count }
+}
+
+/// The weights of the best linear predictors for each of `ORDERS`, by the Levinson-Durbin recursion
+/// on the windowed signal. Predictors that cannot be sent are left out.
+priv fn find_weights(x: Vec<i64>) -> Vec<Vec<i64>> {
+    let n = x.len()
+    let half = (n - 1).to_f64() / 2.0
+    let windowed = [{
+        let t = (i.to_f64() - half) / (half + 1.0)
+        x[i].to_f64() * (1.0 - t * t)
+    } for i in 0..n]
+    let like = [0.0f64; 13]
+    for lag in 0..MOST_ORDER + 1 {
+        let sum = 0.0
+        for i in lag..n { sum += windowed[i] * windowed[i - lag] }
+        like[lag] = sum
+    }
+    let out: Vec<Vec<i64>> = []
+    if like[0] <= 0.0 { return out }
+    let left = like[0] * (1.0 + 1e-10)
+    let a = [0.0f64; 12]
+    for m in 0..MOST_ORDER {
+        let sum = like[m + 1]
+        for j in 0..m { sum -= a[j] * like[m - j] }
+        let k = sum / left
+        let old = a
+        a[m] = k
+        for j in 0..m { a[j] = old[j] - k * old[m - 1 - j] }
+        left *= 1.0 - k * k
+        if left <= 0.0 { return out }
+        for order in ORDERS {
+            if order != m + 1 { continue }
+            let weights: Vec<i64> = []
+            for j in 0..order {
+                let scaled = std.f64.round(a[j] * 512.0)
+                if std.f64.abs(scaled) < MOST_WEIGHT { weights.push(scaled.to_i64()) }
+            }
+            if weights.len() == order { out.push(weights) }
+        }
+    }
+    out
+}
+
+/// What the prediction that `restore` does leaves of `x`.
+priv fn errors_of(x: Vec<i64>, bits: u64, mut weights: Vec<i64>) -> Vec<i64> {
+    let order = weights.len()
+    let out = x.clone()
+    for i in 1..order + 1 { out[i] = signed(x[i] - x[i - 1], bits) }
+    let half = 1i64 << (WEIGHT_SHIFT - 1).to_i64()
+    for i in order + 1..x.len() {
+        let base = x[i - order - 1]
+        let sum: i64 = 0
+        for j in 0..order { sum += (x[i - 1 - j] - base) * weights[j] }
+        let error = signed(x[i] - base - (signed(sum, 32) + half >> WEIGHT_SHIFT.to_i64()), bits)
+        out[i] = error
+        adapt(x[i - order - 1..i], mut weights, WEIGHT_SHIFT, error)
+    }
+    out
+}
+
+/// Writes prediction errors as adaptive Rice codes, the reverse of `read_errors`.
+priv fn write_errors(mut w: Writer, x: Vec<i64>, bits: u64) {
+    let history = START
+    let odd: u64 = 0
+    let i: u64 = 0
+    while i < x.len() {
+        let k = std.num.min(log2((history >> 9) + 3), LONGEST)
+        let folded = if x[i] < 0 { (-x[i] * 2 - 1).to_u64() } else { (x[i] * 2).to_u64() }
+        write_rice(mut w, folded - odd, k, bits)
+        odd = 0
+        history = if folded > 0xFFFF { 0xFFFF } else { history + folded * STEP - (history * STEP >> 9) }
+        i += 1
+        if history < 128 && i < x.len() {
+            let k = 7 - (if history > 0 { log2(history) } else { 0 }) + (history + 16) / 64
+            let zeros: u64 = 0
+            while i < x.len() && x[i] == 0 {
+                zeros += 1
+                i += 1
+            }
+            write_rice(mut w, zeros, std.num.min(k, LONGEST), 16)
+            odd = 1
+            history = 0
+        }
+    }
+}
+
+@inline
+priv fn write_rice(mut w: Writer, x: u64, k: u64, bits: u64) {
+    let unit = (1u64 << k) - 1
+    let ones = x / unit
+    if ones > 8 {
+        put(mut w, 0x1FF, 9)
+        put(mut w, x, bits)
+        return
+    }
+    put(mut w, (1u64 << (ones + 1)) - 2, ones + 1)
+    if k == 1 { return }
+    let rest = x % unit
+    if rest > 0 { put(mut w, rest + 1, k) } else { put(mut w, 0, k - 1) }
+}
