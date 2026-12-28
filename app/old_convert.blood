@@ -1,0 +1,143 @@
+namespace app
+
+// Conversion of the older formats: which inputs are taken, their sound, and H.264 video in AVI files,
+// which goes through the decoder of MP4 files.
+
+/// H.264 pictures as the shared decoder takes them.
+struct OldAvc {
+    config: Vec<u8>
+    width: u64
+    height: u64
+    packets: Vec<Vec<u8>>
+    times_ms: Vec<u64>
+}
+
+/// Converts an input of an older format. None for any other input, which `extra` is then left for.
+fn old_convert(data: [u8], o: Options, mut extra: Option<mp4read.Audio>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, vtdec.Error, std.sys.IoError } {
+    if mov_family(o.input) {
+        let .Some(track) = old_mov_track(data)? else {
+            old_refuse(o.old.wide, "-pix_fmt yuv422p10le needs ProRes video")?
+            return .None
+        }
+        if o.old.wide { return .Some(old_prores_wide(data, track)?) }
+        old_refuse(o.video == "copy", "video of this codec cannot be copied, only converted")?
+        return .Some(old_frames(data, track, o, old_mov_sound(data, o, extra.take())?)?)
+    }
+    if !old_family(o.input) { return .None }
+    old_refuse(o.video == "copy", "video from AVI and MPEG files cannot be copied, only converted")?
+    if old_is_mpeg(o.input) {
+        let (video, track, sound) = old_mpeg_read(data)?
+        return .Some(old_frames(video, track, o, old_select(o, sound, extra.take())?)?)
+    }
+    let movie = old_avi_read(data)?
+    let .Some(video) = movie.video else { fail Problem { message: "the AVI file has no video" } }
+    let track = old_avi_track(video)?
+    old_refuse(track.units.is_empty(), "the AVI file has no video pictures")?
+    let sound = if movie.audio is .Some(a) { old_avi_sound(data, a)? } else { old_no_sound() }
+    let audio = old_select(o, sound, extra.take())?
+    if track.kind is .Avc {
+        let v = old_avc(data, track)?
+        return .Some(decode_packets(o, geometry(v.width, v.height)?, v.config, track.frame_ns, v.times_ms, v.packets, .None, move audio)?)
+    }
+    .Some(old_frames(data, track, o, move audio)?)
+}
+
+/// The sound of a MOV or MP4 file for its converted video.
+fn old_mov_sound(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Option<mp4read.Audio> fails { Problem } {
+    if extra.is_none() { extra = mov_extra(data, o, extra)? }
+    if o.no_audio || extra.is_some() { return move extra }
+    match try mp4read.extract_audio(data) {
+        .Ok(track) => .Some(transcode_audio(move track, o)?),
+        .Err(mp4read.Error { reason, .. }) => {
+            old_refuse(reason != "no audio track", "sound: $reason")?
+            .None
+        }
+    }
+}
+
+/// Adds the parameter sets of `d` that are not in `sps` and `pps` yet.
+fn old_avc_sets(d: [u8], mut sps: Vec<Vec<u8>>, mut pps: Vec<Vec<u8>>) fails { Problem } {
+    let marks = ts_in_nals(d)
+    for k in 0..marks.len() / 2 {
+        let nal = d[marks[k * 2]..marks[k * 2 + 1]]
+        let kind = nal[0] & 31
+        if (kind != 7 && kind != 8) || nal.len() > 65535 { continue }
+        let known = false
+        for old in (if kind == 7 { sps.view_of() } else { pps.view_of() }) { if std.bytes.eq(old, nal) { known = true } }
+        if known { continue }
+        old_refuse(sps.len() + pps.len() >= 31, "too many H.264 parameter sets")?
+        if kind == 7 { sps.push(nal.to_vec()) } else { pps.push(nal.to_vec()) }
+    }
+}
+
+/// The H.264 pictures of an AVI track, from the first IDR picture on. An AVI file holds no display
+/// times, so they come from the order of the pictures: each is shown when the decoder lets it go,
+/// which is as late as the headers say, or as late as this order needs.
+fn old_avc(data: [u8], t: OldTrack) -> OldAvc fails { Problem } {
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    old_avc_sets(t.head, mut sps, mut pps)?
+    let packets: Vec<Vec<u8>> = []
+    let times: Vec<i64> = []
+    for u in t.units {
+        let d = data[u.at..u.at + u.size]
+        let (packet, idr) = ts_in_avcc_unit(d)?
+        if packets.is_empty() && !idr { continue }
+        if packets.is_empty() { old_avc_sets(d, mut sps, mut pps)? }
+        packets.push(packet)
+        times.push(u.time ?? 0)
+    }
+    old_refuse(packets.is_empty(), "the H.264 video has no IDR picture")?
+    old_refuse(sps.is_empty() || pps.is_empty(), "the H.264 video has no parameter sets")?
+    let info = ts_in_sps(sps[0])?
+    old_refuse(info.chroma != 1 || info.luma_depth != 8 || info.chroma_depth != 8, "only 8-bit 4:2:0 H.264 is supported in AVI files")?
+    let config = ts_in_config(sps, pps, info)
+    let ranks = try { old_avc_ranks(config, packets)? }
+        catch { avchead.Error { reason } => fail Problem { message: "H.264: $reason" } }
+    let late = try { old_reorder(sps[0])? } catch { Problem { .. } => .None } ?? 0
+    for i in 0..ranks.len() { if i > ranks[i] { late = std.num.max(late, i - ranks[i]) } }
+    let times_ms: Vec<u64> = Vec.with_capacity(ranks.len())
+    for r in ranks {
+        let last = times.len() - 1
+        let at = r + late
+        let ns = if at <= last { times[at] } else { times[last] + ((at - last) * t.frame_ns).to_i64() }
+        // The first picture is shown from the start, as `old_push` does it for the other codecs.
+        times_ms.push(if r == 0 { 0 } else { (ns.to_u64() + 500000) / 1000000 })
+    }
+    OldAvc { config, width: info.width, height: info.height, packets, times_ms }
+}
+
+/// The place of each picture in display order.
+fn old_avc_ranks(config: [u8], packets: [Vec<u8>]) -> Vec<u64> fails { avchead.Error } {
+    let c = avchead.parse(config)?
+    // Order numbers of pictures from one IDR picture on are compared; the IDR count goes on top.
+    let keys: Vec<u64> = Vec.with_capacity(packets.len())
+    let period: u64 = 0
+    let high: i64 = 0
+    let low: i64 = 0
+    for i in 0..packets.len() {
+        if avchead.follow(c, packets[i])? is .Some(next) { c = next }
+        let s = avchead.slice(c, packets[i])?
+        if s.idr { period += 1; high = 0; low = 0 }
+        let place = i.to_i64()
+        if c.poc_type == 0 {
+            let lsb = s.poc_lsb.to_i64()
+            let wrap = c.max_poc_lsb.to_i64()
+            let top = high
+            if lsb < low && low - lsb >= wrap / 2 { top += wrap } else if lsb > low && lsb - low > wrap / 2 { top -= wrap }
+            if s.is_ref { high = top; low = lsb }
+            place = top + lsb
+        }
+        keys.push((period << 32 | std.num.clamp(place + 0x40000000, 0, 0x7FFFFFFF).to_u64()))
+    }
+    let order = keys.clone()
+    order.sort_u64()
+    let places: Map<u64, u64> = Map.new()
+    for r in 0..order.len() { places.insert(order[r], r) }
+    if places.len() != keys.len() { fail avchead.Error { reason: "two pictures have the same place in the display order" } }
+    let ranks: Vec<u64> = Vec.with_capacity(keys.len())
+    for k in keys { ranks.push(places.get(k) ?? 0) }
+    ranks
+}
