@@ -136,8 +136,8 @@ tools rejected the hyphenated algorithm name `SHA-256`.
 
 Coverage is one local WAV or FLAC decoded to signed 16-bit little-endian
 PCM, or one progressive 8-bit YUV420 Y4M stream. Output goes to `-`,
-`pipe:1` or a local file. Other hash algorithms under `-f hash`, stream
-copy, cuts, filters and mixed streams remain unsupported. This addition
+`pipe:1` or a local file. This build supported only SHA-256 under `-f hash`.
+Stream copy, cuts, filters and mixed streams remain unsupported. This addition
 leaves the frozen benchmark and original 127 feature rows unchanged.
 
 ## N25 · Select every Nth frame
@@ -185,3 +185,17 @@ preserved all decoded pixels. Stream rates, time base, packet timestamps
 and durations matched the reference. The measurements cover stderr reports.
 Y4M graph input and output, higher bit depths and frame metadata export
 are outside this check. The feature count and benchmark workloads stay fixed.
+
+## N27 · Whole-stream SHA-512 output
+
+`bmpeg -i recording.flac -f hash -hash sha512 -` prints one SHA-512 digest
+of the decoded audio. Blood’s `std.crypto.Sha512` processes chunks as they
+arrive. The [input and output limits](guide.md) are the same as for SHA-256.
+
+Revision `4b4b1c75` refused the command on WAV. On Linux, `05326192`
+passed [15 SHA-512 comparisons](../tests/md5_output.py) against FFmpeg
+9.1-3+b1 across FLAC, two WAV files and two Y4M clips. The test checks
+stdout, `pipe:1` and local file output, compares all five stream descriptions
+with ffprobe and verifies the digests independently with Python’s hashlib.
+Both programs rejected `SHA-512` with a hyphen. All 20 SHA-256 and 15 MD5
+regression comparisons also passed.
