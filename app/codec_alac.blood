@@ -1,0 +1,161 @@
+namespace app
+
+// Apple Lossless in M4A and MP4, written with -c:a alac. As in FFmpeg, 16-bit input stays at 16
+// bits and WAV or FLAC of any wider kind becomes 24 bits. Decoded AAC, MP3 and Opus have 16 bits
+// here. ALAC has one layout for each number of channels, with the surround pair behind the listener;
+// 5.0 and 5.1 with the pair at the sides are written as these, and other layouts are refused.
+
+/// Makes an M4A or MP4 file with one ALAC track from `data`, with every audio option applied. The
+/// samples take at most 256 MiB.
+priv fn codec_alac_output(data: [u8], o: Options) -> Vec<u8> fails { Problem } {
+    let flac = o.input.ends_with(".flac")
+    let wide = (flac || o.input.ends_with(".wav")) && !(af_shape(data, flac)?.coding is .Int16)
+    let wav = audio_output(data, Options { format: "wav", audio: if wide { "pcm_s24le" } else { "pcm_s16le" }, ..o.clone() })?
+    let w = try { sound.wide_from_wav(wav)? } catch { e => fail Problem { message: "audio conversion failed ($e)" } }
+    codec_alac_mask(w.channels, w.mask)?
+    codec_alac_file(w)?
+}
+
+priv fn codec_alac_mask(channels: u64, mask: u64) fails { Problem } {
+    let known = if mask == 0x607 || mask == 0x60F { (mask & 0xF) | 0x30 } else { mask }
+    if channels > 2 && known != alac.channel_mask(channels) {
+        fail Problem { message: "ALAC has no layout for these $channels speakers; use -ac 1 or -ac 2" }
+    }
+}
+
+/// Encodes 16 or 24-bit samples, and puts the file around them: `ftyp`, the packets in one chunk,
+/// and then `moov`, so that metadata added to `moov` later moves no packet.
+priv fn codec_alac_file(w: sound.Wide) -> Vec<u8> fails { Problem } {
+    let frames = w.frames()
+    if frames == 0 { fail Problem { message: "ALAC: no samples" } }
+    let bits = w.coding.bits()
+    let encoder = try { alac.Encoder.new(w.rate, w.channels, bits)? }
+    catch { alac.Error { reason } => fail Problem { message: reason } }
+    let out: Vec<u8> = []
+    codec_atom(mut out, "ftyp", b"M4A \x00\x00\x02\x00M4A isomiso2")
+    let head = out.len()
+    codec_atom(mut out, "mdat", [])
+    let sizes: Vec<u64> = []
+    let at: u64 = 0
+    while at < frames {
+        let count = std.num.min(alac.FRAME, frames - at)
+        let packet = encoder.encode(codec_alac_samples(w, at, count))
+        sizes.push(packet.len())
+        out.push_bytes(packet)
+        at += count
+    }
+    // The samples are at most 256 MiB and a packet is at most a few bytes longer than its samples.
+    let size = codec_numbers([(out.len() - head, 4)])
+    for i in 0..4u64 { out[head + i] = size[i] }
+    codec_atom(mut out, "moov", codec_alac_moov(w, encoder.config(), sizes, head + 8))
+    out
+}
+
+/// `count` samples of each channel from `at` on.
+priv fn codec_alac_samples(w: sound.Wide, at: u64, count: u64) -> Vec<i32> {
+    let width = w.coding.bytes()
+    let samples = Vec.with_capacity<i32>(count * w.channels)
+    for i in at * w.channels..(at + count) * w.channels {
+        // The sign is in the last byte.
+        let value: i32 = 0
+        for k in 0..width { value = value | (w.bytes[i * width + k].to_i32() << (8 * k).to_i32()) }
+        let sign = 1i32 << (8 * width - 1).to_i32()
+        samples.push((value ^ sign) - sign)
+    }
+    samples
+}
+
+/// Appends a box.
+priv fn codec_atom(mut out: Vec<u8>, name: str, body: [u8]) {
+    codec_be(mut out, body.len() + 8, 4)
+    for i in 0..4u64 { out.push(name.byte(i)) }
+    out.push_bytes(body)
+}
+
+/// Appends `value` in `size` bytes, the highest first. `size` may be more than 8.
+priv fn codec_be(mut out: Vec<u8>, value: u64, size: u64) {
+    for i in 0..size {
+        let left = size - 1 - i
+        out.push(if left < 8 { (value >> (8 * left) & 0xFF).to_u8() } else { 0 })
+    }
+}
+
+/// The body of a box from numbers and their sizes in bytes.
+priv fn codec_numbers(list: [(u64, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (value, size) in list { codec_be(mut out, value, size) }
+    out
+}
+
+/// The unit matrix of `mvhd` and `tkhd`.
+priv fn codec_matrix(mut out: Vec<u8>) {
+    for v in [0x10000u64, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { codec_be(mut out, v, 4) }
+}
+
+/// The body of `moov`, for packets that lie one after another from `start` on. All times are in
+/// samples.
+priv fn codec_alac_moov(w: sound.Wide, config: [u8], sizes: [u64], start: u64) -> Vec<u8> {
+    let frames = w.frames()
+    let mvhd = codec_numbers([(0, 12), (w.rate, 4), (frames, 4), (0x10000, 4), (0x100, 2), (0, 10)])
+    codec_matrix(mut mvhd)
+    codec_be(mut mvhd, 0, 24)
+    codec_be(mut mvhd, 2, 4)
+    // The track is enabled and part of the movie.
+    let tkhd = codec_numbers([(3, 4), (0, 8), (1, 4), (0, 4), (frames, 4), (0, 8), (0, 4), (0x100, 2), (0, 2)])
+    codec_matrix(mut tkhd)
+    codec_be(mut tkhd, 0, 8)
+    let hdlr = codec_numbers([(0, 8)])
+    hdlr.push_bytes(b"soun")
+    codec_be(mut hdlr, 0, 13)
+
+    let minf: Vec<u8> = []
+    codec_atom(mut minf, "smhd", codec_numbers([(0, 8)]))
+    let dref = codec_numbers([(0, 4), (1, 4)])
+    // The packets are in this very file.
+    codec_atom(mut dref, "url ", codec_numbers([(1, 4)]))
+    let dinf: Vec<u8> = []
+    codec_atom(mut dinf, "dref", dref)
+    codec_atom(mut minf, "dinf", dinf)
+    codec_atom(mut minf, "stbl", codec_alac_stbl(w, config, sizes, start))
+
+    let mdia: Vec<u8> = []
+    // 0x55C4 is the language "und".
+    codec_atom(mut mdia, "mdhd", codec_numbers([(0, 12), (w.rate, 4), (frames, 4), (0x55C4, 2), (0, 2)]))
+    codec_atom(mut mdia, "hdlr", hdlr)
+    codec_atom(mut mdia, "minf", minf)
+    let trak: Vec<u8> = []
+    codec_atom(mut trak, "tkhd", tkhd)
+    codec_atom(mut trak, "mdia", mdia)
+    let moov: Vec<u8> = []
+    codec_atom(mut moov, "mvhd", mvhd)
+    codec_atom(mut moov, "trak", trak)
+    moov
+}
+
+/// The body of `stbl`: the format, and the length, size and place of each packet.
+priv fn codec_alac_stbl(w: sound.Wide, config: [u8], sizes: [u64], start: u64) -> Vec<u8> {
+    let count = sizes.len()
+    let last = w.frames() - (count - 1) * alac.FRAME
+    // The rate has 16 bits here. The `alac` box has the whole of it.
+    let short = if w.rate < 65536 { w.rate } else { 0 }
+    let entry = codec_numbers([(0, 6), (1, 2), (0, 8), (w.channels, 2), (w.coding.bits(), 2), (0, 4), (short, 2), (0, 2)])
+    let cookie = codec_numbers([(0, 4)])
+    cookie.push_bytes(config)
+    codec_atom(mut entry, "alac", cookie)
+    let stsd = codec_numbers([(0, 4), (1, 4)])
+    codec_atom(mut stsd, "alac", entry)
+    let stts = if last == alac.FRAME { codec_numbers([(0, 4), (1, 4), (count, 4), (alac.FRAME, 4)]) }
+    else if count == 1 { codec_numbers([(0, 4), (1, 4), (1, 4), (last, 4)]) }
+    else { codec_numbers([(0, 4), (2, 4), (count - 1, 4), (alac.FRAME, 4), (1, 4), (last, 4)]) }
+    // The size of a lone packet stands as that of all. FFmpeg takes one packet of one sample for
+    // uncompressed sound, and looks for its size only there.
+    let stsz = if count == 1 { codec_numbers([(0, 4), (sizes[0], 4), (1, 4)]) } else { codec_numbers([(0, 8), (count, 4)]) }
+    if count > 1 { for size in sizes { codec_be(mut stsz, size, 4) } }
+    let stbl: Vec<u8> = []
+    codec_atom(mut stbl, "stsd", stsd)
+    codec_atom(mut stbl, "stts", stts)
+    codec_atom(mut stbl, "stsc", codec_numbers([(0, 4), (1, 4), (1, 4), (count, 4), (1, 4)]))
+    codec_atom(mut stbl, "stsz", stsz)
+    codec_atom(mut stbl, "stco", codec_numbers([(0, 4), (1, 4), (start, 4)]))
+    stbl
+}
