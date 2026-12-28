@@ -326,6 +326,11 @@ def refusals():
     heads = [u for u in units if kind(u) in (32, 33, 34)]
     # Without its first picture the stream has nothing to start from.
     finishes("refuse_no_start", join(heads + [u for u in units[slices[1]:] if kind(u) < 32]), may_decode=False)
+    # Without a thread pool x265 still takes `slices` but loses all blocks after the first slice, which has no
+    # end. FFmpeg reports errors and shows noise in their place.
+    lossy = make("slices_lost_source", "320x240", 4, "slices=3:pools=none:qp=28")
+    require_slices(lossy)
+    finishes("refuse_unended_slice", lossy.read_bytes(), may_decode=False)
     # A picture removed from the middle leaves references missing: the decoder invents grey pictures or refuses.
     finishes("damaged_missing_picture", join(units[:slices[4]] + units[slices[5]:]))
     finishes("damaged_missing_ref_picture", join(units[:slices[1]] + units[slices[2]:]))
