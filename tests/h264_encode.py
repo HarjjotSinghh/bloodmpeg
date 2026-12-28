@@ -6,7 +6,9 @@ FFmpeg and libx264 are only the oracle here: the encoder under test never calls 
 made locally. Every clip is encoded by bmpeg and by x264 at four rate factors, and each stream is
 decoded by FFmpeg with `-err_detect explode` to get its PSNR and SSIM. The Bjontegaard rate
 difference of bmpeg against each x264 preset has a floor, so a change that makes the encoder
-worse fails the suite. `--report` prints the table and applies no floors.
+worse fails the suite: one set for the default settings with B pictures and CABAC against three x264
+presets, and one for each `-preset` against the x264 preset of the same name. `--report` prints the
+tables and applies no floors.
 """
 import math
 import os
@@ -32,6 +34,11 @@ PRESETS = ("ultrafast", "veryfast", "medium")
 FLOORS = {"ultrafast": -20.0, "veryfast": 18.0, "medium": 35.0}
 # The same for SSIM. SSIM is taken as -10 log10(1 - ssim) so that it spreads like PSNR.
 SSIM_FLOORS = {"ultrafast": -30.0, "veryfast": 16.0, "medium": 33.0}
+# The clips those floors were set on. The presets are judged on all clips.
+DEFAULT_CLIPS = ("motion", "noise", "flat", "text")
+# The same for `-preset` against the x264 preset of that name, over all clips.
+PRESET_FLOORS = {"ultrafast": -12.0, "veryfast": -9.0, "medium": -2.0}
+PRESET_SSIM_FLOORS = {"ultrafast": -19.0, "veryfast": -6.0, "medium": -0.5}
 
 
 def run(*args, timeout=300, env=None):
@@ -141,24 +148,27 @@ def quality(stream, source):
 def encode_bmpeg(source, factor, stream, *extra):
     Path(stream).unlink(missing_ok=True)
     start = time.perf_counter()
-    bmpeg("-i", source, "-crf", factor, "-bframes", BFRAMES, "-coder", CODER, *extra, "-f", "h264", stream)
+    bmpeg("-i", source, "-crf", factor, *extra, "-f", "h264", stream)
     return time.perf_counter() - start
 
 
 def encode_x264(source, preset, factor, stream):
+    start = time.perf_counter()
     ffmpeg("-y", "-i", source, "-c:v", "libx264", "-preset", preset, "-crf", str(factor),
            "-threads", "1", "-f", "h264", stream)
+    return time.perf_counter() - start
 
 
 def curve(source, folder, name, encode):
-    points = []
+    """The rate, PSNR and SSIM at every factor, and the seconds all of them took to encode."""
+    points, seconds = [], 0.0
     for factor in FACTORS:
         stream = folder / f"{name}-{factor}.h264"
-        encode(factor, stream)
+        seconds += encode(factor, stream)
         score = quality(stream, source)
         points.append((stream.stat().st_size * 8 * RATE / FRAMES, score["psnr"],
                        -10 * math.log10(max(1 - score["ssim"], 1e-6))))
-    return points
+    return points, seconds
 
 
 def solve(matrix, vector):
@@ -196,53 +206,52 @@ def bd_rate(reference, test, column):
 
 
 def measure(folder, clips):
-    table = {}
-    seconds = {}
+    """Two tables from (clip, x264 preset) to the rate differences by PSNR and SSIM and both curves: the
+    default settings, and the preset of the same name."""
+    default, same = {}, {}
     for name, source in clips.items():
-        mine_time = [0.0]
-
-        def encode(factor, stream):
-            mine_time[0] += encode_bmpeg(source, factor, stream)
-
-        mine = curve(source, folder, f"{name}-bmpeg", encode)
-        seconds[name] = mine_time[0]
+        plain = None
+        if name in DEFAULT_CLIPS:
+            plain = curve(source, folder, f"{name}-bmpeg", lambda factor, stream: encode_bmpeg(
+                source, factor, stream, "-bframes", BFRAMES, "-coder", CODER))
         for preset in PRESETS:
             other = curve(source, folder, f"{name}-{preset}",
-                          lambda factor, stream, p=preset: encode_x264(source, p, factor, stream))
-            table[(name, preset)] = (bd_rate(other, mine, 1), bd_rate(other, mine, 2), mine, other)
-    return table, seconds
+                          lambda factor, stream: encode_x264(source, preset, factor, stream))
+            mine = curve(source, folder, f"{name}-bmpeg-{preset}",
+                         lambda factor, stream: encode_bmpeg(source, factor, stream, "-preset", preset))
+            for table, test in ((default, plain), (same, mine)):
+                if test:
+                    table[(name, preset)] = (bd_rate(other[0], test[0], 1), bd_rate(other[0], test[0], 2), test, other)
+    return default, same
 
 
-def show(table, seconds):
-    print(f"{'clip':8} {'vs x264':10} {'BD-rate PSNR':>13} {'BD-rate SSIM':>13}")
+def means(table, preset):
+    rows = [v for (_, p), v in table.items() if p == preset]
+    return tuple(sum(r[k] for r in rows) / len(rows) for k in (0, 1))
+
+
+def show(title, table):
+    print(f"{title}; seconds are for {len(FACTORS)} factors, x264 on one thread")
+    print(f"{'clip':8} {'vs x264':10} {'BD-rate PSNR':>13} {'BD-rate SSIM':>13} {'bmpeg':>8} {'x264':>8}")
     for (name, preset), (psnr, ssim, mine, other) in table.items():
-        print(f"{name:8} {preset:10} {psnr:+12.1f}% {ssim:+12.1f}%")
+        print(f"{name:8} {preset:10} {psnr:+12.1f}% {ssim:+12.1f}% {mine[1]:7.2f}s {other[1]:7.2f}s")
     for preset in PRESETS:
-        rows = [v for (n, p), v in table.items() if p == preset]
-        print(f"{'mean':8} {preset:10} {sum(r[0] for r in rows) / len(rows):+12.1f}% "
-              f"{sum(r[1] for r in rows) / len(rows):+12.1f}%")
-    for name, (psnr_ssim) in seconds.items():
-        print(f"bmpeg encode time {name}: {psnr_ssim:.2f}s for {len(FACTORS)} factors")
-    for (name, preset), (_, _, mine, other) in table.items():
-        if preset == "medium":
-            print(name, "bmpeg  ", [(round(r), round(p, 2), round(s, 2)) for r, p, s in mine])
-            print(name, "medium ", [(round(r), round(p, 2), round(s, 2)) for r, p, s in other])
+        psnr, ssim = means(table, preset)
+        print(f"{'mean':8} {preset:10} {psnr:+12.1f}% {ssim:+12.1f}%")
 
 
-def check_floors(table):
+def check_floors(title, table, floors, ssim_floors):
     for preset in PRESETS:
-        rows = [v for (n, p), v in table.items() if p == preset]
-        psnr = sum(r[0] for r in rows) / len(rows)
-        ssim = sum(r[1] for r in rows) / len(rows)
-        assert psnr <= FLOORS[preset], f"PSNR BD-rate against {preset}: {psnr:.1f}% over {FLOORS[preset]}%"
-        assert ssim <= SSIM_FLOORS[preset], f"SSIM BD-rate against {preset}: {ssim:.1f}% over {SSIM_FLOORS[preset]}%"
+        psnr, ssim = means(table, preset)
+        # Written so that a difference that is not a number fails too.
+        assert psnr <= floors[preset], f"{title}: PSNR BD-rate against {preset}: {psnr:.1f}% over {floors[preset]}%"
+        assert ssim <= ssim_floors[preset], f"{title}: SSIM BD-rate against {preset}: {ssim:.1f}% over {ssim_floors[preset]}%"
     # Quality must rise steadily as the factor falls, on every clip.
-    for (name, preset), (_, _, mine, _) in table.items():
-        if preset == "medium":
-            sizes = [p[0] for p in mine]
-            psnrs = [p[1] for p in mine]
-            assert sizes == sorted(sizes, reverse=True), (name, "size must fall as the factor rises", sizes)
-            assert psnrs == sorted(psnrs, reverse=True), (name, "PSNR must fall as the factor rises", psnrs)
+    for (name, preset), (_, _, (mine, _), _) in table.items():
+        sizes = [p[0] for p in mine]
+        psnrs = [p[1] for p in mine]
+        assert sizes == sorted(sizes, reverse=True), (title, name, preset, "size must fall as the factor rises", sizes)
+        assert psnrs == sorted(psnrs, reverse=True), (title, name, preset, "PSNR must fall as the factor rises", psnrs)
 
 
 # --- conformance -------------------------------------------------------------------------------
@@ -280,8 +289,11 @@ def check_decoding(folder, clips, *extra, label="crf"):
 def check_profiles(folder, clips):
     """Presets and profiles pick real features: the profile in the stream says what was used."""
     source = clips["flat"]
-    for args, profile in ((("-preset", "ultrafast"), "Constrained Baseline"), (("-preset", "veryfast"), "Main"),
-                          (("-preset", "medium"), "Main"), (("-preset", "slow"), "Main"),
+    for args, profile in ((("-preset", "ultrafast"), "Constrained Baseline"), (("-preset", "veryfast"), "High"),
+                          (("-preset", "medium"), "High"), (("-preset", "slow"), "High"),
+                          (("-preset", "veryfast", "-profile:v", "main"), "Main"),
+                          (("-preset", "veryslow", "-profile:v", "main"), "Main"),
+                          (("-preset", "slow", "-profile:v", "high"), "High"),
                           (("-preset", "medium", "-profile:v", "baseline"), "Constrained Baseline"),
                           (("-profile:v", "main", "-coder", "cabac"), "Main"),
                           (("-preset", "medium", "-coder", "cavlc", "-bframes", "0"), "Constrained Baseline")):
@@ -292,6 +304,75 @@ def check_profiles(folder, clips):
                    "-of", "csv=p=0", mp4)
         assert info.stdout.decode().strip() == profile, (args, info.stdout)
     print("PASS presets: profiles in the streams follow the preset and the profile cap")
+
+
+def check_slices(folder):
+    """A picture tall enough for several slices has all of them in one packet of every container, in the
+    right order in time, and the stream does not depend on the number of threads."""
+    count, width, height = 14, 208, 640
+    source = folder / "tall.y4m"
+    ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={RATE}", "-frames:v", str(count), "-pix_fmt", "yuv420p", source)
+    plain = ffmpeg("-i", source, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-").stdout
+    args = ("-i", source, "-crf", "20", "-preset", "medium")
+    streams = set()
+    for threads in ("1", "2", "4"):
+        path = folder / f"tall-{threads}.h264"
+        run(binary, *args, "-f", "h264", path, env={**os.environ, "PATH": "/nonexistent", "BLOOD_THREADS": threads})
+        streams.add(path.read_bytes())
+    assert len(streams) == 1, "the stream depends on the number of threads"
+    stream = streams.pop()
+    # The first bit after the NAL header is set when the slice starts at macroblock 0: a new picture.
+    pictures = []
+    for kind, first in re.findall(b"\0\0\1([\x01\x21\x41\x61\x25\x45\x65])(.)", stream, re.DOTALL):
+        if first[0] & 0x80:
+            pictures.append((kind[0] & 31, 0))
+        pictures[-1] = (pictures[-1][0], pictures[-1][1] + 1)
+    slices = sum(n for _, n in pictures)
+    assert len(pictures) == count, (pictures, "pictures")
+    assert pictures[0][0] == 5 and pictures[0][1] > 1, (pictures, "the key picture has one slice")
+    assert any(kind == 1 and n > 1 for kind, n in pictures), (pictures, "no later picture has several slices")
+    reference = None
+    for name in ("tall-1.h264", "tall.mp4", "tall.mkv", "tall.mov", "tall.ts"):
+        path = folder / name
+        if not path.exists():
+            bmpeg(*args, "-c:v", "h264", path)
+        raw = ffmpeg("-err_detect", "explode", "-i", path, "-fps_mode", "passthrough",
+                     "-f", "rawvideo", "-pix_fmt", "yuv420p", "-").stdout
+        assert len(raw) == len(plain), (name, len(raw), len(plain))
+        size = len(plain) // count
+        for n in range(count):
+            # A picture out of its place in time is far from its source.
+            pair = zip(raw[n * size:(n + 1) * size:97], plain[n * size:(n + 1) * size:97])
+            errors = [(a - b) ** 2 for a, b in pair]
+            assert sum(errors) / len(errors) < 12, (name, n, sum(errors) / len(errors))
+        if name.endswith((".h264", ".mp4", ".mkv", ".mov")):
+            reference = reference or raw
+            assert raw == reference, (name, "decodes to other pictures")
+        if name.endswith(".h264"):
+            continue
+        listed = run("ffprobe", "-v", "error", "-show_entries", "packet=pts_time,dts_time", "-of", "csv=p=0", path).stdout.decode().split()
+        times = [line.strip(",").split(",") for line in listed]
+        assert len(times) == count, (name, len(times), "packets")
+        shown = sorted(float(t[0]) for t in times)
+        for n, t in enumerate(shown):
+            assert abs(t - shown[0] - n / RATE) < 0.0015, (name, n, t)
+        if name.endswith((".mp4", ".mov", ".ts")):
+            coded = [float(t[1]) for t in times]
+            assert all(a < b for a, b in zip(coded, coded[1:])), (name, "decoding times", coded)
+            assert all(float(t[1]) <= float(t[0]) + 1e-6 for t in times), (name, "shown before decoded", times)
+    print(f"PASS slices: {slices} slices in {count} pictures, alike on 1, 2 and 4 threads and in five containers")
+
+
+def check_level(folder):
+    """The level covers the picture rate, as x264's does."""
+    source = folder / "fast.y4m"
+    ffmpeg("-f", "lavfi", "-i", "color=c=gray:size=1920x1080:rate=120", "-frames:v", "2", "-pix_fmt", "yuv420p", source)
+    for args, level in ((("-preset", "ultrafast"), "51"), (("-preset", "veryfast"), "51")):
+        mp4 = folder / f"fast{args[1]}.mp4"
+        bmpeg("-i", source, "-crf", "30", *args, mp4)
+        info = run("ffprobe", "-v", "error", "-show_entries", "stream=level", "-of", "csv=p=0", mp4)
+        assert info.stdout.decode().strip() == level, (args, info.stdout)
+    print("PASS level: 1080p at 120 pictures per second is level 5.1")
 
 
 def check_refusals(folder, clips):
@@ -322,14 +403,22 @@ def main():
         check_decoding(folder, clips, "-crf", "3", "-bframes", "3", "-coder", "cabac", label="cabac-low")
         check_decoding(folder, clips, "-qp", "30", "-g", "7", "-coder", "cabac", label="cabac-qp")
         check_decoding(folder, clips, "-b:v", "300k", "-coder", "cabac", label="cabac-rate")
-        for preset in ("ultrafast", "veryfast", "fast", "medium", "slow"):
+        for preset in ("ultrafast", "veryfast", "fast", "medium", "slow", "veryslow"):
             check_decoding(folder, clips, "-crf", "23", "-preset", preset, label=f"preset-{preset}")
         check_decoding(folder, clips, "-preset", "medium", label="preset-qp")
+        # The rate-distortion coder with the lowest quantizers, short GOPs and one or no B picture.
+        check_decoding(folder, clips, "-crf", "1", "-preset", "medium", label="preset-low")
+        check_decoding(folder, clips, "-qp", "2", "-g", "5", "-preset", "slow", "-bframes", "1", label="preset-short")
+        check_decoding(folder, clips, "-crf", "30", "-preset", "medium", "-bframes", "0", "-profile:v", "main", label="preset-main")
         check_profiles(folder, clips)
-        table, seconds = measure(folder, clips)
-        show(table, seconds)
+        check_slices(folder)
+        check_level(folder)
+        default, same = measure(folder, clips)
+        show("Default settings with B pictures and CABAC", default)
+        show("The preset of the same name", same)
         if not report_only:
-            check_floors(table)
+            check_floors("default", default, FLOORS, SSIM_FLOORS)
+            check_floors("preset", same, PRESET_FLOORS, PRESET_SSIM_FLOORS)
     print("PASS H.264 encoder against x264")
 
 
