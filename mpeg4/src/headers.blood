@@ -1,0 +1,204 @@
+namespace mpeg4
+
+// Headers of an MPEG-4 Part 2 stream: the video object layer, which describes the stream, and the
+// video object plane, which describes a picture.
+
+/// Kinds of picture, as the stream numbers them.
+const INTRA_PLANE: u64 = 0
+const FORWARD_PLANE: u64 = 1
+const BOTH_PLANE: u64 = 2
+
+/// What a video object layer header says.
+pub struct Stream {
+    pub width: u64
+    pub height: u64
+    /// Clock ticks in a second, and the length of a frame in ticks, or 0 when frames may vary.
+    pub ticks: u64
+    pub step: u64
+    pub interlaced: bool
+    /// Every picture is shown as soon as it is decoded: the stream claims to have no B pictures.
+    pub low_delay: bool
+    /// Bits of a tick number in a picture header.
+    clock_bits: u64
+    /// Coefficients are scaled with matrices, as in MPEG-2, and not evenly, as in H.263.
+    matrices: bool
+    intra: [i32; 64]
+    inter: [i32; 64]
+    quarter: bool
+    /// Packets may begin inside a picture.
+    resync: bool
+}
+
+fn stream_new() -> Stream {
+    Stream {
+        width: 0, height: 0, ticks: 0, step: 0, interlaced: false, low_delay: false, clock_bits: 0, matrices: false,
+        intra: INTRA_MATRIX, inter: INTER_MATRIX, quarter: false, resync: false
+    }
+}
+
+/// How many bits it takes to write the numbers below `n`; at least 1.
+fn bits_below(n: u64) -> u64 {
+    let bits: u64 = 1
+    while bits < 32 && (n - 1) >> bits != 0 { bits += 1 }
+    bits
+}
+
+/// Reads a matrix in zigzag order; a zero ends it and repeats the last value.
+fn read_matrix(mut b: mpeg2.Bits, d: [u8], mut m: [i32; 64]) fails { mpeg2.Error } {
+    if !b.flag(d) { return }
+    let value: u64 = 0
+    let ended = false
+    for i in 0u64..64 {
+        if !ended {
+            let v = b.read(d, 8)
+            if v == 0 { ended = true } else { value = v }
+        }
+        mpeg2.refuse(value == 0, "a quantizer matrix is empty")?
+        m[mpeg2.ZIGZAG[i]] = value.to_i32()
+    }
+}
+
+/// Reads the body of a video object layer header. Everything outside of the Simple and Advanced
+/// Simple profiles is refused, and so are global motion and data partitioning.
+fn read_stream(d: [u8]) -> Stream fails { mpeg2.Error } {
+    let b = mpeg2.bits_at(0)
+    let s = stream_new()
+    // Random access, then the object type: Simple and Advanced Simple start without a delay.
+    let object = b.read(d, 9) & 255
+    s.low_delay = object == 1 || object == 17
+    let version: u64 = 1
+    if b.flag(d) { version = b.read(d, 7) >> 3 }
+    if b.read(d, 4) == 15 { let _ = b.read(d, 16) }
+    if b.flag(d) {
+        mpeg2.refuse(b.read(d, 2) != 1, "MPEG-4 video is only supported in 4:2:0")?
+        // Low delay, then the 79 bits of the buffer model.
+        let flags = b.read(d, 2)
+        s.low_delay = flags & 2 != 0
+        if flags & 1 == 1 { for n in [32u64, 32, 15] { let _ = b.read(d, n) } }
+    }
+    mpeg2.refuse(b.read(d, 2) != 0, "MPEG-4 video with shapes is not supported")?
+    let _ = b.flag(d)
+    s.ticks = b.read(d, 16)
+    mpeg2.refuse(s.ticks == 0, "the MPEG-4 clock has no ticks")?
+    s.clock_bits = bits_below(s.ticks)
+    let _ = b.flag(d)
+    if b.flag(d) { s.step = b.read(d, s.clock_bits) }
+    s.width = b.read(d, 14) & 0x1FFF
+    s.height = b.read(d, 14) & 0x1FFF
+    mpeg2.refuse(s.width == 0 || s.height == 0, "the picture has no size")?
+    let _ = b.flag(d)
+    s.interlaced = b.flag(d)
+    mpeg2.refuse(!b.flag(d), "overlapped motion in MPEG-4 video is not supported")?
+    mpeg2.refuse(b.read(d, if version == 1 { 1 } else { 2 }) != 0, "global motion (GMC) and sprites in MPEG-4 video are not supported")?
+    mpeg2.refuse(b.flag(d), "MPEG-4 video is only supported with 8 bits")?
+    s.matrices = b.flag(d)
+    if s.matrices {
+        read_matrix(mut b, d, mut s.intra)?
+        read_matrix(mut b, d, mut s.inter)?
+    }
+    if version != 1 { s.quarter = b.flag(d) }
+    mpeg2.refuse(!b.flag(d), "MPEG-4 video with complexity estimates is not supported")?
+    s.resync = !b.flag(d)
+    mpeg2.refuse(b.flag(d), "data partitioning in MPEG-4 video is not supported")?
+    if version != 1 { mpeg2.refuse(b.read(d, 2) != 0, "MPEG-4 video with back channels or reduced pictures is not supported")? }
+    mpeg2.refuse(b.flag(d), "scalable MPEG-4 video is not supported")?
+    mpeg2.refuse(b.overrun(), "the MPEG-4 stream header is cut short")?
+    s
+}
+
+/// What a picture header says.
+@derive(Copy)
+struct Plane {
+    kind: u64
+    /// Whole seconds since the time base, and ticks in the last one.
+    seconds: u64
+    tick: u64
+    coded: bool
+    /// Half samples round down.
+    down: bool
+    /// Below this quantizer the DC coefficients of intra blocks have codes of their own.
+    threshold: u32
+    top_first: bool
+    alternate: bool
+    scale: u32
+    /// Vector ranges, 1 to 7, as bytes to keep the header small.
+    forward: u8
+    backward: u8
+}
+
+const THRESHOLDS: [u32; 8] = [99, 13, 15, 17, 19, 21, 23, 0]
+
+/// Reads the header in front of the macroblocks. `b` is left at the first macroblock.
+fn read_plane(mut b: mpeg2.Bits, d: [u8], s: Stream) -> Plane fails { mpeg2.Error } {
+    let kind = b.read(d, 2)
+    let seconds: u64 = 0
+    while b.flag(d) { seconds += 1 }
+    let _ = b.flag(d)
+    let tick = b.read(d, s.clock_bits)
+    let _ = b.flag(d)
+    let p = Plane {
+        kind, seconds, tick, coded: b.flag(d), down: false, threshold: 0, top_first: false, alternate: false,
+        scale: 1, forward: 1, backward: 1
+    }
+    mpeg2.refuse(b.overrun(), "a picture header is cut short")?
+    if !p.coded { return p }
+    mpeg2.refuse(kind > BOTH_PLANE, "global motion (GMC) and sprites in MPEG-4 video are not supported")?
+    if kind == FORWARD_PLANE { p.down = b.flag(d) }
+    p.threshold = THRESHOLDS[b.read(d, 3)]
+    if s.interlaced {
+        p.top_first = b.flag(d)
+        p.alternate = b.flag(d)
+    }
+    p.scale = b.read(d, 5).to_u32()
+    if kind != INTRA_PLANE { p.forward = b.read(d, 3).to_u8() }
+    if kind == BOTH_PLANE { p.backward = b.read(d, 3).to_u8() }
+    mpeg2.refuse(p.scale == 0 || p.forward == 0 || p.backward == 0 || b.overrun(), "a picture header is damaged")?
+    p
+}
+
+/// Which encoder wrote the stream, where it changes how FFmpeg decodes it.
+@derive(Copy)
+struct Maker {
+    /// Xvid, whose transform rounds in its own way.
+    xvid: bool
+    /// Version and build of DivX, which rounded some vectors differently; 0 for other encoders.
+    divx: u32
+    build: u32
+    /// The user data named an encoder, so the container's codec tag no longer matters.
+    named: bool
+}
+
+/// The number that starts at `at`, and the position after it. Stops before it gets too large.
+fn number_at(d: [u8], at: u64) -> (u32, u64) {
+    let value: u32 = 0
+    let i = at
+    while i < d.len() && d[i] >= 48 && d[i] <= 57 && value < 100000000 {
+        value = value * 10 + (d[i] - 48).to_u32()
+        i += 1
+    }
+    (value, i)
+}
+
+fn begins(d: [u8], word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    d.len() >= w.len() && std.bytes.eq(d[0..w.len()], w)
+}
+
+/// Looks for the name of an encoder in user data.
+fn Maker.learn(mut m: Maker, d: [u8]) {
+    if begins(d, "XviD") {
+        m.xvid = true
+        m.divx = 0
+        m.named = true
+    } else if begins(d, "DivX") && !m.xvid {
+        let (version, at) = number_at(d, 4)
+        // The build follows as "Build123" or "b123".
+        while at < d.len() && d[at] > 57 { at += 1 }
+        let (build, _) = number_at(d, at)
+        m.divx = version
+        m.build = build
+        m.named = true
+    } else if begins(d, "Lavc") || begins(d, "FFmpeg") || begins(d, "ffmpeg") {
+        m.named = true
+    }
+}

@@ -1,0 +1,420 @@
+namespace avi
+
+// AVI reader. It finds the first video and the first audio stream of a RIFF AVI file and lists
+// where each of their chunks lies. The chunk list comes from the OpenDML index when the file has
+// one, else from `idx1`, else from walking the `movi` lists. An index is used only when every
+// entry points at a chunk header with the same name and size; otherwise the lists are walked, and
+// there a chunk that runs past the end of the file is an error. Nothing is copied but the codec
+// headers, and lists grow only as chunks are found, so memory follows the size of the file.
+
+/// Why a file could not be read or written.
+@derive(Show, Eq)
+pub struct Error {
+    pub reason: str
+}
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+/// One chunk of a stream: where its data lies and whether an index marks it as a key frame.
+/// An empty chunk means that the frame before it stays on screen.
+@derive(Copy, Show, Eq)
+pub struct Span {
+    pub at: u64
+    pub size: u64
+    pub key: bool
+}
+
+/// The first video stream. A frame lasts `scale / rate` seconds and the first one is at frame
+/// number `start`. `codec` is the four-character code of the bitmap header in upper case.
+pub struct Video {
+    pub codec: str
+    pub handler: str
+    pub width: u64
+    pub height: u64
+    pub scale: u64
+    pub rate: u64
+    pub start: u64
+    pub extra: Vec<u8>
+    pub chunks: Vec<Span>
+}
+
+/// The first audio stream. `tag` is the WAVE format number: 1 PCM, 3 float, 0x50 MP2, 0x55 MP3.
+/// `start` counts units of `scale / unit_rate` seconds.
+pub struct Audio {
+    pub tag: u64
+    pub channels: u64
+    pub rate: u64
+    pub bits: u64
+    pub block: u64
+    pub scale: u64
+    pub unit_rate: u64
+    pub start: u64
+    pub extra: Vec<u8>
+    pub chunks: Vec<Span>
+}
+
+pub struct Movie {
+    pub video: Option<Video>
+    pub audio: Option<Audio>
+}
+
+/// Most streams a header may list; the chunk names have two digits.
+const MAX_STREAMS: u64 = 100
+
+/// Longest codec header kept for a stream.
+const MAX_EXTRA: u64 = 65536
+
+fn le16(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+fn le32(d: [u8], at: u64) -> u64 {
+    le16(d, at) | (le16(d, at + 2) << 16)
+}
+
+/// True when the four bytes at `at` are `name`.
+fn named(d: [u8], at: u64, name: str) -> bool {
+    at + 4 <= d.len() && std.bytes.eq(d[at..at + 4], std.bytes.of_str(name))
+}
+
+/// A four-character code as text in upper case, with a dot for bytes that are not printable.
+fn code_text(d: [u8], at: u64) -> str {
+    let out: Vec<u8> = []
+    for c in d[at..at + 4] {
+        let upper = if c >= 97 && c <= 122 { c - 32 } else { c }
+        out.push(if upper > 32 && upper < 127 { upper } else { 46 })
+    }
+    std.text.from_utf8(out) ?? "...."
+}
+
+/// A chunk header: the name lies at `at`, the data at `data..end`, and `next` is where the
+/// following chunk starts, after the padding byte.
+@derive(Copy)
+struct Chunk {
+    at: u64
+    data: u64
+    end: u64
+    next: u64
+}
+
+/// Reads the header at `at` and checks that the chunk fits before `limit`.
+fn chunk_at(d: [u8], at: u64, limit: u64) -> Chunk fails { Error } {
+    refuse(at + 8 > limit || limit > d.len(), "AVI chunk header is cut short")?
+    let size = le32(d, at + 4)
+    let data = at + 8
+    refuse(size > limit - data, "AVI chunk runs past the end of its list")?
+    Chunk { at, data, end: data + size, next: std.num.min(data + size + (size & 1), limit) }
+}
+
+/// What the header says about one stream.
+struct Stream {
+    kind: str
+    handler: str
+    scale: u64
+    rate: u64
+    start: u64
+    format: (u64, u64)
+    index: (u64, u64)
+}
+
+fn read_strh(d: [u8], c: Chunk) -> Stream fails { Error } {
+    refuse(c.end - c.data < 48, "AVI stream header is cut short")?
+    Stream {
+        kind: code_text(d, c.data)
+        handler: code_text(d, c.data + 4)
+        scale: le32(d, c.data + 20)
+        rate: le32(d, c.data + 24)
+        start: le32(d, c.data + 28)
+        format: (0, 0)
+        index: (0, 0)
+    }
+}
+
+/// Reads one `strl` list.
+fn read_strl(d: [u8], from: u64, to: u64) -> Stream fails { Error } {
+    let s: Option<Stream> = .None
+    let format: (u64, u64) = (0, 0)
+    let index: (u64, u64) = (0, 0)
+    let at = from
+    while at + 8 <= to {
+        let c = chunk_at(d, at, to)?
+        if named(d, at, "strh") {
+            s = .Some(read_strh(d, c)?)
+        } else if named(d, at, "strf") {
+            format = (c.data, c.end)
+        } else if named(d, at, "indx") {
+            index = (c.data, c.end)
+        }
+        at = c.next
+    }
+    let .Some(found) = s else { fail Error { reason: "AVI stream has no header" } }
+    found.format = format
+    found.index = index
+    found
+}
+
+/// The parts of the file: the streams, the `movi` lists as (position of the name, end), and the
+/// old index as (start, end).
+struct Layout {
+    streams: Vec<Stream>
+    movi: Vec<(u64, u64)>
+    idx1: (u64, u64)
+    segments: u64
+}
+
+fn read_hdrl(d: [u8], from: u64, to: u64, mut l: Layout) fails { Error } {
+    let at = from
+    while at + 8 <= to {
+        let c = chunk_at(d, at, to)?
+        if named(d, at, "LIST") && named(d, c.data, "strl") && c.end >= c.data + 4 {
+            refuse(l.streams.len() >= MAX_STREAMS, "AVI file has too many streams")?
+            l.streams.push(read_strl(d, c.data + 4, c.end)?)
+        }
+        at = c.next
+    }
+}
+
+/// Reads one RIFF segment. A `movi` list whose size is 0 or runs past the segment ends where the
+/// file does, as recorders that were stopped early leave it.
+fn read_segment(d: [u8], from: u64, to: u64, mut l: Layout) fails { Error } {
+    let at = from
+    while at + 8 <= to {
+        if named(d, at, "LIST") && named(d, at + 8, "movi") {
+            let size = le32(d, at + 4)
+            if size < 4 || size > d.len() - at - 8 {
+                l.movi.push((at + 8, d.len()))
+                return
+            }
+            l.movi.push((at + 8, at + 8 + size))
+            at = at + 8 + size + (size & 1)
+            continue
+        }
+        let c = chunk_at(d, at, to)?
+        if named(d, at, "LIST") && named(d, c.data, "hdrl") && c.end >= c.data + 4 {
+            read_hdrl(d, c.data + 4, c.end, mut l)?
+        } else if named(d, at, "idx1") && l.idx1.1 == 0 {
+            l.idx1 = (c.data, c.end)
+        }
+        at = c.next
+    }
+}
+
+fn read_layout(d: [u8]) -> Layout fails { Error } {
+    refuse(d.len() < 12 || !named(d, 0, "RIFF") || !named(d, 8, "AVI "), "not an AVI file")?
+    let l = Layout { streams: [], movi: [], idx1: (0, 0), segments: 0 }
+    let at: u64 = 0
+    while at + 12 <= d.len() && named(d, at, "RIFF") {
+        let size = le32(d, at + 4)
+        let end = if size < 4 || size > d.len() - at - 8 { d.len() } else { at + 8 + size }
+        read_segment(d, at + 12, end, mut l)?
+        l.segments += 1
+        at = end + (end & 1)
+    }
+    refuse(l.streams.is_empty(), "AVI file has no stream headers")?
+    refuse(l.movi.is_empty(), "AVI file has no movi list")?
+    l
+}
+
+/// The stream number in a chunk name such as `01wb`, or 100 when it names no stream.
+fn stream_of(d: [u8], at: u64) -> u64 {
+    if d[at] < 48 || d[at] > 57 || d[at + 1] < 48 || d[at + 1] > 57 { return MAX_STREAMS }
+    (d[at].to_u64() - 48) * 10 + d[at + 1].to_u64() - 48
+}
+
+/// True for the chunk types that hold stream data: `dc` and `db` video, `wb` audio. Others, such
+/// as `pc` palettes and `tx` subtitles, are passed over.
+fn holds_data(d: [u8], at: u64) -> bool {
+    let a = d[at + 2]
+    let b = d[at + 3]
+    (a == 100 && (b == 99 || b == 98)) || (a == 119 && b == 98)
+}
+
+/// Collects every chunk of stream `number` by walking the `movi` lists.
+fn walk(d: [u8], l: Layout, number: u64) -> Vec<Span> fails { Error } {
+    let out: Vec<Span> = []
+    for (from, to) in l.movi {
+        let at = from + 4
+        while at + 8 <= to {
+            if named(d, at, "LIST") && named(d, at + 8, "rec ") {
+                at += 12
+                continue
+            }
+            let c = chunk_at(d, at, to)?
+            if stream_of(d, at) == number && holds_data(d, at) {
+                out.push(Span { at: c.data, size: c.end - c.data, key: false })
+            }
+            at = c.next
+        }
+    }
+    out
+}
+
+/// True when a data chunk of stream `number` with `size` bytes starts at `at` (its name).
+fn chunk_matches(d: [u8], at: u64, size: u64, number: u64) -> bool {
+    at + 8 <= d.len() && stream_of(d, at) == number && holds_data(d, at) && le32(d, at + 4) == size && size <= d.len() - at - 8
+}
+
+/// Chunks of stream `number` from the old index, or nothing when an entry does not match the file.
+/// Offsets count from the `movi` name or, in some files, from the start of the file.
+fn from_idx1(d: [u8], l: Layout, number: u64) -> Option<Vec<Span>> {
+    let (from, to) = l.idx1
+    if to - from < 16 { return .None }
+    let base = l.movi[0].0
+    let first = le32(d, from + 8)
+    if !chunk_named_like(d, base + first, from) {
+        if !chunk_named_like(d, first, from) { return .None }
+        base = 0
+    }
+    let out: Vec<Span> = []
+    let at = from
+    while at + 16 <= to {
+        if stream_of(d, at) == number && holds_data(d, at) {
+            let head = base + le32(d, at + 8)
+            let size = le32(d, at + 12)
+            if !chunk_matches(d, head, size, number) { return .None }
+            if !out.is_empty() && head < out[out.len() - 1].at { return .None }
+            out.push(Span { at: head + 8, size, key: le32(d, at + 4) & 16 != 0 })
+        }
+        at += 16
+    }
+    .Some(out)
+}
+
+/// True when the chunk at `at` has the same name as the index entry at `entry`.
+fn chunk_named_like(d: [u8], at: u64, entry: u64) -> bool {
+    at + 8 <= d.len() && std.bytes.eq(d[at..at + 4], d[entry..entry + 4])
+}
+
+/// Adds the chunks one OpenDML index chunk lists. The table header is 24 bytes: two bytes of
+/// entry size in 32-bit words, sub type, type (1 means a list of chunks), the number of entries,
+/// the chunk name, and the 64-bit base that offsets count from.
+fn from_ix(d: [u8], from: u64, to: u64, number: u64, mut out: Vec<Span>) -> bool {
+    if to - from < 24 || le16(d, from) != 2 || d[from + 2] != 0 || d[from + 3] != 1 { return false }
+    let n = le32(d, from + 4)
+    let high = le32(d, from + 16)
+    if n > (to - from - 24) / 8 || high != 0 { return false }
+    let base = le32(d, from + 12)
+    for i in 0..n {
+        let data = base + le32(d, from + 24 + i * 8)
+        let word = le32(d, from + 28 + i * 8)
+        let size = word & 0x7FFFFFFF
+        if data < 8 || !chunk_matches(d, data - 8, size, number) { return false }
+        if !out.is_empty() && data <= out[out.len() - 1].at { return false }
+        out.push(Span { at: data, size, key: word >> 31 == 0 })
+    }
+    true
+}
+
+/// Chunks of stream `number` from its OpenDML index, or nothing when there is none that matches.
+fn from_opendml(d: [u8], s: Stream, number: u64) -> Option<Vec<Span>> {
+    let (from, to) = s.index
+    if to - from < 24 { return .None }
+    let out: Vec<Span> = []
+    if d[from + 3] == 1 {
+        return if from_ix(d, from, to, number, mut out) { .Some(out) } else { .None }
+    }
+    let n = le32(d, from + 4)
+    if le16(d, from) != 4 || d[from + 3] != 0 || n > (to - from - 24) / 16 { return .None }
+    for i in 0..n {
+        let entry = from + 24 + i * 16
+        let at = le32(d, entry)
+        if le32(d, entry + 4) != 0 || at + 8 > d.len() { return .None }
+        let size = le32(d, at + 4)
+        if size > d.len() - at - 8 || !from_ix(d, at + 8, at + 8 + size, number, mut out) { return .None }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+fn chunks_of(d: [u8], l: Layout, number: u64) -> Vec<Span> fails { Error } {
+    if from_opendml(d, l.streams[number], number) is .Some(found) { return found }
+    // The old index covers only the first segment, so it is no use in a file with several.
+    if l.segments == 1 && l.movi.len() == 1 {
+        if from_idx1(d, l, number) is .Some(found) { return found }
+    }
+    walk(d, l, number)?
+}
+
+/// A timing pair that can be divided by, or an error.
+fn check_time(s: Stream) fails { Error } {
+    refuse(s.scale == 0 || s.rate == 0, "AVI stream has no rate")?
+}
+
+fn read_video(d: [u8], l: Layout, number: u64) -> Video fails { Error } {
+    let s = l.streams[number]
+    let (from, to) = s.format
+    refuse(to - from < 40, "AVI video format is cut short")?
+    check_time(s)?
+    let width = le32(d, from + 4)
+    let raw_height = le32(d, from + 8)
+    let height = if raw_height >= 0x80000000 { 0x100000000 - raw_height } else { raw_height }
+    refuse(width == 0 || height == 0 || width > 65535 || height > 65535, "AVI video has a bad size")?
+    refuse(to - from - 40 > MAX_EXTRA, "AVI codec header is too long")?
+    Video {
+        codec: code_text(d, from + 16)
+        handler: s.handler.clone()
+        width
+        height
+        scale: s.scale
+        rate: s.rate
+        start: s.start
+        extra: std.slice.to_vec(d[from + 40..to])
+        chunks: chunks_of(d, l, number)?
+    }
+}
+
+fn read_audio(d: [u8], l: Layout, number: u64) -> Audio fails { Error } {
+    let s = l.streams[number]
+    let (from, to) = s.format
+    refuse(to - from < 14, "AVI audio format is cut short")?
+    check_time(s)?
+    let bits = if to - from >= 16 { le16(d, from + 14) } else { 8 }
+    let extra: Vec<u8> = []
+    if to - from > 18 {
+        refuse(to - from - 18 > MAX_EXTRA, "AVI codec header is too long")?
+        extra.push_bytes(d[from + 18..to])
+    }
+    let channels = le16(d, from + 2)
+    let rate = le32(d, from + 4)
+    refuse(channels == 0 || rate == 0, "AVI audio has no channels or no rate")?
+    // WAVE_FORMAT_EXTENSIBLE names the real format in the first bytes of its extra data.
+    let tag = le16(d, from)
+    if tag == 0xFFFE && extra.len() >= 22 { tag = le16(extra, 6) }
+    Audio {
+        tag
+        channels
+        rate
+        bits
+        block: le16(d, from + 12)
+        scale: s.scale
+        unit_rate: s.rate
+        start: s.start
+        extra
+        chunks: chunks_of(d, l, number)?
+    }
+}
+
+/// Reads the header of an AVI file and finds the chunks of its first video and audio streams.
+pub fn read(d: [u8]) -> Movie fails { Error } {
+    let l = read_layout(d)?
+    let movie = Movie { video: .None, audio: .None }
+    for i in 0..l.streams.len() {
+        if l.streams[i].kind == "VIDS" && movie.video.is_none() {
+            movie.video = .Some(read_video(d, l, i)?)
+        } else if l.streams[i].kind == "AUDS" && movie.audio.is_none() {
+            movie.audio = .Some(read_audio(d, l, i)?)
+        }
+    }
+    refuse(movie.video.is_none() && movie.audio.is_none(), "AVI file has no video or audio stream")?
+    movie
+}
+
+/// The data of all chunks in one piece, for formats that are a plain byte stream (PCM, MP3).
+pub fn joined(d: [u8], chunks: [Span]) -> Vec<u8> {
+    let total: u64 = 0
+    for c in chunks { total += c.size }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for c in chunks { out.push_bytes(d[c.at..c.at + c.size]) }
+    out
+}
