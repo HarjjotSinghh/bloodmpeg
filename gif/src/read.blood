@@ -1,0 +1,334 @@
+namespace gif
+
+// Reads animated GIF files as FFmpeg does: a picture is one graphic control block and the first image
+// after it, further images without a control block of their own are not shown, and a file that stops
+// early still gives the rows that are there.
+
+/// Time of a picture whose control block says 0, or that has none, in hundredths of a second.
+const NO_DELAY: u64 = 10
+/// The colour of the empty canvas: white with no opacity.
+const CLEAR: [u8; 4] = [255u8, 255, 255, 0]
+/// Most pictures one file may have.
+const MAX_PICTURES: u64 = 1000000
+
+/// One stretch of the file: a control block, if there is one, and the image it belongs to.
+@derive(Copy)
+struct Span {
+    /// Start and length in hundredths of a second.
+    time: u64
+    delay: u64
+    disposal: u64
+    /// The transparent colour index, or 256.
+    clear: u64
+    /// Where the image descriptor starts, or 0 when no image follows.
+    image: u64
+}
+
+/// When one picture is shown, in hundredths of a second.
+@derive(Copy, Show, Eq)
+pub struct Moment {
+    pub time: u64
+    pub delay: u64
+}
+
+/// A rectangle inside the canvas.
+@derive(Copy)
+struct Box { x: u64, y: u64, w: u64, h: u64 }
+
+/// A GIF file being read. `next` draws the pictures one after another on `canvas`.
+pub struct Reader {
+    data: Vec<u8>
+    pub width: u64
+    pub height: u64
+    /// The global colour table as red, green and blue; empty when there is none.
+    colors: Vec<u8>
+    /// The background colour.
+    back: Vec<u8>
+    spans: Vec<Span>
+    at: u64
+    /// The picture so far: red, green, blue and opacity for every pixel.
+    pub canvas: Vec<u8>
+    /// What to do with the picture before, the box it covered, and the colour or pixels that go there.
+    disposal: u64
+    covered: Box
+    fill: Vec<u8>
+    saved: Vec<u8>
+}
+
+fn get_u16(d: [u8], at: u64) -> u64 { d[at].to_u64() | (d[at + 1].to_u64() << 8) }
+
+/// The place after a run of sub-blocks that starts at `at`, at most the end of the data.
+fn skip_blocks(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() {
+        let n = d[i].to_u64()
+        i += 1 + n
+        if n == 0 { break }
+    }
+    std.num.min(i, d.len())
+}
+
+/// The bytes of the colour table that a flag byte announces.
+fn table_bytes(flags: u8) -> u64 {
+    if flags < 128 { 0 } else { 3u64 << ((flags & 7).to_u64() + 1) }
+}
+
+/// Finds every picture without decoding any. Stops at the trailer or at a byte that starts no block.
+fn find_spans(d: [u8], start: u64) -> Vec<Span> fails { Error } {
+    let blank = Span { time: 0, delay: NO_DELAY, disposal: 0, clear: 256, image: 0 }
+    let spans: Vec<Span> = []
+    let now = blank
+    let begun = false
+    let at = start
+    while at < d.len() {
+        if d[at] == 0x2C {
+            if at + 10 > d.len() { break }
+            if now.image == 0 { now.image = at }
+            begun = true
+            at = skip_blocks(d, std.num.min(at + 10 + table_bytes(d[at + 9]) + 1, d.len()))
+        } else if d[at] == 0x21 && at + 1 < d.len() {
+            if d[at + 1] == 0xF9 && at + 7 < d.len() && d[at + 2] >= 4 {
+                if now.image != 0 {
+                    refuse(spans.len() >= MAX_PICTURES, "the file has more than a million pictures")?
+                    spans.push(now)
+                    now = Span { time: now.time + now.delay, ..blank }
+                }
+                begun = true
+                let delay = get_u16(d, at + 4)
+                now.delay = if delay == 0 { NO_DELAY } else { delay }
+                now.disposal = ((d[at + 3] >> 2) & 7).to_u64()
+                now.clear = if (d[at + 3] & 1) == 1 { d[at + 6].to_u64() } else { 256 }
+            }
+            at = skip_blocks(d, at + 2)
+        } else { break }
+    }
+    if begun { spans.push(now) }
+    spans
+}
+
+/// Opens a file and finds its pictures. Refuses data that is not a GIF, more than 16 million pixels, and
+/// a file with no picture.
+pub fn Reader.open(move data: Vec<u8>) -> Reader fails { Error } {
+    refuse(data.len() < 13 || !(std.bytes.eq(data[0..6], b"GIF89a") || std.bytes.eq(data[0..6], b"GIF87a")), "not a GIF file")?
+    refuse(data.len() > MAX_BYTES, "the file is over 256 MiB")?
+    let width = get_u16(data, 6)
+    let height = get_u16(data, 8)
+    refuse(width == 0 || height == 0, "the picture has no size")?
+    refuse(width * height > MAX_PIXELS, "the picture is too large")?
+    let size = table_bytes(data[10])
+    refuse(13 + size > data.len(), "the colour table is cut")?
+    let colors = data[13..13 + size].to_vec()
+    let b = data[11].to_u64() * 3
+    let back: Vec<u8> = [0u8, 0, 0, if size > 0 { 255u8 } else { 0u8 }]
+    if b + 3 <= size { for c in 0u64..3 { back[c] = colors[b + c] } }
+    let spans = find_spans(data, 13 + size)?
+    let shown = false
+    for s in spans { if s.image != 0 { shown = true } }
+    refuse(!shown, "the file has no picture")?
+    Reader {
+        data: move data, width, height, colors: move colors, back: move back, spans: move spans, at: 0, canvas: [],
+        disposal: 0, covered: Box { x: 0, y: 0, w: 0, h: 0 }, fill: CLEAR.to_vec(), saved: []
+    }
+}
+
+/// When every picture of the file starts and how long it stays, with those that hold no image.
+pub fn Reader.moments(r: Reader) -> Vec<Moment> { [Moment { time: s.time, delay: s.delay } for s in r.spans] }
+
+/// Draws the next picture on `canvas` and returns its time, or none after the last. A picture that is
+/// outside the canvas, has no colour table or is cut before its first pixel is left out, unless
+/// nothing was drawn before it.
+pub fn Reader.next(mut r: Reader) -> Option<Moment> fails { Error } {
+    while r.at < r.spans.len() {
+        let s = r.spans[r.at]
+        r.at += 1
+        if s.image != 0 && r.draw(s)? { return .Some(Moment { time: s.time, delay: s.delay }) }
+        refuse(r.at == r.spans.len() && r.canvas.is_empty(), "no picture can be read")?
+    }
+    .None
+}
+
+/// Sets every pixel of a box to one colour.
+fn fill_box(mut canvas: Vec<u8>, width: u64, b: Box, color: [u8]) {
+    for y in b.y..b.y + b.h {
+        let at = (y * width + b.x) * 4
+        for x in 0..b.w {
+            for c in 0u64..4 { canvas[at + x * 4 + c] = color[c] }
+        }
+    }
+}
+
+/// Takes the picture before off the canvas, as its control block asked.
+fn Reader.dispose(mut r: Reader) {
+    let width = r.width
+    if r.disposal == 2 { fill_box(mut r.canvas, width, r.covered, r.fill) }
+    if r.disposal == 3 && r.saved.len() == r.canvas.len() {
+        let row = r.covered.w * 4
+        for y in r.covered.y..r.covered.y + r.covered.h {
+            let at = (y * width + r.covered.x) * 4
+            for i in at..at + row { r.canvas[i] = r.saved[i] }
+        }
+    }
+    r.disposal = 0
+}
+
+/// Draws the image of one span. Returns false when it cannot be drawn at all.
+fn Reader.draw(mut r: Reader, s: Span) -> bool fails { Error } {
+    let at = s.image
+    let left = get_u16(r.data, at + 1)
+    let top = get_u16(r.data, at + 3)
+    let w = get_u16(r.data, at + 5)
+    let h = get_u16(r.data, at + 7)
+    let flags = r.data[at + 9]
+    let own = table_bytes(flags)
+    let codes = at + 10 + own
+    if codes + 2 > r.data.len() || (own == 0 && r.colors.is_empty()) { return false }
+    if w == 0 || h == 0 || w > r.width || h > r.height || left >= r.width || top >= r.height { return false }
+    let depth = r.data[codes].to_u64()
+    if depth == 0 || depth > 11 { return false }
+    if r.canvas.is_empty() {
+        let first = if s.clear == 256 && !r.colors.is_empty() { r.back.clone() } else { CLEAR.to_vec() }
+        r.canvas = Vec.filled<u8>(r.width * r.height * 4, 0)
+        let all = Box { x: 0, y: 0, w: r.width, h: r.height }
+        let width = r.width
+        fill_box(mut r.canvas, width, all, first)
+    }
+    r.dispose()
+    let b = Box { x: left, y: top, w: std.num.min(w, r.width - left), h: std.num.min(h, r.height - top) }
+    r.covered = b
+    r.disposal = s.disposal
+    if s.disposal == 2 { r.fill = if s.clear < 256 { CLEAR.to_vec() } else { r.back.clone() } }
+    if s.disposal == 3 { r.saved = r.canvas.clone() }
+    let table = if own > 0 { r.data[at + 10..at + 10 + own].to_vec() } else { r.colors.clone() }
+    let lzw = Unpack.new(codes + 1, depth)
+    let line = Vec.filled<u8>(w, 0)
+    let row: u64 = 0
+    let pass: u64 = 0
+    let width = r.width
+    for _ in 0..b.h {
+        if !lzw.fill(r.data, mut line) { break }
+        paint(mut r.canvas, ((b.y + row) * width + b.x) * 4, line[0..b.w], table, s.clear)
+        if (flags & 0x40) == 0 { row += 1; continue }
+        row += [8u64, 8, 4, 2][pass]
+        while row >= b.h && pass < 3 {
+            pass += 1
+            row = [0u64, 4, 2, 1][pass]
+        }
+        if row >= b.h { break }
+    }
+    true
+}
+
+/// Paints one row of colour indexes. The transparent one leaves the canvas as it is, and one outside the
+/// table is black with no opacity.
+fn paint(mut canvas: Vec<u8>, at: u64, line: [u8], table: [u8], clear: u64) {
+    for x in 0..line.len() {
+        let i = line[x].to_u64()
+        if i == clear { continue }
+        let to = at + x * 4
+        let known = i * 3 + 3 <= table.len()
+        for c in 0u64..3 { canvas[to + c] = if known { table[i * 3 + c] } else { 0u8 } }
+        canvas[to + 3] = if known { 255u8 } else { 0u8 }
+    }
+}
+
+/// The state of the LZW decoder of one image.
+struct Unpack {
+    at: u64
+    block: u64 = 0
+    ended: bool = false
+    hold: u64 = 0
+    bits: u64 = 0
+    depth: u64
+    size: u64
+    /// The next free entry of the dictionary, and the entry at which codes get longer.
+    slot: u64
+    top: u64
+    first: u64 = 0
+    /// The code before, or 4096 when there is none.
+    last: u64 = 4096
+    prefix: Vec<u16>
+    suffix: Vec<u8>
+    /// The characters of the current code that are not given out yet, the last one first.
+    stack: Vec<u8>
+}
+
+fn Unpack.new(at: u64, depth: u64) -> Unpack {
+    Unpack {
+        at, depth, size: depth + 1, slot: (1 << depth) + 2, top: 2 << depth,
+        prefix: Vec.filled<u16>(4096, 0), suffix: Vec.filled<u8>(4096, 0), stack: Vec.with_capacity<u8>(4097)
+    }
+}
+
+/// The next code, or none after the last sub-block. Data that stops in the middle reads as zeros.
+fn Unpack.code(mut u: Unpack, d: [u8]) -> Option<u64> {
+    while u.bits < u.size {
+        if u.block == 0 && !u.ended && u.at < d.len() {
+            u.block = d[u.at].to_u64()
+            u.at += 1
+            if u.block == 0 { u.ended = true }
+        }
+        if u.ended { return .None }
+        if u.at < d.len() {
+            u.hold = u.hold | (d[u.at].to_u64() << u.bits)
+            u.at += 1
+            u.block -= 1
+        }
+        u.bits += 8
+    }
+    let code = u.hold & ((1 << u.size) - 1)
+    u.hold = u.hold >> u.size
+    u.bits -= u.size
+    .Some(code)
+}
+
+/// Fills one row with colour indexes. Returns false when the data ends or breaks before the row is full.
+fn Unpack.fill(mut u: Unpack, d: [u8], mut line: Vec<u8>) -> bool {
+    let done: u64 = 0
+    let clear = 1u64 << u.depth
+    while true {
+        while !u.stack.is_empty() {
+            line[done] = u.stack[u.stack.len() - 1]
+            u.stack.truncate(u.stack.len() - 1)
+            done += 1
+            if done == line.len() { return true }
+        }
+        let .Some(code) = u.code(d) else { return false }
+        if code == clear + 1 { u.ended = true; u.bits = 0; return false }
+        if code == clear {
+            u.size = u.depth + 1
+            u.slot = clear + 2
+            u.top = 1 << u.size
+            u.last = 4096
+            continue
+        }
+        if !u.unfold(code, clear + 2) { u.ended = true; u.bits = 0; return false }
+    }
+    false
+}
+
+/// Puts the characters of one code on the stack and adds the entry it completes. Returns false for a code
+/// that is not in the dictionary yet.
+fn Unpack.unfold(mut u: Unpack, code: u64, fresh: u64) -> bool {
+    let c = code
+    if code == u.slot && u.last < 4096 {
+        u.stack.push(u.first.to_u8())
+        c = u.last
+    } else if code >= u.slot { return false }
+    while c >= fresh {
+        u.stack.push(u.suffix[c])
+        c = u.prefix[c].to_u64()
+    }
+    u.stack.push((c & 255).to_u8())
+    if u.slot < u.top && u.last < 4096 {
+        u.suffix[u.slot] = (c & 255).to_u8()
+        u.prefix[u.slot] = u.last.to_u16()
+        u.slot += 1
+    }
+    u.first = c & 255
+    u.last = code
+    if u.slot >= u.top && u.size < 12 {
+        u.top = u.top * 2
+        u.size += 1
+    }
+    true
+}
