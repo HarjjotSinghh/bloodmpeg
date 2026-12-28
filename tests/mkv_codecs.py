@@ -383,9 +383,13 @@ def hevc():
         # Without audio, and with a refusal for what is not a copy.
         convert("-i", f"hevc-{name}.ref.mkv", "-c", "copy", "-an", f"hevc-{name}.silent.mp4")
         assert [s["codec_name"] for s in streams(f"hevc-{name}.silent.mp4")] == ["hevc"]
-    convert("-i", "hevc-bframes.ref.mkv", "refused-hevc.mp4", reject=True)
-    assert not Path("refused-hevc.mp4").exists()
-    print("PASS HEVC: MP4 to Matroska, Matroska to MP4 and Matroska to Matroska copy, with and without B-frames")
+    # Without -c copy the pictures are decoded and encoded to H.264, at the times of the source.
+    convert("-i", "hevc-bframes.ref.mkv", "-c:v", "h264", "hevc-encoded.mp4")
+    assert [s["codec_name"] for s in streams("hevc-encoded.mp4")] == ["h264", "aac"]
+    times = [sorted(p[0] for p in packets(name, "v:0")) for name in ("hevc-bframes.ref.mkv", "hevc-encoded.mp4")]
+    assert len(times[0]) == 50 and len(times[1]) == 50, times
+    assert all(abs(a - times[0][0] - b + times[1][0]) <= 1 for a, b in zip(*times)), times
+    print("PASS HEVC: MP4 to Matroska, Matroska to MP4 and Matroska to Matroska copy, with and without B-frames; decoding to H.264")
 
 
 def payload(path, selector):
