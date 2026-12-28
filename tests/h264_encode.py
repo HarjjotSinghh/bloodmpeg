@@ -375,6 +375,106 @@ def check_level(folder):
     print("PASS level: 1080p at 120 pictures per second is level 5.1")
 
 
+def packet_bits(path):
+    """The bits of each packet, in decoding order."""
+    listed = run("ffprobe", "-v", "error", "-show_entries", "packet=size", "-of", "csv=p=0", path).stdout.decode().split()
+    return [int(line.strip(",")) * 8 for line in listed]
+
+
+def lowest(bits, rate, size):
+    """How empty a decoder buffer gets that starts 90 % full and fills at `rate`, as a part of `size`."""
+    full, least = size * 0.9, size
+    for b in bits:
+        full -= b
+        least = min(least, full)
+        full = min(full + rate / RATE, size)
+    return least / size
+
+
+def hard_clip(folder):
+    """A still scene, then noise that costs far more, then motion: what rate control finds hard."""
+    path = folder / "hard.y4m"
+    size = f"{WIDTH}x{HEIGHT}"
+    ffmpeg("-filter_complex",
+           f"color=c=0x305070:size={size}:rate={RATE},trim=end_frame=60[a];"
+           f"testsrc2=size={size}:rate={RATE},noise=alls=20:allf=t+u:all_seed=2,trim=end_frame=40[b];"
+           f"mandelbrot=size={size}:rate={RATE}:start_scale=0.3:end_scale=0.05:end_pts=300,trim=end_frame=80,format=yuv420p[c];"
+           "[a]format=yuv420p[a1];[b]format=yuv420p[b1];[a1][b1][c]concat=n=3[v]",
+           "-map", "[v]", "-pix_fmt", "yuv420p", path)
+    return path, 180
+
+
+def check_rate(folder, clips):
+    """Bitrates, decoder buffers and two passes hold what they promise, and FFmpeg decodes the result."""
+    hard, count = hard_clip(folder)
+    made = 0
+
+    def encode(source, *args, threads="4"):
+        nonlocal made
+        made += 1
+        path = folder / f"rate-{made}.mp4"
+        run(binary, "-i", source, *args, path, env={**os.environ, "PATH": "/nonexistent", "BLOOD_THREADS": threads})
+        ffmpeg("-err_detect", "explode", "-i", path, "-f", "null", "-")
+        return path
+
+    for args, rate, size in ((("-b:v", "400k", "-maxrate", "400k", "-bufsize", "400k"), 4e5, 4e5),
+                             (("-b:v", "400k", "-bufsize", "200k", "-preset", "veryfast"), 4e5, 2e5),
+                             (("-b:v", "300k", "-maxrate", "600k", "-bufsize", "600k", "-preset", "medium"), 6e5, 6e5),
+                             (("-crf", "20", "-maxrate", "500k", "-bufsize", "1M", "-preset", "medium"), 5e5, 1e6),
+                             (("-crf", "20", "-maxrate", "500k", "-bufsize", "500k", "-preset", "ultrafast"), 5e5, 5e5)):
+        bits = packet_bits(encode(hard, *args))
+        assert len(bits) == count, (args, len(bits))
+        least = lowest(bits, rate, size)
+        assert least >= 0, (args, "the buffer runs empty", least)
+    # Without the limits the same clip empties the buffer, so the check above can fail.
+    assert lowest(packet_bits(encode(hard, "-crf", "20", "-preset", "medium")), 5e5, 5e5) < 0
+    print("PASS buffer: five limits hold on a clip with still, noisy and moving scenes")
+
+    log = folder / "two"
+    gains = []
+    for name, source in (("hard", hard), ("zoom", clips["zoom"]), ("motion", clips["motion"]), ("life", clips["life"]), ("text", clips["text"])):
+        target = 250000
+        plan = ("-b:v", str(target), "-preset", "medium", "-passlogfile", log)
+        encode(source, *plan, "-pass", "1")
+        text = Path(f"{log}-0.log").read_bytes()
+        one = encode(source, *plan[:4])
+        two = encode(source, *plan, "-pass", "2")
+        again = encode(source, *plan, "-pass", "2", threads="1")
+        assert two.read_bytes() == again.read_bytes(), "the second pass depends on the number of threads"
+        assert Path(f"{log}-0.log").read_bytes() == text, "the second pass changed the log"
+        rates = [sum(b) * RATE / len(b) for b in (packet_bits(one), packet_bits(two))]
+        if name == "text":
+            # A still picture is nearly all in its key picture and cannot use the whole rate. x264 stops at 60 % of it.
+            assert rates[0] < rates[1] < target, (name, "two passes", rates)
+        else:
+            assert abs(rates[1] / target - 1) < 0.05, (name, "two passes", rates)
+        gains.append(f"{name} {rates[0] / target - 1:+.1%} then {rates[1] / target - 1:+.1%}")
+    print(f"PASS two passes: rate against the target with one and two passes: {', '.join(gains)}")
+
+    source = clips["motion"]
+    good = Path(f"{log}-0.log").read_bytes()
+    other = folder / "other-0.log"
+    two = ("-b:v", "300k", "-pass", "2", "-passlogfile", folder / "other")
+    refused = [("-maxrate", "1M"), ("-crf", "23", "-maxrate", "1M"), ("-crf", "23", "-bufsize", "1M"),
+               ("-qp", "23", "-maxrate", "1M", "-bufsize", "1M"), ("-b:v", "1M", "-pass", "3"), ("-b:v", "1M", "-pass", "0"),
+               ("-crf", "23", "-pass", "1"), ("-b:v", "1M", "-passlogfile", "x"), ("-b:v", "1M", "-pass", "1", "-pass", "1"),
+               ("-b:v", "1M", "-bufsize", "1M", "-coder", "cavlc"), ("-b:v", "1M", "-bufsize", "1M", "-profile:v", "baseline"),
+               ("-c:v", "ffv1", "-maxrate", "1M", "-bufsize", "1M"), ("-b:v", "1M", "-pass", "2", "-passlogfile", folder / "missing")]
+    logs = [b"", b"\n", b"\xff\xfe\x00", good.split(b"\n")[0] + b"\n", good.replace(b"320x180", b"322x180"), good + b"x\n",
+            good + b"-1\n", good + b"99999999999999999999999\n", good + b"9000000000000000\n"]
+    for args, text in [(a, None) for a in refused] + [(two, t) for t in logs]:
+        if text is not None:
+            other.write_bytes(text)
+        result = subprocess.run([str(a) for a in (binary, "-i", source, *args, folder / "refused.mp4")],
+                                capture_output=True, env={**os.environ, "PATH": "/nonexistent"})
+        assert result.returncode != 0 and b"bmpeg:" in result.stderr, (args, text and text[-60:], result.stderr)
+        assert not (folder / "refused.mp4").exists(), args
+    # A log of another clip of the same size plans badly but is no error.
+    other.write_bytes(good.split(b"\n")[0] + b"\n0\n1125899906842624\n")
+    encode(source, *two)
+    print(f"PASS rate refusals: {len(refused)} bad options and {len(logs)} bad logs")
+
+
 def check_refusals(folder, clips):
     source = clips["motion"]
     for args in (("-crf", "52"), ("-crf", "23", "-qp", "20"), ("-crf", "23", "-b:v", "1M"),
@@ -413,6 +513,7 @@ def main():
         check_profiles(folder, clips)
         check_slices(folder)
         check_level(folder)
+        check_rate(folder, clips)
         default, same = measure(folder, clips)
         show("Default settings with B pictures and CABAC", default)
         show("The preset of the same name", same)
