@@ -199,3 +199,22 @@ stdout, `pipe:1` and local file output, compares all five stream descriptions
 with ffprobe and verifies the digests independently with Python’s hashlib.
 Both programs rejected `SHA-512` with a hyphen. All 20 SHA-256 and 15 MD5
 regression comparisons also passed.
+
+## N28 · Whole-stream SHA-384 output
+
+`bmpeg -i recording.wav -f hash -hash sha384 -` prints a single digest
+of the decoded stream. Blood’s `std.crypto.Sha384` processes each chunk as
+it arrives. Omitting `-hash` still selects SHA-256.
+
+Revision `05326192` rejected this command on a 440 Hz WAV. On Linux,
+`21b2e256` matched FFmpeg 9.1-3+b1 on that recording and passed all
+[15 SHA-384 output comparisons](../tests/md5_output.py). The fixtures
+cover mono FLAC, 16-bit mono WAV, 24-bit stereo WAV and two progressive
+8-bit YUV420 Y4M clips. Each ran with stdout, `pipe:1` and a local file.
+All five stream descriptions matched ffprobe. The suite also checked
+the digests against Python’s hashlib and confirmed both programs reject
+the hyphenated name `SHA-384`.
+
+Use one local stream without cuts, filters or stream copy. This option
+applies to `-f hash` only. Packet inspection with `-show_data_hash` still
+accepts MD5 and SHA-256.
