@@ -1,0 +1,153 @@
+namespace ac3
+
+// AC-3 and E-AC-3 decoding after ATSC A/52, with the choices FFmpeg makes where the standard
+// leaves one: its noise, and full use of the stream's range control.
+
+pub struct Error { pub reason: str }
+
+/// The most bytes in a frame: 2048 words of E-AC-3.
+pub const FRAME_LIMIT: u64 = 4096
+
+/// Reads bits, the first one highest. Reading past the end fails.
+struct Bits { data: Vec<u8>, pos: u64 }
+
+@inline
+fn Bits.get(mut b: Bits, count: u64) -> u64 fails { Error } {
+    if b.pos + count > b.data.len() * 8 { fail Error { reason: "the AC-3 frame ends too early" } }
+    let value: u64 = 0
+    let need = count
+    while need > 0 {
+        let free = 8 - b.pos % 8
+        let take = std.num.min(free, need)
+        value = value << take | (b.data[b.pos / 8].to_u64() >> (free - take)) & ((1u64 << take) - 1)
+        b.pos += take
+        need -= take
+    }
+    value
+}
+
+@inline
+fn Bits.flag(mut b: Bits) -> bool fails { Error } { b.get(1)? == 1 }
+
+/// A number in two's complement of `count` bits, from 1 to 16.
+@inline
+fn Bits.signed(mut b: Bits, count: u64) -> i64 fails { Error } {
+    let value = b.get(count)?.to_i64()
+    if value >= 1i64 << (count - 1).to_i64() { value - (1i64 << count.to_i64()) } else { value }
+}
+
+/// Skips up to a frame's worth of bits.
+fn Bits.skip(mut b: Bits, count: u64) fails { Error } {
+    if b.pos + count > b.data.len() * 8 { fail Error { reason: "the AC-3 frame ends too early" } }
+    b.pos += count
+}
+
+/// What the first bytes of a frame say.
+@derive(Copy, Show, Eq)
+pub struct Head {
+    /// Bytes, 7 to 4096.
+    pub size: u64
+    /// Samples per channel: 1536, or 256, 512 or 768 with E-AC-3.
+    pub samples: u64
+    pub rate: u64
+    /// 1 to 6.
+    pub channels: u64
+    /// Where the channels play, as the bits of a WAV file's channel mask.
+    pub mask: u64
+    pub enhanced: bool
+    /// E-AC-3 can hold several programs, numbered from 0.
+    pub program: u64
+    /// The frame adds channels to the one before it.
+    pub dependent: bool
+    /// Channels without the LFE one.
+    full: u64
+    mode: u64
+    /// How far the rate is below one of the three main ones: by 1, 2 or 4.
+    halvings: u64
+    rate_code: u64
+    /// Bits of a frame for conversion to AC-3 follow in some places.
+    converts: u64
+}
+
+/// The channels of each mode, in the order of the stream.
+const MODES: [[u64; 5]; 8] = [
+    [0x1, 0x2, 0, 0, 0],
+    [0x4, 0, 0, 0, 0],
+    [0x1, 0x2, 0, 0, 0],
+    [0x1, 0x4, 0x2, 0, 0],
+    [0x1, 0x2, 0x100, 0, 0],
+    [0x1, 0x4, 0x2, 0x100, 0],
+    [0x1, 0x2, 0x200, 0x400, 0],
+    [0x1, 0x4, 0x2, 0x200, 0x400],
+]
+const FULL: [u64; 8] = [2, 1, 2, 3, 3, 4, 4, 5]
+const LFE: u64 = 0x8
+
+/// Whether a frame may start here.
+pub fn starts(data: [u8]) -> bool { data.len() >= 2 && data[0] == 0x0B && data[1] == 0x77 }
+
+/// Reads the start of a frame. `data` may go on after the frame, or end before it does.
+pub fn read_head(data: [u8]) -> Head fails { Error } {
+    if !starts(data) { fail Error { reason: "no AC-3 frame starts here" } }
+    if data.len() < 8 { fail Error { reason: "the AC-3 frame ends too early" } }
+    let b = Bits { data: data[..8].to_vec(), pos: 16 }
+    let version = (data[5] >> 3).to_u64()
+    if version > 16 { fail Error { reason: "unknown AC-3 version $version" } }
+    if version > 10 { return enhanced_head(mut b)? }
+    b.skip(16)?
+    let rate_code = b.get(2)?
+    let size_code = b.get(6)?
+    if rate_code == 3 { fail Error { reason: "unknown AC-3 sample rate" } }
+    if size_code > 37 { fail Error { reason: "unknown AC-3 frame size" } }
+    b.skip(8)?
+    let mode = b.get(3)?
+    if mode % 2 == 1 && mode != 1 { b.skip(2)? }
+    if mode >= 4 { b.skip(2)? }
+    if mode == 2 { b.skip(2)? }
+    let low = b.flag()?
+    let words = BIT_RATES[size_code / 2] * 96000 / RATES[rate_code]
+    let odd = if rate_code == 1 { size_code % 2 } else { 0 }
+    let halvings = std.num.max(version, 8) - 8
+    Head {
+        size: 2 * (words + odd), samples: 1536, rate: RATES[rate_code] >> halvings
+        channels: FULL[mode] + (if low { 1 } else { 0 }), mask: mode_mask(mode, low)
+        enhanced: false, program: 0, dependent: false, full: FULL[mode], mode, halvings, rate_code, converts: 2
+    }
+}
+
+priv fn enhanced_head(mut b: Bits) -> Head fails { Error } {
+    let kind = b.get(2)?
+    if kind == 3 { fail Error { reason: "unknown kind of E-AC-3 frame" } }
+    let program = b.get(3)?
+    let size = 2 * (b.get(11)? + 1)
+    let rate_code = b.get(2)?
+    if rate_code == 3 { fail Error { reason: "E-AC-3 at half sample rates is not supported" } }
+    let blocks = [1u64, 2, 3, 6][b.get(2)?]
+    let mode = b.get(3)?
+    let low = b.flag()?
+    if size < 8 { fail Error { reason: "unknown AC-3 frame size" } }
+    Head {
+        size, samples: 256 * blocks, rate: RATES[rate_code], channels: FULL[mode] + (if low { 1 } else { 0 })
+        mask: mode_mask(mode, low), enhanced: true, program, dependent: kind == 1
+        full: FULL[mode], mode, halvings: 0, rate_code, converts: kind
+    }
+}
+
+priv fn mode_mask(mode: u64, low: bool) -> u64 {
+    let mask: u64 = if low { LFE } else { 0 }
+    for speaker in MODES[mode] { mask |= speaker }
+    mask
+}
+
+/// The bytes of the packet at the start of `data`: a frame, with the E-AC-3 frames after it that
+/// belong to the same moment.
+pub fn packet_size(data: [u8]) -> u64 fails { Error } {
+    let first = read_head(data)?
+    let end = first.size
+    while first.enhanced && end + 8 <= data.len() && starts(data[end..]) {
+        let next = read_head(data[end..])?
+        if !next.enhanced || (!next.dependent && next.program == 0) { break }
+        end += next.size
+    }
+    end
+}

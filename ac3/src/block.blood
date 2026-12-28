@@ -1,0 +1,279 @@
+namespace ac3
+
+/// A channel of the stream. The first of a frame is the coupling channel, which holds the high
+/// lines that several channels share. The full channels follow and then the LFE one.
+struct Channel {
+    exponents: Vec<i64>
+    kinds: Vec<u8>
+    lines: Vec<f64>
+    /// The second half of the last transform.
+    delay: Vec<f64>
+    /// The lines from `start` to `end` have exponents and mantissas of their own.
+    start: u64
+    end: u64
+    /// How the exponents of this block are sent: 0 keeps the last ones, 1 to 3 are for steps of
+    /// 1, 2 and 4 lines.
+    strategy: u64
+    offset: i64
+    gain: i64
+    changes: Vec<Change>
+    /// Two short transforms instead of a long one.
+    split: bool
+    /// Lines without bits are noise instead of nothing.
+    noisy: bool
+    coupled: bool
+    /// Factors of the coupling channel, by band.
+    shares: Vec<f64>
+    /// The next coupled block must bring factors.
+    unset: bool
+}
+
+fn Channel.new() -> Channel {
+    Channel {
+        exponents: [0i64; 256].to_vec(), kinds: [0u8; 256].to_vec(), lines: [0f64; 256].to_vec()
+        delay: [0f64; 128].to_vec(), start: 0, end: 0, strategy: 0, offset: 0, gain: 0, changes: []
+        split: false, noisy: true, coupled: false, shares: [0f64; 18].to_vec(), unset: true
+    }
+}
+
+/// What a frame sets for its blocks. AC-3 has these fixed.
+struct Plan {
+    /// The block says these itself.
+    splits: bool
+    noises: bool
+    models: bool
+    gains: bool
+    changes: bool
+    skips: bool
+    /// E-AC-3: the coupling of each block and whether it is new, and the exponent strategies.
+    coupling: Vec<bool>
+    renewed: Vec<bool>
+    strategies: Vec<Vec<u64>>
+}
+
+/// What a block keeps from the one before it in the same frame.
+struct State {
+    model: Model
+    /// Range control of the first and second program of dual mono; otherwise only the first.
+    volume: [f64; 2]
+    coupling: bool
+    /// Coupling bands of 12 lines that belong to the band below.
+    joins: Vec<bool>
+    /// Lines of each coupling band.
+    sizes: Vec<u64>
+    turns: Vec<bool>
+    turning: bool
+    leaks: [i64; 2]
+    leaks_unset: bool
+    sums: Vec<bool>
+}
+
+const SUM_START: [u64; 5] = [13, 25, 37, 61, 253]
+
+/// Reads block `index` of a frame up to its mantissas.
+fn read_block(mut b: Bits, head: Head, plan: Plan, index: u64, mut s: State, mut channels: Vec<Channel>) fails { Error } {
+    let full = head.full
+    let count = head.channels
+    for c in 1..=full { if plan.splits { channels[c].split = b.flag()? } }
+    for c in 1..=full { if plan.noises { channels[c].noisy = b.flag()? } }
+    for program in 0..(if head.mode == 0 { 2u64 } else { 1 }) {
+        if b.flag()? { s.volume[program] = volume(b.get(8)?) } else if index == 0 { s.volume[program] = 1.0 }
+    }
+    if head.enhanced && (index == 0 || b.flag()?) {
+        if b.flag()? { fail Error { reason: "E-AC-3 spectral extension is not supported" } }
+    }
+    let renewed = if head.enhanced { plan.renewed[index] } else { b.flag()? }
+    if renewed {
+        s.coupling = if head.enhanced { plan.coupling[index] } else { b.flag()? }
+        read_coupling(mut b, head, index, mut s, mut channels)?
+    } else if index == 0 && !head.enhanced {
+        fail Error { reason: "the first AC-3 block has no coupling strategy" }
+    }
+    if s.coupling { read_shares(mut b, head, index, mut s, mut channels)? }
+    if head.mode == 2 && ((head.enhanced && index == 0) || b.flag()?) {
+        let bands: u64 = 4
+        if s.coupling && channels[0].start <= 61 { bands -= if channels[0].start == 37 { 2 } else { 1 } }
+        s.sums = []
+        for _ in 0..bands { s.sums.push(b.flag()?) }
+    } else if index == 0 { s.sums = [] }
+    let first: u64 = if s.coupling { 0 } else { 1 }
+    for c in first..=count {
+        channels[c].strategy = if head.enhanced { plan.strategies[index][c] } else { b.get(if c > full { 1 } else { 2 })? }
+        if index == 0 && channels[c].strategy == 0 { fail Error { reason: "the first AC-3 block has no exponents" } }
+    }
+    read_ends(mut b, head, mut channels)?
+    for c in first..=count { if channels[c].strategy > 0 { read_exponents(mut b, c == 0, c >= 1 && c <= full, mut channels[c])? } }
+    read_allocation(mut b, head, plan, index, mut s, mut channels)?
+    if plan.skips && b.flag()? {
+        let bytes = b.get(9)?
+        b.skip(8 * bytes)?
+    }
+    for c in first..=count {
+        let ear = Ear {
+            start: channels[c].start, end: channels[c].end, offset: channels[c].offset, gain: channels[c].gain
+            fast_leak: s.leaks[0], slow_leak: s.leaks[1], low: c > full, rate_code: head.rate_code, halvings: head.halvings
+        }
+        allocate(s.model, ear, mut channels[c])?
+    }
+}
+
+/// The range control of a block, from 1/16 to almost 16.
+fn volume(code: u64) -> f64 {
+    let shift = if code >= 128 { (code >> 5).to_i64() - 8 } else { (code >> 5).to_i64() }
+    let part = (code & 31 | 32).to_f64() / 32.0
+    if shift < 0 { part / (1u64 << (0 - shift).to_u64()).to_f64() } else { part * (1u64 << shift.to_u64()).to_f64() }
+}
+
+priv fn read_coupling(mut b: Bits, head: Head, index: u64, mut s: State, mut channels: Vec<Channel>) fails { Error } {
+    if !s.coupling {
+        for c in 1..=head.full {
+            channels[c].coupled = false
+            channels[c].unset = true
+        }
+        s.leaks_unset = head.enhanced
+        s.turning = false
+        return
+    }
+    if head.mode < 2 { fail Error { reason: "AC-3 coupling needs two related channels" } }
+    if head.enhanced && b.flag()? { fail Error { reason: "E-AC-3 enhanced coupling is not supported" } }
+    let both = head.enhanced && head.mode == 2
+    for c in 1..=head.full { channels[c].coupled = both || b.flag()? }
+    if head.mode == 2 { s.turning = b.flag()? }
+    let start = b.get(4)?
+    let end = b.get(4)? + 3
+    if start >= end { fail Error { reason: "the AC-3 coupling range is empty" } }
+    channels[0].start = 37 + 12 * start
+    channels[0].end = 37 + 12 * end
+    if index == 0 { s.joins = COUPLING_JOINS.to_vec() }
+    if !head.enhanced || b.flag()? { for i in start + 1..end { s.joins[i] = b.flag()? } }
+    s.sizes = [12]
+    for i in start + 1..end {
+        if s.joins[i] { s.sizes[s.sizes.len() - 1] += 12 } else { s.sizes.push(12) }
+    }
+}
+
+priv fn read_shares(mut b: Bits, head: Head, index: u64, mut s: State, mut channels: Vec<Channel>) fails { Error } {
+    let any = false
+    for c in 1..=head.full {
+        if !channels[c].coupled {
+            channels[c].unset = true
+            continue
+        }
+        if (head.enhanced && channels[c].unset) || b.flag()? {
+            channels[c].unset = false
+            any = true
+            let scale = 3 * b.get(2)?
+            for i in 0..s.sizes.len() {
+                let exponent = b.get(4)?
+                let part = b.get(4)?
+                let share = if exponent == 15 { part << 22 } else { (part + 16) << 21 }
+                channels[c].shares[i] = (share >> (exponent + scale)).to_f64() / 8388608.0
+            }
+        } else if index == 0 { fail Error { reason: "the first AC-3 block has no coupling factors" } }
+    }
+    if head.mode == 2 && any {
+        s.turns = []
+        for _ in 0..s.sizes.len() { s.turns.push(s.turning && b.flag()?) }
+    }
+}
+
+/// Finds where the lines of the full channels with new exponents end.
+priv fn read_ends(mut b: Bits, head: Head, mut channels: Vec<Channel>) fails { Error } {
+    let shared = channels[0].start
+    for c in 1..=head.full {
+        if channels[c].strategy == 0 { continue }
+        if channels[c].coupled {
+            channels[c].end = shared
+            continue
+        }
+        let code = b.get(6)?
+        if code > 60 { fail Error { reason: "the AC-3 bandwidth is too large" } }
+        channels[c].end = 73 + 3 * code
+    }
+    if head.channels > head.full { channels[head.channels].end = 7 }
+}
+
+/// Reads exponents as differences, three to a group.
+priv fn read_exponents(mut b: Bits, coupling: bool, full: bool, mut c: Channel) fails { Error } {
+    let step = 1u64 << (c.strategy - 1)
+    let last = b.get(4)?.to_i64()
+    let at = c.start
+    if coupling { last *= 2 } else {
+        c.exponents[0] = last
+        at = 1
+    }
+    while at < c.end {
+        let group = b.get(7)?
+        if group >= 125 { fail Error { reason: "an AC-3 exponent group is out of range" } }
+        for part in [group / 25, group / 5 % 5, group % 5] {
+            last += part.to_i64() - 2
+            if last < 0 || last > 24 { fail Error { reason: "an AC-3 exponent is out of range" } }
+            for _ in 0..step {
+                if at < 256 { c.exponents[at] = last }
+                at += 1
+            }
+        }
+    }
+    if full { b.skip(2)? }
+}
+
+/// Reads what the bit allocation depends on and runs it.
+priv fn read_allocation(mut b: Bits, head: Head, plan: Plan, index: u64, mut s: State, mut channels: Vec<Channel>) fails { Error } {
+    let first: u64 = if s.coupling { 0 } else { 1 }
+    if plan.models {
+        if b.flag()? {
+            let slow = b.get(2)?
+            let fast = b.get(2)?
+            let gain = b.get(2)?
+            let step = b.get(2)?
+            s.model = Model {
+                slow_decay: SLOW_DECAY[slow] >> head.halvings.to_i64(), fast_decay: FAST_DECAY[fast] >> head.halvings.to_i64()
+                slow_gain: SLOW_GAIN[gain], level_step: LEVEL_STEP[step], floor: FLOOR[b.get(3)?]
+            }
+        } else if index == 0 { fail Error { reason: "the first AC-3 block has no bit allocation" } }
+    }
+    if !head.enhanced {
+        if b.flag()? {
+            let coarse = (b.get(6)?.to_i64() - 15) << 4
+            for c in first..=head.channels {
+                channels[c].offset = (coarse + b.get(4)?.to_i64()) << 2
+                channels[c].gain = (b.get(3)?.to_i64() + 1) * 128
+            }
+        } else if index == 0 { fail Error { reason: "the first AC-3 block has no noise offsets" } }
+    } else if plan.gains && b.flag()? {
+        for c in first..=head.channels { channels[c].gain = (b.get(3)?.to_i64() + 1) * 128 }
+    } else if index == 0 {
+        for c in 0..=head.channels { channels[c].gain = 640 }
+    }
+    if head.enhanced && head.converts == 0 && b.flag()? { b.skip(10)? }
+    if s.coupling {
+        if s.leaks_unset || b.flag()? {
+            for i in 0..2u64 { s.leaks[i] = (b.get(3)?.to_i64() << 8) + 768 }
+        } else if index == 0 { fail Error { reason: "the first AC-3 block has no coupling leaks" } }
+        s.leaks_unset = false
+    }
+    read_changes(mut b, head, plan, index, first, mut channels)?
+}
+
+priv fn read_changes(mut b: Bits, head: Head, plan: Plan, index: u64, first: u64, mut channels: Vec<Channel>) fails { Error } {
+    if !(plan.changes && b.flag()?) {
+        if index == 0 { for c in 0..=head.channels { channels[c].changes = [] } }
+        return
+    }
+    let modes = [0u64; 6]
+    for c in first..=head.full {
+        modes[c] = b.get(2)?
+        if modes[c] == 3 { fail Error { reason: "unknown AC-3 mask change" } }
+    }
+    for c in first..=head.full {
+        if modes[c] == 0 { continue }
+        channels[c].changes = []
+        if modes[c] == 2 { continue }
+        for _ in 0..b.get(3)? + 1 {
+            let skip = b.get(5)?
+            let count = b.get(4)?
+            let code = b.get(3)?.to_i64()
+            channels[c].changes.push(Change { skip, count, by: if code >= 4 { (code - 3) * 128 } else { (code - 4) * 128 } })
+        }
+    }
+}
