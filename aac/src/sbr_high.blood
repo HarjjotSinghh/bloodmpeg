@@ -1,0 +1,352 @@
+namespace aac
+
+// High frequency generation and adjustment of spectral band replication (ISO/IEC 14496-3, 4.6.18.6
+// and 4.6.18.7). Levels are energies of filter bank values, where a sample's full scale is 32768.
+
+/// Slots of `SbrChannel.low` and `SbrChannel.lifted`: 8 of the last frame, then 32 of this one.
+const SBR_SPAN: u64 = 40
+/// The first of the slots that a frame's envelopes count from.
+const SBR_LEAD: u64 = 2
+/// Rows of the gains kept for smoothing: 4 before the frame, and up to 38 slots.
+const SBR_ROWS: u64 = 42
+const SBR_EPSILON: f64 = 0.00000011920928955078125
+const SBR_SMOOTH: [f64; 5] = [0.33333333333333, 0.30150283239582, 0.21816949906249, 0.11516383427084, 0.03183050093751]
+const SBR_CHIRPS: [f64; 4] = [0.0, 0.75, 0.9, 0.98]
+const SBR_GAINS: [f64; 4] = [0.70795, 1.0, 1.41254, 10000000000.0]
+
+/// One channel's state between frames, and the workspace of the frame at hand.
+struct SbrChannel {
+    control: SbrControl
+    analysis: SbrAnalysis
+    synthesis: SbrSynthesis
+    /// The filter bank's slots of this frame and of the last one, `[slot * 32 + band]`.
+    split: Vec<SbrPoint>
+    split_before: Vec<SbrPoint>
+    /// The low bands by band, `[band * 40 + slot]`, and the high bands made of them.
+    low: Vec<SbrPoint>
+    lifted: Vec<SbrPoint>
+    /// The adjusted high bands of this frame and of the last one, `[slot * 64 + band]`.
+    high: Vec<SbrPoint>
+    high_before: Vec<SbrPoint>
+    chirps: Vec<f64>
+    /// Transmitted energies per envelope and noise ratios per floor, as `SbrControl` has them.
+    energies: Vec<Vec<f64>>
+    ratios: Vec<Vec<f64>>
+    /// Gains and noise levels by slot, `[row * 48 + band]`, for smoothing.
+    gains: Vec<f64>
+    noises: Vec<f64>
+    /// Bands that had a sinusoid in the last envelope of the frame before.
+    toned: Vec<bool>
+    noise_at: u64
+    tone_at: u64
+}
+
+fn SbrChannel.new() -> SbrChannel {
+    SbrChannel {
+        control: SbrControl.new()
+        analysis: SbrAnalysis.new()
+        synthesis: SbrSynthesis.new()
+        split: sbr_points(SBR_SLOTS * 32)
+        split_before: sbr_points(SBR_SLOTS * 32)
+        low: sbr_points(32 * SBR_SPAN)
+        lifted: sbr_points(SBR_BANDS * SBR_SPAN)
+        high: sbr_points(SBR_REACH * SBR_BANDS)
+        high_before: sbr_points(SBR_REACH * SBR_BANDS)
+        chirps: sbr_zeros(5)
+        energies: []
+        ratios: []
+        gains: sbr_zeros(SBR_ROWS * SBR_WIDE)
+        noises: sbr_zeros(SBR_ROWS * SBR_WIDE)
+        toned: [false; 48].to_vec()
+        noise_at: 0
+        tone_at: 0
+    }
+}
+
+/// Splits the frame's core samples, and lines up the `first` low bands with the end of the last
+/// frame, which had `first_before` of them.
+fn SbrChannel.take(mut channel: SbrChannel, samples: [f64], first: u64, first_before: u64) {
+    std.mem.swap(mut channel.split, mut channel.split_before)
+    std.mem.swap(mut channel.high, mut channel.high_before)
+    channel.analysis.run(samples, mut channel.split)
+    let silent = SbrPoint { re: 0.0, im: 0.0 }
+    for k in 0..32u64 {
+        for i in 0..8u64 {
+            channel.low[k * SBR_SPAN + i] = if k < first_before { channel.split_before[(24 + i) * 32 + k] } else { silent }
+        }
+        for i in 0..SBR_SLOTS {
+            channel.low[k * SBR_SPAN + 8 + i] = if k < first { channel.split[i * 32 + k] } else { silent }
+        }
+    }
+}
+
+/// The two coefficients that predict a band's slot from the two before it, or zeros where that is
+/// not stable.
+fn sbr_predictor(x: [SbrPoint]) -> (SbrPoint, SbrPoint) {
+    let none = SbrPoint { re: 0.0, im: 0.0 }
+    // Correlations between x[i], x[i - 1] and x[i - 2] over the 38 slots from the third on.
+    let near = none
+    let far = none
+    let step = none
+    let one = 0.0
+    let two = 0.0
+    for i in 2..SBR_SPAN {
+        let (a, b, c) = (x[i], x[i - 1], x[i - 2])
+        near = SbrPoint { re: near.re + a.re * b.re + a.im * b.im, im: near.im + a.im * b.re - a.re * b.im }
+        far = SbrPoint { re: far.re + a.re * c.re + a.im * c.im, im: far.im + a.im * c.re - a.re * c.im }
+        step = SbrPoint { re: step.re + b.re * c.re + b.im * c.im, im: step.im + b.im * c.re - b.re * c.im }
+        one += b.re * b.re + b.im * b.im
+        two += c.re * c.re + c.im * c.im
+    }
+    let spread = two * one - (step.re * step.re + step.im * step.im) / 1.000001
+    let second = none
+    if spread != 0.0 {
+        second.re = (near.re * step.re - near.im * step.im - far.re * one) / spread
+        second.im = (near.re * step.im + near.im * step.re - far.im * one) / spread
+    }
+    let first = none
+    if one != 0.0 {
+        first.re = -(near.re + second.re * step.re + second.im * step.im) / one
+        first.im = -(near.im + second.im * step.re - second.re * step.im) / one
+    }
+    if first.re * first.re + first.im * first.im >= 16.0 || second.re * second.re + second.im * second.im >= 16.0 {
+        return (none, none)
+    }
+    (first, second)
+}
+
+/// Moves the whitening strengths toward what this frame asks for.
+fn SbrChannel.settle_chirps(mut channel: SbrChannel, count: u64) {
+    for i in 0..count {
+        let now = channel.control.whiten[i]
+        let next = if now + channel.control.whitened[i] == 1 { 0.6 } else { SBR_CHIRPS[now] }
+        let old = channel.chirps[i]
+        next = if next < old { 0.75 * next + 0.25 * old } else { 0.90625 * next + 0.09375 * old }
+        channel.chirps[i] = if next < 0.015625 { 0.0 } else { next }
+    }
+}
+
+/// Copies the low bands up, whitened, to every band from `bands.first` on.
+fn SbrChannel.lift(mut channel: SbrChannel, bands: SbrBands) {
+    let predictors: Vec<(SbrPoint, SbrPoint)> = []
+    for k in 0..bands.base { predictors.push(sbr_predictor(channel.low[k * SBR_SPAN..(k + 1) * SBR_SPAN])) }
+    let from = 2 * channel.control.times[0]
+    let to = 2 * channel.control.times[channel.control.count]
+    let k = bands.first
+    let floor: u64 = 0
+    for patch in bands.patches {
+        for p in patch.start..patch.start + patch.count {
+            while floor + 2 < bands.noise.len() && k >= bands.noise[floor + 1] { floor += 1 }
+            let chirp = channel.chirps[floor]
+            let (first, second) = predictors[p]
+            let a = SbrPoint { re: first.re * chirp, im: first.im * chirp }
+            let b = SbrPoint { re: second.re * chirp * chirp, im: second.im * chirp * chirp }
+            for i in from..to {
+                let x = channel.low[p * SBR_SPAN + i + 2]
+                let y = channel.low[p * SBR_SPAN + i + 1]
+                let z = channel.low[p * SBR_SPAN + i]
+                channel.lifted[k * SBR_SPAN + i + SBR_LEAD] = SbrPoint {
+                    re: x.re + a.re * y.re - a.im * y.im + b.re * z.re - b.im * z.im
+                    im: x.im + a.re * y.im + a.im * y.re + b.re * z.im + b.im * z.re
+                }
+            }
+            k += 1
+        }
+    }
+    for rest in k..bands.first + bands.count {
+        for i in 0..SBR_SPAN { channel.lifted[rest * SBR_SPAN + i] = SbrPoint { re: 0.0, im: 0.0 } }
+    }
+}
+
+/// What each replicated band of one envelope shall become.
+struct SbrTarget {
+    energy: Vec<f64>
+    ratio: Vec<f64>
+    /// The band has a sinusoid, and its transmitted band has one.
+    tone: Vec<bool>
+    near_tone: Vec<bool>
+}
+
+fn SbrChannel.target(channel: SbrChannel, bands: SbrBands, e: u64) -> SbrTarget {
+    let control = channel.control
+    let target = SbrTarget { energy: sbr_zeros(SBR_WIDE), ratio: sbr_zeros(SBR_WIDE), tone: [false; 48].to_vec(), near_tone: [false; 48].to_vec() }
+    let kx = bands.first
+    let table = if control.fine[e + 1] { bands.high.clone() } else { bands.low.clone() }
+    for i in 0..table.len() - 1 {
+        for m in table[i]..table[i + 1] { target.energy[m - kx] = channel.energies[e][i] }
+    }
+    let floor: u64 = if control.floor_times.len() > 2 && control.times[e] >= control.floor_times[1] { 1 } else { 0 }
+    for i in 0..bands.noise.len() - 1 {
+        for m in bands.noise[i]..bands.noise[i + 1] { target.ratio[m - kx] = channel.ratios[floor][i] }
+    }
+    let begun = match control.transient { .Some(at) => e >= at, .None => true }
+    for i in 0..bands.high.len() - 1 {
+        let middle = (bands.high[i] + bands.high[i + 1]) / 2 - kx
+        target.tone[middle] = control.tones[i] && (begun || channel.toned[middle])
+    }
+    for i in 0..table.len() - 1 {
+        let present = false
+        for m in table[i]..table[i + 1] { present = present || target.tone[m - kx] }
+        for m in table[i]..table[i + 1] { target.near_tone[m - kx] = present }
+    }
+    target
+}
+
+/// The energy that the lifted bands have during envelope `e`.
+fn SbrChannel.measure(channel: SbrChannel, bands: SbrBands, e: u64, interpolate: bool) -> Vec<f64> {
+    let from = 2 * channel.control.times[e] + SBR_LEAD
+    let to = 2 * channel.control.times[e + 1] + SBR_LEAD
+    let energy = sbr_zeros(SBR_WIDE)
+    for m in 0..bands.count {
+        let sum = 0.0
+        for x in channel.lifted[(bands.first + m) * SBR_SPAN + from..(bands.first + m) * SBR_SPAN + to] {
+            sum += x.re * x.re + x.im * x.im
+        }
+        energy[m] = sum / (to - from).to_f64()
+    }
+    if interpolate { return energy }
+    let table = if channel.control.fine[e + 1] { bands.high.clone() } else { bands.low.clone() }
+    for i in 0..table.len() - 1 {
+        let sum = 0.0
+        for m in table[i]..table[i + 1] { sum += energy[m - bands.first] }
+        for m in table[i]..table[i + 1] { energy[m - bands.first] = sum / (table[i + 1] - table[i]).to_f64() }
+    }
+    energy
+}
+
+/// Gains, noise levels and sinusoid levels of one envelope.
+struct SbrLevels { gain: Vec<f64>, noise: Vec<f64>, tone: Vec<f64> }
+
+/// Bands above the limiter's last border get no gain and stay silent. That happens when the last patch
+/// was too narrow to keep and the range's end lies close to the border before it. The standard
+/// leaves the case open, and FFmpeg uses the gains that an earlier frame left in its memory.
+fn sbr_levels(target: SbrTarget, current: [f64], bands: SbrBands, limit: f64, transient: bool) -> SbrLevels {
+    let out = SbrLevels { gain: sbr_zeros(SBR_WIDE), noise: sbr_zeros(SBR_WIDE), tone: sbr_zeros(SBR_WIDE) }
+    for part in 0..bands.limiter.len() - 1 {
+        let from = bands.limiter[part] - bands.first
+        let to = bands.limiter[part + 1] - bands.first
+        let wanted = SBR_EPSILON
+        let present = SBR_EPSILON
+        for m in from..to {
+            let (energy, ratio) = (target.energy[m], target.ratio[m])
+            let share = energy / (1.0 + ratio)
+            out.noise[m] = std.f64.sqrt(share * ratio)
+            if target.tone[m] { out.tone[m] = std.f64.sqrt(share) }
+            let power = if target.near_tone[m] { share * ratio } else if transient { energy } else { share }
+            out.gain[m] = std.f64.sqrt(power / (1.0 + current[m])) + 1.1754943508222875e-38
+            wanted += energy
+            present += current[m]
+        }
+        let most = std.num.min(limit * std.f64.sqrt(wanted / present), 100000.0)
+        let made = SBR_EPSILON
+        for m in from..to {
+            out.noise[m] = std.num.min(out.noise[m], out.noise[m] * most / out.gain[m])
+            out.gain[m] = std.num.min(out.gain[m], most)
+            made += current[m] * out.gain[m] * out.gain[m] + out.tone[m] * out.tone[m]
+            if !transient && out.tone[m] == 0.0 { made += out.noise[m] * out.noise[m] }
+        }
+        let boost = std.num.min(std.f64.sqrt(wanted / made), 1.584893192)
+        for m in from..to {
+            out.gain[m] *= boost
+            out.noise[m] *= boost
+            out.tone[m] *= boost
+        }
+    }
+    out
+}
+
+/// Adds one slot's noise and sinusoids to its high bands.
+fn SbrChannel.fill(mut channel: SbrChannel, slot: u64, bands: SbrBands, noise: [f64], tone: [f64], transient: bool) {
+    let kx = bands.first
+    let sign = if kx % 2 == 0 { 1.0 } else { -1.0 }
+    for m in 0..bands.count {
+        let at = slot * SBR_BANDS + kx + m
+        if tone[m] != 0.0 {
+            let turn = if m % 2 == 0 { sign } else { -sign }
+            match channel.tone_at {
+                0 => { channel.high[at].re += tone[m] },
+                1 => { channel.high[at].im += tone[m] * turn },
+                2 => { channel.high[at].re -= tone[m] },
+                _ => { channel.high[at].im -= tone[m] * turn },
+            }
+        } else if !transient {
+            let n = (channel.noise_at + m + 1) % 512
+            channel.high[at].re += noise[m] * SBR_NOISE[2 * n]
+            channel.high[at].im += noise[m] * SBR_NOISE[2 * n + 1]
+        }
+    }
+    channel.noise_at = (channel.noise_at + bands.count) % 512
+    channel.tone_at = (channel.tone_at + 1) % 4
+}
+
+/// Makes the frame's high bands from its low bands and its control data. `fresh` says that the
+/// tables are new, so that earlier gains mean nothing and the noise starts over.
+fn SbrChannel.build(mut channel: SbrChannel, bands: SbrBands, header: SbrHeader, fresh: bool) {
+    if fresh { channel.noise_at = 0 }
+    channel.settle_chirps(bands.noise.len() - 1)
+    channel.lift(bands)
+    let count = channel.control.count
+    let start = 2 * channel.control.times[0]
+    let levels: Vec<SbrLevels> = []
+    let toned: Vec<bool> = []
+    for e in 0..count {
+        let target = channel.target(bands, e)
+        let current = channel.measure(bands, e, header.interpolate)
+        let transient = channel.control.is_transient(e)
+        levels.push(sbr_levels(target, current, bands, SBR_GAINS[header.limiter_gain], transient))
+        toned = target.tone.clone()
+    }
+    channel.toned = toned
+    if header.smooth {
+        for i in 0..4u64 {
+            let old = i + 2 * channel.control.ended
+            for m in 0..SBR_WIDE {
+                channel.gains[(start + i) * SBR_WIDE + m] = if fresh { levels[0].gain[m] } else { channel.gains[old * SBR_WIDE + m] }
+                channel.noises[(start + i) * SBR_WIDE + m] = if fresh { levels[0].noise[m] } else { channel.noises[old * SBR_WIDE + m] }
+            }
+        }
+    }
+    let shift: u64 = if header.smooth { 4 } else { 0 }
+    let gain = sbr_zeros(SBR_WIDE)
+    let noise = sbr_zeros(SBR_WIDE)
+    for e in 0..count {
+        let transient = channel.control.is_transient(e)
+        for i in 2 * channel.control.times[e]..2 * channel.control.times[e + 1] {
+            for m in 0..bands.count {
+                gain[m] = levels[e].gain[m]
+                noise[m] = levels[e].noise[m]
+                channel.gains[(i + shift) * SBR_WIDE + m] = gain[m]
+                channel.noises[(i + shift) * SBR_WIDE + m] = noise[m]
+                if header.smooth && !transient {
+                    let (g, q) = (0.0f64, 0.0f64)
+                    for j in 0..5u64 {
+                        g += channel.gains[(i + 4 - j) * SBR_WIDE + m] * SBR_SMOOTH[j]
+                        q += channel.noises[(i + 4 - j) * SBR_WIDE + m] * SBR_SMOOTH[j]
+                    }
+                    gain[m] = g
+                    noise[m] = q
+                }
+                let x = channel.lifted[(bands.first + m) * SBR_SPAN + i + SBR_LEAD]
+                channel.high[i * SBR_BANDS + bands.first + m] = SbrPoint { re: x.re * gain[m], im: x.im * gain[m] }
+            }
+            channel.fill(i, bands, noise, levels[e].tone, transient)
+        }
+    }
+}
+
+/// Puts the low and high bands together, `[slot * 64 + band]` of 38 slots. The start of the frame
+/// can still belong to the last envelope of the frame before, which had other borders.
+fn SbrChannel.join(channel: SbrChannel, bands: SbrBands, first_before: u64, count_before: u64) -> Vec<SbrPoint> {
+    let out = sbr_points(SBR_REACH * SBR_BANDS)
+    let old = 2 * std.num.max(channel.control.ended, 16) - 32
+    for i in 0..SBR_REACH {
+        let first = if i < old { first_before } else { bands.first }
+        for k in 0..first { out[i * SBR_BANDS + k] = channel.low[k * SBR_SPAN + i + SBR_LEAD] }
+        if i < old {
+            for k in first..first + count_before { out[i * SBR_BANDS + k] = channel.high_before[(i + SBR_SLOTS) * SBR_BANDS + k] }
+        } else if i < SBR_SLOTS {
+            for k in first..first + bands.count { out[i * SBR_BANDS + k] = channel.high[i * SBR_BANDS + k] }
+        }
+    }
+    out
+}
