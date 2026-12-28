@@ -1,4 +1,4 @@
-"""Compare whole-stream MD5 and SHA-256 output and input metadata with FFmpeg and ffprobe."""
+"""Compare whole-stream MD5, SHA-256 and SHA-512 output and input metadata with FFmpeg and ffprobe."""
 import hashlib
 import json
 import os
@@ -30,16 +30,19 @@ def compare(path, video=False):
     raw = ff("-i", path, "-f", "rawvideo" if video else "s16le", "-")
     extra = ["-map", "0:v:0", "-an", "-c:v", "rawvideo"] if video else ["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le"]
     digests = {}
-    for muxer, algorithm in (("md5", "md5"), ("hash", "sha256")):
+    for muxer, algorithm in (("md5", "md5"), ("hash", "sha256"), ("hash", "sha512")):
         base = ["-i", path, "-f", muxer]
+        if algorithm == "sha512":
+            base += ["-hash", algorithm]
         expected = ff(*base, "-")
         assert raw and expected == (algorithm.upper() + "=" + hashlib.new(algorithm, raw).hexdigest() + "\n").encode()
         assert invoke(*base, "-") == expected, path
         args = ["-i", path, *extra, "-f", muxer]
-        if muxer == "hash":
+        if algorithm == "sha256":
             explicit = [*base, "-hash", "sha256", "-"]
             assert invoke(*explicit) == ff(*explicit) == expected, path
-            args += ["-hash", "Sha256"]
+        if muxer == "hash":
+            args += ["-hash", algorithm.capitalize()]
         assert invoke(*args, "pipe:1") == ff(*args, "pipe:1") == expected, args
         dest = Path(path + "." + algorithm)
         assert not invoke(*args, dest)
@@ -50,20 +53,23 @@ def compare(path, video=False):
 
 
 def guards(muxer, algorithm):
+    output = ["-f", muxer]
+    if algorithm == "sha512":
+        output += ["-hash", algorithm]
     dest = Path("protected." + algorithm)
     dest.write_bytes(b"keep")
-    invoke("-i", "tone.flac", "-f", muxer, dest, fail=True)
+    invoke("-i", "tone.flac", *output, dest, fail=True)
     assert dest.read_bytes() == b"keep"
-    assert not invoke("-y", "-i", "tone.flac", "-f", muxer, dest)
+    assert not invoke("-y", "-i", "tone.flac", *output, dest)
     assert dest.read_bytes() == Path("tone.flac." + algorithm).read_bytes()
     original = Path("same.wav").read_bytes()
-    invoke("-y", "-i", "same.wav", "-f", muxer, "same.wav", fail=True)
+    invoke("-y", "-i", "same.wav", *output, "same.wav", fail=True)
     assert Path("same.wav").read_bytes() == original
     bad = Path("bad." + algorithm)
     for path, options in (("broken.y4m", []), ("broken.flac", []), ("tone.flac", ["-c", "copy"]),
                           ("same.wav", ["-af", "volume=0"]), ("film.y4m", ["-vn"]),
                           ("film.y4m", ["-map", "0:v", "-map", "0:v"])):
-        invoke("-i", path, *options, "-f", muxer, bad, fail=True)
+        invoke("-i", path, *options, *output, bad, fail=True)
         assert not bad.exists()
 
 
@@ -84,15 +90,16 @@ def check():
     guards("md5", "md5")
     guards("hash", "sha256")
 
-    # FFmpeg accepts SHA256 case-insensitively, but not a hyphenated name.
-    invalid = ["-i", "tone.flac", "-f", "hash", "-hash", "SHA-256", "-"]
-    ref = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *invalid], capture_output=True, timeout=30)
-    assert ref.returncode != 0 and not ref.stdout, ref
-    invoke(*invalid, fail=True)
-    for option in (["-hash", "sha512"], ["-hash", "sha256", "-hash", "md5"]):
+    guards("hash", "sha512")
+    for name in ("SHA-256", "SHA-512"):
+        invalid = ["-i", "tone.flac", "-f", "hash", "-hash", name, "-"]
+        ref = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *invalid], capture_output=True, timeout=30)
+        assert ref.returncode != 0 and not ref.stdout, ref
+        invoke(*invalid, fail=True)
+    for option in (["-hash", "sha384"], ["-hash", "sha256", "-hash", "sha512"]):
         invoke("-i", "tone.flac", "-f", "hash", *option, "bad.sha256", fail=True)
         assert not Path("bad.sha256").exists()
-    print("PASS 20 SHA256 and 15 MD5 outputs, 5 stream probes, overwrite and refusal checks")
+    print("PASS 15 SHA512, 20 SHA256 and 15 MD5 outputs, 5 stream probes, overwrite and refusal checks")
 
 
 if __name__ == "__main__":
