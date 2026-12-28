@@ -77,6 +77,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.head(302, ("Location", "file:///etc/hosts"), ("Content-Length", "0"))
         elif path == "/to-small":
             self.head(301, ("Location", "/small"), ("Content-Length", "0"))
+        elif path == "/ranged":
+            first, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            part = SMALL[first:last + 1]
+            self.head(206, ("Content-Range", "bytes %d-%d/%d" % (first, last, len(SMALL))),
+                      ("Content-Length", str(len(part))))
+            self.wfile.write(part)
+        elif path.startswith("/hop/"):
+            left = int(path[5:])
+            self.head(302, ("Location", "/hop/%d" % (left - 1) if left else "/small"), ("Content-Length", "0"))
+        elif path == "/to-ranged":
+            self.head(302, ("Location", "/ranged"), ("Content-Length", "0"))
+        elif path == "/loop":
+            self.head(302, ("Location", "/loop"), ("Content-Length", "0"))
+        elif path == "/away":
+            self.head(302, ("Location", "http://localhost:%d/small" % self.server.server_address[1]),
+                      ("Content-Length", "0"))
+        elif path == "/nowhere":
+            self.head(302, ("Content-Length", "0"))
         elif path == "/401":
             self.head(401, ("WWW-Authenticate", 'Basic realm="x"'), ("Content-Length", "0"))
         elif path == "/204":
@@ -211,6 +229,38 @@ def check_http(work, driver):
     refuses("closed port", "http://127.0.0.1:1/", "the download failed")
 
 
+def check_parts(driver):
+    """Byte ranges, and redirects that stay on the origin."""
+    checks = Checks(driver)
+    limits = (CAP, 5000)
+    host, seen = serve()
+    base = "http://" + host
+    checks.gets("byte range", base + "/ranged", SMALL[300:1300], *limits, 300, 1000)
+    assert seen[-1][1]["Range"] == "bytes=300-1299", seen[-1]
+    checks.gets("byte range after a redirect", base + "/to-ranged", SMALL[300:1300], *limits, 300, 1000)
+    assert "Range" in seen[-1][1], seen[-1]
+    checks.gets("range that is the whole file", base + "/small", SMALL, *limits, 0, len(SMALL))
+    # A server without ranges sends the file from its start, so the length alone proves nothing.
+    checks.refuses("range that the server ignored", base + "/small", "did not send the byte range",
+                   *limits, 1000, len(SMALL))
+    checks.refuses("range past the end", base + "/ranged", "did not send the byte range",
+                   *limits, len(SMALL) - 10, 20)
+    checks.refuses("range over the limit", base + "/ranged", "byte range is too large", 10, 5000, 0, 11)
+
+    code, said = fetch(driver, checks.out, base + "/hop/4", *limits, 0, 0)
+    assert (code, said) == (0, base + "/small"), (code, said)
+    checks.gets("five redirects", base + "/hop/4", SMALL, *limits, 0, 0)
+    checks.refuses("six redirects", base + "/hop/5", "more than 5 redirects", *limits, 0, 0)
+    seen.clear()
+    checks.refuses("redirect loop", base + "/loop", "more than 5 redirects", *limits, 0, 0)
+    assert len(seen) == 6, seen
+    seen.clear()
+    checks.refuses("redirect to another origin", base + "/away", "another origin", *limits, 0, 0)
+    checks.refuses("redirect from a part to a file", base + "/to-file", "only http:// and https://", *limits, 0, 0)
+    checks.refuses("redirect without a location", base + "/nowhere", "without a usable location", *limits, 0, 0)
+    assert [p for p, _ in seen] == ["/away", "/to-file", "/nowhere"], seen
+
+
 def check_tls(work, driver, trusting):
     (good, good_seen), (other, other_seen) = tls_server(work, "good"), tls_server(work, "other")
     trusted = Checks(trusting)
@@ -228,7 +278,9 @@ def main(work):
         # Both groups write to files of their own, and each server keeps its own list of requests.
         plain, trusting = plain.result(), trusting.result()
         tls_out = shutil.copy(plain, work / "plain-tls-driver")
-        for group in (pool.submit(check_http, work, plain), pool.submit(check_tls, work, tls_out, trusting)):
+        parts = shutil.copy(plain, work / "plain-parts-driver")
+        for group in (pool.submit(check_http, work, plain), pool.submit(check_parts, parts),
+                      pool.submit(check_tls, work, tls_out, trusting)):
             group.result()
 
 
