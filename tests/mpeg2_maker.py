@@ -49,8 +49,10 @@ class Bits:
 
 
 class Maker:
-    def __init__(self, seed, mpeg2=True, columns=8, rows=6):
+    def __init__(self, seed, mpeg2=True, columns=8, rows=6, tall=False):
+        """`tall` makes 4:2:2 chroma, with two more blocks in every macroblock."""
         self.r = random.Random(seed)
+        self.tall = tall
         self.mpeg2, self.columns, self.rows = mpeg2, columns, rows
         self.out = bytearray()
 
@@ -76,7 +78,7 @@ class Maker:
         self.start(0xB3, b)
         if self.mpeg2:
             b = Bits()
-            for value, count in [(1, 4), (0x48, 8), (0, 1), (1, 2), (0, 2), (0, 2), (0, 12), (1, 1), (0, 8), (0, 1),
+            for value, count in [(1, 4), (0x48, 8), (0, 1), (2 if self.tall else 1, 2), (0, 2), (0, 2), (0, 12), (1, 1), (0, 8), (0, 1),
                                  (0, 2), (0, 5)]:
                 b.put(value, count)
             self.start(0xB5, b)
@@ -272,8 +274,8 @@ class Maker:
                 b.put(1, 1)
             else:
                 self.forget()
-            for n in range(6):
-                self.dc(b, max(0, n - 3), n < 4)
+            for n in range(8 if self.tall else 6):
+                self.dc(b, 0 if n < 4 else 1 + n % 2, n < 4)
                 self.coefficients(b, True)
             return
         self.reset_dc()
@@ -286,8 +288,14 @@ class Maker:
         if kind & 2:
             pattern = self.r.randint(1, 63)
             b.code(T["PATTERN"][pattern])
+            more = self.r.randint(0, 3) if self.tall else 0
+            if self.tall:
+                b.put(more, 2)
             for n in range(6):
                 if pattern & (32 >> n):
+                    self.coefficients(b, False)
+            for n in range(2):
+                if more & (2 >> n):
                     self.coefficients(b, False)
 
     def can_skip(self, column, row):
@@ -348,5 +356,6 @@ class Maker:
 
 if __name__ == "__main__":
     import sys
-    seed, mpeg2, share, path = int(sys.argv[1]), sys.argv[2] == "2", float(sys.argv[3]), sys.argv[4]
-    Path(path).write_bytes(Maker(seed, mpeg2).stream(12, share))
+    # The kind is 1 or 2 for MPEG-1 and MPEG-2, or 422 for MPEG-2 with 4:2:2 chroma.
+    seed, kind, share, path = int(sys.argv[1]), sys.argv[2], float(sys.argv[3]), sys.argv[4]
+    Path(path).write_bytes(Maker(seed, kind != "1", tall=kind == "422").stream(12, share))
