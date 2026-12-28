@@ -787,6 +787,12 @@ def check_gif_output(work):
     bmpeg("-loop", "1", "-framerate", "10", "-i", str(still), "-t", "3", str(held))
     assert gif_delays(held) == [300], gif_delays(held)
     assert psnr(gif_frames(held, (W, H))[0], rgb(still)) >= 25
+    # One GIF frame lasts 655.35 seconds at most, so a longer hold takes more than one.
+    longer = work / "longer.gif"
+    bmpeg("-loop", "1", "-framerate", "1", "-i", str(still), "-t", "700", str(longer))
+    assert sum(gif_delays(longer)) == 70000, gif_delays(longer)
+    frames = ffmpeg("-i", str(longer), "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+    assert frames == gif_frames(held, (W, H))[0] * len(gif_delays(longer))
     # Two different pictures from numbered files make a slide show.
     for n, t in enumerate((0, 2), start=1):
         ffmpeg("-ss", str(t), "-i", str(video), "-frames:v", "1", str(work / f"slide_{n}.png"))
