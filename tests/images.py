@@ -612,6 +612,24 @@ def check_name_patterns(work):
     assert not list(folder.iterdir()), list(folder.iterdir())
 
 
+def check_sequence_start(work):
+    """The first picture of a sequence is the first one found among five numbers, as in FFmpeg."""
+    picture = make_png(34, 18, 2, 8, False)
+    for given, first, found in ((None, 0, True), (None, 1, True), (None, 4, True), (None, 5, False),
+                                (7, 7, True), (7, 11, True), (7, 12, False)):
+        folder = work / f"start_{given}_{first}"
+        folder.mkdir()
+        for n in range(first, first + 3):
+            (folder / f"{n:03d}.png").write_bytes(picture)
+        option = [] if given is None else ["-start_number", str(given)]
+        out = folder / "out.mp4"
+        bmpeg(*option, "-i", str(folder / "%03d.png"), str(out), reject=not found)
+        if found:
+            assert probe(out)[0] == 3, (given, first, probe(out))
+        else:
+            assert not out.exists(), (given, first)
+
+
 def check_option_sides(work):
     """`-start_number` and `-loop` mean the input before `-i` and the output after it."""
     src = work / "sides"
@@ -641,24 +659,6 @@ def check_option_sides(work):
     held = work / "sides.gif"
     bmpeg("-loop", "1", "-framerate", "10", "-i", still, "-t", "2", "-loop", "0", str(held))
     assert gif_delays(held) == [200], gif_delays(held)
-
-
-def check_sequence_start(work):
-    """The first picture of a sequence is the first one found among five numbers, as in FFmpeg."""
-    picture = make_png(34, 18, 2, 8, False)
-    for given, first, found in ((None, 0, True), (None, 1, True), (None, 4, True), (None, 5, False),
-                                (7, 7, True), (7, 11, True), (7, 12, False)):
-        folder = work / f"start_{given}_{first}"
-        folder.mkdir()
-        for n in range(first, first + 3):
-            (folder / f"{n:03d}.png").write_bytes(picture)
-        option = [] if given is None else ["-start_number", str(given)]
-        out = folder / "out.mp4"
-        bmpeg(*option, "-i", str(folder / "%03d.png"), str(out), reject=not found)
-        if found:
-            assert probe(out)[0] == 3, (given, first, probe(out))
-        else:
-            assert not out.exists(), (given, first)
 
 
 def check_picture_limits(work):
@@ -694,6 +694,42 @@ def check_picture_limits(work):
     bmpeg("-i", str(long), "-frames:v", str(most), str(whole))
     assert sum(gif_delays(whole)) == most * 4, gif_delays(whole)
     long.unlink()
+
+
+def check_frame_limit(work):
+    """`-frames:v` counts the frames of the output, after `-ss` and the filters, as in FFmpeg."""
+    src = work / "limit"
+    src.mkdir()
+    for n in range(1, 51):
+        rows = b"".join(b"\0" + bytes([n * 4 + 16]) * 32 for _ in range(32))
+        header = struct.pack(">IIBBBBB", 32, 32, 8, 0, 0, 0, 0)
+        (src / f"{n:02d}.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+
+    def levels(path):
+        out = ffmpeg("-i", str(path), "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+        return list(out)
+
+    pictures = ["-i", str(src / "%02d.png")]
+    looped = ["-loop", "1", *pictures]
+    cases = ((pictures, ["-frames:v", "5"]), (pictures, ["-ss", "0.4", "-frames:v", "5"]),
+             (pictures, ["-vf", "fps=5", "-frames:v", "3"]), (pictures, ["-vf", "fps=50", "-frames:v", "7"]),
+             (pictures, ["-vf", "trim=start=1", "-frames:v", "4"]), (pictures, ["-ss", "1.8", "-frames:v", "40"]),
+             (looped, ["-ss", "1.8", "-frames:v", "10"]), (looped, ["-vf", "fps=5", "-frames:v", "12"]),
+             (looped, ["-t", "0.2", "-frames:v", "40"]), (looped, ["-vf", "trim=end=1", "-frames:v", "40"]))
+    for number, (source, options) in enumerate(cases):
+        theirs = work / f"limit_{number}_theirs.mkv"
+        ffmpeg(*source, *options, "-c:v", "ffv1", str(theirs))
+        want = levels(theirs)
+        for name in ("ours.mp4", "ours.mkv", "ours.y4m"):
+            ours = work / f"limit_{number}_{name}"
+            bmpeg(*source, *options, *(["-c:v", "ffv1"] if name == "ours.mkv" else []), str(ours))
+            got = levels(ours)
+            assert len(got) == len(want) and all(abs(a - b) <= 3 for a, b in zip(got, want)), (options, name, got, want)
+        folder = work / f"limit_{number}"
+        folder.mkdir()
+        bmpeg(*source, *options, str(folder / "%03d.png"))
+        assert len(list(folder.iterdir())) == len(want), (options, len(want), list(folder.iterdir()))
 
 
 def check_still(work):
@@ -1048,9 +1084,10 @@ def main():
         check_jpeg_input(work)
         check_sequences(work)
         check_name_patterns(work)
-        check_option_sides(work)
         check_sequence_start(work)
+        check_option_sides(work)
         check_picture_limits(work)
+        check_frame_limit(work)
         check_still(work)
         check_input_refusals(work)
         check_bmp_ppm_output(work)
