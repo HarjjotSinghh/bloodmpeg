@@ -1,0 +1,155 @@
+namespace vorbis
+
+// Vorbis decoding after the Vorbis I specification. An early end of a packet is not an error there:
+// what is missing counts as zero.
+
+/// Decodes the packets of one stream.
+pub struct Decoder {
+    pub info: Info
+    priv setup: Setup
+    priv short: aacfilter.Cosine
+    priv long: aacfilter.Cosine
+    /// The rising half of the short and the long window.
+    priv rises: Vec<Vec<f64>>
+    priv gains: Vec<f64>
+    /// For each channel the second half of the block before this one, without its window.
+    /// Empty before the first block.
+    priv tails: Vec<Vec<f64>>
+}
+
+/// Takes the first and the third packet of a stream; the second one holds only comments.
+pub fn Decoder.new(first: [u8], third: [u8]) -> Decoder fails { Error } {
+    let info = read_info(first)?
+    let setup = read_setup(third, info.channels)?
+    Decoder {
+        info, setup
+        short: aacfilter.Cosine.new(info.short / 2)
+        long: aacfilter.Cosine.new(info.long / 2)
+        rises: [rise(info.short / 2), rise(info.long / 2)].to_vec()
+        gains: floor_gains()
+        tails: []
+    }
+}
+
+priv fn rise(count: u64) -> Vec<f64> {
+    let sines = [std.f64.sin((i.to_f64() + 0.5) / count.to_f64() * std.f64.PI / 2.0) for i in 0..count]
+    [std.f64.sin(std.f64.PI / 2.0 * s * s) for s in sines]
+}
+
+/// Where the channels of a stream play, as the bits of a WAV file's channel mask.
+pub fn channel_mask(channels: u64) -> u64 { [0x4u64, 0x3, 0x7, 0x33, 0x37, 0x3f, 0x70f, 0x63f][channels - 1] }
+
+/// For each channel in the order of a WAV file its number in the stream.
+priv fn channel_order(channels: u64) -> Vec<u64> {
+    match channels {
+        3 => [0, 2, 1],
+        5 => [0, 2, 1, 3, 4],
+        6 => [0, 2, 1, 5, 3, 4],
+        7 => [0, 2, 1, 6, 5, 3, 4],
+        8 => [0, 2, 1, 7, 5, 6, 3, 4],
+        _ => [c for c in 0..channels],
+    }
+}
+
+/// Decodes one packet into samples of all channels in turn, in the order of a WAV file, with a
+/// full scale of 1. The first packet of a stream gives none, as each block needs the one before.
+/// A failure leaves the decoder as it was.
+pub fn Decoder.decode(mut d: Decoder, packet: [u8]) -> Vec<f32> fails { Error } {
+    let b = Bits.new(packet)
+    refuse(packet.is_empty() || b.flag(), "a Vorbis packet without sound")?
+    let mode = b.get(width(d.setup.modes.len() - 1))
+    refuse(mode >= d.setup.modes.len(), "invalid Vorbis packet")?
+    let long = d.setup.modes[mode].long
+    // A long block says how long its neighbours are, which their own packets say as well.
+    if long { let _ = b.get(2) }
+    refuse(b.over, "a Vorbis packet that ends too early")?
+    let lines = d.spectrum(mut b, d.setup.modes[mode].mapping, if long { d.info.long / 2 } else { d.info.short / 2 })
+    d.join(lines, long)
+}
+
+/// Reads the `half` lines of each channel.
+priv fn Decoder.spectrum(d: Decoder, mut b: Bits, mapping: u64, half: u64) -> Vec<Vec<f64>> {
+    let m: view Mapping = d.setup.mappings[mapping]
+    let channels = d.info.channels
+    let curves: Vec<Option<Vec<u64>>> = []
+    for c in 0..channels {
+        curves.push(d.setup.floors[m.floors[m.parts[c]]].read(mut b, d.setup.books))
+    }
+    let heard = [!curves[c].is_none() for c in 0..channels]
+    // A coupled channel is needed if its partner is.
+    for (size, angle) in m.couplings {
+        if heard[size] || heard[angle] {
+            heard[size] = true
+            heard[angle] = true
+        }
+    }
+    let lines = [[0f64 for _ in 0..half] for _ in 0..channels]
+    for part in 0..m.floors.len() {
+        let members: Vec<u64> = []
+        for c in 0..channels { if m.parts[c] == part { members.push(c) } }
+        d.setup.residues[m.residues[part]].read(mut b, d.setup.books, members, heard, half, mut lines)
+    }
+    for i in 0..m.couplings.len() {
+        let (size, angle) = m.couplings[m.couplings.len() - 1 - i]
+        for k in 0..half {
+            let (left, right) = uncouple(lines[size][k], lines[angle][k])
+            lines[size][k] = left
+            lines[angle][k] = right
+        }
+    }
+    for c in 0..channels {
+        if curves[c] is .Some(heights) {
+            d.setup.floors[m.floors[m.parts[c]]].apply(heights, d.gains, mut lines[c])
+        } else {
+            lines[c] = [0f64 for _ in 0..half]
+        }
+    }
+    lines
+}
+
+/// Turns a magnitude and an angle into the two channels they stand for.
+@inline
+fn uncouple(size: f64, angle: f64) -> (f64, f64) {
+    if size > 0.0 {
+        if angle > 0.0 { (size, size - angle) } else { (size + angle, size) }
+    } else if angle > 0.0 { (size, size + angle) } else { (size - angle, size) }
+}
+
+/// Transforms the lines of a block and joins it to the one before.
+priv fn Decoder.join(mut d: Decoder, lines: [Vec<f64>], long: bool) -> Vec<f32> {
+    let half = lines[0].len()
+    let channels = d.info.channels
+    let first = d.tails.is_empty()
+    let before = if first { half } else { d.tails[0].len() }
+    let count = if first { 0 } else { (before + half) / 2 }
+    let out = [0f32 for _ in 0..count * channels]
+    let order = channel_order(channels)
+    let tails = [[0f64 for _ in 0..half] for _ in 0..channels]
+    let turned = [0f64 for _ in 0..half]
+    // The blocks share as many samples as the shorter one has lines, around the middle of the
+    // second half of the one before.
+    let shared = std.num.min(before, half)
+    let rise: view Vec<f64> = d.rises[if long && before == half { 1u64 } else { 0u64 }]
+    let start = (before - shared) / 2
+    let scale = half.to_f64()
+    for place in 0..channels {
+        let c = order[place]
+        if long { d.long.run(lines[c][..], mut turned[..]) } else { d.short.run(lines[c][..], mut turned[..]) }
+        for t in 0..count {
+            let old: f64 = if t < start { d.tails[c][t] }
+                else if t < start + shared { d.tails[c][t] * rise[shared - 1 - (t - start)] }
+                else { 0.0 }
+            if t >= start {
+                // The place in the first half of this block.
+                let i = t + half / 2 - before / 2
+                let new = if i < half / 2 { turned[i + half / 2] } else { -turned[3 * half / 2 - 1 - i] }
+                let part = t - start
+                old += scale * new * (if part < shared { rise[part] } else { 1.0 })
+            }
+            out[t * channels + place] = old.to_f32()
+        }
+        for i in 0..half { tails[c][i] = -scale * turned[if i < half / 2 { half / 2 - 1 - i } else { i - half / 2 }] }
+    }
+    d.tails = tails
+    out
+}
