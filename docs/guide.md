@@ -72,7 +72,7 @@ bmpeg -framerate 24 -i frame-%04d.png -crf 20 frames.mp4
 bmpeg -i clip.mp4 -vf fps=10,scale=320:-2 clip.gif
 ```
 
-PNG, JPEG, BMP and PPM work in both directions, GIF is output only. Pictures need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg.
+PNG, JPEG, BMP and PPM work in both directions, GIF is output only. Pictures need even sides from 16 to 4096. `-start_number` and `-loop` work as in FFmpeg. `-frames:v` also ends a video made from pictures.
 
 ### Work with other codecs
 
