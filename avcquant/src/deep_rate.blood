@@ -1,8 +1,8 @@
 namespace avcquant
 
 // Rate control of the deep coder. Every group of pictures gets a base QP that moves like a rate
-// factor: the rate factor itself, or what an average bitrate asks for. A decoder buffer then raises
-// it where the pictures ahead would drain the buffer.
+// factor, from one of three sources: the rate factor itself, an average bitrate, or the log of a
+// first pass. A decoder buffer then raises it where the pictures ahead would drain the buffer.
 // Bits are modelled as `factor * cost / step(qp)`, where the cost comes from the look ahead and
 // the factor is learned from the coded pictures. All of it depends on bits in decoding order only.
 
@@ -19,6 +19,9 @@ const DEEP_MEMORY: f64 = 250.0
 /// Part of the buffer that is full at the start, and the part to keep in reserve.
 const DEEP_FULL: f64 = 0.9
 const DEEP_RESERVE: f64 = 0.15
+/// Most pictures in the log of a first pass.
+const DEEP_LOG_MOST: u64 = 10000000
+const DEEP_LOG_HEAD: str = "bmpeg-h264-pass 1"
 
 /// What rate control expected of a picture.
 @derive(Copy)
@@ -53,12 +56,24 @@ struct DeepRate {
     leans: [f64; 3]
     /// Part of the base QP that rounding left over.
     carry: i64
+    /// Whether to keep a log, and the log of each picture handed out: its work at a base QP of 0.
+    logs: bool
+    log: Vec<f64>
+    /// The log of the first pass, its work from the next picture on, and fading sums of the work
+    /// that was logged and that was found for the same pictures.
+    past: Vec<f64>
+    left: f64
+    logged: f64
+    found: f64
+    /// The base QP that the log alone leads to.
+    even: i64
 }
 
 fn DeepRate.idle() -> DeepRate {
     DeepRate {
         share: 0.0, second: 25.0, size: 0.0, fill: 0.0, full: 0.0, spent: 0.0, count: 0.0, work: 0.0, seen: 0.0
-        works: [0.0; 3], costs: [0.0; 3], leans: DEEP_LEANS, carry: 0
+        works: [0.0; 3], costs: [0.0; 3], leans: DEEP_LEANS, carry: 0, logs: false, log: [], past: [], left: 0.0
+        logged: 0.0, found: 0.0, even: 0
     }
 }
 
@@ -145,6 +160,24 @@ priv fn DeepRate.average(r: DeepRate, jobs: [DeepJob], ahead: [(u64, f64)]) -> i
     deep_base_for(work, r.share * (r.seen + waiting + ahead.len().to_f64()) * adjust)
 }
 
+/// The base QP at which the rest of the first pass's pictures takes the bits that are left.
+priv fn DeepRate.second_pass(r: DeepRate, jobs: [DeepJob]) -> i64 {
+    let (pending, _) = deep_underway(jobs)
+    let at = r.log.len()
+    let left = r.left
+    for i in at..std.num.min(at + jobs.len(), r.past.len()) { left -= r.past[i] }
+    let bits = r.share * r.past.len().to_f64() - r.spent - pending
+    // This pass can need more or less than the first one did.
+    let ratio = if r.logged > 0.0 { std.num.clamp(r.found / r.logged, 0.25, 4.0) } else { 1.0 }
+    let even = r.even.to_f64() / 256.0
+    if bits <= 0.0 || left <= 0.0 { return std.num.min(r.even + 4 * DEEP_FINE, 51 * DEEP_FINE) }
+    // The end of a stream must not pay for all that came before, but a short rest can pay for most.
+    let rest = r.past.len().to_f64() - (at + jobs.len()).to_f64()
+    let calm = r.share * std.num.min(r.second * 2.0, std.num.max(rest, 0.0) * 0.4)
+    let base = deep_base_for(left * ratio + calm * deep_step(even) * ratio, bits + calm)
+    std.num.clamp(base, std.num.max(r.even - 6 * DEEP_FINE, DEEP_FINEST), std.num.min(r.even + 6 * DEEP_FINE, 51 * DEEP_FINE))
+}
+
 /// Raises a base QP until the pictures ahead leave the buffer its reserve.
 priv fn DeepRate.spare(r: DeepRate, jobs: [DeepJob], ahead: [(u64, f64)], base: i64) -> i64 {
     if r.size == 0.0 { return base }
@@ -169,7 +202,7 @@ priv fn DeepRate.spare(r: DeepRate, jobs: [DeepJob], ahead: [(u64, f64)], base: 
 fn DeepRate.pick(mut r: DeepRate, jobs: [DeepJob], groups: [DeepGroup], fixed: i64) -> i64 {
     if r.share == 0.0 && r.size == 0.0 { return fixed }
     let ahead = deep_costs(groups)
-    let base = if r.share == 0.0 { fixed * DEEP_FINE } else { r.average(jobs, ahead) }
+    let base = if r.share == 0.0 { fixed * DEEP_FINE } else if !r.past.is_empty() { r.second_pass(jobs) } else { r.average(jobs, ahead) }
     base = r.spare(jobs, ahead, base) + r.carry
     let whole = std.num.clamp((base + DEEP_FINE / 2) / DEEP_FINE, 0, 51)
     r.carry = std.num.clamp(base - whole * DEEP_FINE, 0 - DEEP_FINE / 2, DEEP_FINE / 2)
@@ -218,6 +251,15 @@ fn DeepJob.retry(mut j: DeepJob, bits: u64) -> bool {
 fn DeepRate.learn(mut r: DeepRate, kind: u64, g: DeepGuess, bytes: u64) {
     let bits = (bytes * 8).to_f64()
     let work = bits * deep_step(g.base)
+    if r.logs || !r.past.is_empty() {
+        let at = r.log.len()
+        if at < r.past.len() {
+            r.left -= r.past[at]
+            r.logged = r.logged * 0.98 + r.past[at]
+            r.found = r.found * 0.98 + work
+        }
+        r.log.push(work)
+    }
     if r.share == 0.0 && r.size == 0.0 { return }
     r.spent += bits
     r.count += 1.0
@@ -249,4 +291,44 @@ pub fn Encoder.set_buffer(mut e: Encoder, rate: u64, size: u64) fails { Error } 
     e.deep.rate.full = e.deep.rate.size * DEEP_FULL
     e.level = std.num.max(e.level, level_at(e.w / 16, e.h / 16, 0, rate))
     e.configure()
+}
+
+/// Makes this the first of two passes: `pass_log` then tells what every picture needed.
+pub fn Encoder.keep_log(mut e: Encoder) fails { Error } {
+    if e.deep.depth == 0 || !e.adaptive || e.started() { fail Error { reason: "an H.264 first pass needs set_depth, a bitrate and no pictures yet" } }
+    e.deep.rate.logs = true
+}
+
+/// The log of a first pass, as text: a line that names the format and the picture size, then the
+/// work of each picture in decoding order. Call it after `finish_tasks`.
+pub fn Encoder.pass_log(e: Encoder) -> str {
+    let lines: Vec<str> = ["$DEEP_LOG_HEAD ${e.width}x${e.height}"]
+    for w in e.deep.rate.log { lines.push("${w.to_u64()}") }
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// Makes this the second of two passes, with the log of the first. The whole stream then has an
+/// even quality at the average bitrate.
+pub fn Encoder.follow_log(mut e: Encoder, log: str) fails { Error } {
+    if e.deep.depth == 0 || !e.adaptive || e.started() { fail Error { reason: "an H.264 second pass needs set_depth, a bitrate and no pictures yet" } }
+    let past: Vec<f64> = []
+    let total: f64 = 0.0
+    let first = true
+    for line in log.split("\n") {
+        if first {
+            if line != "$DEEP_LOG_HEAD ${e.width}x${e.height}" { fail Error { reason: "the first pass log is not one of an H.264 stream of this size" } }
+            first = false
+            continue
+        }
+        if line.is_empty() { continue }
+        let work = try { std.num.parse_u64(line)? } catch { _ => fail Error { reason: "bad number in the first pass log" } }
+        if work > 1 << 50 || past.len() >= DEEP_LOG_MOST { fail Error { reason: "the first pass log is out of range" } }
+        past.push(work.to_f64())
+        total += work.to_f64()
+    }
+    if past.is_empty() { fail Error { reason: "the first pass log has no pictures" } }
+    e.deep.rate.even = deep_base_for(total, e.deep.rate.share * past.len().to_f64())
+    e.deep.rate.left = total
+    e.deep.rate.past = move past
 }
