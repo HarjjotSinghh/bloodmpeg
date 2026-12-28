@@ -3,16 +3,24 @@ namespace aac
 @derive(Show, Eq)
 pub struct Error { pub reason: str }
 
-/// Decodes AAC-LC packets of one track of 1 to 8 channels, which are the layouts that MPEG-4
-/// channel configurations 1 to 6, 11 and 7 name. Each channel's filter bank overlaps
+/// Decodes AAC-LC and HE-AAC packets of one track of 1 to 8 channels, which are the layouts that
+/// MPEG-4 channel configurations 1 to 6, 11 and 7 name. Each channel's filter bank overlaps
 /// consecutive packets, so decode every packet in order. The first packet's output is priming.
-/// Coupling channels and layouts that the file spells out are refused.
+/// Coupling channels and layouts that the file spells out are refused. `Decoder.new` is for AAC-LC
+/// alone, and `Decoder.open` also for HE-AAC, version 2 included.
 pub struct Decoder {
     priv layout: Layout
     priv banks: Vec<aacfilter.Bank>
     /// q^(4/3) for every value a codeword and four pulses can reach.
     priv power: Vec<f64>
     priv random: u64
+    /// The core's sample rate.
+    priv core: u64
+    priv replication: SbrUse
+    /// Spectral band replication for each element of the layout. Empty for AAC-LC.
+    priv replicas: Vec<SbrElement>
+    /// Replication keeps the core's sample rate.
+    priv half: bool
 }
 
 const RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
@@ -83,7 +91,8 @@ pub fn channel_mask(channels: u64) -> u64 {
     }
 }
 
-/// `rate` is the AAC-LC core sample rate in Hz and `channels` is 1 to 8.
+/// Opens an AAC-LC track. `rate` is in Hz and `channels` is 1 to 8. Packets with spectral band
+/// replication are refused, so that no HE-AAC track plays without its high frequencies.
 pub fn Decoder.new(rate: u64, channels: u64) -> Decoder fails { Error } {
     if elements(channels).len() == 0 { fail unsupported("$channels channels") }
     let layout = layout_for(rate)?
@@ -91,7 +100,7 @@ pub fn Decoder.new(rate: u64, channels: u64) -> Decoder fails { Error } {
     for _ in 0..channels { banks.push(aacfilter.Bank.new()) }
     let power = Vec.with_capacity<f64>(8256)
     for q in 0..8256u64 { power.push(q.to_f64() * std.f64.cbrt(q.to_f64())) }
-    Decoder { layout, banks, power, random: 0x1f2e3d4c }
+    Decoder { layout, banks, power, random: 0x1f2e3d4c, core: rate, replication: SbrUse.Refuse, replicas: [], half: false }
 }
 
 struct Pair { left: Channel, right: Channel, mask: Vec<bool>, mode: u64 }
@@ -148,33 +157,43 @@ fn skip_program(data: [u8], mut pos: u64) fails { Error } {
     skip(data, mut pos, comment * 8)?
 }
 
-/// HE-AAC can signal its extension inside a fill element even with an LC header.
-/// Refuse it instead of producing a core-only decode at the wrong rate.
-fn skip_fill(data: [u8], mut pos: u64) fails { Error } {
+/// fill_element after its tag. Returns the replication data of HE-AAC if it holds some, which can
+/// be there even with an LC header.
+fn read_fill(data: [u8], mut pos: u64) -> Option<SbrPayload> fails { Error } {
     let count = read(data, mut pos, 4)?
     if count == 15 { count = 14 + read(data, mut pos, 8)? }
-    if count == 0 { return }
+    if count == 0 { return .None }
+    let start = pos
     let extension = read(data, mut pos, 4)?
-    if extension == 13 || extension == 14 { fail unsupported("spectral band replication") }
     skip(data, mut pos, count * 8 - 4)?
+    if extension != 13 && extension != 14 { return .None }
+    let bytes = Vec.with_capacity<u8>(count)
+    for _ in 0..count { bytes.push(read(data, mut start, 8)?.to_u8()) }
+    .Some(SbrPayload { checked: extension == 14, bytes })
 }
 
 /// A channel pair of a block: the index of its left channel, and its mid/side mask and mode.
 struct Joint { first: u64, mask: Vec<bool>, mode: u64 }
 
-struct Block { channels: Vec<Channel>, joints: Vec<Joint> }
+/// `payloads` holds the replication data that came after each element.
+struct Block { channels: Vec<Channel>, joints: Vec<Joint>, payloads: Vec<Option<SbrPayload>> }
 
 /// raw_data_block: the elements of the channel layout in order, among any number of skipped ones.
-fn read_block(data: [u8], layout: Layout, channels: u64) -> Block fails { Error } {
+/// With `strict`, replication data is an error.
+fn read_block(data: [u8], layout: Layout, channels: u64, strict: bool) -> Block fails { Error } {
     let pos: u64 = 0
     let expected = elements(channels)
-    let block = Block { channels: [], joints: [] }
+    let block = Block { channels: [], joints: [], payloads: [] }
     let slot: u64 = 0
     loop {
         let id = read(data, mut pos, 3)?
         if id == 7 { break }
         if id == 6 {
-            skip_fill(data, mut pos)?
+            let payload = read_fill(data, mut pos)?
+            if payload.is_none() { continue }
+            if strict { fail unsupported("spectral band replication") }
+            // Data in front of the first element belongs to nothing, and FFmpeg skips it too.
+            if slot > 0 { block.payloads[slot - 1] = payload }
             continue
         }
         skip(data, mut pos, 4)?
@@ -187,6 +206,7 @@ fn read_block(data: [u8], layout: Layout, channels: u64) -> Block fails { Error 
         } else {
             if slot >= expected.len() || expected[slot] != id { fail bad("channel elements do not match the track") }
             slot += 1
+            block.payloads.push(.None)
             if id == 1 {
                 let pair = read_pair(data, mut pos, layout)?
                 block.joints.push(Joint { first: block.channels.len(), mask: pair.mask, mode: pair.mode })
@@ -214,10 +234,11 @@ fn sample(x: f64) -> i16 {
 }
 
 /// Decodes one raw_data_block into the sound of each channel before rounding, in the order of
-/// `channel_mask`, 1024 samples each, where 32768.0 is full scale. Does what `decode` says of errors.
+/// `channel_mask`, `Decoder.samples` each, where 32768.0 is full scale. Does what `decode` says of
+/// errors.
 fn Decoder.render(mut decoder: Decoder, data: [u8]) -> Vec<Vec<f64>> fails { Error } {
     let count = decoder.banks.len()
-    let block = read_block(data, decoder.layout, count)?
+    let block = read_block(data, decoder.layout, count, decoder.replication == SbrUse.Refuse)?
     let spectra: Vec<Vec<f64>> = []
     for c in block.channels {
         let offsets = if c.info.short() { decoder.layout.short.clone() } else { decoder.layout.long.clone() }
@@ -238,6 +259,7 @@ fn Decoder.render(mut decoder: Decoder, data: [u8]) -> Vec<Vec<f64>> fails { Err
         outputs.push(try { decoder.banks[i].process(spectra[i], info.sequence, info.shape)? }
             catch { aacfilter.Error { reason } => fail Error { reason } })
     }
+    if decoder.replicas.len() > 0 { outputs = decoder.replicate(outputs, block.payloads) }
     if count <= 2 { return outputs }
     let sources = order(count)
     let ordered: Vec<Vec<f64>> = []
@@ -245,13 +267,15 @@ fn Decoder.render(mut decoder: Decoder, data: [u8]) -> Vec<Vec<f64>> fails { Err
     ordered
 }
 
-/// Decodes one raw_data_block, without an ADTS header, into 1024 interleaved PCM16 samples per channel,
-/// with the channels in the order of `channel_mask`. A malformed packet leaves the decoder unchanged.
+/// Decodes one raw_data_block, without an ADTS header, into `Decoder.samples` interleaved PCM16
+/// samples per channel, with the channels in the order of `channel_mask`. A malformed packet leaves
+/// the decoder unchanged.
 pub fn Decoder.decode(mut decoder: Decoder, data: [u8]) -> Vec<i16> fails { Error } {
     let outputs = decoder.render(data)?
     let count = outputs.len()
-    let pcm = Vec.with_capacity<i16>(1024 * count)
-    for n in 0..1024 {
+    let samples = decoder.samples()
+    let pcm = Vec.with_capacity<i16>(samples * count)
+    for n in 0..samples {
         for i in 0..count { pcm.push(sample(outputs[i][n])) }
     }
     pcm
@@ -261,8 +285,9 @@ pub fn Decoder.decode(mut decoder: Decoder, data: [u8]) -> Vec<i16> fails { Erro
 pub fn Decoder.decode_float(mut decoder: Decoder, data: [u8]) -> Vec<f64> fails { Error } {
     let outputs = decoder.render(data)?
     let count = outputs.len()
-    let out = Vec.with_capacity<f64>(1024 * count)
-    for n in 0..1024 {
+    let samples = decoder.samples()
+    let out = Vec.with_capacity<f64>(samples * count)
+    for n in 0..samples {
         for i in 0..count { out.push(outputs[i][n] / 32768.0) }
     }
     out
