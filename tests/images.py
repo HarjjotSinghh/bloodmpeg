@@ -643,6 +643,24 @@ def check_option_sides(work):
     assert gif_delays(held) == [200], gif_delays(held)
 
 
+def check_sequence_start(work):
+    """The first picture of a sequence is the first one found among five numbers, as in FFmpeg."""
+    picture = make_png(34, 18, 2, 8, False)
+    for given, first, found in ((None, 0, True), (None, 1, True), (None, 4, True), (None, 5, False),
+                                (7, 7, True), (7, 11, True), (7, 12, False)):
+        folder = work / f"start_{given}_{first}"
+        folder.mkdir()
+        for n in range(first, first + 3):
+            (folder / f"{n:03d}.png").write_bytes(picture)
+        option = [] if given is None else ["-start_number", str(given)]
+        out = folder / "out.mp4"
+        bmpeg(*option, "-i", str(folder / "%03d.png"), str(out), reject=not found)
+        if found:
+            assert probe(out)[0] == 3, (given, first, probe(out))
+        else:
+            assert not out.exists(), (given, first)
+
+
 def check_still(work):
     video = work / "test.mp4"
     still = work / "still.png"
@@ -996,6 +1014,7 @@ def main():
         check_sequences(work)
         check_name_patterns(work)
         check_option_sides(work)
+        check_sequence_start(work)
         check_still(work)
         check_input_refusals(work)
         check_bmp_ppm_output(work)
