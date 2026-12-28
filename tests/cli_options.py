@@ -228,6 +228,14 @@ refuse("-i", "av.mp4", "-c", "copy", "-frames:v", "5", "bad.mkv", output="bad.mk
 refuse("-i", "av.mp4", "-ss", "18446744073709551615", "bad.mp4", output="bad.mp4")
 refuse("-ss", "999999999", "-i", "av.mp4", "-ss", "999999999", "bad.mp4", output="bad.mp4")
 
+# Options for pictures do nothing for a video, so they are refused.
+for key, value in [("-framerate", "10"), ("-loop", "1"), ("-loop", "0"), ("-start_number", "3")]:
+    refuse(key, value, "-i", "av.mp4", "bad.mp4", output="bad.mp4", say=b"pictures only")
+refuse("-i", "av.mp4", "-q:v", "3", "bad.mp4", output="bad.mp4", say=b"JPEG output only")
+refuse("-i", "av.mp4", "-c", "copy", "-q:v", "3", "bad.mp4", output="bad.mp4", say=b"JPEG output only")
+refuse("-i", "av.mp4", "-i", "av.mp4", "-filter_complex", "[0:v][1:v]hstack[v]", "-map", "[v]", "-q:v", "3", "bad.mp4",
+       output="bad.mp4", say=b"JPEG output only")
+
 # A bare HEVC stream runs at the rate it gives itself.
 for rate in ["24", "30000/1001", "50"]:
     name = "hevc" + rate.split("/")[0]
