@@ -593,6 +593,25 @@ def check_sequences(work):
     assert size_of(work / "copy_06.jpg") == (W, H) and not (work / "copy_07.jpg").exists()
 
 
+def check_name_patterns(work):
+    """How `%d` in a file name becomes a number, compared with the names FFmpeg writes."""
+    video = work / "test.mp4"
+    for name in ("a%d.png", "b%3d.png", "c%03d.png", "d%0d.png"):
+        made = []
+        for tool, run in (("ours", bmpeg), ("theirs", ffmpeg)):
+            folder = work / f"names_{tool}_{name[0]}"
+            folder.mkdir()
+            run("-i", str(video), "-frames:v", "2", str(folder / name))
+            made.append(sorted(p.name for p in folder.iterdir()))
+        assert made[0] == made[1] and len(made[0]) == 2, (name, made)
+    # Not a pattern this build knows: refused, with no file left behind.
+    folder = work / "names_bad"
+    folder.mkdir()
+    for name in ("%é.png", "%0é.png", "%", "%0", "%99d.png", "%d%d.png", "%d_%q.png"):
+        bmpeg("-i", str(video), "-frames:v", "2", str(folder / name), reject=True)
+    assert not list(folder.iterdir()), list(folder.iterdir())
+
+
 def check_still(work):
     video = work / "test.mp4"
     still = work / "still.png"
@@ -944,6 +963,7 @@ def main():
         check_png_input(work)
         check_jpeg_input(work)
         check_sequences(work)
+        check_name_patterns(work)
         check_still(work)
         check_input_refusals(work)
         check_bmp_ppm_output(work)
