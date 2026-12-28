@@ -123,6 +123,17 @@ def http_mp4():
     copied("www/clip.mp4", "http.mp4", "mp4")
 
 
+def http_fragmented():
+    """A fragmented MP4 from a server is read like a local one."""
+    ffmpeg("-i", "www/clip.mp4", "-c", "copy", "-movflags", "frag_keyframe+empty_moov",
+           "www/frag.mp4")
+    assert b"moof" in Path("www/frag.mp4").read_bytes()
+    with serve("www") as (url, requested):
+        convert("-i", f"{url}/frag.mp4", "-c", "copy", "http_frag.mp4")
+        assert "/frag.mp4" in requested, requested
+    copied("www/clip.mp4", "http_frag.mp4", "mp4")
+
+
 def http_hls():
     with serve("www") as (url, requested):
         convert("-i", f"{url}/show.m3u8", "-c", "copy", "http.ts")
@@ -182,7 +193,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("usage: workflows.py BMPEG")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    tests = (http_mp4, http_hls, http_errors, subtitles, metadata, filter_graph)
+    tests = (http_mp4, http_fragmented, http_hls, http_errors, subtitles, metadata, filter_graph)
     failed = []
     with tempfile.TemporaryDirectory(prefix="bmpeg-workflows-") as directory:
         os.chdir(directory)
