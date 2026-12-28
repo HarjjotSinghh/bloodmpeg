@@ -661,6 +661,41 @@ def check_sequence_start(work):
             assert not out.exists(), (given, first)
 
 
+def check_picture_limits(work):
+    """More pictures than one command takes are refused, not quietly cut."""
+    most = 100000
+    src = work / "many"
+    src.mkdir()
+    # Links to a few files: one file can carry only some 65000 of them.
+    for n in range(1, most + 2):
+        path, real = src / f"{n}.png", src / f"{n - n % 50000 + 1}.png"
+        if path == real:
+            path.write_bytes(make_png(16, 16, 0, 8, False))
+        elif not path.exists():
+            if not real.exists():
+                real.write_bytes(make_png(16, 16, 0, 8, False))
+            os.link(real, path)
+    pattern, out = str(src / "%d.png"), work / "many.mp4"
+    bmpeg("-i", pattern, str(out), reject=True)
+    bmpeg("-framerate", "1", "-i", pattern, "-t", "86000", "-ss", "20000", str(out), reject=True)
+    assert not out.exists()
+    bmpeg("-i", pattern, "-frames:v", "3", str(out))
+    assert probe(out)[0] == 3
+    timed = work / "many_timed.mp4"
+    bmpeg("-i", pattern, "-t", "1", str(timed))
+    assert probe(timed)[0] == 25
+    # One frame too many from a video.
+    long = work / "long.y4m"
+    frame = b"FRAME\n" + bytes([90]) * 256 + bytes([128]) * 128
+    long.write_bytes(b"YUV4MPEG2 W16 H16 F25:1 Ip A1:1 C420jpeg\n" + frame * (most + 1))
+    whole = work / "long.gif"
+    bmpeg("-i", str(long), str(whole), reject=True)
+    assert not whole.exists()
+    bmpeg("-i", str(long), "-frames:v", str(most), str(whole))
+    assert sum(gif_delays(whole)) == most * 4, gif_delays(whole)
+    long.unlink()
+
+
 def check_still(work):
     video = work / "test.mp4"
     still = work / "still.png"
@@ -1015,6 +1050,7 @@ def main():
         check_name_patterns(work)
         check_option_sides(work)
         check_sequence_start(work)
+        check_picture_limits(work)
         check_still(work)
         check_input_refusals(work)
         check_bmp_ppm_output(work)
