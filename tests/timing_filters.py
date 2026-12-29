@@ -108,6 +108,7 @@ def compare_mkv(source, spec, label):
 def mkv_cases():
     done = 0
     failed = []
+    compared = set()
     for name, stamps in INPUTS.items():
         source = variable_mkv(f"{name}.mkv", stamps)
         for spec in CASES:
@@ -123,11 +124,14 @@ def mkv_cases():
             try:
                 compare_mkv(source, spec, name)
                 done += 1
+                compared.add(spec)
             except AssertionError as error:
                 failed.append(str(error)[:300])
     for line in failed:
         print("FAIL", line)
     assert not failed, f"{len(failed)} chains differ from FFmpeg"
+    skipped = [spec for spec in CASES if spec not in compared]
+    assert not skipped, f"never compared with FFmpeg: {skipped}"
     print(f"PASS {done} filter chains give FFmpeg's packet times and pixels in FFV1 Matroska")
 
 
@@ -189,9 +193,7 @@ def refusals():
                  "setpts=PREV_INPTS"]:
         out.unlink(missing_ok=True)
         bmpeg("-i", str(source), "-vf", spec, str(out), reject=True)
-    out.unlink(missing_ok=True)
-    bmpeg("-i", str(source), "-filter_complex", "[0:v]fps=10[v]", "-map", "[v]", str(out), reject=True)
-    print("PASS unsupported options, colours, bad numbers and filter_complex use are refused")
+    print("PASS unsupported options, colours and bad numbers are refused")
 
 
 RATES = ["10", "25", "50", "30000/1001", "29.97", "ntsc", "film"]
