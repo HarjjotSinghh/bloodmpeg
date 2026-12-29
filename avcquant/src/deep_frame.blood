@@ -1,0 +1,152 @@
+namespace avcquant
+
+/// Extra chroma samples kept on every side, and how far blocks may reach out of the picture in luma
+/// samples: the search planes are not interpolated at their outermost samples.
+const DEEP_CHROMA_MARGIN: u64 = 20
+const DEEP_REACH: i64 = 36
+
+/// Motion of the four 8x8 blocks of a macroblock in both lists, list 1 from index 4. An unused
+/// list has the reference -1 and the vector 0.
+@derive(Copy)
+struct DeepMove {
+    refs: [i32; 8]
+    x: [i32; 8]
+    y: [i32; 8]
+}
+
+const DEEP_STILL: DeepMove = DeepMove { refs: [-1; 8], x: [0; 8], y: [0; 8] }
+
+/// A decoded picture that others can refer to.
+struct DeepFrame {
+    luma: Planes
+    cb: Vec<u8>
+    cr: Vec<u8>
+    chroma_stride: u64
+    poc: i64
+    motion: Vec<DeepMove>
+    /// Its number in decoding order, once it is known.
+    serial: u64 = 0
+}
+
+/// What a picture nobody refers to leaves behind.
+fn DeepFrame.none() -> DeepFrame {
+    DeepFrame { luma: Planes { whole: [], right: [], down: [], both: [], stride: 0 }, cb: [], cr: [], chroma_stride: 0, poc: 0, motion: [] }
+}
+
+priv fn deep_spread(from: [u8], w: u64, h: u64) -> Vec<u8> {
+    let m = DEEP_CHROMA_MARGIN
+    let out = Vec.with_capacity<u8>((w + 2 * m) * (h + 2 * m))
+    for y in 0..h + 2 * m {
+        let line = std.num.clamp(y, m, m + h - 1) - m
+        let row = from[line * w..line * w + w]
+        for _ in 0..m { out.push(row[0]) }
+        out.push_bytes(row)
+        for _ in 0..m { out.push(row[w - 1]) }
+    }
+    out
+}
+
+/// Prepares a packed planar 4:2:0 picture for motion compensation.
+fn DeepFrame.new(pixels: [u8], w: u64, h: u64, poc: i64, move motion: Vec<DeepMove>) -> DeepFrame {
+    let area = w * h
+    DeepFrame {
+        luma: planes(pixels[0..area], w, h)
+        cb: deep_spread(pixels[area..area + area / 4], w / 2, h / 2)
+        cr: deep_spread(pixels[area + area / 4..area + area / 2], w / 2, h / 2)
+        chroma_stride: w / 2 + 2 * DEEP_CHROMA_MARGIN
+        poc
+        motion
+    }
+}
+
+/// Where a quarter sample position lies in the planes: the plane and place of the first sample, and
+/// of the second one to average with it. Planes are 0 whole, 1 right, 2 down and 3 both.
+@inline(always)
+@overflow(wrap)
+priv fn deep_place(stride: u64, x: i64, y: i64) -> (u64, u64, u64, u64) {
+    let base = ((y >> 2) + 40).to_u64() * stride + ((x >> 2) + 40).to_u64()
+    let fx = (x & 3).to_u64()
+    let fy = (y & 3).to_u64()
+    if (fx | fy) & 1 == 0 {
+        let plane = (fx >> 1) + fy
+        return (plane, base, plane, base)
+    }
+    if fx & fy & 1 == 1 { return (1, base + (fy >> 1) * stride, 2, base + (fx >> 1)) }
+    if fx & 1 == 1 { return (fy, base + (fx >> 1), fy + 1, base) }
+    (fx >> 1, base + (fy >> 1) * stride, (fx >> 1) + 2, base)
+}
+
+priv fn Planes.numbered(p: Planes, n: u64) -> [u8] {
+    if n == 0 { p.whole } else if n == 1 { p.right } else if n == 2 { p.down } else { p.both }
+}
+
+/// The luma prediction of a block at quarter sample position `x`, `y` of the picture, into `out` at
+/// `at`. The block must lie within `DEEP_REACH` of the picture.
+@overflow(wrap)
+fn deep_fetch(p: Planes, mut out: [u8; 384], at: u64, w: u64, h: u64, x: i64, y: i64) {
+    let (one, a, two, b) = deep_place(p.stride, x, y)
+    let first = p.numbered(one)
+    if a == b && one == two {
+        for row in 0..h {
+            let i = a + row * p.stride
+            let to = at + row * 16
+            if w == 16 { std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(first, i), mut out, to) }
+            else {
+                let s = first[i..i + 8]
+                for col in 0..8 { out[to + col] = s[col] }
+            }
+        }
+        return
+    }
+    let second = p.numbered(two)
+    if w == 16 {
+        for row in 0..h {
+            let s = first[a + row * p.stride..a + row * p.stride + 16]
+            let t = second[b + row * p.stride..b + row * p.stride + 16]
+            let to = at + row * 16
+            for col in 0..16 { out[to + col] = ((s[col].to_u32() + t[col].to_u32() + 1) >> 1).to_u8() }
+        }
+        return
+    }
+    for row in 0..h {
+        let s = first[a + row * p.stride..a + row * p.stride + 8]
+        let t = second[b + row * p.stride..b + row * p.stride + 8]
+        let to = at + row * 16
+        for col in 0..8 { out[to + col] = ((s[col].to_u32() + t[col].to_u32() + 1) >> 1).to_u8() }
+    }
+}
+
+/// One chroma plane of a prediction, in eighths of a sample (8.4.2.2.2).
+@overflow(wrap)
+fn deep_fetch_chroma(plane: [u8], stride: u64, mut out: [u8; 384], at: u64, w: u64, h: u64, x: i64, y: i64) {
+    let from = ((y >> 3) + 20).to_u64() * stride + ((x >> 3) + 20).to_u64()
+    let fx = (x & 7).to_u32()
+    let fy = (y & 7).to_u32()
+    if fx == 0 && fy == 0 {
+        for row in 0..h {
+            let i = from + row * stride
+            std.slice.copy_bytes(mut out[at + row * 16..at + row * 16 + w], plane[i..i + w])
+        }
+        return
+    }
+    let a = (8 - fx) * (8 - fy)
+    let b = fx * (8 - fy)
+    let c = (8 - fx) * fy
+    let d = fx * fy
+    for row in 0..h {
+        let i = from + row * stride
+        let s = plane[i..i + w + 1]
+        let t = plane[i + stride..i + stride + w + 1]
+        let to = at + row * 16
+        for col in 0..w {
+            let v = a * s[col].to_u32() + b * s[col + 1].to_u32() + c * t[col].to_u32() + d * t[col + 1].to_u32()
+            out[to + col] = ((v + 32) >> 6).to_u8()
+        }
+    }
+}
+
+/// Whether a block at `x`, `y` in quarter samples stays where the planes are interpolated.
+@inline(always)
+fn deep_inside(x: i64, y: i64, size: i64, w: i64, h: i64) -> bool {
+    x >= -4 * DEEP_REACH && y >= -4 * DEEP_REACH && x + 4 * size <= 4 * (w + DEEP_REACH) && y + 4 * size <= 4 * (h + DEEP_REACH)
+}

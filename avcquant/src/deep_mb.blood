@@ -1,0 +1,439 @@
+namespace avcquant
+
+/// The shape of a stream and what the encoder may use.
+@derive(Copy)
+struct DeepSpec {
+    w: u64
+    h: u64
+    cols: u64
+    rows: u64
+    /// Whether the 8x8 transform can be used.
+    high: bool
+    /// Reference pictures of a P picture.
+    refs: u64
+    /// How thorough the search is, from 1.
+    depth: u64
+}
+
+/// Everything about one picture but its references' samples.
+struct DeepTask {
+    /// KEY, PREDICTED or BETWEEN.
+    slice: u64
+    poc: i64
+    frame_num: u64
+    /// idr_pic_id of a key picture.
+    id: u64
+    /// Whether others refer to the picture.
+    kept: bool
+    qp: i64
+    /// QP of every macroblock.
+    qps: Vec<i64>
+    /// Packed 4:2:0 samples of whole macroblocks.
+    source: Vec<u8>
+    /// Places of the references in the picture store, and how many each list has.
+    lists: [[u64; 4]; 2]
+    counts: [u64; 2]
+    /// How far back `frame_num` of each reference is, when the list is not in its first order.
+    order: Vec<i64>
+    /// How far back `frame_num` of each reference is that nobody needs after this picture.
+    drops: Vec<i64>
+}
+
+/// One macroblock while it is analysed.
+struct DeepSpot {
+    mx: u64
+    my: u64
+    src: [u8; 384]
+    near: DeepNear
+    edges: DeepEdges
+    /// Vectors of the macroblock in the first reference of each list.
+    starts: [(i64, i64); 2]
+}
+
+fn deep_load(source: [u8], w: u64, h: u64, mx: u64, my: u64) -> [u8; 384] {
+    let out: [u8; 384] = [0; 384]
+    let at = my * 16 * w + mx * 16
+    for y in 0..16 { std.slice.copy_bytes(mut out[y * 16..y * 16 + 16], source[at + y * w..at + y * w + 16]) }
+    let half = w / 2
+    let c = w * h + my * 8 * half + mx * 8
+    let plane = w * h / 4
+    for y in 0..8 {
+        let to = DEEP_CHROMA + y * 16
+        let i = c + y * half
+        std.slice.copy_bytes(mut out[to..to + 8], source[i..i + 8])
+        std.slice.copy_bytes(mut out[to + 8..to + 16], source[i + plane..i + plane + 8])
+    }
+    out
+}
+
+fn deep_store(mut to: [u8], w: u64, h: u64, mx: u64, my: u64, rec: [u8; 384]) {
+    let at = my * 16 * w + mx * 16
+    for y in 0..16 { std.slice.copy_bytes(mut to[at + y * w..at + y * w + 16], rec[y * 16..y * 16 + 16]) }
+    let half = w / 2
+    let c = w * h + my * 8 * half + mx * 8
+    let plane = w * h / 4
+    for y in 0..8 {
+        let from = DEEP_CHROMA + y * 16
+        let i = c + y * half
+        std.slice.copy_bytes(mut to[i..i + 8], rec[from..from + 8])
+        std.slice.copy_bytes(mut to[i + plane..i + plane + 8], rec[from + 8..from + 16])
+    }
+}
+
+/// Predicts the `w` by `h` block whose first 8x8 block is `b` from motion entry `i` of `m`.
+@overflow(wrap)
+priv fn DeepTask.fetch(t: DeepTask, dpb: [DeepFrame], mx: u64, my: u64, m: DeepMove, b: u64, w: u64, h: u64, mut pred: [u8; 384]) {
+    let bx = b % 2 * 8
+    let by = b / 2 * 8
+    let at = by * 16 + bx
+    let tint = DEEP_CHROMA + by * 8 + bx / 2
+    let done = false
+    for l in 0..2 {
+        let ref = m.refs[l * 4 + b]
+        if ref < 0 { continue }
+        let f = ref.to_u64()
+        let slot = t.lists[l][f]
+        let x = ((mx * 16 + bx) * 4).to_i64() + m.x[l * 4 + b].to_i64()
+        let y = ((my * 16 + by) * 4).to_i64() + m.y[l * 4 + b].to_i64()
+        if !done {
+            deep_fetch(dpb[slot].luma, mut pred, at, w, h, x, y)
+            deep_fetch_chroma(dpb[slot].cb, dpb[slot].chroma_stride, mut pred, tint, w / 2, h / 2, x, y)
+            deep_fetch_chroma(dpb[slot].cr, dpb[slot].chroma_stride, mut pred, tint + 8, w / 2, h / 2, x, y)
+            done = true
+            continue
+        }
+        let other: [u8; 384] = [0; 384]
+        deep_fetch(dpb[slot].luma, mut other, at, w, h, x, y)
+        deep_fetch_chroma(dpb[slot].cb, dpb[slot].chroma_stride, mut other, tint, w / 2, h / 2, x, y)
+        deep_fetch_chroma(dpb[slot].cr, dpb[slot].chroma_stride, mut other, tint + 8, w / 2, h / 2, x, y)
+        deep_mix(other, mut pred, at, w, h)
+        deep_mix(other, mut pred, tint, w / 2, h / 2)
+        deep_mix(other, mut pred, tint + 8, w / 2, h / 2)
+    }
+}
+
+/// Averages a block of `other` into `pred`.
+@overflow(wrap)
+fn deep_mix(other: [u8; 384], mut pred: [u8; 384], at: u64, w: u64, h: u64) {
+    for y in 0..h {
+        let i = at + y * 16
+        for x in i..i + w { pred[x] = ((pred[x].to_u32() + other[x].to_u32() + 1) >> 1).to_u8() }
+    }
+}
+
+priv fn DeepMove.same(m: DeepMove, a: u64, b: u64) -> bool {
+    m.refs[a] == m.refs[b] && m.x[a] == m.x[b] && m.y[a] == m.y[b]
+        && m.refs[a + 4] == m.refs[b + 4] && m.x[a + 4] == m.x[b + 4] && m.y[a + 4] == m.y[b + 4]
+}
+
+/// The whole prediction of an inter macroblock.
+fn DeepTask.predict(t: DeepTask, dpb: [DeepFrame], mx: u64, my: u64, m: DeepMove) -> [u8; 384] {
+    let pred: [u8; 384] = [0; 384]
+    let rows = m.same(0, 1) && m.same(2, 3)
+    let columns = m.same(0, 2) && m.same(1, 3)
+    if rows && columns { t.fetch(dpb, mx, my, m, 0, 16, 16, mut pred) }
+    else if rows { for b in [0u64, 2] { t.fetch(dpb, mx, my, m, b, 16, 8, mut pred) } }
+    else if columns { for b in 0..2 { t.fetch(dpb, mx, my, m, b, 8, 16, mut pred) } }
+    else { for b in 0..4 { t.fetch(dpb, mx, my, m, b, 8, 8, mut pred) } }
+    pred
+}
+
+/// The largest vertical vector that the lowest level for a picture size allows, in quarter samples.
+fn DeepSpec.tallest(s: DeepSpec) -> i64 {
+    let area = s.cols * s.rows
+    if area <= 99 { 255 } else if area <= 396 { 511 } else if area <= 1620 { 1023 } else { 2047 }
+}
+
+/// A search for block `b` of `w` by `h` samples around the predicted vector.
+priv fn DeepSpec.hunt(s: DeepSpec, p: DeepSpot, k: DeepTools, b: u64, w: u64, h: u64, guess: (i32, i32)) -> DeepHunt {
+    let (px, py) = guess
+    let x = ((p.mx * 16 + b % 2 * 8) * 4).to_i64()
+    let y = ((p.my * 16 + b / 2 * 8) * 4).to_i64()
+    let r = 4 * DEEP_REACH
+    let tall = s.tallest()
+    DeepHunt {
+        x, y, at: b / 2 * 128 + b % 2 * 8, w, h, px: px.to_i64(), py: py.to_i64(), lambda: k.lambda
+        left: std.num.max(0 - x - r, -8000), right: std.num.min((4 * (s.w - w)).to_i64() + r - x, 8000)
+        top: std.num.max(0 - y - r, 0 - tall), bottom: std.num.min((4 * (s.h - h)).to_i64() + r - y, tall)
+        reach: if s.depth > 1 { 16 } else { 8 }, rounds: if s.depth > 1 { 2 } else { 1 }
+    }
+}
+
+/// Whether all blocks of a derived motion can be fetched.
+priv fn DeepSpec.reaches(s: DeepSpec, mx: u64, my: u64, m: DeepMove) -> bool {
+    for i in 0..8 {
+        if m.refs[i] < 0 { continue }
+        let x = ((mx * 16 + i % 2 * 8) * 4).to_i64() + m.x[i].to_i64()
+        let y = ((my * 16 + i % 4 / 2 * 8) * 4).to_i64() + m.y[i].to_i64()
+        if !deep_inside(x, y, 8, s.w.to_i64(), s.h.to_i64()) { return false }
+    }
+    true
+}
+
+/// The price of `bits` bits, in units of the sum of absolute differences.
+@inline(always)
+@overflow(wrap)
+priv fn DeepTools.bits(k: DeepTools, bits: i64) -> i64 { (k.lambda * bits + 8) >> 4 }
+
+/// The best vector over the references of one list for one block. `base` is what is known already.
+fn DeepSpec.find(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, k: DeepTools, cache: DeepCache, list: u64, part: (u64, u64, u64, u64, u64), refs: [bool; 4], base: DeepFind) -> DeepFind {
+    let (block, w, h, wide, first) = part
+    let best = DEEP_LOST
+    for r in 0..t.counts[list] {
+        if !refs[r] { continue }
+        let ref = r.to_i32()
+        let guess = cache.guess(list, ref, DEEP_CELL[block], wide, first)
+        let hunt = s.hunt(p, k, block, w, h, guess)
+        let starts: [(i64, i64); 6] = [(0, 0); 6]
+        starts[0] = (guess.0.to_i64(), guess.1.to_i64())
+        let n: u64 = 1
+        if base.ref >= 0 {
+            starts[1] = (base.x, base.y)
+            n = 2
+        } else {
+            for c in [4u64, 1, 3] {
+                let i = list * 12 + c
+                if cache.refs[i] < 0 { continue }
+                starts[n] = (cache.x[i].to_i64(), cache.y[i].to_i64())
+                n += 1
+            }
+            let from = if best.ref >= 0 { (best.x, best.y) } else { p.starts[list] }
+            starts[n] = from
+            n += 1
+        }
+        let slot = t.lists[list][r]
+        let found = hunt.run(p.src, dpb[slot].luma, starts[0..n])
+        if t.counts[list] > 1 { found.cost += k.bits(if r == 0 { 1 } else { r.to_i64() * 2 }) }
+        found.ref = ref
+        if found.cost < best.cost { best = found }
+    }
+    best
+}
+
+/// Enters a result into every block of a partition.
+priv fn DeepMove.put(mut m: DeepMove, shape: u64, part: u64, list: u64, f: DeepFind) {
+    for i in 0..4 {
+        if !deep_covers(shape, part, i) { continue }
+        let j = list * 4 + i
+        m.refs[j] = f.ref
+        m.x[j] = if f.ref < 0 { 0 } else { f.x.to_i32() }
+        m.y[j] = if f.ref < 0 { 0 } else { f.y.to_i32() }
+    }
+}
+
+priv fn DeepCache.take(mut c: DeepCache, m: DeepMove, shape: u64, part: u64) {
+    for l in 0..2 {
+        for i in 0..4 { if deep_covers(shape, part, i) { c.set(l, i, m.refs[l * 4 + i], m.x[l * 4 + i], m.y[l * 4 + i]) } }
+    }
+}
+
+/// A way to split a macroblock with the estimate of its cost.
+@derive(Copy)
+struct DeepPlan {
+    shape: u64
+    dirs: [u64; 4]
+    motion: DeepMove
+    cost: i64
+}
+
+/// Searches vectors for all partitions of a shape. `known` has a result for each block and list.
+@overflow(wrap)
+fn DeepSpec.plan(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, k: DeepTools, shape: u64, direct: Option<DeepMove>, mut known: [DeepFind; 8]) -> DeepPlan {
+    let between = t.slice == BETWEEN
+    let out = DeepPlan { shape, dirs: [1; 4], motion: DEEP_STILL, cost: 0 }
+    let cache = p.near.cache
+    let w: u64 = if shape == DEEP_WHOLE || shape == DEEP_ROWS { 16 } else { 8 }
+    let h: u64 = if shape == DEEP_WHOLE || shape == DEEP_COLUMNS { 16 } else { 8 }
+    let head: i64 = if shape == DEEP_WHOLE { 1 } else if shape == DEEP_QUARTERS { if between { 4 } else { 5 } } else { if between { 5 } else { 3 } }
+    out.cost = k.bits(head)
+    for part in 0..DEEP_PARTS[shape] {
+        let (block, wide, first) = deep_part(shape, part)
+        let other = if shape == DEEP_ROWS { block + 1 } else if shape == DEEP_COLUMNS { block + 2 } else { block }
+        let found: [DeepFind; 2] = [DEEP_LOST; 2]
+        for l in 0..(if between { 2u64 } else { 1 }) {
+            let refs: [bool; 4] = [shape == DEEP_WHOLE; 4]
+            let base = known[l * 4 + block]
+            if shape != DEEP_WHOLE {
+                refs[known[l * 4 + block].ref.to_u64() & 3] = true
+                refs[known[l * 4 + other].ref.to_u64() & 3] = true
+                if s.depth > 2 && shape == DEEP_QUARTERS { refs = [true; 4] }
+            }
+            found[l] = s.find(t, dpb, p, k, cache, l, (block, w, h, wide, first), refs, base)
+            for i in 0..4 { if deep_covers(shape, part, i) { known[l * 4 + i] = found[l] } }
+        }
+        let best = found[0].cost + (if between { k.bits(3) } else { 0 })
+        let dir: u64 = 1
+        if between {
+            if found[1].cost + k.bits(3) < best { best = found[1].cost + k.bits(3); dir = 2 }
+            let m = DEEP_STILL
+            m.put(shape, part, 0, found[0])
+            m.put(shape, part, 1, found[1])
+            let pred: [u8; 384] = [0; 384]
+            t.luma(dpb, p.mx, p.my, m, block, w, h, mut pred)
+            let at = block / 2 * 128 + block % 2 * 8
+            let a = s.hunt(p, k, block, w, h, cache.guess(0, found[0].ref, DEEP_CELL[block], wide, first))
+            let b = s.hunt(p, k, block, w, h, cache.guess(1, found[1].ref, DEEP_CELL[block], wide, first))
+            let both = deep_likeness(p.src, pred, at, w, h) + a.price(found[0].x, found[0].y) + b.price(found[1].x, found[1].y) + k.bits(5)
+            if both < best { best = both; dir = 3 }
+            if shape == DEEP_QUARTERS && direct is .Some(d) {
+                let still: [u8; 384] = [0; 384]
+                t.luma(dpb, p.mx, p.my, d, block, 8, 8, mut still)
+                let cost = deep_likeness(p.src, still, at, 8, 8) + k.bits(1)
+                if cost <= best {
+                    best = cost
+                    dir = DEEP_DIRECT
+                    for l in 0..2 {
+                        let i = l * 4 + block
+                        out.motion.refs[i] = d.refs[i]
+                        out.motion.x[i] = d.x[i]
+                        out.motion.y[i] = d.y[i]
+                    }
+                }
+            }
+        }
+        if dir & 1 != 0 { out.motion.put(shape, part, 0, found[0]) }
+        if dir & 2 != 0 { out.motion.put(shape, part, 1, found[1]) }
+        for i in 0..4 { if deep_covers(shape, part, i) { out.dirs[i] = dir } }
+        cache.take(out.motion, shape, part)
+        out.cost += best
+    }
+    out
+}
+
+/// Luma of one block of a prediction from one or two references.
+@overflow(wrap)
+priv fn DeepTask.luma(t: DeepTask, dpb: [DeepFrame], mx: u64, my: u64, m: DeepMove, b: u64, w: u64, h: u64, mut pred: [u8; 384]) {
+    let at = b / 2 * 128 + b % 2 * 8
+    let done = false
+    for l in 0..2 {
+        let i = l * 4 + b
+        if m.refs[i] < 0 { continue }
+        let f = m.refs[i].to_u64()
+        let slot = t.lists[l][f]
+        let x = ((mx * 16 + b % 2 * 8) * 4).to_i64() + m.x[i].to_i64()
+        let y = ((my * 16 + b / 2 * 8) * 4).to_i64() + m.y[i].to_i64()
+        if !done { deep_fetch(dpb[slot].luma, mut pred, at, w, h, x, y); done = true; continue }
+        let other: [u8; 384] = [0; 384]
+        deep_fetch(dpb[slot].luma, mut other, at, w, h, x, y)
+        deep_mix(other, mut pred, at, w, h)
+    }
+}
+
+/// Codes a plan with one size of transform and weighs it.
+priv fn DeepTools.settle(k: DeepTools, p: DeepSpot, pred: [u8; 384], kind: u8, m: DeepPlan, t8: bool) -> DeepCand {
+    let c = DeepCand.new(kind, k.qp)
+    c.shape = m.shape
+    c.dirs = m.dirs
+    c.motion = m.motion
+    c.t8 = t8
+    k.code_luma(p.near, p.src, pred, mut c)
+    k.code_chroma(p.near, p.src, pred, mut c)
+    if c.cbp & 15 == 0 { c.t8 = false }
+    k.weigh(p.near, p.src, mut c)
+    c
+}
+
+/// The best way to code an intra macroblock. `limit` bounds the estimates of small blocks.
+fn DeepSpec.intra(s: DeepSpec, p: DeepSpot, k: DeepTools, limit: i64) -> Option<DeepCand> {
+    let c = DeepCand.new(CK_I16, k.qp)
+    let rough = k.try_whole(p.near, p.edges, p.src, limit, mut c)
+    if rough > limit { return .None }
+    k.try_chroma(p.near, p.edges, p.src, mut c)
+    k.weigh(p.near, p.src, mut c)
+    let best = c
+    for t8 in [true, false] {
+        if t8 && !s.high { continue }
+        let d = DeepCand.new(CK_NXN, k.qp)
+        d.t8 = t8
+        if !k.try_small(p.near, p.edges, p.src, rough + k.bits(if t8 { 8 } else { 24 }), mut d) { continue }
+        d.cmode = c.cmode
+        d.cdc = c.cdc
+        d.cac = c.cac
+        d.dcs = c.dcs & 6
+        d.cbp = (d.cbp & 15) | (c.cbp & 48)
+        for i in 16..24 { d.nz[i] = c.nz[i] }
+        deep_copy(c.rec, mut d.rec, DEEP_CHROMA, 16, 8)
+        k.weigh(p.near, p.src, mut d)
+        if d.cost < best.cost { best = d }
+    }
+    .Some(best)
+}
+
+/// The largest depth at which candidates are only rounded.
+const DEEP_CAREFUL: u64 = 3
+
+/// Chooses how to code a macroblock of a P or B picture.
+@overflow(wrap)
+fn DeepSpec.inter(s: DeepSpec, t: DeepTask, dpb: [DeepFrame], p: DeepSpot, mut k: DeepTools, at: u64) -> DeepCand {
+    let between = t.slice == BETWEEN
+    let still = DeepPlan { shape: DEEP_WHOLE, dirs: [0; 4], motion: DEEP_STILL, cost: 0 }
+    if between {
+        still.motion = p.near.cache.direct(dpb[t.lists[1][0]].motion[at])
+    } else {
+        let (x, y) = p.near.cache.still()
+        still.motion.put(DEEP_WHOLE, 0, 0, DeepFind { ref: 0, x: x.to_i64(), y: y.to_i64(), cost: 0 })
+        still.dirs = [1; 4]
+    }
+    let best = DeepCand.new(CK_SKIP, k.qp)
+    best.cost = 1 << 60
+    let usable = s.reaches(p.mx, p.my, still.motion)
+    let floor: i64 = 1 << 40
+    if usable {
+        let pred = t.predict(dpb, p.mx, p.my, still.motion)
+        best.motion = still.motion
+        best.rec = pred
+        k.weigh(p.near, p.src, mut best)
+        floor = deep_likeness(p.src, pred, 0, 16, 16)
+        if k.empty(p.near, p.src, pred, s.high) { return best }
+    }
+    let skip = best
+    // Rounding ranks the ways to code well enough. The winner is coded again with more care.
+    k.trellis = s.depth > DEEP_CAREFUL
+    let won = best.rec
+    let plan = still
+    if between && usable {
+        for t8 in [true, false] {
+            if t8 && !s.high { continue }
+            let c = k.settle(p, won, CK_DIRECT, still, t8)
+            if c.cost < best.cost { best = c }
+        }
+    }
+    let known: [DeepFind; 8] = [DEEP_LOST; 8]
+    let plans: [DeepPlan; 4] = [still; 4]
+    plans[0] = s.plan(t, dpb, p, k, DEEP_WHOLE, .None, mut known)
+    let direct: Option<DeepMove> = if between && usable { .Some(still.motion) } else { .None }
+    let eights = known
+    plans[3] = s.plan(t, dpb, p, k, DEEP_QUARTERS, direct, mut eights)
+    let count: u64 = 2
+    plans[1] = plans[3]
+    if plans[3].cost < plans[0].cost + plans[0].cost / 8 {
+        let rows = eights
+        plans[1] = s.plan(t, dpb, p, k, DEEP_ROWS, .None, mut rows)
+        let columns = eights
+        plans[2] = s.plan(t, dpb, p, k, DEEP_COLUMNS, .None, mut columns)
+        count = 4
+    }
+    let low = plans[0].cost
+    let first: u64 = 0
+    for i in 1..count { if plans[i].cost < low { low = plans[i].cost; first = i } }
+    let bar = low + low / 10
+    let eight = s.high
+    for turn in 0..count {
+        let i = if turn == 0 { first } else if turn == first { 0 } else { turn }
+        if plans[i].cost > bar { continue }
+        let pred = t.predict(dpb, p.mx, p.my, plans[i].motion)
+        let c = k.settle(p, pred, CK_INTER, plans[i], eight)
+        if turn == 0 && s.high {
+            let d = k.settle(p, pred, CK_INTER, plans[i], false)
+            if d.cost < c.cost { c = d; eight = false }
+        }
+        if c.cost < best.cost { best = c; won = pred; plan = plans[i] }
+    }
+    let least = std.num.min(low, floor)
+    if s.intra(p, k, least + least / 2) is .Some(c) { if c.cost < best.cost { best = c } }
+    if k.trellis || best.kind == CK_SKIP { return best }
+    k.trellis = true
+    if best.kind < CK_NXN { best = k.settle(p, won, best.kind, plan, best.t8) }
+    else if s.intra(p, k, 1 << 40) is .Some(c) { best = c }
+    if skip.cost <= best.cost { skip } else { best }
+}

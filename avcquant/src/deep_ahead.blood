@@ -1,0 +1,267 @@
+namespace avcquant
+
+// A look ahead at half size. It finds scene changes and what each macroblock is worth to the
+// pictures that are predicted from it, which decides where bits are well spent.
+
+/// Largest number of pictures and bytes that wait for the look ahead.
+const DEEP_AHEAD_MOST: u64 = 40
+const DEEP_AHEAD_BYTES: u64 = 128 << 20
+
+/// A picture that waits, with what the look ahead found per macroblock.
+struct DeepView {
+    source: Vec<u8>
+    time: i64
+    small: Planes
+    offsets: Vec<i64>
+    intra: Vec<i64>
+    inter: Vec<i64>
+    /// Which sides the prediction comes from, 1 past and 2 future, and the vectors.
+    sides: Vec<u8>
+    past: Vec<(i32, i32)>
+    future: Vec<(i32, i32)>
+    /// Predictions from the picture before, from the second before, and from both neighbours, if
+    /// they have been tried.
+    one: DeepFound
+    second: DeepFound
+    mid: DeepFound
+}
+
+/// An anchor, last, and the B pictures before it.
+struct DeepGroup {
+    key: bool
+    views: Vec<DeepView>
+}
+
+struct DeepAhead {
+    /// Pictures not yet in a group, and groups not yet coded.
+    waiting: Vec<DeepView>
+    groups: Vec<DeepGroup>
+    /// The last anchor at half size.
+    anchor: Planes
+    /// Pictures since the last key picture, and whether the next one must be a key picture.
+    since: u64
+    due: bool
+    /// Pictures since the key picture of the group coded next, and the number of key pictures.
+    place: u64
+    keys: u64
+}
+
+fn DeepAhead.idle() -> DeepAhead {
+    DeepAhead { waiting: [], groups: [], anchor: DeepFrame.none().luma, since: 0, due: true, place: 0, keys: 0 }
+}
+
+/// Pictures to look ahead for a picture size and depth.
+fn DeepSpec.horizon(s: DeepSpec) -> u64 {
+    let most = std.num.max(DEEP_AHEAD_BYTES / (s.w * s.h * 3 / 2), 1)
+    std.num.min(most, if s.depth < 2 { 10 } else if s.depth < 4 { DEEP_AHEAD_MOST } else { 50 })
+}
+
+/// Half the size in both directions.
+@overflow(wrap)
+priv fn deep_halve(luma: [u8], w: u64, h: u64) -> Vec<u8> {
+    let half = w / 2
+    let out: Vec<u8> = Vec.filled(half * (h / 2), 0)
+    for y in 0..h / 2 {
+        deep_halve_row(luma[y * 2 * w..y * 2 * w + w], luma[(y * 2 + 1) * w..(y * 2 + 1) * w + w], mut out[y * half..y * half + half])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn deep_halve_row(a: [u8], b: [u8], mut to: [u8]) {
+    for x in 0..to.len() {
+        to[x] = ((a[2 * x].to_u32() + a[2 * x + 1].to_u32() + b[2 * x].to_u32() + b[2 * x + 1].to_u32() + 2) >> 2).to_u8()
+    }
+}
+
+/// First pass over one picture: its small planes, energy and the cost of intra prediction.
+fn DeepSpec.view(s: DeepSpec, move source: Vec<u8>, time: i64, aq: u64) -> DeepView {
+    let half = s.w / 2
+    let low = deep_halve(source, s.w, s.h)
+    let small = planes(low, half, s.h / 2)
+    let offsets = if aq > 0 { aq_offsets(source, s.cols, s.rows, aq) } else { Vec.filled<i64>(s.cols * s.rows, 0) }
+    let intra = Vec.with_capacity<i64>(s.cols * s.rows)
+    for my in 0..s.rows { for mx in 0..s.cols { intra.push(deep_flatness(small, mx, my)) } }
+    DeepView { source: move source, time, small: move small, offsets: move offsets, intra: move intra, inter: [], sides: [], past: [], future: [], one: DeepFound.none(), second: DeepFound.none(), mid: DeepFound.none() }
+}
+
+/// The transformed error of the best simple prediction of an 8x8 block from its neighbours.
+@overflow(wrap)
+priv fn deep_flatness(p: Planes, mx: u64, my: u64) -> i64 {
+    let at = (my * 8 + MARGIN) * p.stride + mx * 8 + MARGIN
+    let src: [u8; 384] = [0; 384]
+    for y in 0..8 { std.slice.copy_bytes(mut src[y * 16..y * 16 + 8], p.whole[at + y * p.stride..at + y * p.stride + 8]) }
+    let best: i64 = 1 << 40
+    let sum: u32 = 8
+    for i in 0..8 { sum += p.whole[at - p.stride + i].to_u32() + p.whole[at - 1 + i * p.stride].to_u32() }
+    for mode in 0..4 {
+        let pred: [u8; 384] = [0; 384]
+        for y in 0..8 {
+            let left = p.whole[at + y * p.stride - 1].to_u32()
+            for x in 0..8 {
+                let top = p.whole[at - p.stride + x].to_u32()
+                pred[y * 16 + x] = if mode == 0 { (sum >> 4).to_u8() } else if mode == 1 { left.to_u8() } else if mode == 2 { top.to_u8() }
+                    else { ((left * (8 - x.to_u32()) + top * (8 - y.to_u32()) + (sum >> 4) * (x + y).to_u32() + 8) >> 4).to_u8() }
+            }
+        }
+        best = std.num.min(best, deep_likeness(src, pred, 0, 8, 8))
+    }
+    best + 5
+}
+
+/// How well each macroblock of a picture is predicted from its references.
+struct DeepFound {
+    inter: Vec<i64>
+    sides: Vec<u8>
+    past: Vec<(i32, i32)>
+    future: Vec<(i32, i32)>
+}
+
+fn DeepFound.none() -> DeepFound { DeepFound { inter: [], sides: [], past: [], future: [] } }
+
+/// The cost of the whole picture.
+fn DeepFound.total(f: DeepFound) -> i64 {
+    let sum: i64 = 0
+    for c in f.inter { sum += c }
+    sum
+}
+
+/// Settles how a picture is predicted.
+fn DeepView.take(mut v: DeepView, move f: DeepFound) {
+    v.inter = f.inter
+    v.sides = f.sides
+    v.past = f.past
+    v.future = f.future
+}
+
+/// Predicts each macroblock from the picture before and, if `two`, the one after.
+@overflow(wrap)
+fn DeepSpec.compare(s: DeepSpec, v: DeepView, past: Planes, future: Planes, two: bool) -> DeepFound {
+    let count = s.cols * s.rows
+    let out = DeepFound { inter: Vec.with_capacity<i64>(count), sides: Vec.with_capacity<u8>(count), past: Vec.with_capacity<(i32, i32)>(count), future: Vec.with_capacity<(i32, i32)>(count) }
+    for at in 0..count {
+        let mx = at % s.cols
+        let my = at / s.cols
+        let from = (my * 8 + MARGIN) * past.stride + mx * 8 + MARGIN
+        let src: [u8; 384] = [0; 384]
+        for y in 0..8 { std.slice.copy_bytes(mut src[y * 16..y * 16 + 8], v.small.whole[from + y * past.stride..from + y * past.stride + 8]) }
+        let a = s.peek(src, past, out.past, mx, my)
+        out.past.push((a.x.to_i32(), a.y.to_i32()))
+        let best = a.cost
+        let side: u8 = 1
+        if two {
+            let b = s.peek(src, future, out.future, mx, my)
+            out.future.push((b.x.to_i32(), b.y.to_i32()))
+            if b.cost < best { best = b.cost; side = 2 }
+            let mix: [u8; 384] = [0; 384]
+            let other: [u8; 384] = [0; 384]
+            let x = (mx * 32).to_i64()
+            let y = (my * 32).to_i64()
+            deep_fetch(past, mut mix, 0, 8, 8, x + a.x, y + a.y)
+            deep_fetch(future, mut other, 0, 8, 8, x + b.x, y + b.y)
+            deep_mix(other, mut mix, 0, 8, 8)
+            let both = deep_likeness(src, mix, 0, 8, 8) + 4
+            if both < best { best = both; side = 3 }
+        }
+        if best >= v.intra[at] { best = v.intra[at]; side = 0 }
+        out.inter.push(best)
+        out.sides.push(side)
+    }
+    out
+}
+
+/// The vector of one 8x8 block of the small picture.
+@overflow(wrap)
+priv fn DeepSpec.peek(s: DeepSpec, src: [u8; 384], p: Planes, done: [(i32, i32)], mx: u64, my: u64) -> DeepFind {
+    let at = my * s.cols + mx
+    let near: [(i64, i64); 4] = [(0, 0); 4]
+    let n: u64 = 1
+    if mx > 0 { near[n] = (done[at - 1].0.to_i64(), done[at - 1].1.to_i64()); n += 1 }
+    if my > 0 {
+        near[n] = (done[at - s.cols].0.to_i64(), done[at - s.cols].1.to_i64())
+        n += 1
+        if mx + 1 < s.cols { near[n] = (done[at - s.cols + 1].0.to_i64(), done[at - s.cols + 1].1.to_i64()); n += 1 }
+    }
+    if n == 4 {
+        near[0].0 = deep_median(near[1].0, near[2].0, near[3].0)
+        near[0].1 = deep_median(near[1].1, near[2].1, near[3].1)
+    } else if n > 1 { near[0] = near[1] }
+    let x = (mx * 32).to_i64()
+    let y = (my * 32).to_i64()
+    let r = 4 * DEEP_REACH
+    let hunt = DeepHunt {
+        x, y, at: 0, w: 8, h: 8, px: near[0].0, py: near[0].1, lambda: 16
+        left: 0 - x - r, right: (4 * (s.w / 2 - 8)).to_i64() + r - x, top: 0 - y - r, bottom: (4 * (s.h / 2 - 8)).to_i64() + r - y
+        reach: 8, rounds: 1
+    }
+    hunt.run(src, p, near[0..n])
+}
+
+fn deep_median(a: i64, b: i64, c: i64) -> i64 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+/// Adds a macroblock's worth to the blocks that its prediction covers.
+@overflow(wrap)
+priv fn DeepSpec.credit(s: DeepSpec, mut to: Vec<i64>, mx: u64, my: u64, v: (i32, i32), amount: i64) {
+    let x = std.num.clamp((mx * 32).to_i64() + v.0.to_i64(), 0, (32 * (s.cols - 1)).to_i64())
+    let y = std.num.clamp((my * 32).to_i64() + v.1.to_i64(), 0, (32 * (s.rows - 1)).to_i64())
+    let fx = x % 32
+    let fy = y % 32
+    let at = (y / 32).to_u64() * s.cols + (x / 32).to_u64()
+    to[at] += amount * (32 - fx) * (32 - fy) >> 10
+    if fx > 0 { to[at + 1] += amount * fx * (32 - fy) >> 10 }
+    if fy > 0 { to[at + s.cols] += amount * (32 - fx) * fy >> 10 }
+    if fx > 0 && fy > 0 { to[at + s.cols + 1] += amount * fx * fy >> 10 }
+}
+
+/// Passes what a picture is worth on to its references.
+@overflow(wrap)
+priv fn DeepSpec.pass(s: DeepSpec, v: DeepView, worth: [i64], mut past: Vec<i64>, mut future: Vec<i64>) {
+    for at in 0..v.inter.len() {
+        let side = v.sides[at]
+        if side == 0 { continue }
+        let intra = v.intra[at]
+        let amount = (intra + worth[at]) * (intra - v.inter[at]) / intra
+        let each = if side == 3 { amount / 2 } else { amount }
+        if side & 1 != 0 { s.credit(mut past, at % s.cols, at / s.cols, v.past[at], each) }
+        if side & 2 != 0 { s.credit(mut future, at % s.cols, at / s.cols, v.future[at], each) }
+    }
+}
+
+/// What each macroblock of the next group's pictures is worth to other pictures.
+fn DeepSpec.worth(s: DeepSpec, groups: [DeepGroup]) -> Vec<Vec<i64>> {
+    let count = s.cols * s.rows
+    let anchor: Vec<i64> = Vec.filled(count, 0)
+    let out: Vec<Vec<i64>> = []
+    let g = groups.len()
+    while g > 0 {
+        g -= 1
+        let n = groups[g].views.len()
+        out = []
+        for _ in 0..n { out.push(Vec.filled(count, 0)) }
+        out[n - 1] = move anchor
+        anchor = Vec.filled(count, 0)
+        if groups[g].key { continue }
+        let last = std.mem.take(mut out[n - 1])
+        let zero: Vec<i64> = Vec.filled(count, 0)
+        if n == 4 {
+            let middle: Vec<i64> = Vec.filled(count, 0)
+            s.pass(groups[g].views[0], zero, mut anchor, mut middle)
+            s.pass(groups[g].views[2], zero, mut middle, mut last)
+            s.pass(groups[g].views[1], middle, mut anchor, mut last)
+            out[1] = move middle
+        } else { for i in 0..n - 1 { s.pass(groups[g].views[i], zero, mut anchor, mut last) } }
+        s.pass(groups[g].views[n - 1], last, mut anchor, mut zero)
+        out[n - 1] = move last
+    }
+    out
+}
+
+/// How much to lower the QP of macroblocks that later pictures are predicted from.
+fn DeepView.lift(v: DeepView, worth: [i64], strength: i64) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(worth.len())
+    for i in 0..worth.len() {
+        let intra = v.intra[i].to_u64()
+        out.push((strength * (log2_q8(intra + worth[i].to_u64()) - log2_q8(intra)) + 128) >> 8)
+    }
+    out
+}

@@ -1,0 +1,526 @@
+namespace avcquant
+
+/// Raster positions of the 4x4 luma blocks in coding order.
+const DEEP_RASTER: [u64; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+
+/// How a macroblock is split, and which lists a partition uses.
+const DEEP_WHOLE: u64 = 0
+const DEEP_ROWS: u64 = 1
+const DEEP_COLUMNS: u64 = 2
+const DEEP_QUARTERS: u64 = 3
+const DEEP_DIRECT: u64 = 0
+const DEEP_BOTH: u64 = 3
+
+/// What later macroblocks and deblocking need to know about a macroblock.
+@derive(Copy)
+struct DeepInfo {
+    /// Whether the macroblock is there, for neighbours outside the picture.
+    there: bool
+    /// One of the CK_ constants.
+    kind: u8
+    intra: bool
+    t8: bool
+    cbp: u64
+    cmode: u64
+    qp: i64
+    /// The coded_block_flag of luma DC, U DC and V DC in bits 0 to 2.
+    dcs: u64
+    /// By raster position; 2 in macroblocks without such modes.
+    modes: [u8; 16]
+    /// Blocks with levels: luma by raster position, then U and V. An 8x8 transform sets all four.
+    nz: [u8; 24]
+    motion: DeepMove
+    /// Absolute vector differences, and whether ref_idx counts as larger than 0 for contexts.
+    dx: [i32; 8]
+    dy: [i32; 8]
+    big: [u8; 8]
+}
+
+const DEEP_NOTHING: DeepInfo = DeepInfo {
+    there: false, kind: CK_SKIP, intra: false, t8: false, cbp: 0, cmode: 0, qp: 0, dcs: 0
+    modes: [2; 16], nz: [0; 24], motion: DEEP_STILL, dx: [0; 8], dy: [0; 8], big: [0; 8]
+}
+
+/// Motion of the 8x8 blocks of a macroblock and around it, for each list four to a row: D B0 B1 C,
+/// then A0 and the upper blocks, then A1 and the lower ones. A reference of -2 is not available.
+@derive(Copy)
+struct DeepCache {
+    refs: [i32; 24]
+    x: [i32; 24]
+    y: [i32; 24]
+    dx: [i32; 24]
+    dy: [i32; 24]
+    big: [u8; 24]
+}
+
+/// Where the macroblock's own four blocks are in the cache.
+const DEEP_CELL: [u64; 4] = [5, 6, 9, 10]
+
+/// The surroundings of a macroblock.
+@derive(Copy)
+struct DeepNear {
+    a: DeepInfo
+    b: DeepInfo
+    /// Whether the macroblocks above right and above left are there.
+    right: bool
+    corner: bool
+    cache: DeepCache
+    /// KEY, PREDICTED or BETWEEN.
+    slice: u64
+    /// Active references of each list.
+    counts: [u64; 2]
+    /// QP of the macroblock before in coding order, and whether it had a mb_qp_delta other than 0.
+    qp: i64
+    delta: bool
+    /// Whether macroblocks can use the 8x8 transform.
+    high: bool
+}
+
+/// A way to code a macroblock, with its result.
+@derive(Copy)
+struct DeepCand {
+    kind: u8
+    shape: u64
+    /// For each 8x8 block, DEEP_DIRECT or the lists it uses: 1, 2 or both.
+    dirs: [u64; 4]
+    motion: DeepMove
+    t8: bool
+    cbp: u64
+    large: u64
+    cmode: u64
+    modes: [u8; 16]
+    qp: i64
+    dcs: u64
+    nz: [u8; 24]
+    /// Levels in scan order: 16 for each luma block in coding order or 64 for each 8x8 block, luma
+    /// DC, U and V DC, and 16 for each chroma block with 15 in use.
+    luma: [i32; 256]
+    dc: [i32; 16]
+    cdc: [i32; 8]
+    cac: [i32; 128]
+    rec: [u8; 384]
+    ssd: i64
+    cost: i64
+}
+
+fn DeepCand.new(kind: u8, qp: i64) -> DeepCand {
+    DeepCand {
+        kind, shape: DEEP_WHOLE, dirs: [1; 4], motion: DEEP_STILL, t8: false, cbp: 0, large: 0, cmode: 0
+        modes: [2; 16], qp, dcs: 0, nz: [0; 24], luma: [0; 256], dc: [0; 16], cdc: [0; 8], cac: [0; 128]
+        rec: [0; 384], ssd: 0, cost: 0
+    }
+}
+
+@inline(always)
+priv fn deep_flag(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+priv fn DeepCache.load(mut c: DeepCache, cell: u64, from: DeepInfo, block: u64) {
+    for l in 0..2 {
+        let to = l * 12 + cell
+        let i = l * 4 + block
+        if !from.there { c.refs[to] = -2; continue }
+        c.refs[to] = from.motion.refs[i]
+        c.x[to] = from.motion.x[i]
+        c.y[to] = from.motion.y[i]
+        c.dx[to] = from.dx[i]
+        c.dy[to] = from.dy[i]
+        c.big[to] = from.big[i]
+    }
+}
+
+/// Gathers the surroundings of macroblock `at` of a picture `cols` wide.
+fn DeepNear.new(all: [DeepInfo], at: u64, cols: u64, slice: u64, counts: [u64; 2], qp: i64, delta: bool, high: bool) -> DeepNear {
+    let mx = at % cols
+    let above = at >= cols
+    let n = DeepNear {
+        a: if mx > 0 { all[at - 1] } else { DEEP_NOTHING }
+        b: if above { all[at - cols] } else { DEEP_NOTHING }
+        right: above && mx + 1 < cols, corner: above && mx > 0
+        cache: DeepCache { refs: [-2; 24], x: [0; 24], y: [0; 24], dx: [0; 24], dy: [0; 24], big: [0; 24] }
+        slice, counts, qp, delta, high
+    }
+    if slice == KEY { return n }
+    if n.corner { n.cache.load(0, all[at - cols - 1], 3) }
+    if n.right { n.cache.load(3, all[at - cols + 1], 2) }
+    n.cache.load(1, n.b, 2)
+    n.cache.load(2, n.b, 3)
+    n.cache.load(4, n.a, 1)
+    n.cache.load(8, n.a, 3)
+    n
+}
+
+@inline(always)
+priv fn deep_middle(a: i32, b: i32, c: i32) -> i32 {
+    std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+}
+
+/// The predicted vector (8.4.1.3) of the block at `cell`, `wide` 8x8 blocks wide. `first` names the
+/// neighbour that is taken when it has the same reference: 1 A, 2 B, 3 C, and 0 none.
+fn DeepCache.guess(c: DeepCache, list: u64, ref: i32, cell: u64, wide: u64, first: u64) -> (i32, i32) {
+    let a = list * 12 + cell - 1
+    let b = a - 3
+    let d = b + wide
+    if c.refs[d] == -2 { d = b - 1 }
+    let ra = c.refs[a]
+    let rb = c.refs[b]
+    let rd = c.refs[d]
+    if first == 1 && ra == ref { return (c.x[a], c.y[a]) }
+    if first == 2 && rb == ref { return (c.x[b], c.y[b]) }
+    if first == 3 && rd == ref { return (c.x[d], c.y[d]) }
+    if rb == -2 && rd == -2 && ra != -2 { return (c.x[a], c.y[a]) }
+    let same = deep_flag(ra == ref) + deep_flag(rb == ref) + deep_flag(rd == ref)
+    if same == 1 {
+        let one = if ra == ref { a } else if rb == ref { b } else { d }
+        return (c.x[one], c.y[one])
+    }
+    (deep_middle(c.x[a], c.x[b], c.x[d]), deep_middle(c.y[a], c.y[b], c.y[d]))
+}
+
+/// The vector of a P_Skip macroblock (8.4.1.1).
+fn DeepCache.still(c: DeepCache) -> (i32, i32) {
+    for n in [4u64, 1] {
+        if c.refs[n] == -2 || (c.refs[n] == 0 && c.x[n] == 0 && c.y[n] == 0) { return (0, 0) }
+    }
+    c.guess(0, 0, 5, 2, 0)
+}
+
+/// The motion of spatial direct prediction (8.4.1.2.2). `column` is the motion of the macroblock
+/// at the same place in the first picture of list 1.
+fn DeepCache.direct(c: DeepCache, column: DeepMove) -> DeepMove {
+    let m = DEEP_STILL
+    let refs: [i32; 2] = [-1; 2]
+    for l in 0..2 {
+        let o = l * 12
+        let d = if c.refs[o + 3] == -2 { c.refs[o] } else { c.refs[o + 3] }
+        for r in [c.refs[o + 4], c.refs[o + 1], d] {
+            if r >= 0 && (refs[l] < 0 || r < refs[l]) { refs[l] = r }
+        }
+    }
+    if refs[0] < 0 && refs[1] < 0 {
+        m.refs = [0; 8]
+        return m
+    }
+    for l in 0..2 {
+        if refs[l] < 0 { continue }
+        let (x, y) = c.guess(l, refs[l], 5, 2, 0)
+        for i in 0..4 {
+            let j = l * 4 + i
+            m.refs[j] = refs[l]
+            let from = if column.refs[i] >= 0 { i } else { i + 4 }
+            let still = refs[l] == 0 && column.refs[from] == 0 && deep_abs(column.x[from]) <= 1 && deep_abs(column.y[from]) <= 1
+            if still { continue }
+            m.x[j] = x
+            m.y[j] = y
+        }
+    }
+    m
+}
+
+/// Enters one 8x8 block of a macroblock into its cache.
+@inline(always)
+fn DeepCache.set(mut c: DeepCache, list: u64, block: u64, ref: i32, x: i32, y: i32) {
+    let i = list * 12 + DEEP_CELL[block]
+    c.refs[i] = ref
+    c.x[i] = x
+    c.y[i] = y
+}
+
+/// The 8x8 blocks of partition `part` of a shape: the first, how many blocks it is wide, and the
+/// neighbour that predicts its vector first.
+fn deep_part(shape: u64, part: u64) -> (u64, u64, u64) {
+    if shape == DEEP_WHOLE { (0, 2, 0) }
+    else if shape == DEEP_ROWS { (part * 2, 2, 2 - part) }
+    else if shape == DEEP_COLUMNS { (part, 1, 1 + part * 2) }
+    else { (part, 1, 0) }
+}
+
+/// Partitions of each shape.
+const DEEP_PARTS: [u64; 4] = [1, 2, 2, 4]
+
+/// Whether block `i` belongs to partition `part` of a shape.
+@inline(always)
+fn deep_covers(shape: u64, part: u64, i: u64) -> bool {
+    if shape == DEEP_WHOLE { true }
+    else if shape == DEEP_ROWS { i / 2 == part }
+    else if shape == DEEP_COLUMNS { i % 2 == part }
+    else { i == part }
+}
+
+/// One component of a vector difference (9.3.2.3 with 9 as the cutoff). `sum` is of the neighbours'.
+priv fn deep_difference<B: DeepBins>(mut b: B, base: u64, sum: i32, v: i32) {
+    let first: u64 = if sum < 3 { 0 } else if sum <= 32 { 1 } else { 2 }
+    let size = deep_abs(v).to_u64()
+    if size == 0 { b.bin(base + first, 0); return }
+    b.bin(base + first, 1)
+    for i in 1..std.num.min(size, 9) { b.bin(base + std.num.min(i + 2, 6), 1) }
+    if size < 9 { b.bin(base + std.num.min(size + 2, 6), 0) } else { deep_golomb(mut b, size - 9, 3) }
+    b.bypass(if v < 0 { 1 } else { 0 }, 1)
+}
+
+/// References and vectors of an inter macroblock. Leaves the differences in `cache`.
+priv fn deep_motion<B: DeepBins>(mut b: B, n: DeepNear, c: DeepCand, mut cache: DeepCache) {
+    let parts = DEEP_PARTS[c.shape]
+    for l in 0..2 {
+        for i in 0..4 { cache.set(l, i, c.motion.refs[l * 4 + i], c.motion.x[l * 4 + i], c.motion.y[l * 4 + i]) }
+    }
+    for l in 0..2 {
+        if n.counts[l] < 2 { continue }
+        for part in 0..parts {
+            let (block, _, _) = deep_part(c.shape, part)
+            if (c.dirs[block] >> l) & 1 == 0 { continue }
+            let ref = c.motion.refs[l * 4 + block]
+            let i = l * 12 + DEEP_CELL[block]
+            let ctx = 54 + cache.big[i - 1].to_u64() + 2 * cache.big[i - 4].to_u64()
+            for k in 0..ref.to_u64() {
+                b.bin(ctx, 1)
+                ctx = if k == 0 { 58 } else { 59 }
+            }
+            b.bin(ctx, 0)
+            if ref > 0 {
+                for j in 0..4 { if deep_covers(c.shape, part, j) { cache.big[l * 12 + DEEP_CELL[j]] = 1 } }
+            }
+        }
+    }
+    for l in 0..2 {
+        for part in 0..parts {
+            let (block, wide, first) = deep_part(c.shape, part)
+            if (c.dirs[block] >> l) & 1 == 0 { continue }
+            let i = l * 12 + DEEP_CELL[block]
+            let (px, py) = cache.guess(l, cache.refs[i], DEEP_CELL[block], wide, first)
+            let x = cache.x[i] - px
+            let y = cache.y[i] - py
+            deep_difference(mut b, 40, cache.dx[i - 1] + cache.dx[i - 4], x)
+            deep_difference(mut b, 47, cache.dy[i - 1] + cache.dy[i - 4], y)
+            for j in 0..4 {
+                if !deep_covers(c.shape, part, j) { continue }
+                cache.dx[l * 12 + DEEP_CELL[j]] = deep_abs(x)
+                cache.dy[l * 12 + DEEP_CELL[j]] = deep_abs(y)
+            }
+        }
+    }
+}
+
+/// Bins of B macroblock types after the first, for two partitions with the lists of the first and
+/// second one (Table 9-37): the value for rows. Columns have one more, but for the pair 2, 1.
+const DEEP_PAIRS: [[u64; 4]; 4] = [[0; 4], [0, 0b10001, 0b10101, 0b110000], [0, 0b10111, 0b10011, 0b110010], [0, 0b110100, 0b110110, 0b111000]]
+
+/// Codes `count` bins of `v` as the rest of a B macroblock type.
+priv fn deep_between<B: DeepBins>(mut b: B, v: u64, count: u64) {
+    let k = count
+    while k > 0 {
+        k -= 1
+        let i = count - 1 - k
+        let ctx: u64 = if i == 0 { 30 } else if i == 1 && (v >> (count - 1)) & 1 == 1 { 31 } else { 32 }
+        b.bin(ctx, (v >> k) & 1)
+    }
+}
+
+/// The type of an inter macroblock, with those of its 8x8 blocks.
+priv fn deep_inter_type<B: DeepBins>(mut b: B, n: DeepNear, c: DeepCand) {
+    if n.slice == PREDICTED {
+        b.bin(14, 0)
+        if c.shape == DEEP_WHOLE { b.bin(15, 0); b.bin(16, 0) }
+        else if c.shape == DEEP_QUARTERS { b.bin(15, 0); b.bin(16, 1) }
+        else { b.bin(15, 1); b.bin(17, deep_flag(c.shape == DEEP_ROWS)) }
+        if c.shape == DEEP_QUARTERS { for _ in 0..4 { b.bin(21, 1) } }
+        return
+    }
+    let inc = deep_flag(n.a.there && n.a.kind > CK_DIRECT) + deep_flag(n.b.there && n.b.kind > CK_DIRECT)
+    b.bin(27 + inc, deep_flag(c.kind != CK_DIRECT))
+    if c.kind == CK_DIRECT { return }
+    if c.shape == DEEP_WHOLE {
+        if c.dirs[0] == DEEP_BOTH { deep_between(mut b, 0b10000, 5) } else { deep_between(mut b, c.dirs[0] - 1, 2) }
+        return
+    }
+    if c.shape != DEEP_QUARTERS {
+        let one = c.dirs[0]
+        let two = c.dirs[3]
+        let v = DEEP_PAIRS[one][two]
+        if c.shape == DEEP_COLUMNS { v = if one == 2 && two == 1 { 0b11110 } else { v + 1 } }
+        deep_between(mut b, v, if v >= 32 { 6 } else { 5 })
+        return
+    }
+    deep_between(mut b, 0b11111, 5)
+    for d in c.dirs {
+        b.bin(36, deep_flag(d != DEEP_DIRECT))
+        if d == DEEP_DIRECT { continue }
+        b.bin(37, deep_flag(d == DEEP_BOTH))
+        if d == DEEP_BOTH {
+            b.bin(38, 0)
+            b.bin(39, 0)
+            b.bin(39, 0)
+        } else { b.bin(39, d - 1) }
+    }
+}
+
+/// The type of an intra macroblock.
+priv fn deep_intra_type<B: DeepBins>(mut b: B, n: DeepNear, c: DeepCand) {
+    let small = c.kind == CK_NXN
+    let ctx: u64 = 17
+    let tail: [u64; 5] = [18, 19, 19, 20, 20]
+    if n.slice == KEY {
+        ctx = 3 + deep_flag(n.a.there && n.a.kind != CK_NXN) + deep_flag(n.b.there && n.b.kind != CK_NXN)
+        tail = [6, 7, 8, 9, 10]
+    } else if n.slice == PREDICTED { b.bin(14, 1) }
+    else {
+        let inc = deep_flag(n.a.there && n.a.kind > CK_DIRECT) + deep_flag(n.b.there && n.b.kind > CK_DIRECT)
+        b.bin(27 + inc, 1)
+        deep_between(mut b, 0b11101, 5)
+        ctx = 32
+        tail = [33, 34, 34, 35, 35]
+    }
+    b.bin(ctx, deep_flag(!small))
+    if small { return }
+    b.proceed() // not PCM
+    b.bin(tail[0], deep_flag(c.cbp & 15 != 0))
+    let chroma = c.cbp >> 4
+    b.bin(tail[1], deep_flag(chroma > 0))
+    if chroma > 0 { b.bin(tail[2], chroma - 1) }
+    b.bin(tail[3], c.large >> 1)
+    b.bin(tail[4], c.large & 1)
+}
+
+/// The predicted mode of the small block at raster position `r`.
+fn deep_likely(n: DeepNear, modes: [u8; 16], r: u64) -> u8 {
+    if (r % 4 == 0 && !n.a.there) || (r < 4 && !n.b.there) { return 2 }
+    let a = if r % 4 > 0 { modes[r - 1] } else { n.a.modes[r + 3] }
+    let b = if r > 3 { modes[r - 4] } else { n.b.modes[r + 12] }
+    std.num.min(a, b)
+}
+
+priv fn deep_small_modes<B: DeepBins>(mut b: B, n: DeepNear, c: DeepCand) {
+    let step: u64 = if c.t8 { 4 } else { 1 }
+    for k in 0..16 / step {
+        let r = DEEP_RASTER[k * step]
+        let likely = deep_likely(n, c.modes, r)
+        let mode = c.modes[r]
+        b.bin(68, deep_flag(mode == likely))
+        if mode == likely { continue }
+        let rest = (if mode > likely { mode - 1 } else { mode }).to_u64()
+        for i in 0..3 { b.bin(69, (rest >> i) & 1) }
+    }
+}
+
+priv fn deep_pattern<B: DeepBins>(mut b: B, n: DeepNear, cbp: u64) {
+    let left = if n.a.there { n.a.cbp } else { 15 }
+    let top = if n.b.there { n.b.cbp } else { 15 }
+    for i in 0..4 {
+        let a = if i % 2 == 1 { cbp >> (i - 1) } else { left >> (i + 1) }
+        let t = if i > 1 { cbp >> (i - 2) } else { top >> (i + 2) }
+        b.bin(73 + ((a & 1) ^ 1) + 2 * ((t & 1) ^ 1), (cbp >> i) & 1)
+    }
+    let a = if n.a.there { n.a.cbp >> 4 } else { 0 }
+    let t = if n.b.there { n.b.cbp >> 4 } else { 0 }
+    let chroma = cbp >> 4
+    b.bin(77 + deep_flag(a > 0) + 2 * deep_flag(t > 0), deep_flag(chroma > 0))
+    if chroma > 0 { b.bin(81 + deep_flag(a == 2) + 2 * deep_flag(t == 2), chroma - 1) }
+}
+
+/// mb_qp_delta. It is -26 to 25 and a decoder adds it modulo 52, so larger jumps go the other way.
+priv fn deep_delta<B: DeepBins>(mut b: B, n: DeepNear, qp: i64) {
+    let d = qp - n.qp
+    if d > 25 { d -= 52 }
+    if d < -26 { d += 52 }
+    let ctx: u64 = if n.delta { 61 } else { 60 }
+    let count = if d > 0 { (2 * d - 1).to_u64() } else { (-2 * d).to_u64() }
+    for i in 0..count {
+        b.bin(ctx, 1)
+        ctx = if i == 0 { 62 } else { 63 }
+    }
+    b.bin(ctx, 0)
+}
+
+/// Whether the blocks left of and above the 4x4 block at `r` have levels, as a context increment.
+/// `base` and `side` are 0 and 4 for luma, and 16 or 20 and 2 for chroma.
+@inline(always)
+fn deep_around(n: DeepNear, nz: [u8; 24], base: u64, side: u64, r: u64, miss: u64) -> u64 {
+    let i = base + r
+    let a = if r % side > 0 { nz[i - 1].to_u64() } else if n.a.there { n.a.nz[i + side - 1].to_u64() } else { miss }
+    let b = if r >= side { nz[i - side].to_u64() } else if n.b.there { n.b.nz[i + side * (side - 1)].to_u64() } else { miss }
+    a + 2 * b
+}
+
+priv fn deep_residual<B: DeepBins>(mut b: B, n: DeepNear, c: DeepCand) {
+    let miss = deep_flag(c.kind >= CK_NXN)
+    let left = if n.a.there { n.a.dcs } else { 7 * miss }
+    let top = if n.b.there { n.b.dcs } else { 7 * miss }
+    let whole = c.kind == CK_I16
+    if whole {
+        b.bin(85 + (left & 1) + 2 * (top & 1), c.dcs & 1)
+        if c.dcs & 1 == 1 { deep_levels(mut b, 0, c.dc) }
+    }
+    for i in 0..4 {
+        if (c.cbp >> i) & 1 == 0 { continue }
+        if c.t8 { deep_levels(mut b, 5, c.luma[i * 64..i * 64 + 64]); continue }
+        for k in i * 4..i * 4 + 4 {
+            let r = DEEP_RASTER[k]
+            let any = c.nz[r].to_u64()
+            b.bin((if whole { 89 } else { 93 }) + deep_around(n, c.nz, 0, 4, r, miss), any)
+            if any == 0 { continue }
+            if whole { deep_levels(mut b, 1, c.luma[k * 16..k * 16 + 15]) }
+            else { deep_levels(mut b, 2, c.luma[k * 16..k * 16 + 16]) }
+        }
+    }
+    if c.cbp < 16 { return }
+    for p in 1..3 {
+        let any = (c.dcs >> p) & 1
+        b.bin(97 + ((left >> p) & 1) + 2 * ((top >> p) & 1), any)
+        if any == 1 { deep_levels(mut b, 3, c.cdc[p * 4 - 4..p * 4]) }
+    }
+    if c.cbp < 32 { return }
+    for i in 0..8 {
+        let any = c.nz[16 + i].to_u64()
+        b.bin(101 + deep_around(n, c.nz, 16 + i / 4 * 4, 2, i % 4, miss), any)
+        if any == 1 { deep_levels(mut b, 4, c.cac[i * 16..i * 16 + 15]) }
+    }
+}
+
+/// Codes a macroblock without end_of_slice_flag, and returns what others need to know of it.
+fn deep_macroblock<B: DeepBins>(mut b: B, n: DeepNear, c: DeepCand) -> DeepInfo {
+    let info = DeepInfo {
+        there: true, kind: c.kind, intra: c.kind >= CK_NXN, t8: c.t8, cbp: c.cbp, cmode: c.cmode, qp: c.qp
+        dcs: c.dcs, modes: c.modes, nz: c.nz, motion: c.motion, dx: [0; 8], dy: [0; 8], big: [0; 8]
+    }
+    if n.slice != KEY {
+        let base: u64 = if n.slice == PREDICTED { 11 } else { 24 }
+        let inc = deep_flag(n.a.there && n.a.kind != CK_SKIP) + deep_flag(n.b.there && n.b.kind != CK_SKIP)
+        b.bin(base + inc, deep_flag(c.kind == CK_SKIP))
+    }
+    let flat = c.cbp == 0 && c.kind != CK_I16
+    if flat { info.qp = n.qp }
+    if c.kind == CK_SKIP { return info }
+    let eight = 399 + deep_flag(n.a.t8) + deep_flag(n.b.t8)
+    if info.intra {
+        deep_intra_type(mut b, n, c)
+        if c.kind == CK_NXN {
+            if n.high { b.bin(eight, deep_flag(c.t8)) }
+            deep_small_modes(mut b, n, c)
+        }
+        b.bin(64 + deep_flag(n.a.cmode > 0) + deep_flag(n.b.cmode > 0), deep_flag(c.cmode > 0))
+        if c.cmode > 0 {
+            b.bin(67, deep_flag(c.cmode > 1))
+            if c.cmode > 1 { b.bin(67, c.cmode - 2) }
+        }
+    } else {
+        deep_inter_type(mut b, n, c)
+        if c.kind == CK_INTER {
+            let cache = n.cache
+            deep_motion(mut b, n, c, mut cache)
+            for l in 0..2 {
+                for i in 0..4 {
+                    let from = l * 12 + DEEP_CELL[i]
+                    info.dx[l * 4 + i] = cache.dx[from]
+                    info.dy[l * 4 + i] = cache.dy[from]
+                    info.big[l * 4 + i] = cache.big[from]
+                }
+            }
+        }
+    }
+    if c.kind != CK_I16 { deep_pattern(mut b, n, c.cbp) }
+    if !info.intra && n.high && c.cbp & 15 != 0 { b.bin(eight, deep_flag(c.t8)) }
+    if !flat {
+        deep_delta(mut b, n, c.qp)
+        deep_residual(mut b, n, c)
+    }
+    info
+}

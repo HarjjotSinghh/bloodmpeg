@@ -1,0 +1,283 @@
+namespace avcquant
+
+/// What choices in a macroblock are weighed with: quantizers, the price of a bit and the state of
+/// the coder. `weight` and `soft` are for `deep_trellis`, in luma and in chroma.
+struct DeepTools {
+    qp: i64
+    luma: DeepQuant
+    chroma: DeepQuant
+    /// Squared error of 1/256 bit in 1/256 steps, and of a sample-domain cost, times 16 and 256.
+    lambda: i64
+    lambda2: i64
+    weight: i64
+    soft: i64
+    trellis: bool
+    states: [u8; 460]
+}
+
+fn DeepTools.new(qp: i64, states: [u8; 460], trellis: bool) -> DeepTools {
+    let chroma = chroma_qp(qp)
+    // Chroma has its own finer steps but the same price for a bit.
+    let soft = DEEP_TRELLIS
+    let n = qp - chroma
+    while n >= 3 { soft *= 2; n -= 3 }
+    if n > 0 { soft = soft * (if n == 1 { 161 } else { 203 }) / 128 }
+    let at = qp.to_u64()
+    DeepTools {
+        qp, luma: DeepQuant.new(qp), chroma: DeepQuant.new(chroma)
+        lambda: DEEP_LAMBDA[at].to_i64(), lambda2: DEEP_LAMBDA2[at], weight: DEEP_TRELLIS, soft, trellis, states
+    }
+}
+
+/// Levels of one 4x4 block from scan position `first`. Returns whether there are any.
+@overflow(wrap)
+priv fn DeepTools.code4(k: DeepTools, q: DeepQuant, w: [i32; 16], cat: u64, coded: u64, weight: i64, round: i32, mut levels: [i32]) -> bool {
+    let first: u64 = if cat == 2 { 0 } else { 1 }
+    if !k.trellis { return deep_quant4(q, w, first, round, mut levels) }
+    let sizes: [i32; 16] = [0; 16]
+    let peak: i32 = 0
+    for i in 0..16 {
+        let pos = SCAN[i]
+        sizes[i] = w[pos] * q.mf4[pos]
+        if i >= first { peak = std.num.max(peak, deep_abs(sizes[i])) }
+    }
+    if peak < 1i32 << (q.shift - 1) {
+        for i in 0..16 - first { levels[i] = 0 }
+        return false
+    }
+    deep_trellis(k.states, cat, coded, sizes[first..16], q.shift, weight, mut levels)
+}
+
+/// Codes 8x8 block `i` of luma against `pred` with one 8x8 transform.
+@overflow(wrap)
+fn DeepTools.code8(k: DeepTools, src: [u8; 384], pred: [u8; 384], i: u64, mut c: DeepCand) {
+    let at = i / 2 * 128 + i % 2 * 8
+    let w = deep_forward8(src, pred, at)
+    let any = false
+    let round = if c.kind >= CK_NXN { DEEP_ROUND_INTRA } else { DEEP_ROUND_INTER }
+    if k.trellis {
+        let sizes: [i32; 64] = [0; 64]
+        let peak: i32 = 0
+        for j in 0..64 {
+            let pos = DEEP_SCAN8[j]
+            sizes[j] = w[pos] * k.luma.mf8[pos]
+            peak = std.num.max(peak, deep_abs(sizes[j]))
+        }
+        if peak >= 1i32 << k.luma.shift {
+            any = deep_trellis(k.states, 5, 0, sizes, k.luma.shift + 1, k.weight, mut c.luma[i * 64..i * 64 + 64])
+        } else { for j in 0..64 { c.luma[i * 64 + j] = 0 } }
+    } else { any = deep_quant8(k.luma, w, round, mut c.luma[i * 64..i * 64 + 64]) }
+    let n: u8 = if any { 1 } else { 0 }
+    let r = i / 2 * 8 + i % 2 * 2
+    for j in [r, r + 1, r + 4, r + 5] { c.nz[j] = n }
+    c.cbp = c.cbp & (63 ^ (1u64 << i))
+    if any {
+        c.cbp = c.cbp | (1u64 << i)
+        deep_inverse8(deep_scale8(k.luma, c.luma[i * 64..i * 64 + 64]), pred, mut c.rec, at)
+    } else { deep_copy(pred, mut c.rec, at, 8, 8) }
+}
+
+/// Codes luma block `i` in coding order against `pred`. The caller keeps the pattern.
+@overflow(wrap)
+fn DeepTools.code_small(k: DeepTools, n: DeepNear, src: [u8; 384], pred: [u8; 384], i: u64, mut c: DeepCand) -> bool {
+    let r = DEEP_RASTER[i]
+    let at = r / 4 * 64 + r % 4 * 4
+    let intra = c.kind >= CK_NXN
+    let round = if intra { DEEP_ROUND_INTRA } else { DEEP_ROUND_INTER }
+    let coded = 93 + deep_around(n, c.nz, 0, 4, r, if intra { 1 } else { 0 })
+    let w = deep_forward4(src, pred, at)
+    let any = k.code4(k.luma, w, 2, coded, k.weight, round, mut c.luma[i * 16..i * 16 + 16])
+    c.nz[r] = if any { 1 } else { 0 }
+    if any { deep_inverse4(deep_scale4(k.luma, c.luma[i * 16..i * 16 + 16], 0), pred, mut c.rec, at) }
+    else { deep_copy(pred, mut c.rec, at, 4, 4) }
+    any
+}
+
+/// Codes all luma of an inter macroblock with one size of transform.
+fn DeepTools.code_luma(k: DeepTools, n: DeepNear, src: [u8; 384], pred: [u8; 384], mut c: DeepCand) {
+    for b in 0..4 {
+        if c.t8 { k.code8(src, pred, b, mut c); continue }
+        let any = false
+        for i in b * 4..b * 4 + 4 { if k.code_small(n, src, pred, i, mut c) { any = true } }
+        c.cbp = c.cbp & (63 ^ (1u64 << b))
+        if any { c.cbp = c.cbp | (1u64 << b) }
+    }
+}
+
+/// Whether nothing is left to code of a macroblock with this prediction.
+fn DeepTools.empty(k: DeepTools, n: DeepNear, src: [u8; 384], pred: [u8; 384], t8: bool) -> bool {
+    let c = DeepCand.new(CK_INTER, k.qp)
+    c.t8 = t8
+    for b in 0..4 {
+        if t8 { k.code8(src, pred, b, mut c) }
+        else { for i in b * 4..b * 4 + 4 { if k.code_small(n, src, pred, i, mut c) { return false } } }
+        if c.cbp != 0 { return false }
+    }
+    k.code_chroma(n, src, pred, mut c)
+    c.cbp == 0
+}
+
+/// Codes luma of a macroblock that is predicted as a whole, with its DC values apart.
+@overflow(wrap)
+fn DeepTools.code_whole(k: DeepTools, n: DeepNear, src: [u8; 384], pred: [u8; 384], mut c: DeepCand) {
+    let dc: [i32; 16] = [0; 16]
+    let all: [[i32; 16]; 16] = [[0; 16]; 16]
+    let any = false
+    for i in 0..16 {
+        let r = DEEP_RASTER[i]
+        all[i] = deep_forward4(src, pred, r / 4 * 64 + r % 4 * 4)
+        dc[r] = all[i][0]
+        let coded = 89 + deep_around(n, c.nz, 0, 4, r, 1)
+        let some = k.code4(k.luma, all[i], 1, coded, k.weight, DEEP_ROUND_INTRA, mut c.luma[i * 16..i * 16 + 15])
+        c.nz[r] = if some { 1 } else { 0 }
+        any = any || some
+    }
+    c.cbp = (c.cbp & 48) | (if any { 15 } else { 0 })
+    let h = deep_hadamard(dc)
+    for i in 0..16 { h[i] = (h[i] + 1) >> 1 }
+    let some = false
+    if k.trellis {
+        let sizes: [i32; 16] = [0; 16]
+        for i in 0..16 { sizes[i] = h[SCAN[i]] * k.luma.mf4[0] }
+        some = deep_trellis(k.states, 0, 86, sizes, k.luma.shift + 1, k.weight, mut c.dc)
+    } else { some = deep_quant_dc(k.luma, h, true, DEEP_ROUND_INTRA, mut c.dc) }
+    c.dcs = (c.dcs & 6) | (if some { 1 } else { 0 })
+    let back = deep_scale_dc(k.luma, c.dc)
+    for i in 0..16 {
+        let r = DEEP_RASTER[i]
+        let d = deep_scale4(k.luma, c.luma[i * 16..i * 16 + 16], 1)
+        d[0] = back[r]
+        deep_inverse4(d, pred, mut c.rec, r / 4 * 64 + r % 4 * 4)
+    }
+}
+
+/// Codes chroma against `pred`.
+@overflow(wrap)
+fn DeepTools.code_chroma(k: DeepTools, n: DeepNear, src: [u8; 384], pred: [u8; 384], mut c: DeepCand) {
+    let intra = c.kind >= CK_NXN
+    let round = if intra { DEEP_ROUND_INTRA } else { DEEP_ROUND_INTER }
+    let miss: u64 = if intra { 1 } else { 0 }
+    let backs: [[i32; 4]; 2] = [[0; 4]; 2]
+    let any = false
+    c.dcs = c.dcs & 1
+    for p in 0..2 {
+        let dc: [i32; 4] = [0; 4]
+        for i in 0..4 {
+            let w = deep_forward4(src, pred, DEEP_CHROMA + p * 8 + i / 2 * 64 + i % 2 * 4)
+            dc[i] = w[0]
+            let to = (p * 4 + i) * 16
+            let coded = 101 + deep_around(n, c.nz, 16 + p * 4, 2, i, miss)
+            let some = k.code4(k.chroma, w, 4, coded, k.soft, round, mut c.cac[to..to + 15])
+            c.nz[16 + p * 4 + i] = if some { 1 } else { 0 }
+            any = any || some
+        }
+        let h = deep_square(dc)
+        let some = false
+        if k.trellis {
+            for i in 0..4 { h[i] = h[i] * k.chroma.mf4[0] }
+            some = deep_trellis(k.states, 3, 98, h, k.chroma.shift + 1, k.soft, mut c.cdc[p * 4..p * 4 + 4])
+        } else { some = deep_quant_dc(k.chroma, h, false, round, mut c.cdc[p * 4..p * 4 + 4]) }
+        if !some { continue }
+        c.dcs = c.dcs | (2u64 << p)
+        let f = deep_square([c.cdc[p * 4], c.cdc[p * 4 + 1], c.cdc[p * 4 + 2], c.cdc[p * 4 + 3]])
+        for i in 0..4 { backs[p][i] = (f[i] * k.chroma.step4[0]) >> 1 }
+    }
+    c.cbp = (c.cbp & 15) | (if any { 32 } else if c.dcs & 6 != 0 { 16 } else { 0 })
+    for i in 0..8 {
+        let at = DEEP_CHROMA + i / 4 * 8 + i % 4 / 2 * 64 + i % 2 * 4
+        if c.nz[16 + i] == 0 && backs[i / 4][i % 4] == 0 { deep_copy(pred, mut c.rec, at, 4, 4); continue }
+        let d = deep_scale4(k.chroma, c.cac[i * 16..i * 16 + 16], 1)
+        d[0] = backs[i / 4][i % 4]
+        deep_inverse4(d, pred, mut c.rec, at)
+    }
+}
+
+/// Squared error of all samples of a macroblock.
+fn deep_error(src: [u8; 384], rec: [u8; 384]) -> i64 {
+    deep_ssd(src, rec, 0, 16, 16) + deep_ssd(src, rec, DEEP_CHROMA, 16, 8)
+}
+
+/// Sets the error and the whole cost of a candidate.
+@overflow(wrap)
+fn DeepTools.weigh(k: DeepTools, n: DeepNear, src: [u8; 384], mut c: DeepCand) {
+    c.ssd = deep_error(src, c.rec)
+    let count = DeepCounter { bits: 0, states: k.states }
+    let _ = deep_macroblock(mut count, n, c)
+    c.cost = c.ssd * 256 + ((k.lambda2 * count.bits.to_i64()) >> 8)
+}
+
+/// Predicts luma as a whole and codes the best mode, unless its estimate is above `limit`. Returns
+/// the estimate.
+fn DeepTools.try_whole(k: DeepTools, n: DeepNear, e: DeepEdges, src: [u8; 384], limit: i64, mut c: DeepCand) -> i64 {
+    let best: i64 = 1 << 40
+    let pred: [u8; 384] = [0; 384]
+    let keep = pred
+    for mode in 0..4 {
+        if !e.allows(mode) { continue }
+        e.whole(mode, mut pred)
+        let cost = deep_likeness(src, pred, 0, 16, 16) + (k.lambda * (if mode == 3 { 3 } else { 2 }) >> 4)
+        if cost >= best { continue }
+        best = cost
+        c.large = mode
+        keep = pred
+    }
+    if best <= limit { k.code_whole(n, src, keep, mut c) }
+    best
+}
+
+/// Chooses a chroma mode and codes chroma.
+fn DeepTools.try_chroma(k: DeepTools, n: DeepNear, e: DeepEdges, src: [u8; 384], mut c: DeepCand) {
+    let best: i64 = 1 << 40
+    let pred: [u8; 384] = [0; 384]
+    let keep = pred
+    for mode in 0..4 {
+        if !e.tints(mode) { continue }
+        e.tint(mode, mut pred)
+        let cost = deep_likeness(src, pred, DEEP_CHROMA, 16, 8) + (k.lambda * (if mode == 0 { 1 } else { 3 }) >> 4)
+        if cost >= best { continue }
+        best = cost
+        c.cmode = mode
+        keep = pred
+    }
+    k.code_chroma(n, src, keep, mut c)
+}
+
+/// Chooses modes for all 4x4 or 8x8 blocks of luma, each after the ones before are coded. Gives up
+/// and returns false once the estimated cost passes `limit`.
+fn DeepTools.try_small(k: DeepTools, n: DeepNear, e: DeepEdges, src: [u8; 384], limit: i64, mut c: DeepCand) -> bool {
+    let size: u64 = if c.t8 { 8 } else { 4 }
+    let step: u64 = if c.t8 { 4 } else { 1 }
+    let pred: [u8; 384] = [0; 384]
+    let total: i64 = 0
+    let any = false
+    for i in 0..16 / step {
+        let r = DEEP_RASTER[i * step]
+        let at = r / 4 * 64 + r % 4 * 4
+        let line = DeepLine.new(e, c.rec, r % 4 * 4, r / 4 * 4, size)
+        let likely = deep_likely(n, c.modes, r).to_u64()
+        let best: i64 = 1 << 40
+        let took: u64 = 2
+        for mode in 0..9 {
+            if !line.allows(mode) { continue }
+            line.predict(mode, size, mut pred, at)
+            let cost = deep_likeness(src, pred, at, size, size) + (k.lambda * (if mode == likely { 1 } else { 4 }) >> 4)
+            if cost < best { best = cost; took = mode }
+        }
+        total += best
+        if total > limit { return false }
+        line.predict(took, size, mut pred, at)
+        c.modes[r] = took.to_u8()
+        if c.t8 {
+            for j in [r + 1, r + 4, r + 5] { c.modes[j] = took.to_u8() }
+            k.code8(src, pred, i, mut c)
+            continue
+        }
+        if i % 4 == 0 { any = false }
+        if k.code_small(n, src, pred, i, mut c) { any = true }
+        if i % 4 == 3 {
+            c.cbp = c.cbp & (63 ^ (1u64 << (i / 4)))
+            if any { c.cbp = c.cbp | (1u64 << (i / 4)) }
+        }
+    }
+    true
+}
