@@ -119,11 +119,24 @@ def check_streaming_refused(work, src):
     assert not out.exists()
 
 
-def check_reencode_still_exact(work, src):
-    """Re-encoding a cut between keyframes keeps what it did: the same pictures as FFmpeg decodes."""
-    out = work / "reencode.mp4"
-    bmpeg("-ss", "1.3", "-t", "1", "-i", str(src), "-c:v", "libx264", str(out))
-    assert out.exists()
+def check_reencode(work, src, ss, t):
+    """Encoding a cut without loss gives the same pictures at the same times as FFmpeg decodes from it."""
+    out = work / f"reencode-{ss}.mp4"
+    out.unlink(missing_ok=True)
+    bmpeg("-ss", ss, "-t", t, "-i", str(src), "-c:v", "h264", "-qp", "0", "-an", str(out))
+    want = ffmpeg("-ss", ss, "-t", t, "-i", str(src), "-map", "0:v:0", "-fps_mode", "passthrough",
+                  "-pix_fmt", "yuv420p", "-f", "framemd5", "-").decode()
+    want = [line.split(",") for line in want.splitlines() if line and not line.startswith("#")]
+    assert len(want) > 10, len(want)
+    got = shown_times(out)
+    assert [row[5].strip() for row in got] == [row[5].strip() for row in want], (len(got), len(want))
+    base = seconds(want[0], want)
+    assert [seconds(row, got) for row in got] == [seconds(row, want) - base for row in want]
+
+
+def seconds(row, rows):
+    """The time of a framemd5 row, counted in frames, as each file has its own clock."""
+    return Fraction(int(row[2])) / int(rows[0][3])
 
 
 STARTS = ["0.5", "1.3", "1.0", "2.04", "2.7", "3.3", "3.9"]
@@ -150,6 +163,8 @@ def tests(work):
     yield "B-frames, -ss 1.3 -t 1.7 (ends on a keyframe)", lambda: check_cut(work, ordered, "ot", "1.3", "1.7", tail=True)
     yield "B-frames, -ss 1.3 -t 1.4 (end needs later frames)", lambda: check_end_refused(work, ordered)
     yield "hidden frames show before zero", lambda: check_hidden(work, ordered)
+    for ss in ["1.3", "2"]:
+        yield f"B-frames, encoded again, -ss {ss}", (lambda s=ss: check_reencode(work, ordered, s, "1"))
     yield "streamed output is refused", lambda: check_streaming_refused(work, ordered)
 
 
