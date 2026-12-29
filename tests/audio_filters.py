@@ -8,9 +8,6 @@ play them. Every case runs one filter chain through bmpeg and through FFmpeg and
 16-bit WAV files: the channel count, the sample rate and the number of frames must be identical.
 The samples must be identical too, except where a case names a tolerance:
 
-  * equalizer, bass, treble: FFmpeg runs these biquads with its own rounding, so samples may differ
-    by 1 step (equalizer, treble), 3 steps (bass) and 8 steps for a 10 dB bass shelf at 300 Hz. Frequencies far below 50 Hz amplify that rounding
-    noise inside FFmpeg itself and are outside the claim.
   * aresample: both use windowed-sinc conversion with different kernels. Frame counts are exact,
     and the signal-to-noise ratio between the two outputs on a smooth signal must exceed 50 dB.
 
@@ -175,23 +172,22 @@ def exact_cases():
 def biquad_cases():
     stereo, mono = work / "s44.wav", work / "m22.wav"
     cases = [
-        (stereo, "equalizer=f=1000:t=q:w=1:g=6", 1), (stereo, "equalizer=f=300:t=o:w=2:g=-5", 1),
-        (stereo, "equalizer=f=8000:t=h:w=2000:g=8", 1), (stereo, "equalizer=f=1000:t=s:w=1:g=3", 1),
-        (stereo, "equalizer=f=1000:t=k:w=0.5:g=-3", 1), (stereo, "equalizer=f=440:g=0", 1),
-        (stereo, "equalizer=1000:q:1:6", 1), (mono, "equalizer=f=2000:g=-12", 1),
-        (stereo, "bass=g=6", 3), (stereo, "bass=g=-6:f=200", 3), (stereo, "bass=f=200:g=-9:t=h:w=100", 3),
-        (stereo, "bass=g=6:t=s:w=0.5", 3), (stereo, "bass=g=10:f=300:t=o:w=1", 8), (mono, "bass=g=6", 3),
-        (stereo, "treble=g=-6", 3), (stereo, "treble=g=5:f=5000:t=o:w=1", 3), (stereo, "treble=g=8:f=1000", 3),
-        (stereo, "treble=g=3:f=8000:t=k:w=3", 3), (mono, "treble=g=-9", 3),
-        (stereo, "bass=g=6,treble=g=-3", 3), (stereo, "equalizer=f=1000:g=3,bass=g=3:f=150", 3),
-        (stereo, "atrim=start=0.2,treble=g=4,adelay=10", 3),
+        (stereo, "equalizer=f=1000:t=q:w=1:g=6"), (stereo, "equalizer=f=300:t=o:w=2:g=-5"),
+        (stereo, "equalizer=f=8000:t=h:w=2000:g=8"), (stereo, "equalizer=f=1000:t=s:w=1:g=3"),
+        (stereo, "equalizer=f=1000:t=k:w=0.5:g=-3"), (stereo, "equalizer=f=440:g=0"),
+        (stereo, "equalizer=1000:q:1:6"), (mono, "equalizer=f=2000:g=-12"),
+        (stereo, "bass=g=6"), (stereo, "bass=g=-6:f=200"), (stereo, "bass=f=200:g=-9:t=h:w=100"),
+        (stereo, "bass=g=6:t=s:w=0.5"), (stereo, "bass=g=10:f=300:t=o:w=1"), (mono, "bass=g=6"),
+        (stereo, "treble=g=-6"), (stereo, "treble=g=5:f=5000:t=o:w=1"), (stereo, "treble=g=8:f=1000"),
+        (stereo, "treble=g=3:f=8000:t=k:w=3"), (mono, "treble=g=-9"),
+        (stereo, "bass=g=6,treble=g=-3"), (stereo, "equalizer=f=1000:g=3,bass=g=3:f=150"),
+        (stereo, "atrim=start=0.2,treble=g=4,adelay=10"),
+        (stereo, "highpass=f=1"), (stereo, "highpass=f=200"), (mono, "highpass=f=30:p=1"),
+        (stereo, "lowpass=f=22000"), (mono, "lowpass=f=3000"), (stereo, "bass=f=20:g=12"),
     ]
-    worst = 0
-    for source, spec, tolerance in cases:
-        got = compare("biquad", source, spec, tolerance)
-        print(f"  {spec}: worst difference {got} (allowed {tolerance})")
-        worst = max(worst, got)
-    print(f"ok {len(cases)} biquad cases, worst difference {worst} step(s)")
+    for source, spec in cases:
+        compare("biquad", source, spec)
+    print(f"ok {len(cases)} biquad cases, all exact")
     return len(cases)
 
 
@@ -219,11 +215,11 @@ def resample_cases():
 def chain_with_filters():
     """New filters before and after pass filters must keep the order FFmpeg applies them in."""
     stereo = work / "s44.wav"
-    untimed = [("highpass=f=200,adelay=50", 1), ("lowpass=f=5000,pan=mono|c0=c0+c1", 1),
+    untimed = [("highpass=f=200,adelay=50", 0), ("lowpass=f=5000,pan=mono|c0=c0+c1", 0),
                # Filters before a float filter that clip at 16 bits, and some that do not.
-               ("pan=mono|c0=3*c0,volume=0.25", 0), ("bass=g=20,acompressor", 3),
-               ("bass=g=20,volume=0.1", 1), ("bass=g=20,ebur128,volume=0.1", 1),
-               ("afade=t=in:d=0.5,atrim=end=1.5", 1), ("adelay=50,afade=t=out:st=1.5:d=0.5", 1)]
+               ("pan=mono|c0=3*c0,volume=0.25", 0), ("bass=g=20,acompressor", 1),
+               ("bass=g=20,volume=0.1", 0), ("bass=g=20,alimiter=limit=0.3", 1), ("bass=g=20,ebur128,volume=0.1", 0),
+               ("afade=t=in:d=0.5,atrim=end=1.5", 0), ("adelay=50,afade=t=out:st=1.5:d=0.5", 0)]
     for spec, tolerance in untimed:
         compare("chain", stereo, spec, tolerance)
     # Samples keep their original times after atrim, and later filters read them, until asetpts resets them.
