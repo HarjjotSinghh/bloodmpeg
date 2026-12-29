@@ -8,6 +8,7 @@ Set BMPEG_LONG=0 to skip the files larger than the old 256 MiB limit.
 Fixtures are tones and seeded noise. Never play them.
 """
 import array
+import hashlib
 import json
 import math
 import operator
@@ -124,6 +125,11 @@ def same(source, ext, cut, channels, copy=False):
     return expected is not None
 
 
+def noise_bytes(count):
+    """The same junk in every run, so that a failure can be repeated."""
+    return random.Random(count).randbytes(count)
+
+
 def pcm16(data):
     samples = array.array("h", data)
     if sys.byteorder == "big":
@@ -165,8 +171,8 @@ def snr(actual, expected):
     return 10 * math.log10(max(1, sum(x * x for x in expected[:n])) / max(noise, 1e-9))
 
 
-def probe(path, entries):
-    data = command("ffprobe", "-v", "error", "-of", "json", "-show_entries", entries, path)
+def probe(path, entries, *more):
+    data = command("ffprobe", "-v", "error", "-of", "json", "-show_entries", entries, *more, path)
     return json.loads(data)
 
 
@@ -211,6 +217,7 @@ def encode_equality(made):
             for ext in ("aac", "m4a"):
                 for cut in CUTS:
                     count += same(source, ext, cut, channels)
+    assert count == 32, count
     print(f"encode: {count} combinations equal the in-memory bytes")
 
 
@@ -221,17 +228,51 @@ def decode_equality(made):
             for kind in ("wav", "flac"):
                 for cut in CUTS:
                     count += same(f"{name}.f.{ext}", kind, cut, channels)
+    assert count == 48, count
     print(f"decode: {count} combinations equal the in-memory bytes")
 
 
 def copy_equality(made):
-    count = 0
+    count = packets = 0
     for name, (samples, channels, rate) in made.items():
         for source, ext in ((f"{name}.f.m4a", "aac"), (f"{name}.f.aac", "m4a"),
                             (f"{name}.f.mp4", "aac"), (f"{name}.f.m4a", "m4a")):
             for cut in CUTS:
-                count += same(source, ext, cut, channels, copy=True)
-    print(f"copy: {count} combinations equal the in-memory bytes")
+                if same(source, ext, cut, channels, copy=True):
+                    count += 1
+                else:
+                    copied_packets(source, ext, cut)
+                    packets += 1
+    assert count + packets == 32 and count >= 16, (count, packets)
+    print(f"copy: {count} combinations equal the in-memory bytes, {packets} hold the source's packets")
+
+
+def packet_hashes(path):
+    """Hashes of the AAC packets. FFmpeg counts the ADTS header into a packet, so an ADTS file is taken
+    apart here."""
+    if path.endswith(".aac"):
+        data, at, hashes = Path(path).read_bytes(), 0, []
+        while at < len(data):
+            size = int.from_bytes(data[at + 3:at + 6], "big") >> 5 & 0x1FFF
+            assert data[at] == 0xFF and data[at + 1] == 0xF1 and 7 < size <= len(data) - at, (path, at)
+            hashes.append("MD5:" + hashlib.md5(data[at + 7:at + size]).hexdigest())
+            at += size
+        return hashes
+    found = probe(path, "packet=data_hash", "-show_data_hash", "md5", "-select_streams", "a")
+    return [p["data_hash"] for p in found["packets"]]
+
+
+def copied_packets(source, ext, cut):
+    """A copy with no in-memory twin holds an unbroken run of the source's packets, and as many as
+    the cut needs."""
+    target = "run." + ext
+    convert("-i", source, *cut, "-c:a", "copy", target)
+    ours, whole = packet_hashes(target), packet_hashes(source)
+    assert ours and any(whole[i:i + len(ours)] == ours for i in range(len(whole))), (source, ext, cut)
+    rate = int(probe(source, "stream=sample_rate")["streams"][-1]["sample_rate"])
+    seconds = float(cut[cut.index("-t") + 1]) if "-t" in cut else 3 - (0.5 if cut else 0)
+    assert abs(len(ours) - seconds * rate / 1024) < 4, (source, ext, cut, len(ours))
+    os.remove(target)
 
 
 def against_ffmpeg(made):
@@ -336,7 +377,7 @@ def refusals(made):
     adts = Path("tone2.f.aac").read_bytes()
     cases = {
         "empty.wav": b"",
-        "junk.wav": os.urandom(5000),
+        "junk.wav": noise_bytes(5000),
         "riff.wav": wav[:12],
         "header.wav": wav[:30],
         "cut.wav": wav[: len(wav) // 2],
@@ -347,18 +388,18 @@ def refusals(made):
         "bits.wav": wav[:34] + b"\x08\x00" + wav[36:],
         "rate.wav": wav[:24] + b"\x00\x00\x00\x00" + wav[28:],
         "empty.flac": b"",
-        "junk.flac": b"fLaC" + os.urandom(5000),
+        "junk.flac": b"fLaC" + noise_bytes(5000),
         "head.flac": flac[:30],
         "cut.flac": flac[: len(flac) // 2],
         "tail.flac": flac[:-3],
         "digest.flac": flac[:30] + bytes([flac[30] ^ 0xFF]) + flac[31:],
         "frame.flac": flac[:2000] + bytes([flac[2000] ^ 0x55]) + flac[2001:],
         "empty.m4a": b"",
-        "junk.m4a": os.urandom(5000),
+        "junk.m4a": noise_bytes(5000),
         "cut.m4a": m4a[: len(m4a) // 2],
         "head.m4a": m4a[:100],
         "empty.aac": b"",
-        "junk.aac": os.urandom(5000),
+        "junk.aac": noise_bytes(5000),
         "cut.aac": adts[: len(adts) // 2],
         "oddcut.aac": adts[: len(adts) // 2 + 3],
         "frame.aac": adts[:3000] + bytes([adts[3000] ^ 0xAA]) + adts[3001:],
@@ -481,6 +522,83 @@ def long_aac_decode():
         os.remove(name)
 
 
+def wide_wav(path, channels, mask, bits, rate, size, block):
+    """An extensible WAV of `size` bytes of sound made by repeating one block. 32 bits are integers."""
+    unit = channels * bits // 8
+    assert size % unit == 0 and len(block) % unit == 0
+    guid = bytes.fromhex("0100000000001000800000aa00389b71")
+    fmt = struct.pack("<HHIIHHHHI", 0xFFFE, channels, rate, rate * unit, unit, bits, 22, bits, mask) + guid
+    with open(path, "wb") as out:
+        out.write(b"RIFF" + struct.pack("<I", 60 + size) + b"WAVEfmt " + struct.pack("<I", 40) + fmt +
+                  b"data" + struct.pack("<I", size))
+        left = size
+        while left:
+            part = block[:left]
+            out.write(part)
+            left -= len(part)
+
+
+def sound_md5(path, codec, *args):
+    """FFmpeg's checksum of the samples of a file."""
+    return command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path, *args, "-map", "0:a",
+                   "-c:a", codec, "-f", "md5", "-").strip()
+
+
+def wide_block(channels, bits, rate, seed):
+    """Two seconds of tones with noise in the lowest bits, as little-endian integers."""
+    rng = random.Random(seed)
+    top = 1 << (bits - 1)
+    out = bytearray()
+    for i in range(rate * 2):
+        for c in range(channels):
+            v = 0.3 * top * math.sin(2 * math.pi * 220 * (c + 1) * i / rate) + rng.randrange(-200, 200)
+            out += round(v).to_bytes(bits // 8, "little", signed=True)
+    return bytes(out)
+
+
+def long_wide_files():
+    """Surround and wide samples over the old limit, in bounded memory, sample for sample as FFmpeg."""
+    rate, channels = 48000, 6
+    for bits, codec, seconds in ((24, "pcm_s24le", 340), (32, "pcm_s32le", 320)):
+        size = channels * bits // 8 * rate * seconds
+        assert size > OLD_LIMIT
+        wide_wav("wide.wav", channels, 0x3F, bits, rate, size, wide_block(channels, bits, rate, bits))
+        stored = "pcm_s24le"  # FLAC holds 24 bits at most here.
+        for target, coding in (("wide.flac", stored), ("wide.out.wav", "pcm_s16le")):
+            kib, secs = convert("-i", "wide.wav", *(["-c:a", "pcm_s16le"] if target.endswith("wav") else []), target)
+            assert kib < MEMORY_CEILING_KIB, (target, kib)
+            assert sound_md5(target, coding) == sound_md5("wide.wav", coding), (bits, target)
+            print(f"  5.1 {bits}-bit WAV of {size >> 20} MiB to {target}: peak {kib / 1024:.1f} MiB, {secs:.0f} s")
+        os.remove("wide.out.wav")
+        # The FLAC file is over the limit once it is decoded.
+        for extra, coding in (((), stored), (("-ac", "2"), None), (("-ss", "200.5", "-t", "7.25"), stored)):
+            # Without a codec, WAV gets 16 bits.
+            kib, secs = convert("-i", "wide.flac", *extra, *(["-c:a", coding] if coding else []), "wide.out.wav")
+            assert kib < MEMORY_CEILING_KIB, (extra, kib)
+            if coding:
+                assert sound_md5("wide.out.wav", coding) == sound_md5("wide.flac", coding, *extra), (bits, extra)
+            else:
+                shape = probe("wide.out.wav", "stream=channels,duration_ts")["streams"][0]
+                assert shape == {"channels": 2, "duration_ts": rate * seconds}, shape
+            os.remove("wide.out.wav")
+            print(f"  5.1 FLAC to WAV {' '.join(extra)}: peak {kib / 1024:.1f} MiB, {secs:.0f} s")
+        if bits == 24:
+            kib, secs = convert("-i", "wide.wav", "wide.m4a")
+            assert kib < MEMORY_CEILING_KIB, kib
+            shape = probe("wide.m4a", "stream=channels,channel_layout:format=duration")
+            assert shape["streams"][0] == {"channels": 6, "channel_layout": "5.1"}, shape
+            assert abs(float(shape["format"]["duration"]) - seconds) < 0.05, shape
+            os.remove("wide.m4a")
+            print(f"  5.1 WAV to AAC: peak {kib / 1024:.1f} MiB, {secs:.0f} s")
+        # Cut off in the middle of a frame: refused, and nothing stays behind.
+        with open("wide.wav", "r+b") as f:
+            f.truncate(size // 2 + 7)
+        convert("-i", "wide.wav", "wide.bad.flac", reject=True)
+        assert not os.path.exists("wide.bad.flac")
+        os.remove("wide.wav")
+        os.remove("wide.flac")
+
+
 def rf64():
     """A WAV over 4 GiB in an RF64 container is read in pieces, and a lie about its size is refused."""
     rate, channels = 8000, 1
@@ -500,17 +618,14 @@ def rf64():
     assert os.path.getsize(path) == head + size
     code, _, err, kib, secs = run(binary, "-i", path, "-ss", f"{start}", "-t", "4", "rf.m4a")
     print(f"RF64: {size >> 30} GiB file, exit {code}, peak {kib / 1024:.1f} MiB, {secs:.1f} s")
-    if code == 0:
-        assert kib < MEMORY_CEILING_KIB, kib
-        write_wav("rf.small.wav", array.array("h", clip), channels, rate)
-        convert("-i", "rf.small.wav", "rf.small.m4a")
-        assert Path("rf.m4a").read_bytes() == Path("rf.small.m4a").read_bytes()
-        print("  cut of the RF64 file equals the same sound in an ordinary WAV")
-        for name in ("rf.m4a", "rf.small.wav", "rf.small.m4a"):
-            os.remove(name)
-    else:
-        assert b"bmpeg:" in err and not os.path.exists("rf.m4a"), err
-        print(f"  refused: {err.decode().strip()}")
+    assert code == 0, err
+    assert kib < MEMORY_CEILING_KIB, kib
+    write_wav("rf.small.wav", array.array("h", clip), channels, rate)
+    convert("-i", "rf.small.wav", "rf.small.m4a")
+    assert Path("rf.m4a").read_bytes() == Path("rf.small.m4a").read_bytes()
+    print("  cut of the RF64 file equals the same sound in an ordinary WAV")
+    for name in ("rf.m4a", "rf.small.wav", "rf.small.m4a"):
+        os.remove(name)
     # The file says more sound than it holds: refused, nothing left.
     with open(path, "r+b") as f:
         f.truncate(head + at + len(clip) // 2)
@@ -560,6 +675,7 @@ def main():
     if os.environ.get("BMPEG_LONG", "1") != "0":
         long_files(made)
         long_aac_decode()
+        long_wide_files()
     print("ok")
 
 

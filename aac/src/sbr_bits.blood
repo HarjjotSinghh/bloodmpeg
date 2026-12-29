@@ -1,0 +1,273 @@
+namespace aac
+
+// The bitstream of spectral band replication (ISO/IEC 14496-3, 4.4.2.8): what a fill element of
+// type 13 or 14 holds after its type.
+
+/// The most envelopes in a frame, and one more place for the last one of the frame before.
+const SBR_ENVELOPES: u64 = 6
+const SBR_WIDE: u64 = 48
+
+/// What one channel transmits for one frame. In the lists of `levels` and `floors`, entry 0 is the
+/// last entry of the frame before.
+struct SbrControl {
+    /// The number of envelopes, and their borders in units of two slots.
+    count: u64
+    times: Vec<u64>
+    /// The end of the last frame's last envelope.
+    ended: u64
+    /// Whether each envelope has the high frequency resolution. Entry 0 is the last one before.
+    fine: Vec<bool>
+    /// The borders of the one or two noise floors.
+    floor_times: Vec<u64>
+    /// Envelope steps are 3 dB, or else 1.5 dB.
+    coarse: bool
+    /// Envelopes that begin at a transient: the last frame's, seen from this one, and this frame's.
+    carried: Option<u64>
+    transient: Option<u64>
+    level_deltas: Vec<bool>
+    floor_deltas: Vec<bool>
+    /// How strongly to whiten each noise band, now and in the frame before.
+    whiten: Vec<u64>
+    whitened: Vec<u64>
+    levels: Vec<Vec<i64>>
+    floors: Vec<Vec<i64>>
+    /// One flag for each high resolution band that has a sinusoid.
+    tones: Vec<bool>
+}
+
+fn SbrControl.new() -> SbrControl {
+    SbrControl {
+        count: 0
+        times: [0]
+        ended: 0
+        fine: [false]
+        floor_times: [0, 0]
+        coarse: false
+        carried: .None
+        transient: .None
+        level_deltas: []
+        floor_deltas: []
+        whiten: [0u64; 5].to_vec()
+        whitened: [0u64; 5].to_vec()
+        levels: [[0i64; 48].to_vec() for _ in 0..SBR_ENVELOPES]
+        floors: [[0i64; 5].to_vec() for _ in 0..3u64]
+        tones: [false; 48].to_vec()
+    }
+}
+
+/// The parts of the header that stay valid until the next one.
+struct SbrHeader {
+    coarse: bool
+    limiter_bands: u64
+    limiter_gain: u64
+    interpolate: bool
+    smooth: bool
+}
+
+/// Reads one codeword of a codebook of sbr_tables.blood or ps_tables.blood.
+fn sbr_symbol(data: [u8], mut pos: u64, symbols: [u8], lengths: [u8]) -> i64 fails { Error } {
+    let window: u64 = 0
+    for i in pos / 8..pos / 8 + 5 {
+        window = (window << 8) | (if i < data.len() { data[i].to_u64() } else { 0 })
+    }
+    let code = (window >> (8 - pos % 8)) & 0xffffffff
+    let edge: u64 = 0
+    for i in 0..symbols.len() {
+        let length = lengths[i].to_u64()
+        edge += 1u64 << (32 - length)
+        if code < edge {
+            skip(data, mut pos, length)?
+            return symbols[i].to_i64()
+        }
+    }
+    fail sbr_bad("an unknown codeword")
+}
+
+/// Reads one header, `sbr_header`. The spectrum fields come back beside it.
+fn sbr_read_header(data: [u8], mut pos: u64) -> (SbrHeader, SbrSpectrum) fails { Error } {
+    let coarse = flag(data, mut pos)?
+    let spectrum = SbrSpectrum { start: read(data, mut pos, 4)?, stop: read(data, mut pos, 4)?, xover: read(data, mut pos, 3)?, scale: 2, alter: 1, noise: 2 }
+    skip(data, mut pos, 2)?
+    let more = flag(data, mut pos)?
+    let limits = flag(data, mut pos)?
+    if more {
+        spectrum.scale = read(data, mut pos, 2)?
+        spectrum.alter = read(data, mut pos, 1)?
+        spectrum.noise = read(data, mut pos, 2)?
+    }
+    let header = SbrHeader { coarse, limiter_bands: 2, limiter_gain: 2, interpolate: true, smooth: false }
+    if limits {
+        header.limiter_bands = read(data, mut pos, 2)?
+        header.limiter_gain = read(data, mut pos, 2)?
+        header.interpolate = flag(data, mut pos)?
+        header.smooth = !flag(data, mut pos)?
+    }
+    (header, spectrum)
+}
+
+/// Moves on to a new frame whose grid has `count` envelopes.
+fn SbrControl.advance(mut control: SbrControl) {
+    control.ended = control.times[control.count]
+    control.fine = [control.fine[control.count]]
+    control.carried = match control.transient { .Some(e) => if e == control.count { .Some(0) } else { .None }, .None => .None }
+}
+
+/// Whether envelope `e` begins at a transient, where noise and smoothing stay away.
+fn SbrControl.is_transient(control: SbrControl, e: u64) -> bool {
+    control.transient == .Some(e) || control.carried == .Some(e)
+}
+
+/// Takes the grid of the pair's other channel, `sbr_grid` of a coupled pair.
+fn SbrControl.follow(mut control: SbrControl, other: SbrControl) {
+    control.advance()
+    for e in 1..other.count + 1 { control.fine.push(other.fine[e]) }
+    control.count = other.count
+    control.times = other.times.clone()
+    control.floor_times = other.floor_times.clone()
+    control.coarse = other.coarse
+    control.transient = other.transient
+}
+
+/// Reads `sbr_grid`: how the frame divides into envelopes.
+fn SbrControl.read_grid(mut control: SbrControl, data: [u8], mut pos: u64, coarse: bool) fails { Error } {
+    control.advance()
+    control.coarse = coarse
+    let kind = read(data, mut pos, 2)?
+    let times: Vec<u64> = []
+    let pointer: u64 = 0
+    if kind == 0 {
+        let count = 1u64 << read(data, mut pos, 2)?
+        if count > 4 { fail sbr_bad("more than four envelopes") }
+        if count == 1 { control.coarse = false }
+        for e in 0..count + 1 { times.push(e * 16 / count) }
+        let fine = flag(data, mut pos)?
+        for _ in 0..count { control.fine.push(fine) }
+    } else {
+        // Borders counted from the start go forward, those counted from the end go backward.
+        let start: u64 = if kind == 1 { 0 } else { read(data, mut pos, 2)? }
+        let end: u64 = if kind == 2 { 16 } else { 16 + read(data, mut pos, 2)? }
+        let ahead: u64 = if kind == 1 { 0 } else { read(data, mut pos, 2)? }
+        let behind: u64 = if kind == 2 { 0 } else { read(data, mut pos, 2)? }
+        let count = ahead + behind + 1
+        if count > 5 { fail sbr_bad("more than five envelopes") }
+        times.push(start)
+        for _ in 0..ahead { times.push(times[times.len() - 1] + 2 * read(data, mut pos, 2)? + 2) }
+        let tail: Vec<u64> = [end]
+        for _ in 0..behind {
+            let step = 2 * read(data, mut pos, 2)? + 2
+            let next = tail[tail.len() - 1]
+            if step > next { fail sbr_bad("an envelope before the frame") }
+            tail.push(next - step)
+        }
+        for i in 0..tail.len() { times.push(tail[tail.len() - 1 - i]) }
+        pointer = read(data, mut pos, match count { 1 => 1, 2 | 3 => 2, _ => 3 })?
+        if pointer > count + 1 { fail sbr_bad("the transient pointer") }
+        let fine: Vec<bool> = []
+        for _ in 0..count { fine.push(flag(data, mut pos)?) }
+        for i in 0..count { control.fine.push(if kind == 1 { fine[count - 1 - i] } else { fine[i] }) }
+    }
+    let count = times.len() - 1
+    for e in 0..count {
+        if times[e] >= times[e + 1] { fail sbr_bad("envelope borders that do not rise") }
+    }
+    control.count = count
+    control.floor_times = [times[0]]
+    if count > 1 {
+        let middle = match kind {
+            0 => count / 2,
+            2 => if pointer == 0 { 1 } else if pointer == 1 { count - 1 } else { pointer - 1 },
+            _ => count - (if pointer > 2 { pointer - 1 } else { 1 }),
+        }
+        control.floor_times.push(times[middle])
+    }
+    control.floor_times.push(times[count])
+    control.times = move times
+    control.transient = .None
+    if kind % 2 == 1 && pointer > 0 { control.transient = .Some(count + 1 - pointer) }
+    if kind == 2 && pointer > 1 { control.transient = .Some(pointer - 1) }
+}
+
+/// Reads `sbr_dtdf`: which envelopes and noise floors differ from the one before in time.
+fn SbrControl.read_directions(mut control: SbrControl, data: [u8], mut pos: u64) fails { Error } {
+    control.level_deltas = []
+    for _ in 0..control.count { control.level_deltas.push(flag(data, mut pos)?) }
+    control.floor_deltas = []
+    for _ in 1..control.floor_times.len() { control.floor_deltas.push(flag(data, mut pos)?) }
+}
+
+/// Reads `sbr_invf`, the whitening of each noise band.
+fn SbrControl.read_whitening(mut control: SbrControl, data: [u8], mut pos: u64, bands: u64) fails { Error } {
+    control.whitened = control.whiten.clone()
+    for i in 0..bands { control.whiten[i] = read(data, mut pos, 2)? }
+}
+
+fn sbr_level_symbol(data: [u8], mut pos: u64, coarse: bool, balance: bool, time: bool) -> i64 fails { Error } {
+    if coarse {
+        if balance {
+            if time { sbr_symbol(data, mut pos, SBR_T_ENV_BAL_3, SBR_T_ENV_BAL_3_BITS)? - 12 }
+            else { sbr_symbol(data, mut pos, SBR_F_ENV_BAL_3, SBR_F_ENV_BAL_3_BITS)? - 12 }
+        } else if time { sbr_symbol(data, mut pos, SBR_T_ENV_3, SBR_T_ENV_3_BITS)? - 31 }
+        else { sbr_symbol(data, mut pos, SBR_F_ENV_3, SBR_F_ENV_3_BITS)? - 31 }
+    } else if balance {
+        if time { sbr_symbol(data, mut pos, SBR_T_ENV_BAL, SBR_T_ENV_BAL_BITS)? - 24 }
+        else { sbr_symbol(data, mut pos, SBR_F_ENV_BAL, SBR_F_ENV_BAL_BITS)? - 24 }
+    } else if time { sbr_symbol(data, mut pos, SBR_T_ENV, SBR_T_ENV_BITS)? - 60 }
+    else { sbr_symbol(data, mut pos, SBR_F_ENV, SBR_F_ENV_BITS)? - 60 }
+}
+
+/// Reads `sbr_envelope`. The second channel of a coupled pair has a `balance` in place of a level.
+fn SbrControl.read_levels(mut control: SbrControl, data: [u8], mut pos: u64, bands: SbrBands, balance: bool) fails { Error } {
+    let wide = bands.high.len() - 1
+    let narrow = bands.low.len() - 1
+    let odd = wide % 2
+    let unit: i64 = if balance { 2 } else { 1 }
+    let bits: u64 = 7 - (if control.coarse { 1u64 } else { 0 }) - (if balance { 1u64 } else { 0 })
+    for e in 0..control.count {
+        let fine = control.fine[e + 1]
+        let before = control.fine[e]
+        let time = control.level_deltas[e]
+        let value: i64 = 0
+        for j in 0..(if fine { wide } else { narrow }) {
+            if time {
+                let from = if fine == before { j } else if fine { (j + odd) / 2 } else if j == 0 { 0 } else { 2 * j - odd }
+                value = control.levels[e][from] + unit * sbr_level_symbol(data, mut pos, control.coarse, balance, true)?
+            } else if j == 0 {
+                value = unit * read(data, mut pos, bits)?.to_i64()
+            } else {
+                value += unit * sbr_level_symbol(data, mut pos, control.coarse, balance, false)?
+            }
+            if value < 0 || value > 127 { fail sbr_bad("an envelope level out of range") }
+            control.levels[e + 1][j] = value
+        }
+    }
+    control.levels[0] = control.levels[control.count].clone()
+}
+
+/// Reads `sbr_noise`, the noise floors.
+fn SbrControl.read_floors(mut control: SbrControl, data: [u8], mut pos: u64, bands: SbrBands, balance: bool) fails { Error } {
+    let unit: i64 = if balance { 2 } else { 1 }
+    let count = control.floor_times.len() - 1
+    for e in 0..count {
+        let value: i64 = 0
+        for j in 0..bands.noise.len() - 1 {
+            if control.floor_deltas[e] {
+                let step = if balance { sbr_symbol(data, mut pos, SBR_T_NOISE_BAL, SBR_T_NOISE_BAL_BITS)? - 12 }
+                    else { sbr_symbol(data, mut pos, SBR_T_NOISE, SBR_T_NOISE_BITS)? - 31 }
+                value = control.floors[e][j] + unit * step
+            } else if j == 0 {
+                value = unit * read(data, mut pos, 5)?.to_i64()
+            } else {
+                value += unit * sbr_level_symbol(data, mut pos, true, balance, false)?
+            }
+            if value < 0 || value > 30 { fail sbr_bad("a noise floor out of range") }
+            control.floors[e + 1][j] = value
+        }
+    }
+    control.floors[0] = control.floors[count].clone()
+}
+
+/// Reads `sbr_sinusoidal_coding`.
+fn SbrControl.read_tones(mut control: SbrControl, data: [u8], mut pos: u64, bands: SbrBands) fails { Error } {
+    let present = flag(data, mut pos)?
+    for i in 0..bands.high.len() - 1 { control.tones[i] = present && flag(data, mut pos)? }
+}

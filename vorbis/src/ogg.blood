@@ -1,0 +1,138 @@
+namespace vorbis
+
+/// A decoded file.
+pub struct Sound {
+    pub rate: u64
+    pub channels: u64
+    /// Where the channels play, as the bits of a WAV file's channel mask.
+    pub mask: u64
+    /// The samples of all channels in turn, in the order of a WAV file, with a full scale of 1.
+    pub samples: Vec<f32>
+}
+
+const CONTINUED: u64 = 1
+const FIRST: u64 = 2
+const LAST: u64 = 4
+/// The position of a page on which no packet ends.
+const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv struct Page { flags: u64, position: u64, serial: u64, sequence: u64, laces: u64, body: u64, end: u64 }
+
+/// Whether an Ogg file starts with a Vorbis stream.
+pub fn is_vorbis(data: [u8]) -> bool {
+    data.len() >= 35 && std.bytes.eq(data[0..4], "OggS") && data[26] == 1 && is_header(data[28..35], 1)
+}
+
+priv fn page_table() -> Vec<u32> {
+    let table: Vec<u32> = []
+    for byte in 0..256u64 {
+        let sum = byte << 24
+        for _ in 0..8u64 { sum = (sum << 1 ^ (if sum >> 31 == 1 { 0x04C11DB7 } else { 0 })) & 0xFFFF_FFFF }
+        table.push(sum.to_u32())
+    }
+    table
+}
+
+@inline
+priv fn page_sum(table: [u32], from: u32, data: [u8]) -> u32 {
+    let sum = from
+    for byte in data { sum = (sum & 0xFF_FFFF) << 8 ^ table[(sum >> 24 ^ byte.to_u32()).to_u64()] }
+    sum
+}
+
+priv fn read_page(data: [u8], at: u64, table: [u32]) -> Page fails { Error } {
+    refuse(data.len() - at < 27, "truncated Ogg page")?
+    refuse(!std.bytes.eq(data[at..at + 4], "OggS") || data[at + 4] != 0, "missing Ogg page at byte $at")?
+    let laces = at + 27
+    let body = laces + data[at + 26].to_u64()
+    refuse(body > data.len(), "truncated Ogg page")?
+    let end = body
+    for size in data[laces..body] { end += size.to_u64() }
+    refuse(end > data.len(), "truncated Ogg page")?
+    // The checksum counts its own field as zero.
+    let sum = page_sum(table, page_sum(table, 0, data[at..at + 22]), [0u8; 4])
+    refuse(page_sum(table, sum, data[at + 26..end]) != std.bytes.load_u32_le(data, at + 22), "damaged Ogg page at byte $at")?
+    Page {
+        flags: data[at + 5].to_u64()
+        position: number(data, at + 6) | number(data, at + 10) << 32
+        serial: number(data, at + 14), sequence: number(data, at + 18), laces, body, end
+    }
+}
+
+@inline
+priv fn number(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data, at).to_u64() }
+
+/// Decodes an Ogg file with one Vorbis stream. Refuses more than `most` samples, counted over all
+/// channels, and any damaged page.
+///
+/// The position on the first page with sound tells how many samples to drop at the start, the one
+/// on the last page how many to keep.
+pub fn decode(data: [u8], most: u64) -> Sound fails { Error } {
+    refuse(!is_vorbis(data), "the file is not Ogg Vorbis")?
+    let table = page_table()
+    // The decoder, once the headers are known.
+    let decoder: Vec<Decoder> = []
+    let first: Vec<u8> = []
+    let packet: Vec<u8> = []
+    let open = false
+    let done = false
+    let count: u64 = 0
+    let samples: Vec<f32> = []
+    // The place of the first sample, and how many to drop there.
+    let base: Option<u64> = .None
+    let drop: u64 = 0
+    let keep: Option<u64> = .None
+    let at: u64 = 0
+    let index: u64 = 0
+    let serial: u64 = 0
+    let start: u64 = 0
+    while at < data.len() {
+        let page = read_page(data, at, table)?
+        if index == 0 {
+            serial = page.serial
+            start = page.sequence
+        }
+        refuse((page.flags & FIRST != 0) != (index == 0) || page.serial != serial,
+            "chained or multiplexed Ogg streams are not supported")?
+        refuse(done, "data after the end of the Ogg stream")?
+        refuse(page.sequence != (start + index) & 0xFFFF_FFFF, "missing Ogg page before byte $at")?
+        refuse((page.flags & CONTINUED != 0) != open, "broken Ogg packet at byte $at")?
+        done = page.flags & LAST != 0
+        let from = page.body
+        for k in page.laces..page.body {
+            let size = data[k].to_u64()
+            packet.push_bytes(data[from..from + size])
+            from += size
+            open = size == 255
+            if open { continue }
+            if count == 0 { first = packet.clone() }
+            else if count == 1 { refuse(!is_header(packet, 3), "missing Vorbis comments")? }
+            else if count == 2 { decoder.push(Decoder.new(first, packet)?) }
+            else { for x in decoder[0].decode(packet)? { samples.push(x) } }
+            refuse(samples.len() > most, "the sound is too long")?
+            packet.clear()
+            count += 1
+        }
+        at = page.end
+        index += 1
+        if count <= 3 || page.position == NOWHERE { continue }
+        let frames = samples.len() / decoder[0].info.channels
+        if base.is_none() {
+            // A last page that is also the first one can only drop samples at the end.
+            if !done && page.position < frames { drop = frames - page.position }
+            base = .Some(if page.position > frames { page.position - frames } else { 0 })
+        }
+        // The position may be any number, so it is cut to the sound there is before `drop` is added.
+        if done { keep = .Some(std.num.min(page.position - std.num.min(page.position, base ?? 0), frames) + drop) }
+    }
+    refuse(decoder.is_empty(), "the Ogg file ends before its sound")?
+    refuse(open, "the Ogg file ends inside a packet")?
+    let info = decoder[0].info
+    let frames = samples.len() / info.channels
+    let last = std.num.min(keep ?? frames, frames)
+    refuse(last <= drop, "the Vorbis stream has no sound")?
+    Sound {
+        rate: info.rate, channels: info.channels, mask: channel_mask(info.channels)
+        samples: samples[drop * info.channels..last * info.channels].to_vec()
+    }
+}

@@ -1,0 +1,671 @@
+namespace aac
+
+// Parametric stereo, the HE-AAC v2 tool that makes two channels of one (ISO/IEC 14496-3, 8.6.4):
+// level, coherence and phase differences for 10, 20 or 34 frequency bands, up to four times a frame.
+
+const PS_SLOTS: u64 = 32
+const PS_ENVELOPES: u64 = 5
+/// The values kept per envelope and parameter, one for each of 34 bands.
+const PS_WIDE: u64 = 34
+const PS_DELAY: u64 = 14
+/// A delay line: 14 slots before the frame, and the frame.
+const PS_LINE: u64 = 46
+/// An all-pass link's line: 5 slots before the frame, and the frame.
+const PS_LINK: u64 = 37
+const PS_COUNTS: [u64; 6] = [10, 20, 34, 10, 20, 34]
+const PS_PHASES: [u64; 6] = [5, 11, 17, 5, 11, 17]
+const PS_REDUCE: [f64; 3] = [0.65143905753106, 0.56471812200776, 0.48954165955695]
+const PS_FRACTIONS: [f64; 3] = [0.43, 0.75, 0.347]
+
+struct PsState {
+    started: bool
+    levels_on: bool
+    levels_fine: bool
+    level_bands: u64
+    likeness_on: bool
+    likeness_mode: u64
+    likeness_bands: u64
+    extended: bool
+    phases_on: bool
+    phase_bands: u64
+    /// Envelopes of this frame and of the last one, and the slots just after each envelope.
+    count: u64
+    count_before: u64
+    ends: Vec<u64>
+    /// The parameters of every envelope, `[envelope * 34 + band]`: level and coherence differences,
+    /// the phase between the channels and the phase of both.
+    levels: Vec<i64>
+    likeness: Vec<i64>
+    between: Vec<i64>
+    overall: Vec<i64>
+    /// Uses 34 bands, now and in the frame before.
+    wide: bool
+    wide_before: bool
+    /// Hybrid filter bank input of the lowest 5 bands, `[band * 44 + slot]`, with 6 slots before.
+    input: Vec<SbrPoint>
+    delays: Vec<SbrPoint>
+    links: Vec<SbrPoint>
+    peak: Vec<f64>
+    smooth: Vec<f64>
+    drop: Vec<f64>
+    /// How each of the two outputs mixes the mono signal and its decorrelated copy, for the envelope
+    /// before the frame and those of the frame, `[(envelope * 34 + band) * 4 + part]`. `turn` holds
+    /// the imaginary parts.
+    mix: Vec<f64>
+    turn: Vec<f64>
+    /// The last two phase steps of each band, as 8 * older + newer.
+    overall_past: Vec<u64>
+    between_past: Vec<u64>
+    /// Constants of the all-pass filters for 20 and 34 bands.
+    filters: Vec<PsFilters>
+    /// The filter bank of the channel that parametric stereo adds.
+    synthesis: SbrSynthesis
+}
+
+/// Rotations of the decorrelator per hybrid band, and the splitting filters.
+struct PsFilters { first: Vec<SbrPoint>, links: Vec<SbrPoint>, splits: Vec<PsSplit> }
+
+/// Splits one filter bank band into `parts`. The taps are `[part * 13 + tap]`.
+struct PsSplit { parts: u64, taps: Vec<SbrPoint> }
+
+fn ps_polar(angle: f64) -> SbrPoint { SbrPoint { re: std.f64.cos(angle), im: std.f64.sin(angle) } }
+
+fn ps_times(a: SbrPoint, b: SbrPoint) -> SbrPoint {
+    SbrPoint { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+/// Turns half of a symmetric low pass filter into `parts` filters side by side.
+fn ps_split(half: [f64], parts: u64) -> PsSplit {
+    let taps: Vec<SbrPoint> = []
+    for q in 0..parts {
+        for n in 0..13u64 {
+            let gain = half[if n < 7 { n } else { 12 - n }]
+            let turn = ps_polar(-2.0 * std.f64.PI * (q.to_f64() + 0.5) * (n.to_f64() - 6.0) / parts.to_f64())
+            taps.push(SbrPoint { re: gain * turn.re, im: gain * turn.im })
+        }
+    }
+    PsSplit { parts, taps }
+}
+
+fn PsFilters.new(wide: bool) -> PsFilters {
+    let first: Vec<SbrPoint> = []
+    let links: Vec<SbrPoint> = []
+    for k in 0..(if wide { 50u64 } else { 30 }) {
+        let center = if wide { if k < 32 { PS_CENTER_34[k] / 24.0 } else { k.to_f64() - 26.5 } }
+            else if k < 10 { PS_CENTER_20[k] / 8.0 } else { k.to_f64() - 6.5 }
+        first.push(ps_polar(-std.f64.PI * 0.39 * center))
+        for fraction in PS_FRACTIONS { links.push(ps_polar(-std.f64.PI * fraction * center)) }
+    }
+    let four = ps_split(PS_SPLIT_4, 4)
+    let splits: Vec<PsSplit> = if wide { [ps_split(PS_SPLIT_12, 12), ps_split(PS_SPLIT_34_8, 8), four.clone(), four.clone(), four] } else { [ps_split(PS_SPLIT_8, 8)] }
+    PsFilters { first, links, splits }
+}
+
+fn PsState.new() -> PsState {
+    PsState {
+        started: false
+        levels_on: false
+        levels_fine: false
+        level_bands: 0
+        likeness_on: false
+        likeness_mode: 0
+        likeness_bands: 0
+        extended: false
+        phases_on: false
+        phase_bands: 0
+        count: 0
+        count_before: 0
+        ends: [0u64; 1].to_vec()
+        levels: ps_grid()
+        likeness: ps_grid()
+        between: ps_grid()
+        overall: ps_grid()
+        wide: false
+        wide_before: false
+        input: sbr_points(5 * 44)
+        delays: sbr_points(91 * PS_LINE)
+        links: sbr_points(50 * 3 * PS_LINK)
+        peak: sbr_zeros(PS_WIDE)
+        smooth: sbr_zeros(PS_WIDE)
+        drop: sbr_zeros(PS_WIDE)
+        mix: sbr_zeros((PS_ENVELOPES + 1) * PS_WIDE * 4)
+        turn: sbr_zeros((PS_ENVELOPES + 1) * PS_WIDE * 4)
+        overall_past: [0u64; 17].to_vec()
+        between_past: [0u64; 17].to_vec()
+        filters: [PsFilters.new(false), PsFilters.new(true)]
+        synthesis: SbrSynthesis.new()
+    }
+}
+
+fn ps_grid() -> Vec<i64> { [0i64 for _ in 0..PS_ENVELOPES * PS_WIDE] }
+
+/// Reads one parameter for every envelope.
+fn PsState.read_grid(state: PsState, mut grid: Vec<i64>, data: [u8], mut pos: u64, bands: u64, kind: PsKind) fails { Error } {
+    for e in 0..state.count {
+        let time = flag(data, mut pos)?
+        let before = if e > 0 { e - 1 } else if state.count_before > 0 { state.count_before - 1 } else { 0 }
+        let value: i64 = 0
+        for b in 0..bands {
+            let step = ps_symbol(data, mut pos, kind, time)?
+            value = step + (if time { grid[before * PS_WIDE + b] } else { value })
+            match kind {
+                PsKind.Likeness => { if value < 0 || value > 7 { fail sbr_bad("a stereo coherence out of range") } },
+                PsKind.Level => { if value.abs() > 7 { fail sbr_bad("a stereo level out of range") } },
+                PsKind.FineLevel => { if value.abs() > 15 { fail sbr_bad("a stereo level out of range") } },
+                _ => {},
+            }
+            grid[e * PS_WIDE + b] = value
+        }
+    }
+}
+
+@derive(Copy)
+enum PsKind { Level, FineLevel, Likeness, Between, Overall }
+
+fn ps_symbol(data: [u8], mut pos: u64, kind: PsKind, time: bool) -> i64 fails { Error } {
+    match kind {
+        PsKind.Level => (if time { sbr_symbol(data, mut pos, PS_T_IID, PS_T_IID_BITS)? } else { sbr_symbol(data, mut pos, PS_F_IID, PS_F_IID_BITS)? }) - 14,
+        PsKind.FineLevel => (if time { sbr_symbol(data, mut pos, PS_T_IID_FINE, PS_T_IID_FINE_BITS)? } else { sbr_symbol(data, mut pos, PS_F_IID_FINE, PS_F_IID_FINE_BITS)? }) - 30,
+        PsKind.Likeness => (if time { sbr_symbol(data, mut pos, PS_T_ICC, PS_T_ICC_BITS)? } else { sbr_symbol(data, mut pos, PS_F_ICC, PS_F_ICC_BITS)? }) - 7,
+        PsKind.Between => if time { sbr_symbol(data, mut pos, PS_T_IPD, PS_T_IPD_BITS)? } else { sbr_symbol(data, mut pos, PS_F_IPD, PS_F_IPD_BITS)? },
+        PsKind.Overall => if time { sbr_symbol(data, mut pos, PS_T_OPD, PS_T_OPD_BITS)? } else { sbr_symbol(data, mut pos, PS_F_OPD, PS_F_OPD_BITS)? },
+    }
+}
+
+/// Reads `ps_data`, which ends before the bit `end`. Damage turns parametric stereo off until the
+/// next header, and leaves `pos` at `end`.
+fn PsState.read(mut state: PsState, data: [u8], mut pos: u64, end: u64) {
+    let whole = try {
+        state.read_frame(data, mut pos)?
+        pos <= end
+    } catch { Error { .. } => false }
+    if whole { return }
+    pos = end
+    state.started = false
+    state.levels = ps_grid()
+    state.likeness = ps_grid()
+    state.between = ps_grid()
+    state.overall = ps_grid()
+}
+
+fn PsState.read_frame(mut state: PsState, data: [u8], mut pos: u64) fails { Error } {
+    let header = flag(data, mut pos)?
+    if header {
+        state.levels_on = flag(data, mut pos)?
+        if state.levels_on {
+            let mode = read(data, mut pos, 3)?
+            if mode > 5 { fail sbr_bad("a reserved stereo level mode") }
+            state.level_bands = PS_COUNTS[mode]
+            state.levels_fine = mode > 2
+            state.phase_bands = PS_PHASES[mode]
+        }
+        state.likeness_on = flag(data, mut pos)?
+        if state.likeness_on {
+            let mode = read(data, mut pos, 3)?
+            if mode > 5 { fail sbr_bad("a reserved stereo coherence mode") }
+            state.likeness_mode = mode
+            state.likeness_bands = PS_COUNTS[mode]
+        }
+        state.extended = flag(data, mut pos)?
+    }
+    state.read_borders(data, mut pos)?
+    if state.levels_on {
+        let grid = state.levels.clone()
+        state.read_grid(mut grid, data, mut pos, state.level_bands, if state.levels_fine { PsKind.FineLevel } else { PsKind.Level })?
+        state.levels = grid
+    } else { state.levels = ps_grid() }
+    if state.likeness_on {
+        let grid = state.likeness.clone()
+        state.read_grid(mut grid, data, mut pos, state.likeness_bands, PsKind.Likeness)?
+        state.likeness = grid
+    } else { state.likeness = ps_grid() }
+    if state.extended { state.read_phases(data, mut pos)? }
+    state.finish_borders()?
+    state.wide_before = state.wide
+    if state.levels_on || state.likeness_on {
+        state.wide = (state.levels_on && state.level_bands == 34) || (state.likeness_on && state.likeness_bands == 34)
+    }
+    if !state.phases_on {
+        state.between = ps_grid()
+        state.overall = ps_grid()
+    }
+    if header { state.started = true }
+}
+
+fn PsState.read_borders(mut state: PsState, data: [u8], mut pos: u64) fails { Error } {
+    let free = flag(data, mut pos)?
+    let choice = read(data, mut pos, 2)?
+    state.count_before = state.count
+    state.count = if free { choice + 1 } else if choice == 3 { 4 } else { choice }
+    state.ends = [0]
+    for e in 1..state.count + 1 {
+        let next = if free { read(data, mut pos, 5)? + 1 } else { e * PS_SLOTS / state.count }
+        if next < state.ends[e - 1] { fail sbr_bad("stereo borders that fall") }
+        state.ends.push(next)
+    }
+}
+
+/// Lets the last envelope reach the end of the frame, by repeating its values if it does not.
+fn PsState.finish_borders(mut state: PsState) fails { Error } {
+    if state.count > 0 && state.ends[state.count] >= PS_SLOTS { return }
+    let source = if state.count > 0 { state.count } else { state.count_before }
+    if source > 0 && source - 1 != state.count {
+        for b in 0..PS_WIDE {
+            let (from, to) = ((source - 1) * PS_WIDE + b, state.count * PS_WIDE + b)
+            if state.levels_on { state.levels[to] = state.levels[from] }
+            if state.likeness_on { state.likeness[to] = state.likeness[from] }
+            if state.phases_on {
+                state.between[to] = state.between[from]
+                state.overall[to] = state.overall[from]
+            }
+        }
+    }
+    if state.levels_on && !state.levels_fine {
+        // The values may be older than a change to coarse steps.
+        for b in 0..state.level_bands {
+            if state.levels[state.count * PS_WIDE + b].abs() > 7 { fail sbr_bad("a stereo level out of range") }
+        }
+    }
+    state.count += 1
+    state.ends.push(PS_SLOTS)
+}
+
+/// Reads the extension that can hold phase differences.
+fn PsState.read_phases(mut state: PsState, data: [u8], mut pos: u64) fails { Error } {
+    let size = read(data, mut pos, 4)?
+    if size == 15 { size += read(data, mut pos, 8)? }
+    let end = pos + 8 * size
+    while pos + 7 < end {
+        if read(data, mut pos, 2)? != 0 { continue }
+        state.phases_on = flag(data, mut pos)?
+        if state.phases_on {
+            state.read_phase_grids(data, mut pos)?
+        }
+        skip(data, mut pos, 1)?
+    }
+    if pos > end { fail sbr_bad("a stereo extension past its end") }
+    skip(data, mut pos, end - pos)?
+}
+
+fn PsState.read_phase_grids(mut state: PsState, data: [u8], mut pos: u64) fails { Error } {
+    let before = if state.count_before > 0 { state.count_before - 1 } else { 0 }
+    for e in 0..state.count {
+        for kind in [PsKind.Between, PsKind.Overall] {
+            let time = flag(data, mut pos)?
+            let value: i64 = 0
+            for b in 0..state.phase_bands {
+                let from = (if e > 0 { e - 1 } else { before }) * PS_WIDE + b
+                let step = ps_symbol(data, mut pos, kind, time)?
+                match kind {
+                    PsKind.Between => {
+                        value = (step + (if time { state.between[from] } else { value })) % 8
+                        state.between[e * PS_WIDE + b] = value
+                    },
+                    _ => {
+                        value = (step + (if time { state.overall[from] } else { value })) % 8
+                        state.overall[e * PS_WIDE + b] = value
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Spreads 10 values over 20 bands. The phase parameters cover only the lower half.
+fn ps_from_ten(x: [i64]) -> Vec<i64> { [if b / 2 < x.len() { x[b / 2] } else { 0 } for b in 0..20u64] }
+
+/// For each of 34 bands, the two of 20 bands whose mean it takes.
+const PS_WIDEN: [u64; 68] = [
+    0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 10, 10,
+    11, 11, 12, 12, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19,
+]
+
+/// For each of 20 bands, the bands of 34 whose mean it takes: one, or two, or four of them. The
+/// first four bands weigh thirds instead.
+const PS_NARROW: [u64; 21] = [0, 0, 0, 0, 6, 8, 10, 11, 12, 14, 16, 17, 18, 19, 20, 22, 24, 26, 28, 32, 34]
+
+fn ps_widen(x: [i64]) -> Vec<i64> {
+    [(x[PS_WIDEN[2 * b]] + x[PS_WIDEN[2 * b + 1]]) / 2 for b in 0..PS_WIDE]
+}
+
+fn ps_narrow(x: [i64]) -> Vec<i64> {
+    let out = [(2 * x[0] + x[1]) / 3, (x[1] + 2 * x[2]) / 3, (2 * x[3] + x[4]) / 3, (x[4] + 2 * x[5]) / 3]
+    for b in 4..20u64 {
+        let sum: i64 = 0
+        for i in PS_NARROW[b]..PS_NARROW[b + 1] { sum += x[i] }
+        out.push(sum / (PS_NARROW[b + 1] - PS_NARROW[b]).to_i64())
+    }
+    out
+}
+
+/// The parameters of envelope `e` for the 20 or 34 bands in use, from `bands` transmitted ones.
+fn ps_mapped(grid: Vec<i64>, e: u64, bands: u64, wide: bool) -> Vec<i64> {
+    let row = grid[e * PS_WIDE..(e + 1) * PS_WIDE].to_vec()
+    // Phases come for 5, 11 or 17 bands, the lower part of a table of 10, 20 or 34.
+    if bands == 34 || bands == 17 {
+        return if wide { row } else { ps_narrow(row) }
+    }
+    let twenty = if bands == 20 || bands == 11 { row[..20].to_vec() } else { ps_from_ten(row[..bands]) }
+    if wide { ps_widen(twenty) } else { twenty }
+}
+
+/// Moves the mix of the last envelope between 20 and 34 bands.
+fn ps_convert(mut mix: Vec<f64>, wide: bool) {
+    let old = mix[..PS_WIDE * 4].to_vec()
+    for part in 0..4u64 {
+        if wide {
+            for b in 0..PS_WIDE {
+                mix[b * 4 + part] = 0.5 * (old[PS_WIDEN[2 * b] * 4 + part] + old[PS_WIDEN[2 * b + 1] * 4 + part])
+            }
+        } else {
+            let third = 1.0 / 3.0
+            mix[part] = (2.0 * old[part] + old[4 + part]) * third
+            mix[4 + part] = (old[4 + part] + 2.0 * old[8 + part]) * third
+            mix[8 + part] = (2.0 * old[12 + part] + old[16 + part]) * third
+            mix[12 + part] = (old[16 + part] + 2.0 * old[20 + part]) * third
+            for b in 4..20u64 {
+                let sum = 0.0
+                for i in PS_NARROW[b]..PS_NARROW[b + 1] { sum += old[i * 4 + part] }
+                mix[b * 4 + part] = sum / (PS_NARROW[b + 1] - PS_NARROW[b]).to_f64()
+            }
+        }
+    }
+}
+
+/// The mix for a level step and a coherence step: left from mono, right from mono, left from the
+/// decorrelated copy, right from it.
+fn ps_gains(level: i64, fine: bool, likeness: u64, rotate: bool) -> [f64; 4] {
+    let size = level.abs().to_u64()
+    let db = if fine { PS_IID_FINE_DB[size] } else { PS_IID_DB[size] }
+    let c = std.f64.pow(10.0, (if level < 0 { -db } else { db }) / 20.0)
+    let coherence = PS_COHERENCE[likeness]
+    let root = std.f64.sqrt(2.0)
+    if rotate {
+        let c1 = root / std.f64.sqrt(1.0 + c * c)
+        let c2 = c * c1
+        let alpha = 0.5 * std.f64.acos(coherence)
+        let beta = alpha * (c1 - c2) / root
+        return [c2 * std.f64.cos(beta + alpha), c1 * std.f64.cos(beta - alpha), c2 * std.f64.sin(beta + alpha), c1 * std.f64.sin(beta - alpha)]
+    }
+    let rho = std.num.max(coherence, 0.05)
+    let alpha = 0.5 * std.f64.atan2(2.0 * c * rho, c * c - 1.0)
+    if alpha < 0.0 { alpha += std.f64.HALF_PI }
+    let sum = c + 1.0 / c
+    let mu = std.f64.sqrt(std.num.max(1.0 + (4.0 * rho * rho - 4.0) / (sum * sum), 0.0))
+    let gamma = std.f64.atan(std.f64.sqrt(std.num.max((1.0 - mu) / (1.0 + mu), 0.0)))
+    [
+        root * std.f64.cos(alpha) * std.f64.cos(gamma),
+        root * std.f64.sin(alpha) * std.f64.cos(gamma),
+        -root * std.f64.sin(alpha) * std.f64.sin(gamma),
+        root * std.f64.cos(alpha) * std.f64.sin(gamma),
+    ]
+}
+
+/// A phase from three steps of 45 degrees, the oldest one first, as a unit vector.
+fn ps_phase(steps: u64) -> SbrPoint {
+    let quarter = std.f64.PI / 4.0
+    let (a, b, c) = (ps_polar((steps / 64).to_f64() * quarter), ps_polar((steps / 8 % 8).to_f64() * quarter), ps_polar((steps % 8).to_f64() * quarter))
+    let re = 0.25 * a.re + 0.5 * b.re + c.re
+    let im = 0.25 * a.im + 0.5 * b.im + c.im
+    let size = std.f64.sqrt(re * re + im * im)
+    SbrPoint { re: re / size, im: im / size }
+}
+
+/// Splits the frame's bands further at the low end, into 71 or 91 hybrid bands,
+/// `[band * 32 + slot]`. `bands` holds 38 slots of 64 bands.
+fn PsState.divide(mut state: PsState, bands: [SbrPoint]) -> Vec<SbrPoint> {
+    for k in 0..5u64 {
+        for i in 0..SBR_REACH { state.input[k * 44 + 6 + i] = bands[i * SBR_BANDS + k] }
+    }
+    let out = sbr_points(91 * PS_SLOTS)
+    let next: u64 = 0
+    let whole: u64 = if state.wide { 5 } else { 3 }
+    let which: u64 = if state.wide { 1 } else { 0 }
+    for k in 0..state.filters[which].splits.len() {
+        let split = state.filters[which].splits[k].clone()
+        for q in 0..split.parts {
+            // Eight parts of the lowest band fold into six.
+            let to = if state.wide { next + q } else { [2u64, 3, 4, 5, 5, 4, 0, 1][q] }
+            for n in 0..PS_SLOTS {
+                let sum = SbrPoint { re: 0.0, im: 0.0 }
+                for j in 0..13u64 {
+                    let x = ps_times(state.input[k * 44 + n + j], split.taps[q * 13 + j])
+                    sum.re += x.re
+                    sum.im += x.im
+                }
+                out[to * PS_SLOTS + n].re += sum.re
+                out[to * PS_SLOTS + n].im += sum.im
+            }
+        }
+        next += split.parts
+    }
+    if !state.wide {
+        for k in 1..3u64 {
+            for n in 0..PS_SLOTS {
+                let at = k * 44 + n
+                let middle = state.input[at + 6]
+                let same = SbrPoint { re: PS_SPLIT_2[6] * middle.re, im: PS_SPLIT_2[6] * middle.im }
+                let other = SbrPoint { re: 0.0, im: 0.0 }
+                for j in [1u64, 3, 5] {
+                    other.re += PS_SPLIT_2[j] * (state.input[at + j].re + state.input[at + 12 - j].re)
+                    other.im += PS_SPLIT_2[j] * (state.input[at + j].im + state.input[at + 12 - j].im)
+                }
+                let sum = SbrPoint { re: same.re + other.re, im: same.im + other.im }
+                let difference = SbrPoint { re: same.re - other.re, im: same.im - other.im }
+                out[(4 + 2 * k) * PS_SLOTS + n] = if k == 1 { difference } else { sum }
+                out[(5 + 2 * k) * PS_SLOTS + n] = if k == 1 { sum } else { difference }
+            }
+        }
+        next = 10
+    }
+    for k in whole..SBR_BANDS {
+        for n in 0..PS_SLOTS { out[(next + k - whole) * PS_SLOTS + n] = bands[n * SBR_BANDS + k] }
+    }
+    for k in 0..5u64 {
+        for i in 0..6u64 { state.input[k * 44 + i] = state.input[k * 44 + PS_SLOTS + i] }
+    }
+    out
+}
+
+/// Joins hybrid bands into 38 slots of 64 bands, of which 32 are filled.
+fn ps_unite(hybrid: [SbrPoint], wide: bool) -> Vec<SbrPoint> {
+    let out = sbr_points(SBR_REACH * SBR_BANDS)
+    let borders: [u64; 6] = if wide { [0, 12, 20, 24, 28, 32] } else { [0, 6, 8, 10, 10, 10] }
+    let whole: u64 = if wide { 5 } else { 3 }
+    for n in 0..PS_SLOTS {
+        for k in 0..whole {
+            for i in borders[k]..borders[k + 1] {
+                out[n * SBR_BANDS + k].re += hybrid[i * PS_SLOTS + n].re
+                out[n * SBR_BANDS + k].im += hybrid[i * PS_SLOTS + n].im
+            }
+        }
+        for k in whole..SBR_BANDS { out[n * SBR_BANDS + k] = hybrid[(borders[whole] + k - whole) * PS_SLOTS + n] }
+    }
+    out
+}
+
+/// How much of the decorrelated signal each parameter band keeps in each slot. A sudden sound
+/// keeps less. `[band * 32 + slot]`.
+fn PsState.calm(mut state: PsState, sound: [SbrPoint]) -> Vec<f64> {
+    let bands: u64 = if state.wide { 34 } else { 20 }
+    let power = sbr_zeros(PS_WIDE * PS_SLOTS)
+    for k in 0..(if state.wide { 91u64 } else { 71 }) {
+        let b = if state.wide { PS_BAND_34[k] } else { PS_BAND_20[k] }
+        for n in 0..PS_SLOTS {
+            let x = sound[k * PS_SLOTS + n]
+            power[b * PS_SLOTS + n] += x.re * x.re + x.im * x.im
+        }
+    }
+    let gains = sbr_zeros(PS_WIDE * PS_SLOTS)
+    for b in 0..bands {
+        for n in 0..PS_SLOTS {
+            let now = power[b * PS_SLOTS + n]
+            state.peak[b] = std.num.max(0.76592833836465 * state.peak[b], now)
+            state.smooth[b] += 0.25 * (now - state.smooth[b])
+            state.drop[b] += 0.25 * (state.peak[b] - now - state.drop[b])
+            let limit = 1.5 * state.drop[b]
+            gains[b * PS_SLOTS + n] = if limit > state.smooth[b] { state.smooth[b] / limit } else { 1.0 }
+        }
+    }
+    gains
+}
+
+/// Makes a copy of the sound that is as loud but unlike it.
+fn PsState.decorrelate(mut state: PsState, sound: [SbrPoint]) -> Vec<SbrPoint> {
+    if state.wide != state.wide_before {
+        state.peak = sbr_zeros(PS_WIDE)
+        state.smooth = sbr_zeros(PS_WIDE)
+        state.drop = sbr_zeros(PS_WIDE)
+        state.delays = sbr_points(91 * PS_LINE)
+        state.links = sbr_points(50 * 3 * PS_LINK)
+    }
+    let gains = state.calm(sound)
+    let out = sbr_points(91 * PS_SLOTS)
+    let (total, passes, late, slope): (u64, u64, u64, u64) = if state.wide { (91, 50, 62, 32) } else { (71, 30, 42, 10) }
+    for k in 0..total {
+        let line = k * PS_LINE
+        for i in 0..PS_DELAY { state.delays[line + i] = state.delays[line + PS_SLOTS + i] }
+        for i in 0..PS_SLOTS { state.delays[line + PS_DELAY + i] = sound[k * PS_SLOTS + i] }
+        let band = (if state.wide { PS_BAND_34[k] } else { PS_BAND_20[k] }) * PS_SLOTS
+        if k < passes {
+            let fade = std.f64.clamp(1.0 - 0.05 * (k.to_f64() - slope.to_f64()), 0.0, 1.0)
+            state.pass(k, fade, gains[band..band + PS_SLOTS], mut out[k * PS_SLOTS..(k + 1) * PS_SLOTS])
+        } else {
+            let delay: u64 = if k < late { 14 } else { 1 }
+            for n in 0..PS_SLOTS {
+                let x = state.delays[line + PS_DELAY - delay + n]
+                out[k * PS_SLOTS + n] = SbrPoint { re: gains[band + n] * x.re, im: gains[band + n] * x.im }
+            }
+        }
+    }
+    out
+}
+
+/// Runs hybrid band `k` through its three all-pass filters.
+fn PsState.pass(mut state: PsState, k: u64, fade: f64, gains: [f64], mut out: [SbrPoint]) {
+    let which: u64 = if state.wide { 1 } else { 0 }
+    let first = state.filters[which].first[k]
+    let turns = state.filters[which].links[3 * k..3 * k + 3].to_vec()
+    for m in 0..3u64 {
+        let line = (3 * k + m) * PS_LINK
+        for i in 0..5u64 { state.links[line + i] = state.links[line + PS_SLOTS + i] }
+    }
+    for n in 0..PS_SLOTS {
+        let x = ps_times(state.delays[k * PS_LINE + PS_DELAY - 2 + n], first)
+        for m in 0..3u64 {
+            let line = (3 * k + m) * PS_LINK
+            let gain = PS_REDUCE[m] * fade
+            let y = ps_times(state.links[line + n + 2 - m], turns[m])
+            let next = SbrPoint { re: y.re - gain * x.re, im: y.im - gain * x.im }
+            state.links[line + n + 5] = SbrPoint { re: x.re + gain * next.re, im: x.im + gain * next.im }
+            x = next
+        }
+        out[n] = SbrPoint { re: gains[n] * x.re, im: gains[n] * x.im }
+    }
+}
+
+/// Works out the mix of every envelope. Row 0 is the last envelope of the frame before.
+fn PsState.plan(mut state: PsState) {
+    if state.count_before > 0 {
+        for i in 0..PS_WIDE * 4 {
+            state.mix[i] = state.mix[state.count_before * PS_WIDE * 4 + i]
+            state.turn[i] = state.turn[state.count_before * PS_WIDE * 4 + i]
+        }
+    }
+    if state.wide != state.wide_before {
+        ps_convert(mut state.mix, state.wide)
+        ps_convert(mut state.turn, state.wide)
+        state.overall_past = [0u64; 17].to_vec()
+        state.between_past = [0u64; 17].to_vec()
+    }
+    let phased: u64 = if state.wide { 17 } else { 11 }
+    for e in 0..state.count {
+        let levels = ps_mapped(state.levels, e, state.level_bands, state.wide)
+        let likeness = ps_mapped(state.likeness, e, state.likeness_bands, state.wide)
+        let overall = ps_mapped(state.overall, e, state.phase_bands, state.wide)
+        let between = ps_mapped(state.between, e, state.phase_bands, state.wide)
+        for b in 0..(if state.wide { PS_WIDE } else { 20 }) {
+            let gains = ps_gains(levels[b], state.levels_fine, likeness[b].to_u64(), state.likeness_mode < 3)
+            let at = ((e + 1) * PS_WIDE + b) * 4
+            if state.phases_on && b < phased {
+                let all = state.overall_past[b] * 8 + overall[b].to_u64()
+                let part = state.between_past[b] * 8 + between[b].to_u64()
+                state.overall_past[b] = all % 64
+                state.between_past[b] = part % 64
+                let left = ps_phase(all)
+                let difference = ps_phase(part)
+                let right = ps_times(left, SbrPoint { re: difference.re, im: -difference.im })
+                for i in 0..4u64 {
+                    let turn = if i % 2 == 0 { left } else { right }
+                    state.mix[at + i] = gains[i] * turn.re
+                    state.turn[at + i] = gains[i] * turn.im
+                }
+            } else {
+                for i in 0..4u64 { state.mix[at + i] = gains[i] }
+            }
+        }
+    }
+}
+
+/// Mixes the sound and its decorrelated copy into left and right, in place.
+fn PsState.blend(mut state: PsState, mut left: Vec<SbrPoint>, mut right: Vec<SbrPoint>) {
+    state.plan()
+    for e in 0..state.count {
+        let from = state.ends[e]
+        let to = state.ends[e + 1]
+        let span = std.num.max(to - from, 1).to_f64()
+        for k in 0..(if state.wide { 91u64 } else { 71 }) {
+            let b = if state.wide { PS_BAND_34[k] } else { PS_BAND_20[k] }
+            // Some of the split bands hold negative frequencies, which turn the other way.
+            let mirror = if state.wide { k >= 9 && k <= 13 } else { k <= 1 }
+            let gain = [0.0f64; 4]
+            let gain_step = [0.0f64; 4]
+            let turn = [0.0f64; 4]
+            let turn_step = [0.0f64; 4]
+            for i in 0..4u64 {
+                let old = (e * PS_WIDE + b) * 4 + i
+                let new = old + PS_WIDE * 4
+                gain[i] = state.mix[old]
+                gain_step[i] = (state.mix[new] - state.mix[old]) / span
+                if state.phases_on {
+                    // FFmpeg turns only the start of each slope the other way, not its end.
+                    turn[i] = if mirror { -state.turn[old] } else { state.turn[old] }
+                    turn_step[i] = (state.turn[new] - turn[i]) / span
+                }
+            }
+            for n in from..to {
+                for i in 0..4u64 {
+                    gain[i] += gain_step[i]
+                    turn[i] += turn_step[i]
+                }
+                let l = left[k * PS_SLOTS + n]
+                let r = right[k * PS_SLOTS + n]
+                left[k * PS_SLOTS + n] = SbrPoint {
+                    re: gain[0] * l.re + gain[2] * r.re - turn[0] * l.im - turn[2] * r.im
+                    im: gain[0] * l.im + gain[2] * r.im + turn[0] * l.re + turn[2] * r.re
+                }
+                right[k * PS_SLOTS + n] = SbrPoint {
+                    re: gain[1] * l.re + gain[3] * r.re - turn[1] * l.im - turn[3] * r.im
+                    im: gain[1] * l.im + gain[3] * r.im + turn[1] * l.re + turn[3] * r.re
+                }
+            }
+        }
+    }
+}
+
+/// Makes the right channel, and changes `bands`, 38 slots of 64 bands, from mono to the left one.
+/// Bands from `top` on are silent. Without parameters both channels are the mono one.
+fn PsState.run(mut state: PsState, mut bands: Vec<SbrPoint>, top: u64) -> Vec<SbrPoint> {
+    if !state.started { return bands.clone() }
+    let (total, passes): (u64, u64) = if state.wide { (91, 50) } else { (71, 30) }
+    let silent = SbrPoint { re: 0.0, im: 0.0 }
+    for i in (top + total - 64) * PS_LINE..total * PS_LINE { state.delays[i] = silent }
+    if top + total - 64 < passes {
+        for i in (top + total - 64) * 3 * PS_LINK..passes * 3 * PS_LINK { state.links[i] = silent }
+    }
+    let left = state.divide(bands)
+    let right = state.decorrelate(left)
+    state.blend(mut left, mut right)
+    bands = ps_unite(left, state.wide)
+    ps_unite(right, state.wide)
+}

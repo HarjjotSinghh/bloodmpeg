@@ -8,6 +8,7 @@ compares the samples byte for byte, and the format that ffprobe reports. Where a
 tolerance it says so.
 """
 import json
+import math
 import os
 import random
 import struct
@@ -180,6 +181,98 @@ def samples_of(data, codec):
     return list(struct.unpack(f"<{len(data) // 4}f", data))
 
 
+# Layouts that AAC has a number for, with their channel count and the place of the low-frequency one.
+SURROUND = (("3.0", 3, None), ("4.0", 4, None), ("5.0", 5, None), ("5.1", 6, 3), ("6.1", 7, 3), ("7.1", 8, 3))
+ENCODED_SECONDS = 2
+
+
+def surround_source(path, layout, channels, low):
+    """Two seconds of 48 kHz sound that differs in every channel: three tones over smoothed noise,
+    and a 50 Hz tone in the low-frequency channel."""
+    rng = random.Random(channels)
+    frames = 48000 * ENCODED_SECONDS
+    columns = []
+    for ch in range(channels):
+        if ch == low:
+            columns.append([round(9000 * math.sin(2 * math.pi * 50 * i / 48000)) for i in range(frames)])
+            continue
+        held, column = 0.0, []
+        tones = [2 * math.pi * (220 + 131 * ch) * k / 48000 for k in (1, 3, 7)]
+        for i in range(frames):
+            held = 0.7 * held + rng.uniform(-900, 900)
+            column.append(round(held + 2500 * sum(math.sin(t * i) for t in tones)))
+        columns.append(column)
+    raw = struct.pack(f"<{frames * channels}h", *(v for frame in zip(*columns) for v in frame))
+    plain = Path(str(path) + ".raw")
+    plain.write_bytes(raw)
+    ffmpeg("-f", "s16le", "-ar", "48000", "-ch_layout", layout, "-i", str(plain), str(path))
+    return columns
+
+
+def encoded_columns(path, channels, skip):
+    raw = command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path, "-f", "s16le", "-")
+    values = struct.unpack(f"<{len(raw) // 2}h", raw)
+    return [values[ch + skip * channels::channels] for ch in range(channels)]
+
+
+def fidelity(actual, expected):
+    assert len(actual) >= len(expected) - 1024, (len(actual), len(expected))
+    noise = sum((a - e) ** 2 for a, e in zip(actual, expected))
+    return 10 * math.log10(sum(e * e for e in expected) / max(noise, 1e-9))
+
+
+def encode_case(work, source, columns, layout, low, extension):
+    """AAC of every channel, against FFmpeg's encoder at the same bitrate: each channel comes back in
+    its place with at least FFmpeg's fidelity less 1 dB, in a file no more than 6 % larger."""
+    channels = len(columns)
+    # FFmpeg describes 7.1 in a way that its own ADTS writer refuses. Its M4A stands in there.
+    beside = ".m4a" if layout == "7.1" else extension
+    mine, other = str(Path(work, f"em{extension}")), str(Path(work, f"eo{beside}"))
+    rate = str(64000 * (channels - (low is not None)) + 16000 * (low is not None))
+    for p in (mine, other):
+        Path(p).unlink(missing_ok=True)
+    bmpeg("-i", source, "-c:a", "aac", "-b:a", rate, mine)
+    ffmpeg("-i", source, "-c:a", "aac", "-b:a", rate, other)
+    stream = probe(mine)
+    # AAC has the pair of 6.1 at the back. It comes before the back center there, not after it.
+    stored = "6.1(back)" if layout == "6.1" else layout
+    if layout == "6.1":
+        columns = columns[:4] + columns[5:] + columns[4:5]
+    assert (stream["codec_name"], stream["channels"], stream["channel_layout"]) == ("aac", channels, stored), stream
+    # ADTS has no way to say that the first 1024 samples are the start-up of the encoder.
+    ours = encoded_columns(mine, channels, 1024 if extension == ".aac" else 0)
+    theirs = encoded_columns(other, channels, 1024 if beside == ".aac" else 0)
+    for ch in range(channels):
+        got, want = fidelity(ours[ch], columns[ch]), fidelity(theirs[ch], columns[ch])
+        if os.environ.get("BMPEG_MEASURE"):
+            print(layout, extension, ch, round(got, 2), round(want, 2))
+        assert got > min(want, 60.0) - 1.0, (layout, extension, ch, got, want)
+    sizes = Path(mine).stat().st_size, Path(other).stat().st_size
+    assert sizes[0] < sizes[1] * 1.06, (layout, extension, sizes)
+
+
+def encode_cases(work):
+    count = 0
+    for layout, channels, low in SURROUND:
+        source = str(Path(work, f"surround-{layout}.wav"))
+        columns = surround_source(source, layout, channels, low)
+        for extension in (".m4a", ".mp4", ".aac"):
+            if layout == "6.1" and extension == ".aac":
+                # The header of ADTS has three bits for the layout, too few for number 11.
+                bmpeg("-i", source, "-c:a", "aac", str(Path(work, "e61.aac")), reject=True)
+            else:
+                encode_case(work, source, columns, layout, low, extension)
+            count += 1
+        # What bmpeg wrote, it reads: the same samples as FFmpeg's decoder, within a step.
+        packed, ours = str(Path(work, "em.m4a")), str(Path(work, "ew.wav"))
+        Path(ours).unlink(missing_ok=True)
+        bmpeg("-i", packed, ours)
+        for mine, other in zip(encoded_columns(ours, channels, 0), encoded_columns(packed, channels, 0)):
+            assert len(mine) == len(other) and max(abs(a - b) for a, b in zip(mine, other)) <= 1, layout
+        count += 1
+    return count
+
+
 def mix_case(work, source, codec, channels):
     """-ac mixes with FFmpeg's matrix: same format fields and length, samples within a stated tolerance."""
     mine, other = str(Path(work, "mixm.wav")), str(Path(work, "mixo.wav"))
@@ -315,20 +408,15 @@ def main():
                     count += 1
         # AAC-LC of 3 to 8 channels decodes with FFmpeg's samples and layout, and mixes down.
         sources = {layout: path for layout, channels, name, path in mix_inputs(work) if name == "f32"}
-        for layout in ("3.0", "4.0", "5.0", "5.1", "7.1"):
+        for layout in ("3.0", "4.0", "5.0", "5.1", "6.1", "7.1"):
             for mixdown in (None, 2, 1):
                 aac_case(work, sources[layout], layout, mixdown)
                 count += 1
-        # Seven channels have no AAC-LC decoder here, so say so and leave nothing behind.
-        seven = str(Path(work, "aac-61.m4a"))
-        ffmpeg("-i", sources["6.1"], "-c:a", "aac", "-b:a", "320k", seven)
-        bmpeg("-i", seven, str(Path(work, "o7.wav")), reject=True)
         # Filters and encoding need -ac on a sound of more than two channels.
         six_aac = str(Path(work, "aac-5.1.m4a"))
         bmpeg("-i", six_aac, "-af", "volume=0.5", str(Path(work, "o8.wav")), reject=True)
         bmpeg("-i", six_aac, "-ac", "3", str(Path(work, "o9.wav")), reject=True)
-        bmpeg("-i", six_aac, "-c:a", "aac", str(Path(work, "o10.m4a")), reject=True)
-        count += 4
+        count += 3
         # FLAC out of decoded 5.1 keeps all six channels.
         flac = str(Path(work, "aac51.flac"))
         theirs = str(Path(work, "aac51f.flac"))
@@ -339,6 +427,18 @@ def main():
         assert mine["channels"] == other["channels"] == 6, (mine, other)
         assert mine["channel_layout"] == other["channel_layout"], (mine, other)
         count += 1
+        count += encode_cases(work)
+        # From 5.1 AAC, FLAC and 24-bit WAV; side speakers count as back ones.
+        again = str(Path(work, "o10.m4a"))
+        for source, extra in ((six_aac, ()), (sources["5.1"], ()), (sources["5.1(side)"], ()), (flac, ("-t", "0.05"))):
+            Path(again).unlink(missing_ok=True)
+            bmpeg("-i", source, "-c:a", "aac", *extra, again)
+            assert probe(again)["channel_layout"] == "5.1", source
+            count += 1
+        # AAC has no number for these.
+        for layout in ("2.1", "quad"):
+            bmpeg("-i", sources[layout], "-c:a", "aac", str(Path(work, "o11.m4a")), reject=True)
+            count += 1
     print(f"ok {count} cases")
 
 

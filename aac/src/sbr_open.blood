@@ -1,0 +1,111 @@
+namespace aac
+
+/// What a track's header says of spectral band replication.
+@derive(Copy, Show, Eq)
+enum SbrUse {
+    /// The packets decide. `Refuse` is the same, but then replication is an error.
+    Implicit
+    Refuse
+    Never
+    /// The output rate, which is the core rate where only the high bands of half the width are kept.
+    Always(u64)
+}
+
+/// The replication signal of an AudioSpecificConfig and whether it rules out parametric stereo.
+/// The object type may be 5 or 29 with the core's after it, or a note may follow the core's fields.
+/// An empty or short config says nothing.
+fn sbr_signal(config: [u8], core: u64) -> (SbrUse, bool) {
+    try { sbr_parse_signal(config, core)? } catch { Error { .. } => (SbrUse.Implicit, false) }
+}
+
+fn sbr_parse_signal(config: [u8], core: u64) -> (SbrUse, bool) fails { Error } {
+    let pos: u64 = 0
+    let kind = read(config, mut pos, 5)?
+    let _ = sbr_config_rate(config, mut pos)?
+    skip(config, mut pos, 4)?
+    if kind == 5 || kind == 29 { return (SbrUse.Always(sbr_config_rate(config, mut pos)?), false) }
+    // FFmpeg looks for the note at every bit.
+    let end = config.len() * 8
+    while end - pos > 15 {
+        let at = pos
+        if read(config, mut at, 11)? != 0x2B7 {
+            pos += 1
+            continue
+        }
+        if read(config, mut at, 5)? != 5 { break }
+        if !flag(config, mut at)? { return (SbrUse.Never, true) }
+        let rate = sbr_config_rate(config, mut at)?
+        let mono = end - at > 11 && read(config, mut at, 11)? == 0x548 && !flag(config, mut at)?
+        return (if rate == core { SbrUse.Implicit } else { SbrUse.Always(rate) }, mono)
+    }
+    (SbrUse.Implicit, false)
+}
+
+fn sbr_config_rate(config: [u8], mut pos: u64) -> u64 fails { Error } {
+    let index = read(config, mut pos, 4)?
+    if index == 15 { return read(config, mut pos, 12)? * 4096 + read(config, mut pos, 12)? }
+    if index >= RATES.len() { fail bad("reserved sample rate") }
+    RATES[index]
+}
+
+/// Opens a track that may be HE-AAC. `rate` and `channels` are those of its AAC-LC core, `config`
+/// is its AudioSpecificConfig, or empty, and `first` is its first packet, which tells whether the
+/// high frequencies are coded apart where the config does not. As in FFmpeg, replication that first
+/// turns up later is ignored, and mono HE-AAC comes out as stereo unless the config rules that out.
+///
+/// The output's form is in `Decoder.rate`, `Decoder.channels` and `Decoder.samples`. Fails for core
+/// rates above 48 kHz with replication, and as `Decoder.new` does.
+pub fn Decoder.open(rate: u64, channels: u64, config: [u8], first: [u8]) -> Decoder fails { Error } {
+    let decoder = Decoder.new(rate, channels)?
+    let (signal, mono) = sbr_signal(config, rate)
+    decoder.replication = signal
+    let output = match signal {
+        SbrUse.Always(output) => output,
+        SbrUse.Implicit => if sbr_present(first, decoder.layout, channels) { 2 * rate } else { return decoder },
+        _ => return decoder,
+    }
+    if output != rate && output != 2 * rate { fail unsupported("core rate $rate for an output rate of $output") }
+    if 2 * rate > 96000 { fail unsupported("spectral band replication at a core rate of $rate") }
+    decoder.replication = SbrUse.Always(output)
+    decoder.half = output == rate
+    for element in elements(channels) {
+        decoder.replicas.push(SbrElement.new(2 * rate, if element == 1 { 2 } else { 1 }, channels == 1 && !mono))
+    }
+    decoder
+}
+
+fn sbr_present(first: [u8], layout: Layout, channels: u64) -> bool {
+    try {
+        let block = read_block(first, layout, channels, false)?
+        let found = false
+        for payload in block.payloads { found = found || !payload.is_none() }
+        found
+    } catch { Error { .. } => false }
+}
+
+/// Samples per second of the output.
+pub fn Decoder.rate(decoder: Decoder) -> u64 { match decoder.replication { SbrUse.Always(rate) => rate, _ => decoder.core } }
+
+/// Channels of the output, which is stereo for mono HE-AAC.
+pub fn Decoder.channels(decoder: Decoder) -> u64 {
+    if decoder.replicas.len() == 1 && decoder.replicas[0].stereo.len() == 1 { 2 } else { decoder.banks.len() }
+}
+
+/// Whether the track is HE-AAC, whose packets lean on more than the one before them.
+pub fn Decoder.replicates(decoder: Decoder) -> bool { decoder.replicas.len() > 0 }
+
+/// Samples per channel that every packet gives: 1024, or 2048 for HE-AAC.
+pub fn Decoder.samples(decoder: Decoder) -> u64 { if decoder.replicas.len() > 0 && !decoder.half { 2048 } else { 1024 } }
+
+/// Adds the high bands to the core's sound, element by element.
+fn Decoder.replicate(mut decoder: Decoder, core: [Vec<f64>], payloads: [Option<SbrPayload>]) -> Vec<Vec<f64>> {
+    let outputs: Vec<Vec<f64>> = []
+    let from: u64 = 0
+    for i in 0..decoder.replicas.len() {
+        let to = from + decoder.replicas[i].channels.len()
+        let sounds = decoder.replicas[i].run(core[from..to], payloads[i], decoder.half)
+        for sound in move sounds { outputs.push(move sound) }
+        from = to
+    }
+    outputs
+}

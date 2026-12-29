@@ -1,0 +1,97 @@
+namespace app
+
+// Opening an AAC track for decoding, AAC-LC or HE-AAC. HE-AAC plays at another rate than its core's,
+// which is the one that `mp4read.Audio` gives, and mono may come out as stereo.
+
+/// A decoder and which of its samples are heard.
+struct CodecAac {
+    decoder: aac.Decoder
+    /// The packets to decode are `first..last`.
+    first: u64
+    last: u64
+    /// The samples to keep are `start..end`, counted at `rate` from packet `first`.
+    start: u64
+    end: u64
+    /// Of the output.
+    rate: u64
+    channels: u64
+    /// Samples per channel in each packet.
+    samples: u64
+    /// The rate of the core, by which packets are timed.
+    core: u64
+}
+
+/// Opens a track of `count` packets that starts with `packet`, cut to `duration_ns` from `start_ns`,
+/// where zeros keep it whole. The packets of `info` are not used.
+///
+/// AAC-LC is decoded from one packet before the cut. HE-AAC is always decoded from its beginning,
+/// because the description of its high bands is sent only now and then.
+priv fn codec_aac_open(info: mp4read.Audio, count: u64, packet: [u8], start_ns: u64, duration_ns: u64) -> CodecAac fails { Problem } {
+    if aac.channel_mask(info.channels) == 0 || info.rate == 0 || info.rate > 96000 {
+        fail Problem { message: "AAC decoding requires AAC of 1 to 8 channels" }
+    }
+    let decoder = try { aac.Decoder.open(info.rate, info.channels, info.config, packet)? }
+        catch { aac.Error { reason } => fail Problem { message: "AAC: $reason" } }
+    let rate = decoder.rate()
+    let channels = decoder.channels()
+    let samples = decoder.samples()
+    let cut = start_ns > 0 || duration_ns > 0
+    let plan = TrimPlan { first: 0, last: count, delay_ns: info.delay_ns, padding_ns: info.padding_ns }
+    if cut && !decoder.replicates() {
+        plan = trim_plan(info.rate, count, info.times_ms, info.delay_ns, info.padding_ns, start_ns, duration_ns)?
+    }
+    let total = (plan.last - plan.first) * samples
+    let start = ns_to_samples(plan.delay_ns, rate)
+    let padding = ns_to_samples(plan.padding_ns, rate)
+    if start + padding >= total { fail Problem { message: "invalid AAC trim" } }
+    let end = total - padding
+    if cut && decoder.replicates() {
+        let (from, to) = sample_window(end - start, rate, start_ns, duration_ns)?
+        end = start + to
+        start += from
+    }
+    CodecAac { decoder, first: plan.first, last: plan.last, start, end, rate, channels, samples, core: info.rate }
+}
+
+/// Fails unless packet `i` starts where the ones before it end. PCM has no timestamps, so joining
+/// the sound on both sides of a gap would shorten the track.
+priv fn codec_aac_check(i: u64, time: u64, core: u64) fails { Problem } {
+    let expected = (i * 1024000 + core / 2) / core
+    if time > expected + 1 || expected > time + 1 {
+        fail Problem { message: "discontinuous AAC timestamps at packet $i" }
+    }
+}
+
+/// The values of a decoded packet, `at` samples per channel into the sound, that are kept.
+fn CodecAac.kept(a: CodecAac, at: u64) -> (u64, u64) {
+    let from = std.num.clamp(a.start, at, at + a.samples)
+    let to = std.num.clamp(a.end, at, at + a.samples)
+    ((from - at) * a.channels, (std.num.max(from, to) - at) * a.channels)
+}
+
+/// Decodes a track, cut as `codec_aac_open` says, to 16-bit samples or, with `float`, to 32-bit
+/// floats that keep what overshoots full scale. Refuses more than 256 MiB.
+priv fn codec_aac_decode(track: mp4read.Audio, start_ns: u64, duration_ns: u64, float: bool) -> sound.Wide fails { Problem } {
+    let count = track.packets.len()
+    if count == 0 { fail Problem { message: "invalid AAC trim" } }
+    let a = codec_aac_open(track, count, track.packets[0], start_ns, duration_ns)?
+    let width = if float { 4 } else { 2 }
+    let size = (a.end - a.start) * a.channels * width
+    if size > LIMIT - 44 { fail Problem { message: "decoded PCM exceeds 256 MiB" } }
+    let pcm = Vec.with_capacity<u8>(size)
+    for i in a.first..a.last {
+        codec_aac_check(i, track.times_ms[i], a.core)?
+        let (lo, hi) = a.kept((i - a.first) * a.samples)
+        try {
+            if float {
+                let frame = a.decoder.decode_float(track.packets[i])?
+                for v in frame[lo..hi] { pcm.push_u32_le(sound.float_bits(v)) }
+            } else {
+                let frame = a.decoder.decode(track.packets[i])?
+                for v in frame[lo..hi] { pcm.push_u16_le(v.to_u16()) }
+            }
+        } catch { aac.Error { reason } => fail Problem { message: "AAC packet ${i - a.first}: $reason" } }
+    }
+    let coding = if float { sound.Coding.Float32 } else { sound.Coding.Int16 }
+    sound.Wide { rate: a.rate, channels: a.channels, mask: aac.channel_mask(a.channels), coding, bytes: pcm }
+}

@@ -1,0 +1,262 @@
+namespace ac3
+
+/// Decodes the frames of one stream in order.
+pub struct Decoder {
+    priv noise: Noise
+    priv long: aacfilter.Cosine
+    priv short: aacfilter.Cosine
+    priv window: Vec<f64>
+    /// Remainders of the frame checksum by leading byte.
+    priv checks: Vec<u64>
+    priv channels: Vec<Channel>
+    /// What the last frame says about a mix to fewer channels.
+    pub levels: Levels
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        noise: Noise { state: NOISE_START.to_vec(), at: 0 }
+        long: aacfilter.Cosine.new(256), short: aacfilter.Cosine.new(128), window: bell(), checks: check_table()
+        channels: [Channel.new() for _ in 0..7u64], levels: PLAIN_LEVELS
+    }
+}
+
+/// Decodes the frame that starts `data`; the bytes after its size are ignored. Returns the
+/// samples of all channels in turn, in the order of the speakers in a WAV file; full scale is 1
+/// and louder samples are not cut. A frame that is damaged or uses a missing feature fails, and
+/// then the decoder should not go on.
+pub fn Decoder.decode(mut d: Decoder, data: [u8]) -> Vec<f32> fails { Error } {
+    let head = read_head(data)?
+    if head.size > data.len() { fail Error { reason: "the AC-3 frame ends too early" } }
+    if head.dependent { fail Error { reason: "E-AC-3 with more than 5.1 channels is not supported" } }
+    let crc: u64 = 0
+    for byte in data[2..head.size] { crc = (crc << 8 & 0xFFFF) ^ d.checks[crc >> 8 ^ byte.to_u64()] }
+    if crc != 0 { fail Error { reason: "the AC-3 frame is damaged" } }
+    let b = Bits { data: data[..head.size].to_vec(), pos: 16 }
+    let levels = PLAIN_LEVELS
+    let plan = if head.enhanced { enhanced_plan(mut b, head, mut d.channels, mut levels)? } else { plain_plan(mut b, head, mut levels)? }
+    d.levels = levels
+    let state = State {
+        model: Model { slow_decay: SLOW_DECAY[2], fast_decay: FAST_DECAY[1], slow_gain: SLOW_GAIN[1], level_step: LEVEL_STEP[2], floor: FLOOR[7] }
+        volume: [1.0, 1.0], coupling: false, joins: [], sizes: [], turns: [], turning: false
+        leaks: [0, 0], leaks_unset: head.enhanced, sums: []
+    }
+    let places = speaker_places(head)
+    let out: Vec<f32> = Vec.filled(head.samples * head.channels, 0.0)
+    for index in 0..head.samples / 256 {
+        read_block(mut b, head, plan, index, mut state, mut d.channels)?
+        read_lines(mut b, head, state, mut d.noise, mut d.channels)?
+        for c in 1..=head.channels {
+            let volume = if head.mode == 0 && c == 2 { state.volume[1] } else { state.volume[0] }
+            let at = index * 256 * head.channels + places[c - 1]
+            d.play(c, volume, mut out, at, head.channels)
+        }
+    }
+    out
+}
+
+/// The place of each channel of the stream among the samples of a moment.
+priv fn speaker_places(head: Head) -> Vec<u64> {
+    let speakers = MODES[head.mode][..head.full].to_vec()
+    if head.channels > head.full { speakers.push(LFE) }
+    let places: Vec<u64> = []
+    for s in speakers {
+        let below: u64 = 0
+        for other in speakers { if other < s { below += 1 } }
+        places.push(below)
+    }
+    places
+}
+
+/// Reads the rest of the header of an AC-3 frame.
+priv fn plain_plan(mut b: Bits, head: Head, mut levels: Levels) -> Plan fails { Error } {
+    // Version 6 has other fields where the others have a time code.
+    let extended = b.data[5] >> 3 == 6
+    b.pos = 51
+    levels = PLAIN_LEVELS
+    if head.mode % 2 == 1 && head.mode != 1 { levels.center = LEVELS[CENTER_CODES[b.get(2)?]] }
+    if head.mode >= 4 { levels.surround = LEVELS[SURROUND_CODES[b.get(2)?]] }
+    if head.mode == 2 { b.skip(2)? }
+    b.skip(1)?
+    for _ in 0..(if head.mode == 0 { 2u64 } else { 1 }) {
+        b.skip(5)?
+        for size in [8u64, 8, 7] { if b.flag()? { b.skip(size)? } }
+    }
+    b.skip(2)?
+    if b.flag()? {
+        b.skip(8)?
+        let (center, surround) = (b.get(3)?, b.get(3)?)
+        if extended { levels = fine_levels(center, surround) }
+    }
+    if b.flag()? { b.skip(14)? }
+    if b.flag()? {
+        let more = b.get(6)?
+        b.skip(8 * (more + 1))?
+    }
+    Plan { splits: true, noises: true, models: true, gains: false, changes: true, skips: true, coupling: [], renewed: [], strategies: [] }
+}
+
+/// The noise that FFmpeg puts where a line has no bits.
+struct Noise { state: Vec<u32>, at: u64 }
+
+@inline
+@overflow(wrap)
+fn Noise.next(mut n: Noise) -> f64 {
+    let value = n.state[(n.at + 40) % 64] + n.state[(n.at + 9) % 64]
+    n.state[n.at % 64] = value
+    n.at = (n.at + 1) % 64
+    (((value >> 8).to_i64() * 181 >> 8) - 5931008).to_f64() / 8388608.0
+}
+
+/// Values of the small kinds of mantissa come in groups; what is left of each group.
+struct Groups { threes: Vec<f64>, fives: Vec<f64>, elevens: Vec<f64> }
+
+/// The value of `code` among an odd number of even steps between -1 and 1.
+@inline
+priv fn step_value(code: u64, steps: u64) -> f64 {
+    (2 * code.to_i64() - steps.to_i64() + 1).to_f64() / steps.to_f64()
+}
+
+/// Takes the next value of a group, whose values are kept last first.
+@inline
+priv fn grouped(mut b: Bits, mut left: Vec<f64>, bits: u64, steps: u64, count: u64) -> f64 fails { Error } {
+    if left.len() == 0 {
+        let code = b.get(bits)?
+        left.push(step_value(code % steps, steps))
+        if count == 3 {
+            left.push(step_value(code / steps % steps, steps))
+            left.push(step_value(code / steps / steps, steps))
+        } else { left.push(step_value(code / steps, steps)) }
+    }
+    let value = left[left.len() - 1]
+    left.truncate(left.len() - 1)
+    value
+}
+
+/// Reads the mantissas of a channel into its lines.
+priv fn read_mantissas(mut b: Bits, noisy: bool, mut groups: Groups, mut noise: Noise, mut c: Channel) fails { Error } {
+    for k in 0..256u64 { c.lines[k] = 0.0 }
+    for k in c.start..c.end {
+        let kind = c.kinds[k]
+        let value = match kind {
+            0 => if noisy { noise.next() } else { 0.0 }
+            1 => grouped(mut b, mut groups.threes, 5, 3, 3)?
+            2 => grouped(mut b, mut groups.fives, 7, 5, 3)?
+            3 => {
+                let code = b.get(3)?
+                if code < 7 { step_value(code, 7) } else { 0.0 }
+            }
+            4 => grouped(mut b, mut groups.elevens, 7, 11, 2)?
+            5 => {
+                let code = b.get(4)?
+                if code < 15 { step_value(code, 15) } else { 0.0 }
+            }
+            _ => {
+                let bits = KIND_BITS[kind.to_u64()]
+                b.signed(bits)?.to_f64() / (1u64 << (bits - 1)).to_f64()
+            }
+        }
+        c.lines[k] = value / (1u64 << c.exponents[k].to_u64()).to_f64()
+    }
+}
+
+/// Reads the lines of a block, shares the coupling channel out and undoes sums and differences.
+priv fn read_lines(mut b: Bits, head: Head, s: State, mut noise: Noise, mut channels: Vec<Channel>) fails { Error } {
+    let groups = Groups { threes: [], fives: [], elevens: [] }
+    let shared = false
+    for c in 1..=head.channels {
+        let full = c <= head.full
+        read_mantissas(mut b, full && channels[c].noisy, mut groups, mut noise, mut channels[c])?
+        if full && channels[c].coupled && !shared {
+            read_mantissas(mut b, true, mut groups, mut noise, mut channels[0])?
+            shared = true
+        }
+    }
+    if shared { for c in 1..=head.full { if channels[c].coupled { share(s, c == 2 && head.mode == 2, c, mut channels) } } }
+    if head.mode != 2 { return }
+    let end = std.num.min(channels[1].end, channels[2].end)
+    for band in 0..s.sums.len() {
+        if !s.sums[band] { continue }
+        for k in SUM_START[band]..std.num.max(SUM_START[band], std.num.min(end, SUM_START[band + 1])) {
+            let left = channels[1].lines[k]
+            let right = channels[2].lines[k]
+            channels[1].lines[k] = left + right
+            channels[2].lines[k] = left - right
+        }
+    }
+}
+
+/// Fills the high lines of channel `c` from the coupling channel.
+priv fn share(s: State, second: bool, c: u64, mut channels: Vec<Channel>) {
+    let k = channels[0].start
+    for band in 0..s.sizes.len() {
+        let factor = channels[c].shares[band]
+        if second && band < s.turns.len() && s.turns[band] { factor = 0.0 - factor }
+        for _ in 0..s.sizes[band] {
+            let quiet = channels[0].kinds[k] == 0 && !channels[c].noisy
+            channels[c].lines[k] = if quiet { 0.0 } else { channels[0].lines[k] * factor }
+            k += 1
+        }
+    }
+}
+
+/// Turns the lines of channel `c` into 256 samples, every `step` places from `at`.
+priv fn Decoder.play(mut d: Decoder, c: u64, volume: f64, mut out: Vec<f32>, at: u64, step: u64) {
+    let half = [0f64; 256]
+    let next = [0f64; 128]
+    let scratch = [0f64; 256]
+    if d.channels[c].split {
+        let even = [0f64; 128]
+        let odd = [0f64; 128]
+        for k in 0..128u64 {
+            even[k] = d.channels[c].lines[2 * k] * volume
+            odd[k] = d.channels[c].lines[2 * k + 1] * volume
+        }
+        let turned = [0f64; 128]
+        d.short.run(even[..], mut turned[..])
+        for i in 0..128u64 { half[i] = 256.0 * turned[127 - i] }
+        d.short.run(odd[..], mut turned[..])
+        for i in 0..128u64 { next[i] = 256.0 * turned[127 - i] }
+    } else {
+        let lines = [0f64; 256]
+        for k in 0..256u64 { lines[k] = d.channels[c].lines[k] * volume }
+        d.long.run(lines[..], mut scratch[..])
+        for i in 0..256u64 { half[i] = 512.0 * scratch[255 - i] }
+        for i in 0..128u64 { next[i] = half[128 + i] }
+    }
+    for i in 0..128u64 {
+        let old = d.channels[c].delay[i]
+        let new = half[127 - i]
+        out[at + i * step] = (old * d.window[255 - i] - new * d.window[i]).to_f32()
+        out[at + (255 - i) * step] = (old * d.window[i] + new * d.window[255 - i]).to_f32()
+        d.channels[c].delay[i] = next[i]
+    }
+}
+
+/// The rising half of the window, a Kaiser-Bessel one with alpha 5.
+priv fn bell() -> Vec<f64> {
+    let sums = [0f64; 257]
+    let sum: f64 = 0.0
+    for i in 0..257u64 {
+        let x = i.to_f64() / 128.0 - 1.0
+        // The Bessel function of order zero as a series in the square of half its argument.
+        let square = 61.68502750680849 * (1.0 - x * x)
+        let term: f64 = 1.0
+        for k in 1..60u64 {
+            sum += term
+            term *= square / (k * k).to_f64()
+        }
+        sums[i] = sum
+    }
+    [std.f64.sqrt(sums[i] / sum) for i in 0..256u64]
+}
+
+priv fn check_table() -> Vec<u64> {
+    let table: Vec<u64> = []
+    for byte in 0..256u64 {
+        let crc = byte << 8
+        for _ in 0..8u64 { crc = if crc >= 0x8000 { (crc << 1 ^ 0x8005) & 0xFFFF } else { crc << 1 } }
+        table.push(crc)
+    }
+    table
+}
