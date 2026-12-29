@@ -689,6 +689,14 @@ def prores():
     subprocess.run([sys.executable, suites / "prores.py", binary], check=True)
 
 
+def draw_text():
+    subprocess.run([sys.executable, suites / "draw_text.py", binary], check=True)
+
+
+def ass_subtitles():
+    subprocess.run([sys.executable, suites / "ass_subtitles.py", binary], check=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -743,6 +751,8 @@ with tempfile.TemporaryDirectory() as tmp:
     mpeg2()
     mpeg4()
     prores()
+    draw_text()
+    ass_subtitles()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()

@@ -1,0 +1,405 @@
+namespace app
+
+// The drawtext filter. Placement follows FFmpeg: glyph advances and kerning are rounded to 1/64
+// pixel, glyphs are drawn at quarter pixels, and `text_h` runs from the top of the first line's
+// tallest glyph to the bottom of the last line's deepest one. Glyphs are not hinted, so edge
+// pixels differ from FreeType's default output while the boxes match.
+//
+// Limits: one TrueType font for each filter, no ligatures and no right-to-left or complex scripts,
+// text up to 64 KiB, font sizes up to 1024. `text_align`, `y_align`, `boxw`, `boxh`, `reload`,
+// `timecode` and `fontcolor_expr` are refused as unsupported options.
+const TEXT_MAX_BYTES: u64 = 65536
+const TEXT_MAX_SIZE: i64 = 1024
+/// Drawn glyphs kept for later frames.
+const TEXT_MAX_CACHE: u64 = 64 * 1024 * 1024
+
+@derive(Copy)
+priv struct TextPlaced { slot: u64, x: i64, y: i64 }
+
+/// Laid-out text in 1/64 pixels, x to the right and y down from the first baseline.
+priv struct TextShape {
+    text: str, size: i64, placed: Vec<TextPlaced>, outlines: Vec<glyph.Outline>
+    width: i64, height: i64, line: i64, top: i64, bottom: i64
+    left: i64, right: i64, tallest: i64, deepest: i64, ascent: i64, descent: i64
+}
+
+struct DrawText {
+    text: str, textfile: str, fontfile: str, family: str
+    size: str, x: str, y: str, alpha: str, enable: str
+    fill: TextInk, edge: TextInk, shadow: TextInk, back: TextInk
+    boxed: bool, pad_top: i64, pad_right: i64, pad_bottom: i64, pad_left: i64
+    border: i64, shadow_x: i64, shadow_y: i64
+    spacing: i64, tab: i64, expand: bool, start: i64
+    host: TextHost
+    font: Option<TextFont>
+    shape: Option<TextShape>
+    /// Glyphs already drawn. The keys join the slot, the quarter-pixel shift and the border.
+    known: Map<u64, u64>
+    masks: Vec<glyph.Mask>
+    held: u64
+}
+
+/// `boxborderw`: all sides, `tall|wide`, `top|wide|bottom` or `top|right|bottom|left`.
+priv fn text_pads(mut d: DrawText, text: str) fails { Problem } {
+    let sides: Vec<i64> = []
+    for part in text.split("|") {
+        let v = std.num.parse_i64(part) ?? -1
+        if v < 0 || v > 4096 { fail Problem { message: "drawtext: boxborderw takes one to four widths from 0 to 4096, not '$text'" } }
+        sides.push(v)
+    }
+    let n = sides.len()
+    if n > 4 { fail Problem { message: "drawtext: boxborderw takes at most four widths, not '$text'" } }
+    d.pad_top = sides[0]
+    d.pad_right = if n > 1 { sides[1] } else { sides[0] }
+    d.pad_bottom = if n > 2 { sides[2] } else { sides[0] }
+    d.pad_left = if n > 3 { sides[3] } else { d.pad_right }
+}
+
+/// Reads the options of `drawtext=TEXT`. Files are opened later, by `DrawText.load`.
+fn draw_text_parse(text: str) -> DrawText fails { Problem } {
+    let a = text_args("drawtext", text, ["fontfile", "text", "textfile", "fontcolor", "boxcolor", "bordercolor",
+        "shadowcolor", "box", "boxborderw", "line_spacing", "fontsize", "x", "y", "shadowx", "shadowy", "borderw",
+        "tabsize", "font", "expansion", "alpha", "start_number", "enable"])?
+    if a.get("text").is_some() == a.get("textfile").is_some() { fail Problem { message: "drawtext needs either text or textfile" } }
+    let mode = a.text("expansion", "normal")
+    if mode != "normal" && mode != "none" { fail Problem { message: "drawtext: expansion must be normal or none, not '$mode'" } }
+    let d = DrawText {
+        text: a.text("text", ""), textfile: a.text("textfile", ""), fontfile: a.text("fontfile", ""), family: a.text("font", ""),
+        size: text_expr(a.text("fontsize", "16"))?, x: text_expr(a.text("x", "0"))?, y: text_expr(a.text("y", "0"))?,
+        alpha: text_expr(a.text("alpha", "1"))?, enable: text_expr(a.text("enable", ""))?,
+        fill: text_color(a.text("fontcolor", "black"))?, edge: text_color(a.text("bordercolor", "black"))?,
+        shadow: text_color(a.text("shadowcolor", "black"))?, back: text_color(a.text("boxcolor", "white"))?,
+        boxed: a.flag("box")?, pad_top: 0, pad_right: 0, pad_bottom: 0, pad_left: 0,
+        border: a.whole("borderw", 0, 0, 256)?, shadow_x: a.whole("shadowx", 0, -4096, 4096)?,
+        shadow_y: a.whole("shadowy", 0, -4096, 4096)?, spacing: a.whole("line_spacing", 0, -4096, 4096)?,
+        tab: a.whole("tabsize", 4, 0, 1024)?, expand: mode == "normal", start: a.whole("start_number", 0, 0, 2147483647)?,
+        host: TextHost {}, font: .None, shape: .None, known: Map.new<u64, u64>(), masks: [], held: 0
+    }
+    if d.boxed { text_pads(mut d, a.text("boxborderw", "0"))? }
+    else {
+        d.pad_top = d.border + std.num.max(-d.shadow_y, 0) + 1
+        d.pad_bottom = d.border + std.num.max(d.shadow_y, 0) + 1
+        d.pad_left = d.border + std.num.max(-d.shadow_x, 0) + 1
+        d.pad_right = d.border + std.num.max(d.shadow_x, 0) + 1
+    }
+    d
+}
+
+/// Reads a small UTF-8 text file.
+fn text_read_file(filter: str, path: str, most: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch { e => fail Problem { message: "$filter: cannot open '$path': $e" } }
+    if size > most { fail Problem { message: "$filter: '$path' is larger than $most bytes" } }
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail Problem { message: "$filter: cannot read '$path': $e" } }
+    if data.len() > most { fail Problem { message: "$filter: '$path' is larger than $most bytes" } }
+    try { std.text.from_utf8_slice(data)?.clone() } catch { _ => fail Problem { message: "$filter: '$path' is not UTF-8 text" } }
+}
+
+/// Reads the text file and the font, and says which font was picked when none was given.
+fn DrawText.load(mut d: DrawText, host: TextHost) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    d.host = host.clone()
+    if !d.textfile.is_empty() {
+        let text = text_read_file("drawtext", d.textfile, TEXT_MAX_BYTES)?
+        d.text = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text }
+    }
+    d.font = .Some(if d.fontfile.is_empty() { text_system_font("drawtext", text_font_files(host.home), d.family, false, false)? }
+        else { text_load_font(d.fontfile)? })
+}
+
+// ---- %{...} ----
+
+/// What text layers need from the machine, taken once at the start so that drawing holds no clock
+/// or environment service. `wall` is the time of day in nanoseconds at `tick` of the monotonic
+/// clock, 0 when it is not known. A change to summer or winter time during the run is not seen.
+struct TextHost { wall: i64 = 0, offset: i64 = 0, tick: u64 = 0, home: str = "" }
+
+/// Reads the machine only when the filters in `spec` can draw text.
+fn text_host(spec: str) -> TextHost needs { std.sys.Clock, std.sys.Env } {
+    if !spec.contains("drawtext") && !spec.contains("subtitles") && !spec.contains("ass") { return TextHost {} }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let offset = try { std.sys.Clock.zone_offset(now)? } catch { std.sys.IoError { .. } => return TextHost { home } }
+    TextHost { wall: now.ns, offset, tick: std.perf.now_ns(), home }
+}
+
+priv fn TextHost.show(c: TextHost, utc: bool, format: str) -> str fails { Problem } {
+    if c.wall == 0 { fail Problem { message: "drawtext: %{localtime} and %{gmtime} need the time of day, which is known only for a single output" } }
+    let now = std.time.Timestamp { ns: c.wall + (std.perf.now_ns() - c.tick).to_i64() }
+    std.time.format_civil(if utc { std.time.utc(now) } else { std.time.at_offset(now, c.offset) }, format)
+}
+
+priv fn text_pad(value: i64, width: u64) -> str {
+    let digits = "$value"
+    let out = ""
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    "$out$digits"
+}
+
+priv fn text_time(t: f64, args: Vec<str>) -> str fails { Problem } {
+    let offset = if args.len() > 2 { std.num.parse_f64(args[2]) ?? 0.0 } else { 0.0 }
+    let form = if args.len() > 1 { args[1].clone() } else { "flt" }
+    if form == "flt" { return text_decimal(t + offset) }
+    if form != "hms" { fail Problem { message: "drawtext: %{pts} supports flt and hms, not '$form'" } }
+    let ms = std.f64.round((t + offset) * 1000.0).to_i64()
+    let sign = if ms < 0 { "-" } else { " " }
+    if ms < 0 { ms = 0 - ms }
+    "$sign${text_pad(ms / 3600000, 2)}:${text_pad(ms / 60000 % 60, 2)}:${text_pad(ms / 1000 % 60, 2)}.${text_pad(ms % 1000, 3)}"
+}
+
+/// Six decimals, as C's `%f` prints them.
+priv fn text_decimal(value: f64) -> str {
+    let v = std.num.clamp(value, -1000000000000.0, 1000000000000.0)
+    let micros = std.f64.round(std.f64.abs(v) * 1000000.0).to_i64()
+    "${if v < 0.0 && micros > 0 { "-" } else { "" }}${micros / 1000000}.${text_pad(micros % 1000000, 6)}"
+}
+
+priv fn text_call(args: Vec<str>, host: TextHost, g: Geometry, t: f64, n: i64) -> str fails { Problem } {
+    let name = args[0]
+    if name == "pts" { return text_time(t, args)? }
+    if name == "n" || name == "frame_num" { return "$n" }
+    if name == "localtime" || name == "gmtime" {
+        return host.show(name == "gmtime", if args.len() > 1 { args[1] } else { "%Y-%m-%d %H:%M:%S" })?
+    }
+    if (name == "e" || name == "expr" || name == "eif") && args.len() > 1 {
+        let value = evaluate(text_expr(args[1])?, text_vars(g, t, n))?
+        if name != "eif" { return text_decimal(value) }
+        if args.len() < 3 || args[2] != "d" { fail Problem { message: "drawtext: %{eif} supports only the format d" } }
+        let width = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
+        return text_pad(std.num.clamp(value, -2147483648.0, 2147483647.0).to_i64(), std.num.min(width, 64))
+    }
+    fail Problem { message: "drawtext: unknown or unsupported expansion '%{$name}'" }
+}
+
+/// Replaces `%{...}` and removes the backslashes that protect other characters.
+fn text_expand(text: str, host: TextHost, g: Geometry, t: f64, n: i64) -> str fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b == 92 && i < text.len() { out.push_byte(text.byte(i)); i += 1; continue }
+        if b != 37 { out.push_byte(b); continue }
+        if i >= text.len() || text.byte(i) != 123 { fail Problem { message: "drawtext: stray % near '${text_start(text, i)}'" } }
+        let args: Vec<str> = []
+        while i < text.len() && (args.is_empty() || text.byte(i) == 58) && args.len() < 16 {
+            let token = text_token(text, i + 1, "}:")
+            args.push(token.text)
+            i = token.end
+        }
+        if i >= text.len() || text.byte(i) != 125 { fail Problem { message: "drawtext: unfinished %{ in '${text_start(text, 0)}'" } }
+        i += 1
+        out.push_str(text_call(args, host, g, t, n)?)
+        if out.len() > TEXT_MAX_BYTES { fail Problem { message: "drawtext: the text is longer than 64 KiB" } }
+    }
+    std.text.from_utf8(out.into_vec()) ?? ""
+}
+
+// ---- layout ----
+
+/// Font units to 1/64 pixels, rounded to the nearest with halves away from zero.
+fn text_scale(value: i64, size: i64, units: i64) -> i64 {
+    let v = value * size * 64
+    if v >= 0 { (v * 2 + units) / (units * 2) } else { 0 - ((0 - v) * 2 + units) / (units * 2) }
+}
+
+priv fn text_grid(v: i64) -> i64 { v & -64 }
+
+/// Whole pixels that hold `v` 1/64 pixels.
+priv fn text_ceil(v: i64) -> i64 { (v + 63) >> 6 }
+
+priv fn text_newline(c: u32) -> bool { c == 10 || c == 11 || c == 12 || c == 13 }
+
+/// The slot of glyph `id` in the shape, with its outline scaled on first use.
+priv fn text_slot(mut s: TextShape, mut slots: Map<u64, u64>, font: TextFont, id: u64) -> u64 fails { Problem } {
+    if slots.get_cloned(id) is .Some(slot) { return slot }
+    let outline = try { font.font.outline(id)? }
+        catch { glyph.Error { reason } => fail Problem { message: "cannot draw with the font '${font.path}': $reason" } }
+    let k = s.size.to_f64() / font.font.units.to_f64()
+    outline.transform(k, 0.0, 0.0, k, 0.0, 0.0)
+    outline.snap()
+    s.outlines.push(move outline)
+    slots.insert(id, s.outlines.len() - 1)
+    s.outlines.len() - 1
+}
+
+priv fn text_64(v: f64) -> i64 { std.f64.round(v * 64.0).to_i64() }
+
+priv fn text_shape(font: TextFont, text: str, size: i64, tab: i64, spacing: i64) -> TextShape fails { Problem } {
+    let f = font.font
+    let up = text_scale(f.ascent, size, f.units)
+    let down = text_scale(f.descent, size, f.units)
+    let s = TextShape {
+        text: text.clone(), size, placed: [], outlines: [], width: 0, height: 0,
+        line: text_grid(text_scale(f.ascent - f.descent + f.line_gap, size, f.units) + 32), top: 0, bottom: 0,
+        left: 0, right: 0, tallest: 0, deepest: 0,
+        ascent: text_grid(up + (if f.whole_pixels { 32 } else { 63 })), descent: text_grid(down + (if f.whole_pixels { 32 } else { 0 }))
+    }
+    let slots = Map.new<u64, u64>()
+    let blank = text_scale(f.advance(f.glyph(32)), size, f.units)
+    let x: i64 = 0
+    let y: i64 = 0
+    let before: Option<u64> = .None
+    let fresh = true
+    let returned = false
+    for c in text.chars() {
+        if text_newline(c) {
+            if c == 10 && returned { returned = false; continue }
+            returned = c == 13
+            x = 0
+            y += s.line + spacing * 64
+            before = .None
+            fresh = true
+            s.bottom = 0
+            continue
+        }
+        returned = false
+        let id = f.glyph(if c == 9 { 32 } else { c })
+        if before is .Some(last) { x += text_scale(f.kern(last, id), size, f.units) }
+        let slot = text_slot(mut s, mut slots, font, id)?
+        let b = s.outlines[slot].bounds()
+        let high = text_64(b.top)
+        let low = text_64(b.bottom)
+        let first = s.placed.is_empty()
+        if y == 0 { s.top = if first { high } else { std.num.max(s.top, high) } }
+        s.bottom = if fresh { low } else { std.num.min(s.bottom, low) }
+        s.tallest = if first { high } else { std.num.max(s.tallest, high) }
+        s.deepest = if first { low } else { std.num.min(s.deepest, low) }
+        s.left = if first { text_64(b.left) } else { std.num.min(s.left, text_64(b.left)) }
+        s.right = if first { text_64(b.right) } else { std.num.max(s.right, text_64(b.right)) }
+        s.placed.push(TextPlaced { slot, x, y })
+        fresh = false
+        let wide = blank * tab
+        x = if c == 9 && wide > 0 { (x / wide + 1) * wide } else { x + text_scale(f.advance(id), size, f.units) }
+        before = .Some(id)
+        s.width = std.num.max(s.width, x)
+    }
+    s.width = text_ceil(s.width)
+    s.height = text_ceil(y + s.top - s.bottom)
+    s
+}
+
+// ---- drawing ----
+
+priv fn text_vars(g: Geometry, t: f64, n: i64) -> Vars {
+    let vars = Vars.new()
+    for name in ["w", "W", "main_w"] { vars.set(name, g.w.to_f64()) }
+    for name in ["h", "H", "main_h"] { vars.set(name, g.h.to_f64()) }
+    vars.set("t", t)
+    vars.set("n", n.to_f64())
+    vars.set("sar", 1.0)
+    vars.set("dar", g.w.to_f64() / g.h.to_f64())
+    vars
+}
+
+priv fn text_px(v: i64) -> f64 { v.to_f64() / 64.0 }
+
+priv fn text_shape_vars(mut vars: Vars, s: TextShape) {
+    for name in ["text_w", "tw"] { vars.set(name, s.width.to_f64()) }
+    for name in ["text_h", "th"] { vars.set(name, s.height.to_f64()) }
+    for name in ["line_h", "lh"] { vars.set(name, text_px(s.line)) }
+    for name in ["max_glyph_a", "ascent"] { vars.set(name, text_px(s.tallest)) }
+    for name in ["max_glyph_d", "descent"] { vars.set(name, text_px(s.deepest)) }
+    vars.set("max_glyph_h", text_px(s.tallest - s.deepest))
+    vars.set("max_glyph_w", text_px(s.right - s.left))
+    vars.set("font_a", text_px(s.ascent))
+    vars.set("font_d", text_px(s.descent))
+    vars.set("top_a", text_px(s.top))
+    vars.set("bottom_d", text_px(s.bottom))
+}
+
+/// The index of the drawn glyph `slot`, moved right and up by quarter pixels.
+priv fn text_mask(mut d: DrawText, s: TextShape, slot: u64, right: i64, up: i64, radius: i64) -> u64 fails { Problem } {
+    let key = slot * 32 + right.to_u64() * 8 + up.to_u64() * 2 + (if radius > 0 { 1 } else { 0 })
+    if d.known.get_cloned(key) is .Some(at) { return at }
+    let clip = glyph.Clip { left: -1536, top: -2048, right: 2560, bottom: 2048 }
+    let m = try {
+        let o = glyph.Outline.new()
+        o.append(s.outlines[slot])
+        o.transform(1.0, 0.0, 0.0, 1.0, right.to_f64() / 4.0, up.to_f64() / 4.0)
+        o.flatten()?.render(radius.to_f64(), clip)
+    } catch { glyph.Error { reason } => fail Problem { message: "drawtext: $reason" } }
+    d.held += m.data.len()
+    d.masks.push(move m)
+    d.known.insert(key, d.masks.len() - 1)
+    d.masks.len() - 1
+}
+
+/// Draws every glyph with its origin moved by (`x`, `y`) 1/64 pixels and then (`dx`, `dy`) pixels.
+priv fn text_glyphs(mut d: DrawText, mut pixels: Vec<u8>, g: Geometry, s: TextShape, x: i64, y: i64, dx: i64, dy: i64,
+    radius: i64, ink: TextInk, clip: glyph.Clip) fails { Problem } {
+    for p in s.placed {
+        let gx = x + p.x
+        let gy = y + p.y
+        let right = (gx >> 4) & 3
+        let up = (4 - ((gy >> 4) & 3)) & 3
+        let left = (gx >> 6) + dx
+        let base = (gy >> 6) + (if up > 0 { 1 } else { 0 }) + dy
+        if left > g.w.to_i64() + 4096 || left < -4096 || base > g.h.to_i64() + 4096 || base < -4096 { continue }
+        if d.held > TEXT_MAX_CACHE { text_forget(mut d) }
+        let at = text_mask(mut d, s, p.slot, right, up, radius)?
+        text_blend_mask(mut pixels, g, ink, d.masks[at], left, base, clip)
+    }
+}
+
+priv fn text_forget(mut d: DrawText) {
+    d.known.clear()
+    d.masks.clear()
+    d.held = 0
+}
+
+priv fn text_faded(ink: TextInk, alpha: f64) -> TextInk {
+    let level: u64 = if alpha >= 1.0 { 255 } else if alpha > 0.0 { (alpha * 256.0).to_u64() } else { 0 }
+    TextInk { y: ink.y, u: ink.u, v: ink.v, alpha: ink.alpha * level / 255 }
+}
+
+/// Draws the text on one frame, shown at `t` seconds with number `n`.
+fn DrawText.draw(mut d: DrawText, mut pixels: Vec<u8>, g: Geometry, t: f64, n: i64) fails { Problem } {
+    if !text_enabled(d.enable, g, t, n)? { return }
+    let vars = text_vars(g, t, n + d.start)
+    let size = std.f64.round(evaluate(d.size, vars)?).to_i64()
+    if size < 1 || size > TEXT_MAX_SIZE { fail Problem { message: "drawtext: fontsize must be from 1 to $TEXT_MAX_SIZE, not $size" } }
+    let text = if d.expand { text_expand(d.text, d.host, g, t, n + d.start)? } else { d.text.clone() }
+    let same = if d.shape is .Some(s) { s.size == size && s.text == text } else { false }
+    if !same {
+        let .Some(font) = d.font else { fail Problem { message: "drawtext: no font was loaded" } }
+        let shape = text_shape(font, text, size, d.tab, d.spacing)?
+        d.shape = .Some(move shape)
+        text_forget(mut d)
+    }
+    let .Some(shape) = d.shape.take() else { return }
+    text_shape_vars(mut vars, shape)
+    text_paint(mut d, mut pixels, g, shape, mut vars)?
+    d.shape = .Some(move shape)
+}
+
+priv fn text_paint(mut d: DrawText, mut pixels: Vec<u8>, g: Geometry, s: TextShape, mut vars: Vars) fails { Problem } {
+    // Either position may use the other one, so x is worked out twice.
+    vars.set("y", 0.0)
+    vars.set("x", 0.0)
+    vars.set("x", evaluate(d.x, vars)?)
+    let y = std.num.clamp(evaluate(d.y, vars)?, -1000000.0, 1000000.0)
+    vars.set("y", y)
+    let x = std.num.clamp(evaluate(d.x, vars)?, -1000000.0, 1000000.0)
+    vars.set("x", x)
+    let alpha = evaluate(d.alpha, vars)?
+    let left = x.to_i64() - d.pad_left
+    let top = y.to_i64() - d.pad_top
+    let wide = s.width + d.pad_left + d.pad_right
+    let tall = s.height + d.pad_top + d.pad_bottom
+    if d.boxed { text_blend_box(mut pixels, g, text_faded(d.back, alpha), left, top, wide, tall) }
+    let clip = glyph.Clip { left, top, right: left + wide, bottom: top + tall }
+    let x64 = (x * 64.0).to_i64()
+    let y64 = (y * 64.0).to_i64() + s.top
+    let border = d.border
+    if d.shadow_x != 0 || d.shadow_y != 0 {
+        let ink = text_faded(d.shadow, alpha)
+        let dx = d.shadow_x
+        let dy = d.shadow_y
+        text_glyphs(mut d, mut pixels, g, s, x64, y64, dx, dy, border, ink, clip)?
+    }
+    if border > 0 {
+        let ink = text_faded(d.edge, alpha)
+        text_glyphs(mut d, mut pixels, g, s, x64, y64, 0, 0, border, ink, clip)?
+    }
+    let ink = text_faded(d.fill, alpha)
+    text_glyphs(mut d, mut pixels, g, s, x64, y64, 0, 0, 0, ink, clip)?
+}

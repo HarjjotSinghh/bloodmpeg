@@ -1,0 +1,293 @@
+/// Reads TrueType fonts and draws their glyphs as anti-aliased masks, in Blood with no library.
+///
+/// `Font.parse` accepts a TrueType file or the first font of a collection, with `cmap` formats 4
+/// and 12, simple and composite `glyf` outlines, `hmtx` widths and format 0 `kern` pairs. Hints
+/// are ignored. Fonts with CFF outlines are refused.
+///
+/// A font is untrusted input. Every offset is checked against the file, a glyph has at most
+/// `MAX_POINTS` points, and composites have a depth and a component limit.
+namespace glyph
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// Files larger than this are refused.
+pub const MAX_FONT: u64 = 64 * 1024 * 1024
+/// The most points one glyph may have, with all its components.
+pub const MAX_POINTS: u64 = 8192
+/// The most components one glyph may load, and how deep they may nest.
+const MAX_COMPONENTS: u64 = 128
+const MAX_DEPTH: u64 = 6
+
+/// A byte range of the font file. A length of 0 means the font has no such table.
+@derive(Copy)
+struct Table { at: u64, len: u64 }
+
+pub struct Font {
+    data: Vec<u8>
+    /// Font units per em, 16 to 16384.
+    pub units: i64
+    /// Line metrics in font units. `descent` is negative below the baseline.
+    pub ascent: i64
+    pub descent: i64
+    pub line_gap: i64
+    /// The Windows clipping metrics of the `OS/2` table, both counted away from the baseline.
+    /// They are 0 when the font has no such table.
+    pub win_ascent: i64
+    pub win_descent: i64
+    /// Whether the `head` flags ask for whole-pixel sizes.
+    pub whole_pixels: bool
+    pub bold: bool
+    pub italic: bool
+    /// Centre and thickness of an underline in font units.
+    pub underline_at: i64
+    pub underline_size: i64
+    glyphs: u64
+    metrics: u64
+    long_loca: bool
+    hmtx: Table
+    loca: Table
+    glyf: Table
+    map_at: u64
+    map_format: u64
+    symbol: bool
+    pairs: Table
+}
+
+fn refuse(bad: bool, reason: str) fails { Error } {
+    if bad { fail Error { reason: reason.clone() } }
+}
+
+fn read16(d: [u8], at: u64) -> u64 fails { Error } {
+    if at > d.len() || d.len() - at < 2 { fail Error { reason: "the font file is cut short" } }
+    (d[at].to_u64() << 8) | d[at + 1].to_u64()
+}
+
+fn read32(d: [u8], at: u64) -> u64 fails { Error } {
+    (read16(d, at)? << 16) | read16(d, at + 2)?
+}
+
+fn signed16(v: u64) -> i64 { if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() } }
+
+fn read_i16(d: [u8], at: u64) -> i64 fails { Error } { signed16(read16(d, at)?) }
+
+/// The offset of the font directory: 0, or the first font of a collection.
+priv fn directory(d: [u8]) -> u64 fails { Error } {
+    let tag = read32(d, 0)?
+    let start = if tag == 0x74746366 { read32(d, 12)? } else { 0 }
+    let kind = read32(d, start)?
+    refuse(kind == 0x4F54544F, "this is an OpenType font with CFF outlines; only TrueType outlines are supported")?
+    refuse(kind != 0x00010000 && kind != 0x74727565, "this is not a TrueType font")?
+    start
+}
+
+/// Finds table `name`. A table that reaches past the end of the file is refused.
+priv fn find_table(d: [u8], start: u64, name: str) -> Table fails { Error } {
+    let want = read32(std.bytes.of_str(name), 0)?
+    let count = read16(d, start + 4)?
+    for i in 0..count {
+        let entry = start + 12 + i * 16
+        if read32(d, entry)? != want { continue }
+        let at = read32(d, entry + 8)?
+        let len = read32(d, entry + 12)?
+        refuse(at > d.len() || len > d.len() - at, "the font table '$name' reaches past the end of the file")?
+        return Table { at, len }
+    }
+    Table { at: 0, len: 0 }
+}
+
+priv fn need_table(d: [u8], start: u64, name: str, least: u64) -> Table fails { Error } {
+    let t = find_table(d, start, name)?
+    refuse(t.len < least, "the font has no usable '$name' table")?
+    t
+}
+
+@derive(Copy)
+priv struct Charmap { at: u64, format: u64, symbol: bool }
+
+/// Picks the character map with the widest Unicode coverage among those with a known format.
+priv fn find_charmap(d: [u8], cmap: Table) -> Charmap fails { Error } {
+    let best = Charmap { at: 0, format: 0, symbol: false }
+    let score: u64 = 0
+    let count = read16(d, cmap.at + 2)?
+    for i in 0..count {
+        let entry = cmap.at + 4 + i * 8
+        let platform = read16(d, entry)?
+        let encoding = read16(d, entry + 2)?
+        let offset = read32(d, entry + 4)?
+        if offset >= cmap.len { continue }
+        let at = cmap.at + offset
+        let format = read16(d, at)?
+        let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10))
+        let symbol = platform == 3 && encoding == 0
+        let rank: u64 = if format == 12 && unicode { 3 } else if format == 4 && unicode { 2 }
+            else if format == 4 && symbol { 1 } else { 0 }
+        if rank > score {
+            score = rank
+            best = Charmap { at, format, symbol }
+        }
+    }
+    refuse(score == 0, "the font has no Unicode character map of format 4 or 12")?
+    best
+}
+
+/// The pairs of the first horizontal format 0 `kern` subtable.
+priv fn find_pairs(d: [u8], kern: Table) -> Table fails { Error } {
+    let none = Table { at: 0, len: 0 }
+    if kern.len < 4 || read16(d, kern.at)? != 0 { return none }
+    let end = kern.at + kern.len
+    let at = kern.at + 4
+    for _ in 0..read16(d, kern.at + 2)? {
+        if end - at < 14 { return none }
+        let len = read16(d, at + 2)?
+        let coverage = read16(d, at + 4)?
+        if (coverage & 0xFF07) == 1 {
+            // The 16-bit length of a large subtable wraps, so the pair count decides.
+            let count = std.num.min(read16(d, at + 6)?, (end - at - 14) / 6)
+            return Table { at: at + 14, len: count }
+        }
+        if len < 6 || len > end - at { return none }
+        at += len
+    }
+    none
+}
+
+/// Reads the tables of a TrueType font. The glyphs themselves are checked when they are used.
+pub fn Font.parse(move data: Vec<u8>) -> Font fails { Error } {
+    refuse(data.len() > MAX_FONT, "the font file is larger than 64 MiB")?
+    let start = directory(data)?
+    let head = need_table(data, start, "head", 54)?
+    let maxp = need_table(data, start, "maxp", 6)?
+    let hhea = need_table(data, start, "hhea", 36)?
+    let hmtx = need_table(data, start, "hmtx", 4)?
+    let cmap = need_table(data, start, "cmap", 4)?
+    let glyf = need_table(data, start, "glyf", 1)?
+    let loca = need_table(data, start, "loca", 4)?
+    let units = read16(data, head.at + 18)?
+    refuse(units < 16 || units > 16384, "the font's units per em are out of range")?
+    let glyphs = read16(data, maxp.at + 4)?
+    let metrics = read16(data, hhea.at + 34)?
+    refuse(glyphs == 0 || metrics == 0 || metrics > glyphs, "the font's glyph counts are invalid")?
+    refuse(hmtx.len < metrics * 4, "the font's 'hmtx' table is too short")?
+    let long_loca = read16(data, head.at + 50)? != 0
+    refuse(loca.len < (glyphs + 1) * (if long_loca { 4 } else { 2 }), "the font's 'loca' table is too short")?
+    let map = find_charmap(data, cmap)?
+    let pairs = find_pairs(data, find_table(data, start, "kern")?)?
+    let style = read16(data, head.at + 44)?
+    let flags = read16(data, head.at + 16)?
+    let font = Font {
+        units: units.to_i64(), ascent: read_i16(data, hhea.at + 4)?, descent: read_i16(data, hhea.at + 6)?
+        line_gap: read_i16(data, hhea.at + 8)?, win_ascent: 0, win_descent: 0
+        whole_pixels: (flags & 8) != 0, bold: (style & 1) != 0, italic: (style & 2) != 0
+        underline_at: 0 - units.to_i64() / 10, underline_size: units.to_i64() / 20
+        glyphs, metrics, long_loca, hmtx, loca, glyf, map_at: map.at, map_format: map.format
+        symbol: map.symbol, pairs, data: []
+    }
+    font.line_tables(data, find_table(data, start, "OS/2")?, find_table(data, start, "post")?)?
+    font.data = move data
+    font
+}
+
+/// Takes line metrics from `OS/2` the way FreeType does, and the underline from `post`.
+priv fn Font.line_tables(mut f: Font, d: [u8], os2: Table, post: Table) fails { Error } {
+    if os2.len >= 78 {
+        f.win_ascent = read16(d, os2.at + 74)?.to_i64()
+        f.win_descent = read16(d, os2.at + 76)?.to_i64()
+        let typo = (read16(d, os2.at + 62)? & 128) != 0
+        if typo || (f.ascent == 0 && f.descent == 0) {
+            f.ascent = read_i16(d, os2.at + 68)?
+            f.descent = read_i16(d, os2.at + 70)?
+            f.line_gap = read_i16(d, os2.at + 72)?
+            if f.ascent == 0 && f.descent == 0 {
+                f.ascent = f.win_ascent
+                f.descent = 0 - f.win_descent
+                f.line_gap = 0
+            }
+        }
+    }
+    if post.len >= 12 {
+        f.underline_at = read_i16(d, post.at + 8)?
+        f.underline_size = read_i16(d, post.at + 10)?
+    }
+    refuse(f.ascent <= f.descent, "the font's line height is not positive")?
+}
+
+/// The glyph of a Unicode character, or 0 (the "missing glyph" box) when the font has none.
+pub fn Font.glyph(f: Font, code: u32) -> u64 {
+    let c = code.to_u64()
+    let found = f.lookup(c)
+    if found == 0 && f.symbol && c < 256 { f.lookup(0xF000 + c) } else { found }
+}
+
+priv fn Font.lookup(f: Font, code: u64) -> u64 {
+    let id = try { if f.map_format == 12 { f.lookup12(code)? } else { f.lookup4(code)? } } catch { Error { .. } => 0 }
+    if id < f.glyphs { id } else { 0 }
+}
+
+/// Format 4: segments sorted by their last character.
+priv fn Font.lookup4(f: Font, code: u64) -> u64 fails { Error } {
+    if code > 0xFFFF { return 0 }
+    let count = read16(f.data, f.map_at + 6)? / 2
+    let ends = f.map_at + 14
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let mid = (low + high) / 2
+        if read16(f.data, ends + mid * 2)? < code { low = mid + 1 } else { high = mid }
+    }
+    if low == count { return 0 }
+    let starts = ends + count * 2 + 2
+    let first = read16(f.data, starts + low * 2)?
+    if code < first { return 0 }
+    let delta = read16(f.data, starts + count * 2 + low * 2)?
+    let slot = starts + count * 4 + low * 2
+    let offset = read16(f.data, slot)?
+    if offset == 0 { return (code + delta) & 0xFFFF }
+    let id = read16(f.data, slot + offset + (code - first) * 2)?
+    if id == 0 { 0 } else { (id + delta) & 0xFFFF }
+}
+
+/// Format 12: groups of consecutive characters with consecutive glyphs.
+priv fn Font.lookup12(f: Font, code: u64) -> u64 fails { Error } {
+    let groups = f.map_at + 16
+    let low: u64 = 0
+    let high = std.num.min(read32(f.data, f.map_at + 12)?, (f.data.len() - std.num.min(groups, f.data.len())) / 12)
+    while low < high {
+        let mid = (low + high) / 2
+        let at = groups + mid * 12
+        if code < read32(f.data, at)? { high = mid }
+        else if code > read32(f.data, at + 4)? { low = mid + 1 }
+        else { return read32(f.data, at + 8)? + code - read32(f.data, at)? }
+    }
+    0
+}
+
+/// The horizontal advance of a glyph in font units. A glyph the font does not have advances by 0.
+pub fn Font.advance(f: Font, id: u64) -> i64 {
+    if id >= f.glyphs { return 0 }
+    let at = f.hmtx.at + std.num.min(id, f.metrics - 1) * 4
+    try { read16(f.data, at)?.to_i64() } catch { Error { .. } => 0 }
+}
+
+/// The left side bearing in font units. Glyphs past the last full metric have only a bearing.
+fn Font.bearing(f: Font, id: u64) -> Option<i64> {
+    let at = if id < f.metrics { id * 4 + 2 } else { f.metrics * 4 + (id - f.metrics) * 2 }
+    if at + 2 > f.hmtx.len { return .None }
+    try { .Some(read_i16(f.data, f.hmtx.at + at)?) } catch { Error { .. } => .None }
+}
+
+/// The `kern` adjustment between two glyphs in font units.
+pub fn Font.kern(f: Font, left: u64, right: u64) -> i64 {
+    if left > 0xFFFF || right > 0xFFFF { return 0 }
+    let want = (left << 16) | right
+    let low: u64 = 0
+    let high = f.pairs.len
+    while low < high {
+        let mid = (low + high) / 2
+        let at = f.pairs.at + mid * 6
+        let pair = try { read32(f.data, at)? } catch { Error { .. } => return 0 }
+        if pair == want { return try { read_i16(f.data, at + 4)? } catch { Error { .. } => 0 } }
+        if pair < want { low = mid + 1 } else { high = mid }
+    }
+    0
+}

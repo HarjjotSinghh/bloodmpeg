@@ -1,0 +1,200 @@
+namespace app
+
+// Options of the text filters (drawtext and subtitles), read the way FFmpeg reads them.
+//
+// FFmpeg removes quotes and backslashes twice before a filter sees a value: once for the filter
+// graph and once for the option list. The ordinary filters here need only one of the two, but text
+// often holds colons, commas and quotes, so both levels are kept. Drawtext removes a third level
+// itself while it expands `%{...}`.
+const TEXT_MAX_OPTIONS: u64 = 16384
+
+/// One value and the position after it.
+struct TextToken { text: str, end: u64 }
+
+/// `alpha` runs from 0 to 255.
+@derive(Copy)
+struct TextInk { y: u64, u: u64, v: u64, alpha: u64 }
+
+struct TextArgs { names: Vec<str>, values: Vec<str> }
+
+priv fn text_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn text_holds(stops: str, b: u8) -> bool {
+    for i in 0..stops.len() { if stops.byte(i) == b { return true } }
+    false
+}
+
+/// Reads up to an unprotected byte of `stops` (with no `stops`, to the end). A backslash protects the next byte,
+/// quotes protect everything between them, and unprotected spaces at both ends are dropped.
+fn text_token(source: str, from: u64, stops: str) -> TextToken {
+    let out = std.bytes.Bytes.new()
+    let kept: u64 = 0
+    let i = from
+    while i < source.len() && text_space(source.byte(i)) { i += 1 }
+    while i < source.len() && !text_holds(stops, source.byte(i)) {
+        let b = source.byte(i)
+        i += 1
+        if b == 92 && i < source.len() {
+            out.push_byte(source.byte(i))
+            i += 1
+            kept = out.len()
+        } else if b == 39 {
+            while i < source.len() && source.byte(i) != 39 { out.push_byte(source.byte(i)); i += 1 }
+            i += 1
+            kept = out.len()
+        } else {
+            out.push_byte(b)
+            if !text_space(b) { kept = out.len() }
+        }
+    }
+    let bytes = out.into_vec()
+    TextToken { text: std.text.from_utf8(bytes[0..kept].to_vec()) ?? "", end: std.num.min(i, source.len()) }
+}
+
+/// The length of the option name at `from`, or 0 when no `name=` starts there.
+priv fn text_key(source: str, from: u64) -> u64 {
+    let i = from
+    while i < source.len() && (is_word(source.byte(i)) || source.byte(i) == 47) { i += 1 }
+    if i > from && i < source.len() && source.byte(i) == 61 { i - from } else { 0 }
+}
+
+/// Reads `text`, the part after `filter=`. Each entry of `known` is an option name and its aliases,
+/// joined by `|`. Values without a name go to the entries in order, as in FFmpeg.
+fn text_args(filter: str, text: str, known: [str]) -> TextArgs fails { Problem } {
+    if text.len() > TEXT_MAX_OPTIONS { fail Problem { message: "$filter: the options are too long" } }
+    let source = text_token(text, 0, "").text
+    let args = TextArgs { names: [], values: [] }
+    let at: u64 = 0
+    let place: u64 = 0
+    while at < source.len() {
+        while at < source.len() && text_space(source.byte(at)) { at += 1 }
+        let n = text_key(source, at)
+        let name = ""
+        if n > 0 {
+            let given = source[at..at + n].clone()
+            for entry in known {
+                for word in entry.split("|") { if word == given { name = entry.split("|")[0].clone() } }
+            }
+            if name.is_empty() { fail Problem { message: "$filter: unknown or unsupported option '$given'" } }
+            at += n + 1
+            place = known.len()
+        } else {
+            if place >= known.len() { fail Problem { message: "$filter: expected name=value at '${text_start(source, at)}'" } }
+            name = known[place].split("|")[0].clone()
+            place += 1
+        }
+        let token = text_token(source, at, ":")
+        at = token.end + 1
+        args.names.push(name)
+        args.values.push(token.text)
+    }
+    args
+}
+
+/// The first characters of `text` from `at`, for messages.
+fn text_start(text: str, at: u64) -> str {
+    let stop = text.floor_char_boundary(std.num.min(at + 24, text.len()))
+    if !text.is_char_boundary(at) || stop < at { return "" }
+    text[at..stop].clone()
+}
+
+/// The last value given for `name`.
+fn TextArgs.get(a: TextArgs, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..a.names.len() { if a.names[i] == name { found = .Some(a.values[i].clone()) } }
+    found
+}
+
+fn TextArgs.text(a: TextArgs, name: str, default: str) -> str { a.get(name) ?? default.clone() }
+
+fn TextArgs.whole(a: TextArgs, name: str, default: i64, least: i64, most: i64) -> i64 fails { Problem } {
+    let .Some(text) = a.get(name) else { return default }
+    let value = std.num.parse_i64(text) ?? (most + 1)
+    if value < least || value > most {
+        fail Problem { message: "$name must be a whole number from $least to $most, not '$text'" }
+    }
+    value
+}
+
+fn TextArgs.flag(a: TextArgs, name: str) -> bool fails { Problem } {
+    let text = a.text(name, "0")
+    if text == "1" || text == "true" || text == "yes" || text == "on" || text == "y" { return true }
+    if text == "0" || text == "false" || text == "no" || text == "off" || text == "n" { return false }
+    fail Problem { message: "$name must be 0 or 1, not '$text'" }
+}
+
+/// BT.601 limited range, rounded to the nearest value.
+fn text_rgb(rgb: u64, alpha: u64) -> TextInk {
+    let c = rgb_to_yuv(((rgb >> 16) & 255).to_i64(), ((rgb >> 8) & 255).to_i64(), (rgb & 255).to_i64())
+    TextInk { y: c.y.to_u64(), u: c.u.to_u64(), v: c.v.to_u64(), alpha }
+}
+
+fn text_hex(text: str) -> Option<u64> {
+    let value: u64 = 0
+    if text.is_empty() || text.len() > 8 { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i).to_u64()
+        let digit: u64 = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 }
+            else if b >= 65 && b <= 70 { b - 55 } else { return .None }
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+/// Reads `name`, `#RRGGBB`, `0xRRGGBBAA` and the same with `@alpha`, where alpha is 0 to 1 or 0x00 to 0xff.
+fn text_color(text: str) -> TextInk fails { Problem } {
+    let mark = text.find("@") ?? text.len()
+    let name = text[0..mark].clone()
+    let alpha: u64 = 255
+    let digits = if name.starts_with("#") { name[1..name.len()].clone() }
+        else if name.starts_with("0x") || name.starts_with("0X") { name[2..name.len()].clone() } else { name.clone() }
+    if digits.len() == 8 && text_hex(digits) is .Some(v) {
+        alpha = v & 255
+        name = "0x${digits[0..6]}"
+    } else if digits.len() == 6 && text_hex(digits).is_some() { name = "0x$digits" }
+    if mark < text.len() {
+        let part = text[mark + 1..text.len()].clone()
+        let hex = part.starts_with("0x")
+        let level = if hex { (text_hex(part[2..part.len()]) ?? 256).to_f64() }
+            else { (std.num.parse_f64(part) ?? -1.0) * 255.0 }
+        if !(level >= 0.0 && level <= 255.0) { fail Problem { message: "invalid alpha in colour '$text'" } }
+        alpha = level.to_u64()
+    }
+    let c = parse_color(name)?
+    TextInk { y: c.y.to_u64(), u: c.u.to_u64(), v: c.v.to_u64(), alpha }
+}
+
+/// Rewrites FFmpeg's `between(x,a,b)`, which the shared evaluator does not know.
+fn text_expr(text: str) -> str fails { Problem } {
+    let out = text.clone()
+    for _ in 0..16 {
+        let at = out.find("between(") ?? out.len()
+        if at == out.len() { return out }
+        let parts: Vec<str> = []
+        let depth: u64 = 0
+        let from = at + 8
+        let i = from
+        while i < out.len() {
+            let b = out.byte(i)
+            if b == 40 { depth += 1 }
+            if depth == 0 && (b == 44 || b == 41) { parts.push(out[from..i].clone()); from = i + 1 }
+            if b == 41 { if depth == 0 { break } else { depth -= 1 } }
+            i += 1
+        }
+        if i >= out.len() || parts.len() != 3 { fail Problem { message: "invalid expression '$text': between takes 3 values" } }
+        out = "${out[0..at]}(gte(${parts[0]},${parts[1]})*lte(${parts[0]},${parts[2]}))${out[i + 1..out.len()]}"
+        if out.len() > EXPR_MAX_TEXT { break }
+    }
+    fail Problem { message: "expression '${text_start(text, 0)}' is too long" }
+}
+
+/// Whether a filter with `enable` set to `rule` works on this frame.
+fn text_enabled(rule: str, g: Geometry, t: f64, n: i64) -> bool fails { Problem } {
+    if rule.is_empty() { return true }
+    let vars = Vars.new()
+    vars.set("t", t)
+    vars.set("n", n.to_f64())
+    vars.set("w", g.w.to_f64())
+    vars.set("h", g.h.to_f64())
+    evaluate(rule, vars)? != 0.0
+}
