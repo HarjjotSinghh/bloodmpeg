@@ -34,7 +34,7 @@ This is a prototype for trusted files, and it covers part of FFmpeg. H.264 decod
 
 These two-second jobs include startup. [See the checks and raw timings](docs/benchmarks.md) or run `make benchmark` on your machine.
 
-Longer jobs look different. On 720p and 1080p video, FFmpeg decodes about 2 to 6 times faster and x264 encodes several times faster. Copying MP4 to MKV is still much faster in bmpeg, and encoding five minutes of WAV to AAC or FLAC is level or faster.
+Longer jobs look different. On 720p and 1080p video, FFmpeg decodes about 2 to 6 times faster and x264 encodes 3 to 37 times faster, depending on the preset. Copying MP4 to MKV is still much faster in bmpeg, and encoding five minutes of WAV to AAC or FLAC is level or faster.
 
 ## Build
 
