@@ -134,7 +134,7 @@ def exact_cases():
         (stereo, "adelay=1000"), (stereo, "adelay=0"), (stereo, "adelay=0.04|0.04"),
         (stereo, "adelay=1.3|0"), (stereo, "adelay=delays=250|125"), (mono, "adelay=100"),
         (stereo, "adelay=10.5|20.5"), (stereo, "adelay=0|0"),
-        (stereo, "adelay=10|20|30"), (mono, "adelay=20|10"),
+        (stereo, "adelay=10|20|30"), (work / "s44.wav", "adelay=3050|20"), (mono, "adelay=20|10"),
         # atrim: times, samples, durations and the aliases starti, endi, durationi.
         (stereo, "atrim=start=0.5:end=1.2"), (stereo, "atrim=start_sample=100:end_sample=2000"),
         (stereo, "atrim=duration=0.3"), (stereo, "atrim=start=0.25:duration=0.5"),
