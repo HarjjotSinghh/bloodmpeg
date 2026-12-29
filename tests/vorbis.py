@@ -185,6 +185,19 @@ def edits(tmp):
         moved(page, struct.unpack("<q", page[6:14])[0] + 480000)
     changed.write_bytes(b"".join(copy))
     count += compare("late start", changed, 72000, tmp)
+    # The last position may be any number, also after samples were dropped at the start. Past the end
+    # it cuts nothing, so the padding of the last block stays.
+    copy = [bytearray(p) for p in whole]
+    moved(copy[-1], -2)
+    changed.write_bytes(b"".join(copy))
+    bmpeg("-i", changed, tmp / "padded.wav")
+    padded = len(wav_parts(tmp / "padded.wav")[1])
+    assert last * 4 <= padded <= (last + BLOCK) * 4, padded
+    moved(copy[2], struct.unpack("<q", copy[2][6:14])[0] - 100)
+    changed.write_bytes(b"".join(copy))
+    bmpeg("-i", changed, tmp / "far.wav")
+    far = len(wav_parts(tmp / "far.wav")[1])
+    assert far == padded - 100 * 4, (far, padded)
     # -ss, -t and mixes run on the decoded sound.
     bmpeg("-i", made, tmp / "whole.wav")
     bmpeg("-i", made, "-ss", "0.25", "-t", "0.5", tmp / "cut.wav")
@@ -195,7 +208,7 @@ def edits(tmp):
         rate = command("ffprobe", "-v", "error", "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0",
                        tmp / f"o.{suffix}")
         assert rate.strip() == b"48000,2", rate
-    return count + 4
+    return count + 6
 
 
 def refusals(tmp):
