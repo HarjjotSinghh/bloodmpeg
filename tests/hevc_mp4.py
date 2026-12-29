@@ -389,9 +389,6 @@ def check_refusals(work, mp4, hvc1, stream):
         p[22] = 0
         del p[23:]
 
-    def bad_chroma(p):
-        p[16] = 0
-
     for name, source, change in [
         ("hvcc_array_count", good, truncate_arrays),
         ("hvcc_version", good, version),
