@@ -649,6 +649,26 @@ def images():
     subprocess.run([sys.executable, suites / "images.py", binary], check=True)
 
 
+def avi():
+    subprocess.run([sys.executable, suites / "avi.py", binary], check=True)
+
+
+def mjpeg():
+    subprocess.run([sys.executable, suites / "mjpeg.py", binary], check=True)
+
+
+def mpeg2():
+    subprocess.run([sys.executable, suites / "mpeg2.py", binary], check=True)
+
+
+def mpeg4():
+    subprocess.run([sys.executable, suites / "mpeg4.py", binary], check=True)
+
+
+def prores():
+    subprocess.run([sys.executable, suites / "prores.py", binary], check=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     video()
@@ -693,6 +713,11 @@ with tempfile.TemporaryDirectory() as tmp:
     timing_filters()
     h264_encode()
     images()
+    avi()
+    mjpeg()
+    mpeg2()
+    mpeg4()
+    prores()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()
