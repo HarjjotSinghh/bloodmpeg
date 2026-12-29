@@ -131,7 +131,7 @@ def build(work, name, authority=None):
         source.write_text(text.replace(anchor, anchor + '    bad |= lib.setopt(curl, 10065, "%s");\n' % authority))
     (space / "fetch").mkdir()
     shutil.copy(HERE / "tests/fetch.blood.in", space / "fetch/fetch.blood")
-    (space / "workspace.blood").write_text('Workspace { toolchain: "0.0.21", members: ["netinput", "fetch"] }\n')
+    (space / "workspace.blood").write_text('Workspace { toolchain: "0.0.26", members: ["netinput", "fetch"] }\n')
     (space / "fetch/package.blood").write_text(
         'Package { name: "fetch", entry: "fetch.main", deps: [Dep { name: "netinput", allow_ffi: true }] }\n')
     if not authority:

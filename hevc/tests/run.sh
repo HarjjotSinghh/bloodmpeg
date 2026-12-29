@@ -14,7 +14,7 @@ workspace() {
     mkdir -p "$1/decode" "$1/hevc"
     cp -R "$here/package.blood" "$here/src" "$here/native" "$1/hevc/"
     cp "$here/tests/decode.blood.in" "$1/decode/decode.blood"
-    echo 'Workspace { toolchain: "0.0.21", members: ["hevc", "decode"] }' > "$1/workspace.blood"
+    echo 'Workspace { toolchain: "0.0.26", members: ["hevc", "decode"] }' > "$1/workspace.blood"
     echo 'Package { name: "decode", entry: "decode.main", deps: [Dep { name: "hevc", allow_ffi: true }] }' \
         > "$1/decode/package.blood"
 }

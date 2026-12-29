@@ -1,7 +1,7 @@
 # bloodmpeg
 
 [![CI](https://github.com/HarjjotSinghh/bloodmpeg/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HarjjotSinghh/bloodmpeg/actions/workflows/ci.yml)
-[![Blood 0.0.21](https://img.shields.io/badge/Blood-0.0.21-275ac5)](https://github.com/anomalyco/blood/releases/tag/v0.0.21)
+[![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-275ac5)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 [![License: MIT](https://img.shields.io/badge/license-MIT-26734d)](LICENSE)
 
 **Convert video and audio from the terminal.** `bmpeg` brings familiar FFmpeg commands to [Blood](https://github.com/anomalyco/blood). It runs without FFmpeg installed.
@@ -71,7 +71,7 @@ bmpeg finished first on all four 320×180 jobs. FFmpeg was faster decoding 100 f
 
 ## Build
 
-bmpeg is tested on Apple silicon Macs and on x86-64 Linux (Debian sid). Install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and a C compiler:
+bmpeg is tested on Apple silicon Macs and on x86-64 Linux (Debian sid). Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and a C compiler:
 
 - **macOS:** the Xcode Command Line Tools.
 - **Debian:** `apt install make clang build-essential pkg-config git python3 xxd libcurl4-openssl-dev`

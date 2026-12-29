@@ -54,7 +54,7 @@ for n in mkvwrite avchead; do
     done
 done
 cp "$here/tests/silence.blood" "$w/silence/"
-echo 'Workspace { toolchain: "0.0.21", members: ["mkvwrite", "avchead", "silence"] }' > "$w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.26", members: ["mkvwrite", "avchead", "silence"] }' > "$w/workspace.blood"
 echo 'Package { name: "silence", entry: "silence.main", deps: [Dep { name: "mkvwrite" }] }' > "$w/silence/package.blood"
 (cd "$w" && "$blood" build silence.main --release -o "$f/driver")
 "$f/driver" "$f"

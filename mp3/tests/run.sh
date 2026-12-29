@@ -18,7 +18,7 @@ workspace() {
     cp "$here/tests/codec.blood.in" "$1/codec/codec.blood"
     [ ! -d "$root/.blood/pkgs" ] || cp -R "$root/.blood/pkgs" "$1/.blood/"
     [ ! -f "$root/package.lock" ] || cp "$root/package.lock" "$1/"
-    echo 'Workspace { toolchain: "0.0.21", members: ["sound", "mp2dec", "mp3dec", "mp3", "codec"] }' > "$1/workspace.blood"
+    echo 'Workspace { toolchain: "0.0.26", members: ["sound", "mp2dec", "mp3dec", "mp3", "codec"] }' > "$1/workspace.blood"
     echo 'Package { name: "codec", entry: "codec.main", deps: [Dep { name: "sound" }, Dep { name: "mp3", allow_ffi: true }] }' \
         > "$1/codec/package.blood"
 }

@@ -29,7 +29,7 @@ build() {
     cp -R "$here/package.blood" "$here/src" "$here/c" "$w/av1/"
     rm "$w/av1/src/av1_tests.blood"
     cp "$here/tests/ivfdecode.blood.in" "$w/ivfdecode/ivfdecode.blood"
-    echo 'Workspace { toolchain: "0.0.21", members: ["av1", "ivfdecode"] }' > "$w/workspace.blood"
+    echo 'Workspace { toolchain: "0.0.26", members: ["av1", "ivfdecode"] }' > "$w/workspace.blood"
     echo 'Package { name: "ivfdecode", entry: "ivfdecode.main", deps: [Dep { name: "av1", allow_ffi: true }] }' \
         > "$w/ivfdecode/package.blood"
     if [ "$1" = without ]; then

@@ -77,7 +77,7 @@ for n in mkvread mkvwrite mp4read avchead; do
 done
 cp "$here/../package.lock" "$w/"
 cp "$here/tests/roundtrip.blood" "$w/roundtrip/"
-echo 'Workspace { toolchain: "0.0.21", members: ["mkvread", "mkvwrite", "mp4read", "avchead", "roundtrip"] }' > "$w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.26", members: ["mkvread", "mkvwrite", "mp4read", "avchead", "roundtrip"] }' > "$w/workspace.blood"
 echo 'Package { name: "roundtrip", entry: "roundtrip.main", deps: [Dep { name: "mkvread" }, Dep { name: "mkvwrite" }, Dep { name: "mp4read" }] }' \
     > "$w/roundtrip/package.blood"
 (cd "$w" && "$blood" build roundtrip.main --release -o "$f/driver")

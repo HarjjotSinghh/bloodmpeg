@@ -16,7 +16,7 @@ workspace() {
     cp "$here"/src/*.blood "$w/av1enc/src/"
     sed "$2" "$here/native/svtav1.c" > "$w/av1enc/native/svtav1.c"
     cp "$here/tests/driver.blood.in" "$w/driver/driver.blood"
-    echo 'Workspace { toolchain: "0.0.21", members: ["av1enc", "driver"] }' > "$w/workspace.blood"
+    echo 'Workspace { toolchain: "0.0.26", members: ["av1enc", "driver"] }' > "$w/workspace.blood"
     echo 'Package { name: "driver", entry: "driver.main", deps: [Dep { name: "av1enc", allow_ffi: true }] }' \
         > "$w/driver/package.blood"
     (cd "$w" && "$blood" build driver.main --release -o "$w/run") > "$w/log" 2>&1 || { cat "$w/log"; return 1; }

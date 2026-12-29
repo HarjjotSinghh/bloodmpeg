@@ -67,7 +67,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 }
 EOF
-echo 'Workspace { toolchain: "0.0.21", members: ["webm", "opus", "opusdec", "sound", "convert", "avconvert"] }' > "$w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.26", members: ["webm", "opus", "opusdec", "sound", "convert", "avconvert"] }' > "$w/workspace.blood"
 for p in convert avconvert; do
     echo "Package { name: \"$p\", entry: \"$p.main\", deps: [Dep { name: \"webm\", allow_ffi: true }] }" > "$w/$p/package.blood"
 done
