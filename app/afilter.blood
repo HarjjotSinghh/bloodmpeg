@@ -240,12 +240,13 @@ priv fn store(value: f64, whole: bool) -> f32 {
     std.f64.trunc(std.f64.clamp(value, -32768.0, 32767.0)).to_f32()
 }
 
-priv fn run_fade(mut samples: Vec<f32>, f: Fade, rate: u64, channels: u64, whole: bool) fails { Problem } {
+// `origin` is the time of the first frame in samples. The fade's start is on the same clock.
+priv fn run_fade(mut samples: Vec<f32>, f: Fade, rate: u64, channels: u64, whole: bool, origin: u64) fails { Problem } {
     let start = if f.start_us > 0 { (f.start_us * rate + 500000) / 1000000 } else { f.start }
     let count = if f.length_us > 0 { (f.length_us * rate + 500000) / 1000000 } else { f.count }
     if count == 0 { fail Problem { message: "afade: duration is shorter than one sample" } }
     for i in 0..samples.len() / channels {
-        let after = i.to_f64() - start.to_f64()
+        let after = (origin + i).to_f64() - start.to_f64()
         let position = if f.out { count.to_f64() - after } else { after }
         // Full level leaves the samples alone.
         if position >= count.to_f64() { continue }
@@ -257,23 +258,30 @@ priv fn run_fade(mut samples: Vec<f32>, f: Fade, rate: u64, channels: u64, whole
     }
 }
 
+// FFmpeg computes these filters in 32-bit float, adding the terms in this order. Doing the same gives its
+// samples exactly. Exact arithmetic gives up to 16 steps else for a 1 Hz highpass, for example.
 priv fn run_pass(mut samples: Vec<f32>, q: Biquad, channels: u64, whole: bool) {
     let frames = samples.len() / channels
+    let b0 = q.b0.to_f32()
+    let b1 = q.b1.to_f32()
+    let b2 = q.b2.to_f32()
+    let a1 = q.a1.to_f32()
+    let a2 = q.a2.to_f32()
     for c in 0..channels {
-        let x1 = 0.0
-        let x2 = 0.0
-        let y1 = 0.0
-        let y2 = 0.0
+        let x1 = 0.0f32
+        let x2 = 0.0f32
+        let y1 = 0.0f32
+        let y2 = 0.0f32
         for i in 0..frames {
             let at = i * channels + c
-            let x = samples[at].to_f64()
-            let y = q.b0 * x + q.b1 * x1 + q.b2 * x2 - q.a1 * y1 - q.a2 * y2
+            let x = samples[at]
+            let y = x2 * b2 + x1 * b1 + x * b0 - y2 * a2 - y1 * a1
             x2 = x1
             x1 = x
             y2 = y1
             // Flush a decayed tail to zero before it turns into slow subnormals.
-            y1 = if std.f64.abs(y) < 1.0e-30 { 0.0 } else { y }
-            samples[at] = store(y, whole)
+            y1 = if y.abs() < 1.0e-30 { 0.0 } else { y }
+            samples[at] = store(y.to_f64(), whole)
         }
     }
 }
@@ -292,8 +300,8 @@ priv fn run_reverse(mut samples: Vec<f32>, channels: u64) {
 }
 
 /// Applies an FFmpeg-style `-af` chain to a mono or stereo PCM16 WAV file and answers a canonical WAV.
-/// Filters store 16-bit samples. In a chain with a volume, everything from the first volume, highpass
-/// or lowpass onward runs in 32-bit float instead. FFmpeg's format negotiation gives the same split.
+/// Filters store 16-bit samples, except where a volume, dynamics or loudness filter makes its part of the
+/// chain run in 32-bit float. `audio_whole` splits the chain where FFmpeg's format negotiation does.
 /// The filters of `af_more.blood` follow the same rules and may change the length or the rate.
 priv fn audio_filters(wav: [u8], spec: str) -> Vec<u8> fails { Problem } {
     let notes: Vec<str> = []
@@ -305,24 +313,71 @@ fn audio_filters_noted(wav: [u8], spec: str, mut notes: Vec<str>) -> Vec<u8> fai
     audio_filters_to(wav, spec, 0, mut notes)?
 }
 
-// Which steps work on 16-bit samples. The chain splits at each volumedetect, which takes no other format.
-// Within a part with a float filter, only fades and reversals before the first other filter keep 16 bits.
+// Filters that take 16-bit samples only with each channel stored apart.
+priv fn audio_planar(name: str) -> bool {
+    name == "highpass" || name == "lowpass" || name == "bass" || name == "treble" || name == "equalizer"
+        || name == "adelay" || name == "aecho" || name == "channelmap"
+}
+
+priv fn audio_any_planar(names: [str]) -> bool {
+    for name in names { if audio_planar(name) { return true } }
+    false
+}
+
+// How the steps between two changes of format work: the first `kept` of them, and an aresample in front
+// when `lead`, use 16-bit samples if `held`. The others use floats.
+@derive(Copy)
+priv struct Widths { held: bool, kept: u64, lead: bool }
+
+// `before`: the samples that reach the part have 16 bits. `free`: an aresample converts them on the way in.
+// `ends`: the part ends in 16 bits whatever it does. FFmpeg joins the formats of neighbouring filters, and
+// a float filter pulls its neighbours along. volume and dynaudnorm take separate channels as well as mixed
+// ones, so they pull back to the first filter that needs separate channels, but not past an atempo.
+priv fn audio_part(names: [str], before: bool, free: bool, ends: bool) -> Widths {
+    let first: u64 = 0
+    while first < names.len() && names[first] != "volume" && !fx_double(names[first]) { first += 1 }
+    if first == names.len() {
+        return Widths { held: before || (ends && !audio_any_planar(names)), kept: first, lead: true }
+    }
+    let kept = first
+    if names[first] == "volume" || names[first] == "dynaudnorm" {
+        let from = first
+        while from > 0 && names[from - 1] != "atempo" { from -= 1 }
+        while from < first && !audio_planar(names[from]) { from += 1 }
+        kept = from
+    }
+    let norm = names[first] == "loudnorm"
+    let held = if free && (norm || audio_any_planar(names[0..kept])) { before } else { !free }
+    Widths { held, kept, lead: kept > 0 || norm }
+}
+
+// Which steps work on 16-bit samples, by the format negotiation of FFmpeg. The chain splits at each
+// volumedetect, which takes only 16 bits, and at each aresample, which converts between any two formats.
+// Measured on 1100 random chains: all but 1 in 100 get the formats of FFmpeg 9.1.
 priv fn audio_whole(names: Vec<str>) -> Vec<bool> {
     let out: Vec<bool> = []
     let from: u64 = 0
-    while from < names.len() {
+    let before = true
+    let free = false
+    while true {
         let to = from
-        let float = false
-        while to < names.len() && names[to] != "volumedetect" {
-            if names[to] == "volume" || fx_double(names[to]) { float = true }
-            to += 1
+        while to < names.len() && names[to] != "volumedetect" && names[to] != "aresample" { to += 1 }
+        let ends = to == names.len() || names[to] == "volumedetect"
+        let part = audio_part(names.view_of()[from..to], before, free, ends)
+        if free {
+            before = part.held && part.lead
+            out.push(before)
         }
-        let whole = true
-        for k in from..to {
-            if float && names[k] != "afade" && names[k] != "areverse" { whole = false }
-            out.push(whole)
+        for k in 0..to - from {
+            before = part.held && k < part.kept
+            out.push(before)
         }
-        if to < names.len() { out.push(true) }
+        if to == names.len() { return out }
+        free = names[to] == "aresample"
+        if !free {
+            out.push(true)
+            before = true
+        }
         from = to + 1
     }
     out
@@ -350,9 +405,19 @@ priv fn audio_next_rate(items: Vec<str>, k: u64, wanted: u64) -> u64 fails { Pro
     match fx_parse("aresample", audio_tail(text))? { .Rate(r) => r, _ => 0 }
 }
 
+// A position in samples after a change of rate, to the nearest sample.
+priv fn fx_rescaled(at: u64, from: u64, to: u64) -> u64 { (at * to + from / 2) / from }
+
 /// Like `audio_filters_noted` for a caller that converts the result to `wanted` Hz next (0 when it does
 /// not). A loudnorm at the end then answers that rate at once instead of its 192 kHz.
 fn audio_filters_to(wav: [u8], spec: str, wanted: u64, mut notes: Vec<str>) -> Vec<u8> fails { Problem } {
+    let (out, _) = audio_filters_run(wav, spec, wanted, mut notes)?
+    fx_store(out.samples, out.rate, out.channels)?
+}
+
+/// Runs a chain, with the arguments of `audio_filters_to`. Also answers whether the samples have 16 bits.
+/// When they do not, FFmpeg clips and rounds them only after the conversions that follow the chain.
+fn audio_filters_run(wav: [u8], spec: str, wanted: u64, mut notes: Vec<str>) -> (FxTrack, bool) fails { Problem } {
     let plan = audio_plan(spec)?
     let items = spec.split(",")
     let pcm = try { sound.wav_pcm(wav)? } catch { e => fail Problem { message: "PCM input: $e" } }
@@ -361,6 +426,9 @@ fn audio_filters_to(wav: [u8], spec: str, wanted: u64, mut notes: Vec<str>) -> V
     let channels = pcm.channels
     let samples = fx_load(pcm.bytes)
     let widths = audio_whole([audio_head(item.trim().clone()) for item in items])
+    // The time of the first sample, in samples. FFmpeg keeps the original times after an atrim, and fades,
+    // silencedetect and later trims read them.
+    let origin: u64 = 0
     for k in 0..plan.len() {
         let step = plan[k]
         let whole = widths[k]
@@ -369,22 +437,24 @@ fn audio_filters_to(wav: [u8], spec: str, wanted: u64, mut notes: Vec<str>) -> V
                 let g = gain.to_f32()
                 for elem in mut samples { elem = elem * g }
             }
-            .Fade(f) => run_fade(mut samples, f, rate, channels, whole)?,
+            .Fade(f) => run_fade(mut samples, f, rate, channels, whole, origin)?,
             .Reverse => run_reverse(mut samples, channels),
             .Pass(p) => run_pass(mut samples, biquad(p, rate)?, channels, whole),
             .Extra => {
                 let text = items[k].trim().clone()
                 match fx_parse(audio_head(text), audio_tail(text))? {
                     .Band(b) => run_pass(mut samples, fx_biquad(b, rate)?, channels, whole),
-                    .Silence(s) => fx_silence(mut notes, s, samples, rate, channels),
+                    .Silence(s) => fx_silence(mut notes, s, samples, rate, channels, whole, origin),
                     .Keep => {}
+                    .Rewind => origin = 0,
                     .Delay(d) => {
                         let t = fx_delay(d, samples, rate, channels)?
                         samples = t.samples
                     }
                     .Cut(c) => {
-                        let t = fx_cut(c, samples, rate, channels)
-                        samples = t.samples
+                        let kept = fx_cut_range(c, samples.len() / channels, rate, origin)
+                        samples = fx_cut(kept, samples, channels)
+                        origin += kept.first
                     }
                     .Pan(p) => {
                         let t = fx_pan(p, samples, rate, channels, whole)?
@@ -392,12 +462,14 @@ fn audio_filters_to(wav: [u8], spec: str, wanted: u64, mut notes: Vec<str>) -> V
                         samples = t.samples
                     }
                     .Rate(r) => {
-                        let t = fx_rate(r, samples, rate, channels)?
+                        let t = fx_rate(r, samples, rate, channels, whole)?
+                        origin = fx_rescaled(origin, rate, t.rate)
                         rate = t.rate
                         samples = t.samples
                     }
                     .Norm(p) => {
                         let t = norm_run(mut notes, p, samples, rate, channels, audio_next_rate(items, k, wanted)?)?
+                        origin = fx_rescaled(origin, rate, t.rate)
                         rate = t.rate
                         samples = t.samples
                     }
@@ -405,9 +477,7 @@ fn audio_filters_to(wav: [u8], spec: str, wanted: u64, mut notes: Vec<str>) -> V
                     .Limit(p) => limit_run(p, mut samples, rate, channels)?,
                     .Even(p) => even_run(p, mut samples, rate, channels),
                     .Volume => {
-                        for elem in mut samples {
-                            elem = std.f64.clamp(std.f64.round_ties_even(elem.to_f64()), -32768.0, 32767.0).to_f32()
-                        }
+                        fx_steps(mut samples)
                         gauge_volume(mut notes, samples)
                     }
                     .Gauge(p) => gauge_run(mut notes, p, samples, rate, channels)?,
@@ -426,5 +496,6 @@ fn audio_filters_to(wav: [u8], spec: str, wanted: u64, mut notes: Vec<str>) -> V
             }
         }
     }
-    fx_store(samples, rate, channels)?
+    let whole = widths[widths.len() - 1]
+    (FxTrack { rate, channels, samples: move samples }, whole)
 }

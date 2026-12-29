@@ -98,8 +98,11 @@ def outputs(source, spec):
 
 def compare(source, spec, tolerance=1):
     m, t = outputs(source, spec)
-    worst = max(abs(x - y) for x, y in zip(m, t))
+    apart = [abs(x - y) for x, y in zip(m, t) if x != y]
+    worst = max(apart, default=0)
     assert worst <= tolerance, (source.name, spec, "worst difference", worst, "allowed", tolerance)
+    # A difference of one is a value close to the middle between two steps, so it has to be rare.
+    assert len(apart) <= len(m) // 100, (source.name, spec, "samples that differ", len(apart), "of", len(m))
 
 
 def all_of(name, sources, bodies, tolerance=1):
@@ -159,7 +162,7 @@ def edits():
             f"{quiet}:stop_threshold=0.02:stop_mode=any", "stop_periods=2:stop_duration=0.2:stop_threshold=0.01",
             f"{quiet}:stop_threshold=-40dB:detection=peak", f"{quiet}:stop_threshold=-40dB:detection=avg",
             f"{quiet}:stop_threshold=-40dB:detection=dev", f"{quiet}:stop_threshold=0.01:window=0"], 0)
-        + all_of("aecho", ["d.wav", "m.wav"], ["", "0.6:0.3:1000:0.3", "0.8:0.9:40|75.5:0.4|0.3"])
+        + all_of("aecho", ["d.wav", "m.wav"], ["", "0.6:0.3:1000:0.3", "0.6:0.3:3050:0.3", "0.8:0.9:40|75.5:0.4|0.3"])
         + all_of("anull", ["d.wav", "m.wav"], [""], 0)
         + all_of("channelmap", ["d.wav"], ["1|0", "map=FR-FL|FL-FR:channel_layout=stereo"], 0)
         + all_of("channelmap", ["m.wav"], ["0", "0|0"], 0))
@@ -280,7 +283,7 @@ def refusals():
         ("silenceremove=detection=median", "silenceremove"), ("silenceremove=detection=ptp", "silenceremove"),
         ("silenceremove=window=99999999", "silenceremove"), ("aecho=0.6:0.3:1000|500:0.5", "aecho"),
         ("aecho=0.6:0.3:0:0.5", "aecho"), ("aecho=0.6:0.3:90001:0.5", "aecho"), ("aecho=2", "aecho"),
-        ("channelmap=5", "channelmap"), ("channelmap=map=FC-FL", "channelmap"), ("ebur128=video=1", "ebur128"),
+        ("channelmap", "channelmap"), ("channelmap=5", "channelmap"), ("channelmap=map=FC-FL", "channelmap"), ("ebur128=video=1", "ebur128"),
         ("ebur128=nosuch=1", "ebur128"), ("volumedetect=x=1", "volumedetect"), ("anull=1", "anull"),
         ("silenceremove=1:0:0.99", "no audio samples"),
     ]
