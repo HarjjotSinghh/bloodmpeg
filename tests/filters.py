@@ -258,6 +258,28 @@ def check_graph_quoting():
     print(f"PASS {len(GRAPH_QUOTING)} quoted filter graphs match FFmpeg, {len(GRAPH_QUOTING_REFUSALS)} refused")
 
 
+# H.264 pictures have their chroma samples at the left of each pair, where y4m has them in the
+# centre, so the scaler takes other chroma weights. Luma does not depend on it.
+FILM_SCALES = [("scale=160:120", 4), ("scale=48:32", 4), ("scale=160:120:flags=bilinear", 4),
+               ("scale=64:64:flags=neighbor", 0), ("hflip,scale=128:96", 4), ("fps=5,scale=160:120", 4),
+               ("scale=128:64,trim=end_frame=2", 4)]
+
+
+def check_film_scales():
+    """The chroma of H.264 pictures sits at the left. Within 4 of FFmpeg, and at least 55 dB."""
+    film = work / "film.mp4"
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10", "-frames:v", "5", "-pix_fmt", "yuv420p",
+           "-c:v", "libx264", "-bf", "0", str(film))
+    failures = []
+    for spec, limit in FILM_SCALES:
+        want, got = raw(film, spec), bmpeg_raw(film, spec)
+        worst, psnr = compare(got, want)
+        if worst > limit or psnr < 55:
+            failures.append((spec, worst, round(psnr, 1)))
+    assert not failures, failures
+    print(f"PASS {len(FILM_SCALES)} scales of an H.264 film")
+
+
 def main():
     worst_by_kind = {}
     count = skipped = 0
@@ -298,4 +320,5 @@ def main():
 
 
 main()
+check_film_scales()
 check_graph_quoting()
