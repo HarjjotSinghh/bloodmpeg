@@ -32,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 }
 EOF
 if [ -d "$root/.blood/pkgs" ]; then cp -R "$root/.blood/pkgs" "$f/w/.blood/"; fi
-echo 'Workspace { toolchain: "0.0.21", members: ["opus", "opusdec", "sound", "opusconvert"] }' > "$f/w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.26", members: ["opus", "opusdec", "sound", "opusconvert"] }' > "$f/w/workspace.blood"
 echo 'Package { name: "opusconvert", entry: "opusconvert.main", deps: [Dep { name: "opus", allow_ffi: true }] }' \
     > "$f/w/opusconvert/package.blood"
 (cd "$f/w" && "$blood" pkg fetch && "$blood" build opusconvert.main --release -o "$f/convert")

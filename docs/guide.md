@@ -6,7 +6,7 @@ The software video codecs, AAC, AC-3, Vorbis and ALAC, container handling and st
 
 ## Build and test
 
-Use [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) with a working native toolchain. Tested on macOS arm64 with Xcode Command Line Tools, and on x86-64 Debian sid with the packages in [the CI workflow](../.github/workflows/ci.yml). Make uses the local compiler if present, otherwise it looks for `blood` on PATH. Make runs `blood pkg fetch` before checking the code. The first build needs network access to download the two packages pinned in the workspace lockfile.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with a working native toolchain. Tested on macOS arm64 with Xcode Command Line Tools, and on x86-64 Debian sid with the packages in [the CI workflow](../.github/workflows/ci.yml). Make uses the local compiler if present, otherwise it looks for `blood` on PATH. Make runs `blood pkg fetch` before checking the code. The first build needs network access to download the two packages pinned in the workspace lockfile.
 
 ```sh
 make build

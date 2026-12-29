@@ -17,7 +17,7 @@ cp "$here/package.blood" "$w/vtdec/"
 cp "$here/src/vtdec.blood" "$here/src/vtdec_tests.blood" "$w/vtdec/src/"
 cp "$here/c/vtdec.c" "$w/vtdec/c/"
 cp "$here/tests/decode.blood.in" "$w/decode/decode.blood"
-echo 'Workspace { toolchain: "0.0.21", members: ["mp4read", "vtdec", "decode"] }' > "$w/workspace.blood"
+echo 'Workspace { toolchain: "0.0.26", members: ["mp4read", "vtdec", "decode"] }' > "$w/workspace.blood"
 echo 'Package { name: "decode", entry: "decode.main", deps: [Dep { name: "mp4read" }, Dep { name: "vtdec", allow_ffi: true }] }' \
     > "$w/decode/package.blood"
 (cd "$w" && "$blood" check && "$blood" test vtdec && "$blood" build decode.main --release -o "$f/driver")
