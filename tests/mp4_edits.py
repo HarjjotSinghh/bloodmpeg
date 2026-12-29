@@ -187,6 +187,29 @@ def matrix(path):
     return data[at + 44:at + 80]
 
 
+def check_twice(work, src):
+    """Of two pictures that FFmpeg shows at the same time only the last one plays, and all others keep
+    their times. FFmpeg writes such files now and then with `-movflags frag_every_frame` and B-frames.
+    Its own encoder plays both and everything after them a frame late. A copy keeps both."""
+    data = src.read_bytes()
+    at = data.index(b"ctts")
+    entries = [struct.unpack_from(">II", data, at + 12 + 8 * i) for i in range(struct.unpack_from(">I", data, at + 8)[0])]
+    for name, n in (("early", 0), ("middle", 7), ("late", len(entries) - 9)):
+        n = next(i for i in range(n, len(entries)) if entries[i][0] == 1)
+        twice = bytearray(data)
+        struct.pack_into(">I", twice, at + 16 + 8 * n, entries[n][1] + 512)
+        path = work / f"twice_{name}.mp4"
+        path.write_bytes(twice)
+        pictures = shown(path)
+        want = list(dict(pictures).items())
+        assert len(want) == len(pictures) - 1, "the fixture has no two pictures at the same time"
+        out, copy = work / f"twice_{name}.mkv", work / f"twice_{name}_copy.mp4"
+        bmpeg("-i", str(path), "-c:v", "ffv1", "-an", str(out))
+        near(shown(out), want)
+        bmpeg("-i", str(path), "-c", "copy", str(copy))
+        assert shown(copy) == pictures, "a copy lost a picture"
+
+
 def check_damaged(work, src):
     """Edit lists with impossible numbers end in a message or a file, and never in a crash."""
     end = 1 << 31
@@ -212,6 +235,7 @@ def tests(work):
     yield "FFmpeg HEVC cut read back", lambda: check_foreign(work, hevc, "hevc")
     yield "tracks that start late", lambda: check_late(work, src)
     yield "turned pictures", lambda: check_turns(work, src)
+    yield "two pictures at the same time", lambda: check_twice(work, src)
     yield "damaged edit lists", lambda: check_damaged(work, src)
 
 
