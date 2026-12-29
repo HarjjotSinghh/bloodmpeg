@@ -34,6 +34,8 @@ This is a prototype for trusted files, and it covers part of FFmpeg. H.264 decod
 
 These two-second jobs include startup. [See the checks and raw timings](docs/benchmarks.md) or run `make benchmark` on your machine.
 
+Longer jobs look different. On 720p and 1080p video, FFmpeg decodes about 2 to 6 times faster and x264 encodes several times faster. Copying MP4 to MKV is still much faster in bmpeg, and encoding five minutes of WAV to AAC or FLAC is level or faster.
+
 ## Build
 
 bmpeg is tested on Apple silicon Macs and on x86-64 Linux (Debian sid). Install [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and a C compiler:
