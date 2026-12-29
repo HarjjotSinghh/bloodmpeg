@@ -301,6 +301,19 @@ def hostile():
         finishes(f"damaged_cut_{i}", good[:at], ".hevc")
         at = len(movie) * (i + 1) // 9
         finishes(f"damaged_movie_{i}", movie[:at] + bytes(b ^ 0x5A for b in movie[at:at + 9]) + movie[at + 9:], ".mp4")
+    # Damage behind the last wanted picture is no failure, however far ahead the decoder ran.
+    pictures = units(make("ahead.hevc", frames=12, size="320x240", x265="bframes=0:keyint=1", pix="yuv420p").read_bytes())
+    slices = [i for i, u in enumerate(pictures) if u[0] >> 1 < 32]
+    ahead = work / "ahead_damaged.hevc"
+    ahead.write_bytes(b"".join(b"\0\0\0\1" + (u[:4] if i == slices[6] else u) for i, u in enumerate(pictures)))
+
+    def stops_before_damage():
+        assert run("-i", ahead, work / "ahead_all.mp4").returncode != 0, "the damage was not noticed"
+        for _ in range(20):
+            clip = convert(ahead, "ahead.mp4", "-t", "0.16")
+            assert len(times_of(clip, "v:0")) == 4, "wrong number of pictures"
+
+    case("damaged_behind_the_end", stops_before_damage)
     # Parameter sets of another picture between two slices of one picture.
     other = units(make("other.hevc", frames=1, size="640x480", x265="ctu=16", pix="yuv420p").read_bytes())
     sets = [u for u in other if u[0] >> 1 in (33, 34)]
