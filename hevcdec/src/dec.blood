@@ -15,6 +15,11 @@ const F_SKIP: u8 = 128
 /// The most pictures held for reference at once, plus the one being decoded.
 const DPB_SLOTS: u64 = 17
 
+/// The most luma samples of all kept reference pictures, and of all pictures waiting for output: six
+/// pictures of the largest size. Every level allows less than that, and the limit keeps a small
+/// damaged stream from claiming gigabytes.
+const HELD_LUMA: u64 = 6 * MAX_SIDE * MAX_SIDE
+
 /// Entries per coding tree block in `Dec.sao`: six per colour component.
 const SAO_STRIDE: u64 = 18
 
@@ -38,7 +43,8 @@ struct Dec {
     // Set once the luma of a block is reconstructed. Equal tags mean the samples can be predicted from.
     done: Vec<u32> = []
     mode: Vec<u8> = []
-    qpy: Vec<u8> = []
+    // The luma quantizer, below zero only in deep video.
+    qpy: Vec<i8> = []
     depth: Vec<u8> = []
     flags: Vec<u8> = []
     ctbs_w: u64 = 0
@@ -55,17 +61,22 @@ struct Dec {
     ts_to_rs: Vec<u64> = []
     tile_of: Vec<u64> = []
     scans: Vec<u8> = []
-    dct: Vec<i64> = []
-    coef: Vec<i64> = []
-    tmp: Vec<i64> = []
-    /// Positions and values of the nonzero inputs of one transform line.
-    nzk: Vec<u64> = []
-    nzv: Vec<i64> = []
-    refs: Vec<i64> = []
-    filt: Vec<i64> = []
-    ang: Vec<i64> = []
-    avl: Vec<u8> = []
-    csbf: Vec<u8> = []
+    dct: Vec<i16> = []
+    coef: Vec<i16> = []
+    tmp: Vec<i16> = []
+    /// Sums over the even and the odd inputs of one transform line.
+    even: Vec<i32> = []
+    odd: Vec<i32> = []
+    /// Contexts of sig_coeff_flag, see `sig_table`.
+    sigs: Vec<u8> = []
+    /// The bit depth of the samples. Video deeper than 8 bits is `deep`: its samples are in `wide`,
+    /// laid out like `planes`, and `planes` is empty.
+    bits: u64 = 8
+    deep: bool = false
+    wide: Vec<u16> = []
+    refs: Vec<u16> = []
+    filt: Vec<u16> = []
+    ang: Vec<u16> = []
     sigp: Vec<u64> = []
     pflag: Vec<u64> = []
     lev: Vec<i64> = []
@@ -116,25 +127,28 @@ struct Dec {
     cand: Vec<i64> = []
     pu: Vec<i64> = []
     geo: Vec<i64> = []
-    pred0: Vec<i64> = []
-    pred1: Vec<i64> = []
-    src: Vec<i64> = []
-    mtmp: Vec<i64> = []
+    pred0: Vec<i16> = []
+    pred1: Vec<i16> = []
+    mtmp: Vec<i16> = []
+    win: Vec<u8> = []
+    win_wide: Vec<u16> = []
+    /// The deblocked picture while sample adaptive offset rewrites it.
+    copy: Vec<u8> = []
+    copy_wide: Vec<u16> = []
 }
 
 fn Dec.new() -> Dec {
     Dec {
         scans: all_scans()
         dct: dct_matrix()
-        coef: Vec.filled<i64>(1024, 0)
-        tmp: Vec.filled<i64>(1024, 0)
-        nzk: Vec.filled<u64>(32, 0)
-        nzv: Vec.filled<i64>(32, 0)
-        refs: Vec.filled<i64>(129, 0)
-        filt: Vec.filled<i64>(129, 0)
-        ang: Vec.filled<i64>(160, 0)
-        avl: Vec.filled<u8>(129, 0)
-        csbf: Vec.filled<u8>(64, 0)
+        coef: Vec.filled<i16>(1024, 0)
+        tmp: Vec.filled<i16>(1024, 0)
+        even: Vec.filled<i32>(32, 0)
+        odd: Vec.filled<i32>(32, 0)
+        sigs: sig_table(all_scans())
+        refs: Vec.filled<u16>(129, 0)
+        filt: Vec.filled<u16>(129, 0)
+        ang: Vec.filled<u16>(160, 0)
         sigp: Vec.filled<u64>(16, 0)
         pflag: Vec.filled<u64>(4, 0)
         lev: Vec.filled<i64>(16, 0)
@@ -146,10 +160,10 @@ fn Dec.new() -> Dec {
         pu: Vec.filled<i64>(8, 0)
         geo: Vec.filled<i64>(8, 0)
         rps_cnt: Vec.filled<u64>(3, 0)
-        pred0: Vec.filled<i64>(4096, 0)
-        pred1: Vec.filled<i64>(4096, 0)
-        src: Vec.filled<i64>(80 * 80, 0)
-        mtmp: Vec.filled<i64>(80 * 64, 0)
+        pred0: Vec.filled<i16>(MC_ROW * 64, 0)
+        pred1: Vec.filled<i16>(MC_ROW * 64, 0)
+        win: Vec.filled<u8>(MC_WINDOW * 71, 0)
+        mtmp: Vec.filled<i16>(MC_ROW * 71, 0)
     }
 }
 
@@ -161,6 +175,10 @@ fn Dec.base(d: Dec, c: u64) -> u64 {
 
 @inline
 fn Dec.stride(d: Dec, c: u64) -> u64 { if c == 0 { d.w } else { d.cw } }
+
+/// The largest sample value.
+@inline
+fn Dec.top(d: Dec) -> i32 { (1i32 << d.bits.to_i32()) - 1 }
 
 /// Boundaries of the tiles along one axis, in coding tree blocks: `count + 1` values from 0 to
 /// `total`. A non-uniform layout gives all but the last size.
@@ -211,8 +229,10 @@ fn Dec.layout(mut d: Dec) fails { Error } {
 
 /// Prepares for a new picture with these parameter sets.
 fn Dec.start(mut d: Dec, sps: Sps, pps: Pps) fails { Error } {
-    let same = d.w == sps.width && d.h == sps.height && d.sps.log2_ctb == sps.log2_ctb && d.tag.len() > 0
-    if d.w != sps.width || d.h != sps.height { d.dpb = new_dpb() }
+    let same = d.w == sps.width && d.h == sps.height && d.bits == sps.bits && d.sps.log2_ctb == sps.log2_ctb && d.tag.len() > 0
+    if d.w != sps.width || d.h != sps.height || d.bits != sps.bits { d.dpb = new_dpb() }
+    d.bits = sps.bits
+    d.deep = sps.bits > 8
     d.sps = sps.clone()
     d.pps = pps.clone()
     d.slices = []
@@ -239,7 +259,7 @@ fn Dec.start(mut d: Dec, sps: Sps, pps: Pps) fails { Error } {
         d.tag = Vec.filled<u32>(cells, 0)
         d.done = Vec.filled<u32>(cells, 0)
         d.mode = Vec.filled<u8>(cells, 1)
-        d.qpy = Vec.filled<u8>(cells, 0)
+        d.qpy = Vec.filled<i8>(cells, 0)
         d.depth = Vec.filled<u8>(cells, 0)
         d.flags = Vec.filled<u8>(cells, 0)
         d.ctb_slice = Vec.filled<u64>(n, 0)
@@ -251,5 +271,8 @@ fn Dec.start(mut d: Dec, sps: Sps, pps: Pps) fails { Error } {
     }
     // A picture swapped into the reference buffer leaves an empty or old plane buffer behind.
     let need = d.w * d.h + 2 * d.cw * d.ch
-    if d.planes.len() != need { d.planes = Vec.filled<u8>(need, 0) }
+    let narrow = if d.deep { 0 } else { need }
+    if d.planes.len() != narrow { d.planes = Vec.filled<u8>(narrow, 0) }
+    if d.wide.len() != need - narrow { d.wide = Vec.filled<u16>(need - narrow, 0) }
+    if d.deep && d.win_wide.len() == 0 { d.win_wide = Vec.filled<u16>(MC_WINDOW * 71, 0) }
 }

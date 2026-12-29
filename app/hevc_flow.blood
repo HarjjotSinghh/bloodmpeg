@@ -1,0 +1,475 @@
+namespace app
+
+// HEVC from any container through the filters and encoders, one picture at a time. Every road in
+// (raw stream, MP4, MOV, Matroska, transport stream) becomes a `HevcFlow`: access units in decode
+// order, each with the time its picture shows. The decoder in Blood hands the pictures out in display
+// order, and each goes to the shared `Sink` before the next one is decoded, so only the coded input,
+// the encoded output and the decoder's own pictures are in memory.
+//
+// 10-bit video is converted to 8 bits for the filters and encoders. Only Y4M output without filters
+// keeps 10 bits.
+//
+// Limits: 4:2:0 with 8 or 10 bits, one picture size, 256 MiB of coded input, 4000000 frames.
+
+/// The most seconds a stream may show, about 115 days. Nanosecond times then stay far from overflow.
+const HEVC_FLOW_SECONDS: u64 = 10000000
+
+/// Coded HEVC with the time of each picture.
+struct HevcFlow {
+    /// Parameter sets that stand outside the access units, each behind its length.
+    sets: Vec<u8>
+    /// The size in bytes of the length before each NAL unit.
+    prefix: u64
+    /// Access units in decode order, each NAL unit behind its length.
+    packets: Vec<Vec<u8>>
+    /// When each access unit shows, in nanoseconds. Before zero means that the edit list cuts it off.
+    /// Empty for a stream without times, which runs at `rate_num / rate_den` frames per second.
+    times: Vec<i64>
+    rate_num: u64
+    rate_den: u64
+    /// The usual duration of a frame.
+    frame_ns: u64
+    /// Frames from this time on are cut off by the edit list, or zero.
+    end_ns: i64
+}
+
+/// `ticks` of a clock of `scale` in nanoseconds, rounded down.
+priv fn hevc_flow_ns(ticks: i64, scale: u64) -> i64 fails { Problem } {
+    let size = if ticks < 0 { 0 - ticks } else { ticks }.to_u64()
+    if scale == 0 || scale > 0xFFFFFFFF || size / scale > HEVC_FLOW_SECONDS {
+        fail Problem { message: "HEVC times do not fit" }
+    }
+    let ns = (size / scale * 1000000000 + size % scale * 1000000000 / scale).to_i64()
+    if ticks < 0 { 0 - ns } else { ns }
+}
+
+/// The frames of an MP4 or Matroska track. `step` is the usual frame duration in nanoseconds, or zero
+/// to take the most common step between shown times.
+priv fn hevc_flow_movie(move video: mp4write.HevcVideo, step: u64) -> HevcFlow fails { Problem } {
+    let n = video.packets.len()
+    let ticks: Vec<i64> = Vec.with_capacity<i64>(n)
+    let now = video.wait.to_i64() - video.from.to_i64()
+    let low = std.i64.MAX
+    for i in 0..n {
+        ticks.push(now + video.offsets[i])
+        low = std.num.min(low, ticks[i])
+        now += video.deltas[i].to_i64()
+    }
+    let times: Vec<i64> = Vec.with_capacity<i64>(n)
+    for t in ticks { times.push(hevc_flow_ns(t, video.scale)?) }
+    let frame_ns = step
+    if frame_ns == 0 {
+        let shown: Vec<u64> = [(t - low).to_u64() for t in ticks]
+        let usual = ts_in_step(shown)
+        frame_ns = if usual == 0 { 40000000 } else { hevc_flow_ns(usual.to_i64(), video.scale)?.to_u64() }
+    }
+    let end_ns = hevc_flow_ns((video.wait + video.length).to_i64(), video.scale)?
+    if video.config.len() < 23 { fail Problem { message: "HEVC: cut decoder configuration" } }
+    let prefix = (video.config[21] & 3).to_u64() + 1
+    HevcFlow { sets: hevc_flow_sets(video.config, prefix)?, prefix, packets: std.mem.replace(mut video.packets, []), times,
+        rate_num: 25, rate_den: 1, frame_ns: std.num.max(1, frame_ns), end_ns }
+}
+
+/// The access units of an Annex B stream, each NAL unit behind four bytes of length. Everything
+/// between two pictures goes with the second, except for what only ends the first.
+priv fn hevc_flow_split(data: [u8]) -> Vec<Vec<u8>> fails { Problem } {
+    let nals = try { hevcdec.split(data)? } catch { hevcdec.Error { reason } => fail Problem { message: "HEVC: $reason" } }
+    let out: Vec<Vec<u8>> = []
+    let unit: Vec<u8> = []
+    let sliced = false
+    for n in nals {
+        let first = hevcdec.first_in_picture(data, n)
+        // Kinds 36 to 38 end or fill a sequence, and 40 is a message that follows its picture.
+        let trails = (n.kind < 32 && !first) || (n.kind >= 36 && n.kind <= 38) || n.kind == 40
+        if sliced && !trails {
+            out.push(std.mem.replace(mut unit, []))
+            sliced = false
+        }
+        let size = n.end - n.start
+        for shift in [24u64, 16, 8, 0] { unit.push((size >> shift).to_u8()) }
+        unit.push_bytes(data[n.start..n.end])
+        sliced = sliced || first
+    }
+    if out.is_empty() || sliced { out.push(move unit) } else { out[out.len() - 1].push_bytes(unit) }
+    if out.len() > HMUX_MAX_FRAMES { fail Problem { message: "HEVC: more than 4000000 frames" } }
+    out
+}
+
+/// Picks the samples out of an MP4 file and converts them, with its AAC audio unless `-an` says no or
+/// `extra` holds the audio. Returns `.None` when the file holds no HEVC, and then leaves `extra` alone.
+fn hevc_flow_mp4(data: [u8], o: Options, mut extra: Option<mp4read.Audio>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
+    fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let .Some(video) = hmux_read(data)? else { return .None }
+    let .Some(track) = hevc_track(data)? else { return .None }
+    hevc_check_picture(data, track)?
+    let source: Option<mp4read.Audio> = .None
+    if !o.no_audio && extra.is_none() {
+        match try mp4read.extract_audio(data) {
+            .Ok(a) => { source = .Some(a) },
+            .Err(mp4read.Error { reason, .. }) => {
+                if reason != "no audio track" { fail Problem { message: "HEVC audio: $reason" } }
+            }
+        }
+    }
+    let audio = select_audio(o, source.take(), extra.take())?
+    .Some(hevc_flow_run(hevc_flow_movie(move video, 0)?, o, move audio)?)
+}
+
+/// Converts an Annex B stream, which runs at the rate it claims or at 25 frames per second.
+fn hevc_flow_raw(data: [u8], o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
+    fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let audio = select_audio(o, .None, move extra)?
+    let flow = HevcFlow { sets: [], prefix: 4, packets: hevc_flow_split(data)?, times: [], rate_num: 25, rate_den: 1,
+        frame_ns: 40000000, end_ns: 0 }
+    hevc_flow_run(move flow, o, move audio)?
+}
+
+/// Converts the HEVC track `v` of a Matroska file with the audio that `o` picks, or `extra`.
+fn hevc_flow_mkv(m: mkvread.Mkv, v: u64, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
+    fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let video = mkv_hevc_video(m, v)?
+    let a: Option<u64> = if o.no_audio || extra.is_some() { .None } else { mkv_pick_one(m, o)? }
+    let source: Option<mp4read.Audio> = .None
+    if a is .Some(i) { source = .Some(mkv_audio(m, i)?) }
+    let audio = select_audio(o, source.take(), move extra)?
+    let shown: Vec<u64> = [mkv_ms(f.time_ns) for f in m.tracks[v].frames]
+    let step = mkv_frame_ns(m.tracks[v], shown)
+    hevc_flow_run(hevc_flow_movie(move video, step)?, o, move audio)?
+}
+
+/// Converts the HEVC of a transport stream on its own stamps, with its AAC unless `-an` says no or
+/// `extra` holds the audio. Time zero is the first stamp of either.
+fn hevc_flow_ts(raw: TsInRaw, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
+    fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let packets = hevc_flow_split(raw.annexb)?
+    let n = packets.len()
+    if n != raw.pts.len() { fail Problem { message: "HEVC: PES packets do not match the access units" } }
+    let pts = raw.pts
+    let origin = pts[0]
+    for t in pts { origin = std.num.min(origin, t) }
+    if !raw.sound.starts.is_empty() { origin = std.num.min(origin, raw.sound.starts[0]) }
+    let source: Option<mp4read.Audio> =
+        if o.no_audio || extra.is_some() { .None } else { ts_in_sound_track(raw.sound, origin) }
+    let audio = select_audio(o, source.take(), move extra)?
+    let times: Vec<i64> = Vec.with_capacity<i64>(n)
+    for t in pts { times.push(hevc_flow_ns(t.to_i64() - origin.to_i64(), 90000)?) }
+    let step = ts_in_step(pts)
+    let frame_ns: u64 = if step == 0 { 40000000 } else { hevc_flow_ns(step.to_i64(), 90000)?.to_u64() }
+    let flow = HevcFlow { sets: [], prefix: 4, packets, times, rate_num: 25, rate_den: 1,
+        frame_ns: std.num.max(1, frame_ns), end_ns: 0 }
+    hevc_flow_run(move flow, o, move audio)?
+}
+
+/// The access units of a `HevcFlow` on their way through the decoder.
+struct HevcPump {
+    decoder: hevcdec.Decoder
+    /// The next access unit to decode.
+    next: u64
+    done: bool
+    /// Pictures shown so far.
+    shown: u64
+    /// The access unit decoding started at.
+    start: u64
+    /// The times belong to the pictures in the order they are shown, not to their access units.
+    by_count: bool
+}
+
+/// Decodes one access unit, whose picture gets the tag `tag`, or only its parameter sets.
+priv fn HevcPump.feed(mut p: HevcPump, packet: [u8], prefix: u64, tag: u64, only_sets: bool) fails { Problem } {
+    let at: u64 = 0
+    while at < packet.len() {
+        if packet.len() - at < prefix { fail Problem { message: "HEVC frame $tag: cut NAL unit" } }
+        let size: u64 = 0
+        for i in 0..prefix { size = size << 8 | packet[at + i].to_u64() }
+        at += prefix
+        if size > packet.len() - at { fail Problem { message: "HEVC frame $tag: cut NAL unit" } }
+        let sets = size > 0 && packet[at] >> 1 >= 32 && packet[at] >> 1 <= 34
+        if only_sets && !sets {
+            at += size
+            continue
+        }
+        try { p.decoder.unit(packet[at..at + size], tag)? }
+        catch { hevcdec.Error { reason } => fail Problem { message: "HEVC: $reason" } }
+        at += size
+    }
+}
+
+/// The next picture in display order, or `.None` after the last one.
+priv fn HevcPump.picture(mut p: HevcPump, flow: HevcFlow) -> Option<hevcdec.Picture> fails { Problem } {
+    while true {
+        if p.decoder.take() is .Some(shown) {
+            p.shown += 1
+            return .Some(move shown)
+        }
+        if p.done { return .None }
+        if p.next < flow.packets.len() {
+            p.next += 1
+            p.feed(flow.packets[p.next - 1], flow.prefix, p.next - 1, false)?
+        } else {
+            p.done = true
+            try { p.decoder.finish()? } catch { hevcdec.Error { reason } => fail Problem { message: "HEVC: $reason" } }
+        }
+    }
+    .None
+}
+
+/// When the picture just taken shows.
+priv fn HevcPump.time(p: HevcPump, flow: HevcFlow, tag: u64) -> i64 {
+    if flow.times.is_empty() { return flow.count_ns(p.shown - 1) }
+    if p.by_count { return flow.times[std.num.min(p.start + p.shown, flow.times.len()) - 1] }
+    flow.times[tag]
+}
+
+/// Whether the times only rise in decode order. Then no picture is reordered, or the file was written
+/// from a stream without times and holds decode times only (FFmpeg does this with `-c copy`). In both
+/// cases the pictures take the times one after another as they are shown.
+priv fn hevc_flow_rises(times: [i64]) -> bool {
+    if times.is_empty() { return false }
+    for i in 1..times.len() {
+        if times[i] <= times[i - 1] { return false }
+    }
+    true
+}
+
+/// When picture `i` of a stream without times shows. `i` is at most 4000000, so nothing overflows.
+priv fn HevcFlow.count_ns(f: HevcFlow, i: u64) -> i64 {
+    let ticks = i * f.rate_den
+    (ticks / f.rate_num * 1000000000 + ticks % f.rate_num * 1000000000 / f.rate_num).to_i64()
+}
+
+/// The parameter sets of a HEVCDecoderConfigurationRecord, each behind a length of `prefix` bytes.
+priv fn hevc_flow_sets(config: [u8], prefix: u64) -> Vec<u8> fails { Problem } {
+    let out: Vec<u8> = []
+    let at: u64 = 23
+    for _ in 0..config[22].to_u64() {
+        if config.len() - at < 3 { fail Problem { message: "HEVC: cut decoder configuration" } }
+        let count = config[at + 1].to_u64() << 8 | config[at + 2].to_u64()
+        at += 3
+        for _ in 0..count {
+            if config.len() - at < 2 { fail Problem { message: "HEVC: cut decoder configuration" } }
+            let size = config[at].to_u64() << 8 | config[at + 1].to_u64()
+            at += 2
+            if size > config.len() - at || (prefix == 1 && size > 255) {
+                fail Problem { message: "HEVC: cut decoder configuration" }
+            }
+            for i in 0..prefix {
+                let shift = (prefix - 1 - i) * 8
+                out.push(if shift > 8 { 0u8 } else { (size >> shift).to_u8() })
+            }
+            out.push_bytes(config[at..at + size])
+            at += size
+        }
+    }
+    out
+}
+
+/// Whether decoding can start at this access unit: its first slice is of a random access picture.
+priv fn hevc_flow_starts(packet: [u8], prefix: u64) -> bool {
+    let at: u64 = 0
+    while packet.len() - at > prefix {
+        let size: u64 = 0
+        for i in 0..prefix { size = size << 8 | packet[at + i].to_u64() }
+        at += prefix
+        let kind = packet[at].to_u64() >> 1 & 63
+        if kind < 32 { return kind >= 16 && kind <= 21 }
+        if size > packet.len() - at { return false }
+        at += size
+    }
+    false
+}
+
+/// The access unit to start at so that every picture from `start` on is decoded: the last random
+/// access picture that shows no later. Pictures decoded before it also show before it.
+priv fn hevc_flow_first(flow: HevcFlow, start: u64) -> u64 {
+    if start == 0 || flow.times.is_empty() { return 0 }
+    let best: u64 = 0
+    for i in 0..flow.packets.len() {
+        if flow.times[i] <= start.to_i64() && hevc_flow_starts(flow.packets[i], flow.prefix) { best = i }
+    }
+    best
+}
+
+/// The time of the picture after one at `time`, for its duration. `sorted` holds all times in order
+/// and `at` moves along with the pictures.
+priv fn hevc_flow_after(sorted: [i64], mut at: u64, time: i64, usual: u64) -> i64 {
+    while at < sorted.len() && sorted[at] <= time { at += 1 }
+    if at < sorted.len() { sorted[at] } else { time + usual.to_i64() }
+}
+
+/// Decodes `flow`, filters and encodes the pictures and gives the finished file.
+priv fn hevc_flow_run(move flow: HevcFlow, o: Options, move audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native, std.tasks.Tasks }
+    fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let start = hevc_flow_first(flow, o.start_ns)
+    let pump = HevcPump { decoder: hevcdec.Decoder.new(), next: start, done: false, shown: 0, start, by_count: hevc_flow_rises(flow.times) }
+    pump.feed(flow.sets, flow.prefix, 0, true)?
+    // Parameter sets of the part that is skipped may hold for the rest too.
+    for i in 0..pump.next { pump.feed(flow.packets[i], flow.prefix, 0, true)? }
+    let .Some(first) = pump.picture(flow)? else { fail Problem { message: "HEVC: stream has no visible pictures" } }
+    if flow.times.is_empty() && first.rate_num > 0 {
+        flow.rate_num = first.rate_num
+        flow.rate_den = first.rate_den
+        flow.frame_ns = std.num.max(1, 1000000000 * first.rate_den / first.rate_num)
+    }
+    if first.bits > 8 && o.format == "y4m" && o.spec.is_empty() && o.graph.is_empty() {
+        return hevc_flow_deep(flow, mut pump, move first, o)?
+    }
+    let sorted: Vec<i64> = if flow.times.is_empty() { [flow.count_ns(i) for i in 0..flow.packets.len()] } else { flow.times.clone() }
+    sorted.sort()
+    let src = geometry(first.width, first.height)?
+    if std.os.macos() && first.bits == 8 {
+        if hevc_flow_apple(flow, src, sorted, o, mut audio)? is .Some(out) { return out }
+    }
+    let output = sink(o, src, flow.frame_ns, move audio)?
+    defer Sink.close(move output)
+    let time = pump.time(flow, first.tag)
+    hevc_flow_push(flow, move pump, HevcShown { time, picture: move first }, sorted, o, mut output)?
+    output.finish()?
+}
+
+/// How many decoded pictures may wait for the filters and the encoder.
+const HEVC_FLOW_AHEAD: u64 = 3
+
+/// A decoded picture and when it shows.
+struct HevcShown {
+    time: i64
+    picture: hevcdec.Picture
+}
+
+/// Filters and encodes the pictures in display order, starting with `first`, while a second thread
+/// decodes at most `HEVC_FLOW_AHEAD` pictures ahead. Used pictures go back for their memory.
+priv fn hevc_flow_push(flow: HevcFlow, move pump: HevcPump, move first: HevcShown, sorted: [i64], o: Options, mut output: Sink)
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, std.sys.IoError } {
+    let shown = std.sync.Channel.new<HevcShown>(HEVC_FLOW_AHEAD)
+    defer std.sync.Channel.release(move shown)
+    let used = std.sync.Channel.new<hevcdec.Picture>(HEVC_FLOW_AHEAD + 2)
+    defer std.sync.Channel.release(move used)
+    // The decoder with its state moves to the other thread through a channel of its own.
+    let pumps = std.sync.Channel.new<HevcPump>(1)
+    defer std.sync.Channel.release(move pumps)
+    let _ = pumps.try_send(move pump)
+    let failed = std.sync.Channel.new<Problem>(1)
+    defer std.sync.Channel.release(move failed)
+    scope {
+        let decoding = fork {
+            // The failure must be there before the end of the pictures is.
+            try { hevc_flow_decode(flow, pumps, shown, used)? } catch { e => { let _ = failed.try_send(move e) } }
+            std.sync.Channel.close(shown)
+        }
+        defer std.tasks.Task.join_ok(move decoding)
+        // Whatever happens below, the decoder must not wait for room that never comes.
+        defer std.sync.Channel.close(shown)
+        let at: u64 = 0
+        let last: i64 = -1
+        let ended = false
+        let next = Option.Some(move first)
+        while next.take() is .Some(p) {
+            let time = p.time
+            if output.stop != 0 && time >= output.stop.to_i64() {
+                ended = true
+                break
+            }
+            if time >= 0 && (flow.end_ns == 0 || time < flow.end_ns) {
+                if time <= last { fail Problem { message: "HEVC pictures and their times are in different orders" } }
+                if last < 0 && time != 0 && o.format == "fmp4" && o.start_ns == 0 {
+                    fail Problem { message: "fragmented MP4 requires video starting at zero" }
+                }
+                last = time
+                let until = hevc_flow_after(sorted, mut at, time, flow.frame_ns)
+                output.push(p.picture.take_8bit(), time.to_u64(), (until - time).to_u64())?
+            }
+            let _ = used.try_send(move p.picture)
+            next = try { Option.Some(shown.recv()?) } catch { std.sync.ChannelClosed => Option.None }
+        }
+        // Damage behind the last wanted picture is no failure. Whether the decoder got that far is chance.
+        if ended { return }
+        if failed.try_recv() is .Ok(e) { fail move e }
+    }
+}
+
+/// Decodes the rest of `flow` into `shown` until the last picture or until the channel is closed.
+priv fn hevc_flow_decode(flow: HevcFlow, pumps: std.sync.Channel<HevcPump>, shown: std.sync.Channel<HevcShown>, used: std.sync.Channel<hevcdec.Picture>)
+    fails { Problem } {
+    let .Ok(pump) = pumps.try_recv() else { return }
+    while pump.picture(flow)? is .Some(picture) {
+        let time = pump.time(flow, picture.tag)
+        match shown.send(HevcShown { time, picture: move picture }) {
+            .Ok(_) => {},
+            .Err(_) => { return }
+        }
+        while used.try_recv() is .Ok(old) { pump.decoder.reuse(move old) }
+    }
+}
+
+/// Writes 10-bit pictures to Y4M as they are, with the header FFmpeg gives it.
+priv fn hevc_flow_deep(flow: HevcFlow, mut pump: HevcPump, move first: hevcdec.Picture, o: Options) -> Vec<u8> fails { Problem } {
+    let out: Vec<u8> = []
+    if flow.times.is_empty() {
+        out.push_str(first.y4m_header(flow.rate_num, flow.rate_den))
+    } else {
+        let rate = probe_rate(flow.frame_ns)
+        out.push_str(first.y4m_header(rate.num, rate.den))
+    }
+    let head = out.len()
+    let start = o.start_ns.to_i64()
+    let stop = start + o.duration_ns.to_i64()
+    let next = Option.Some(move first)
+    while next.take() is .Some(p) {
+        let time = pump.time(flow, p.tag)
+        if stop > start && time >= stop { break }
+        if time >= start && (flow.end_ns == 0 || time < flow.end_ns) {
+            if out.len() + Y4M_MARK.len() + p.size() > LIMIT { fail Problem { message: "raw output exceeds 256 MiB" } }
+            out.push_bytes(std.bytes.of_str(Y4M_MARK))
+            p.write(mut out)
+        }
+        pump.decoder.reuse(move p)
+        next = pump.picture(flow)?
+    }
+    if out.len() == head { fail Problem { message: "no video frames in range" } }
+    out
+}
+
+/// Decodes 8-bit video with VideoToolbox, which gives all pictures at once. `.None` when they would
+/// not fit in 256 MiB, or when it does not show every picture, and then `audio` stays as it was.
+priv fn hevc_flow_apple(flow: HevcFlow, src: Geometry, sorted: [i64], o: Options, mut audio: Option<mp4read.Audio>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, hevc.Native }
+    fails { Problem, hevc.Error, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    if (src.bytes() + Y4M_MARK.len()) * flow.packets.len() > LIMIT / 2 { return .None }
+    let stream: Vec<u8> = []
+    hevc_flow_annexb(mut stream, flow.sets, flow.prefix)?
+    for p in flow.packets { hevc_flow_annexb(mut stream, p, flow.prefix)? }
+    let data = hevc.decode_rate(stream, 25, 1)?
+    let raw = y4m_header(data)?
+    let step = raw.size.bytes() + Y4M_MARK.len()
+    if data.len() != raw.first + step * sorted.len() { return .None }
+    let output = sink(o, raw.size, flow.frame_ns, audio.take())?
+    defer Sink.close(move output)
+    for i in 0..sorted.len() {
+        let time = sorted[i]
+        if time < 0 || (flow.end_ns != 0 && time >= flow.end_ns) { continue }
+        if output.stop != 0 && time >= output.stop.to_i64() { break }
+        let until = if i + 1 < sorted.len() { sorted[i + 1] } else { time + flow.frame_ns.to_i64() }
+        let at = raw.first + step * i + Y4M_MARK.len()
+        output.push(data[at..at + raw.size.bytes()].to_vec(), time.to_u64(), (until - time).to_u64())?
+    }
+    .Some(output.finish()?)
+}
+
+/// Appends length-prefixed NAL units with start codes instead.
+priv fn hevc_flow_annexb(mut out: Vec<u8>, packet: [u8], prefix: u64) fails { Problem } {
+    let at: u64 = 0
+    while at < packet.len() {
+        if packet.len() - at < prefix { fail Problem { message: "HEVC: cut NAL unit" } }
+        let size: u64 = 0
+        for i in 0..prefix { size = size << 8 | packet[at + i].to_u64() }
+        at += prefix
+        if size > packet.len() - at { fail Problem { message: "HEVC: cut NAL unit" } }
+        hevc_put(mut out, packet[at..at + size])
+        at += size
+    }
+}
