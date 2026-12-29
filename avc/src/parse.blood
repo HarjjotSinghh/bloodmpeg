@@ -1,0 +1,352 @@
+namespace avc
+
+// Reads the macroblock syntax of one slice (7.3.4 and 7.3.5) without touching any sample. The entropy
+// decoder depends on nothing outside its slice, so slices, also those of different pictures, can be
+// read at the same time. Motion vectors and samples follow in motion.blood and rebuild.blood.
+
+/// The parts of the sequence and picture parameters that the macroblock syntax depends on.
+@derive(Copy)
+struct Syntax {
+    /// Macroblocks across the picture, and in the whole picture.
+    cols: u64
+    count: u64
+    cabac: bool
+    transform8: bool
+    constrained_intra: bool
+}
+
+fn syntax_of(c: avchead.Config) -> Syntax {
+    Syntax {
+        cols: c.coded_w / 16, count: c.coded_w * c.coded_h / 256
+        cabac: c.cabac, transform8: c.transform8, constrained_intra: c.constrained_intra
+    }
+}
+
+const INTER: u8 = 0
+const INTRA4: u8 = 1
+const INTRA8: u8 = 2
+const INTRA16: u8 = 3
+const PCM: u8 = 4
+
+/// One parsed macroblock. Its variable part is in the `words` of the slice: first the motion, from
+/// `motion`, then `luma_blocks` residual blocks from `luma`, then `chroma_blocks` from `chroma`.
+///
+/// Motion is `parts` partitions in decoding order. An inter macroblock without any is P_Skip, or in
+/// a B slice direct as a whole. See `part_word` for the first word of a partition. One with
+/// a reference has 4 more words: the horizontal and vertical difference for list 0, then for list 1.
+///
+/// A residual block is a word with the block number plus its level count times 256, then the levels,
+/// each times 256 plus its scan position. Luma blocks 0 to 15 are in decoding order, and 16 is the
+/// Intra16x16 DC block. An 8x8 block has the number of its first 4x4 block. Chroma blocks 0 and 1 are the
+/// DC blocks, 2 to 5 Cb and 6 to 9 Cr. I_PCM has its 384 samples at `luma`, four to a word.
+@derive(Copy)
+struct Head {
+    kind: u8 = INTER
+    /// Uses the 8x8 transform.
+    eight: bool = false
+    /// Intra16x16PredMode and intra_chroma_pred_mode.
+    mode: u8 = 0
+    chroma_mode: u8 = 0
+    qp: u8 = 0
+    parts: u8 = 0
+    luma_blocks: u8 = 0
+    chroma_blocks: u8 = 0
+    /// The 4x4 blocks, in raster order, whose transform block has a level.
+    nonzero: u16 = 0
+    /// How the motion is divided, set by motion.blood.
+    shape: u8 = 0
+    /// Index of the slice in its picture.
+    slice: u32 = 0
+    motion: u32 = 0
+    luma: u32 = 0
+    chroma: u32 = 0
+    /// Intra4x4PredMode or Intra8x8PredMode of each 4x4 block in raster order, 4 bits each.
+    modes: u64 = 0
+}
+
+/// The macroblocks of one slice, from address `first`.
+struct Parsed {
+    first: u64
+    heads: Vec<Head>
+    words: Vec<i32>
+}
+
+/// More words than one macroblock can take: 16 partitions of 5, 27 residual blocks and 384 levels.
+const ROOM: u64 = 640
+
+/// What later macroblocks need of an earlier one: seen from its right edge when it is their left
+/// neighbour, from its bottom edge when it is above. Blocks go down or to the right.
+@derive(Copy)
+struct Near {
+    intra: bool = false
+    skipped: bool = false
+    /// B_Skip or B_Direct_16x16.
+    direct: bool = false
+    /// An intra type other than I_NxN.
+    large: bool = false
+    eight: bool = false
+    pattern: u8 = 0
+    chroma_mode: u8 = 0
+    /// Bit 0, 1 or 2: the luma, Cb or Cr DC block has a level.
+    dc: u8 = 0
+    counts: [u8; 4] = [0; 4]
+    cb: [u8; 2] = [0; 2]
+    cr: [u8; 2] = [0; 2]
+    modes: [u8; 4] = [2; 4]
+    /// Whether the reference index is above 0, for list * 2 + half of the edge.
+    refs: [bool; 4] = [false; 4]
+    /// Size of the vector differences, up to 64, for list * 8 + block * 2 + axis.
+    mvd: [u8; 16] = [0; 16]
+}
+
+/// Stands in for a neighbour outside the slice.
+const ABSENT: Near = Near { skipped: true, direct: true, pattern: 15 }
+
+struct Parser {
+    r: cabac.Reader
+    pos: u64
+    qp: i64
+    prev_delta: bool = false
+    /// The macroblocks above, one per column, and the one to the left.
+    above: Vec<Near>
+    left: Near = ABSENT
+    /// The current macroblock as its right and lower neighbours will see it.
+    side: Near = ABSENT
+    foot: Near = ABSENT
+    /// Whether the left and the upper neighbour are in the slice.
+    in_a: bool = false
+    in_b: bool = false
+    heads: Vec<Head>
+    words: Vec<i32>
+    used: u64 = 0
+}
+
+// Values around the current macroblock sit in small tables with 8 cells to a row. Row 0 and column 0 hold
+// the neighbours. `& 63` tells the compiler that a cell is inside the table.
+@inline
+fn cell(x: u64, y: u64) -> u64 { ((y + 1) * 8 + x + 1) & 63 }
+
+@inline
+priv fn both(a: bool, b: bool) -> u64 { (if a { 1u64 } else { 0 }) + (if b { 1 } else { 0 }) }
+
+fn transform_flag(mut p: Parser, arith: bool, data: [u8], a: Near, b: Near) -> bool fails { Error, cabac.Error } {
+    if arith { return cabac.bin(mut p.r, data, 399 + both(a.eight, b.eight))? == 1 }
+    bits(data, mut p.pos, 1)? == 1
+}
+
+/// The samples of an I_PCM macroblock. The bits before them have to be 0, but x264 sets some of them
+/// after CABAC data and FFmpeg reads past them, so only those after CAVLC data are checked.
+fn pcm(mut p: Parser, data: [u8], arith: bool) fails { Error, cabac.Error } {
+    let pos = if arith { cabac.position(p.r) } else { p.pos }
+    while pos % 8 != 0 {
+        if bits(data, mut pos, 1)? != 0 && !arith { fail Error { reason: "bad I_PCM alignment" } }
+    }
+    let at = pos / 8
+    if at + 384 > data.len() { fail Error { reason: "truncated I_PCM" } }
+    for i in 0..96u64 {
+        let k = at + i * 4
+        p.words[p.used + i] = (data[k].to_u32() | (data[k + 1].to_u32() << 8) | (data[k + 2].to_u32() << 16)
+            | (data[k + 3].to_u32() << 24)).to_i32()
+    }
+    p.used += 96
+    p.pos = pos + 384 * 8
+    if arith { cabac.restart(mut p.r, data, p.pos)? }
+}
+
+/// The prediction modes of an I_NxN macroblock, 8.3.1.1 and 8.3.2.1.
+fn modes(mut p: Parser, data: [u8], c: Syntax, a: Near, b: Near, eight: bool) -> u64 fails { Error, cabac.Error } {
+    // 255 marks a neighbour that forces DC prediction: one outside the slice, or an inter one when
+    // constrained_intra_pred keeps intra prediction off inter samples.
+    let near: [u8; 64] = [255; 64]
+    if p.in_a && (a.intra || !c.constrained_intra) {
+        for i in 0..4u64 { near[cell(0, i) - 1] = a.modes[i] }
+    }
+    if p.in_b && (b.intra || !c.constrained_intra) {
+        for i in 0..4u64 { near[i + 1] = b.modes[i] }
+    }
+    let out: u64 = 0
+    let step: u64 = if eight { 4 } else { 1 }
+    let i: u64 = 0
+    while i < 16 {
+        let at = cell(bx(i), by(i))
+        let one = near[(at - 1) & 63]
+        let two = near[(at - 8) & 63]
+        let pred = if one == 255 || two == 255 { 2u8 } else { std.num.min(one, two) }
+        let mode = if c.cabac { cabac.mode(mut p.r, data, pred)? } else { mode4(data, mut p.pos, pred)? }
+        near[at] = mode
+        let place = (by(i) * 4 + bx(i)) * 4
+        if eight {
+            near[(at + 1) & 63] = mode
+            near[(at + 8) & 63] = mode
+            near[(at + 9) & 63] = mode
+            out |= (mode.to_u64() * 0x11_0011) << place
+        } else {
+            out |= mode.to_u64() << place
+        }
+        i += step
+    }
+    for k in 0..4u64 {
+        p.side.modes[k] = near[cell(3, k)]
+        p.foot.modes[k] = near[cell(k, 3)]
+    }
+    out
+}
+
+/// Reads one macroblock that is not part of a CAVLC skip run, or takes one that is.
+fn macroblock(mut p: Parser, c: Syntax, s: avchead.Slice, addr: u64, run: bool) -> Head
+    fails { Error, cabac.Error, cavlc.Error } {
+    let x = addr % c.cols
+    p.in_a = x > 0 && addr > s.first_mb
+    p.in_b = addr >= s.first_mb + c.cols
+    let a = if p.in_a { p.left } else { ABSENT }
+    let b = if p.in_b { p.above[x] } else { ABSENT }
+    if p.used + ROOM > p.words.len() { for _ in 0..p.words.len() + ROOM { p.words.push(0) } }
+
+    let start = p.used.to_u32()
+    let head = Head { motion: start, luma: start, chroma: start }
+    let inter = s.is_p || s.is_b
+    let skipped = run
+    if c.cabac && inter {
+        let base: u64 = if s.is_b { 24 } else { 11 }
+        skipped = cabac.bin(mut p.r, s.data, base + both(!a.skipped, !b.skipped))? == 1
+    }
+    if skipped {
+        p.prev_delta = false
+        p.side = Near { skipped: true, direct: s.is_b }
+        p.foot = p.side
+        head.qp = p.qp.to_u8()
+        return head
+    }
+    let kind = if c.cabac {
+        let ty: u64 = if s.is_p { 0 } else if s.is_b { 1 } else { 2 }
+        cabac.mb_type(mut p.r, s.data, ty, if s.is_b { both(!a.direct, !b.direct) } else { both(a.large, b.large) })?
+    } else { ue(s.data, mut p.pos)? }
+    let offset: u64 = if s.is_b { 23 } else if s.is_p { 5 } else { 0 }
+    let intra = kind >= offset
+    let imode = if intra { kind - offset } else { 0 }
+    let large = imode > 0
+    if imode > 25 { fail Error { reason: "invalid intra macroblock type" } }
+    p.side = Near { intra, large, direct: s.is_b && kind == 0 }
+    p.foot = p.side
+    if imode == 25 {
+        pcm(mut p, s.data, c.cabac)?
+        p.prev_delta = false
+        for n in [0u64, 1, 2, 3] { p.side.counts[n] = 16; p.foot.counts[n] = 16 }
+        p.side.pattern = 47
+        p.side.dc = 7
+        p.side.cb = [16; 2]
+        p.side.cr = [16; 2]
+        p.foot.pattern = 47
+        p.foot.dc = 7
+        p.foot.cb = [16; 2]
+        p.foot.cr = [16; 2]
+        head.kind = PCM
+        head.nonzero = 0xffff
+        return head
+    }
+
+    let allow8 = false
+    let eight = false
+    let chroma_mode: u64 = 0
+    if !intra {
+        allow8 = c.transform8
+        if !differences(mut p, c, s, kind, a, b, mut head)? { allow8 = false }
+    } else {
+        head.kind = INTRA16
+        if !large {
+            eight = c.transform8 && transform_flag(mut p, c.cabac, s.data, a, b)?
+            head.kind = if eight { INTRA8 } else { INTRA4 }
+            head.modes = modes(mut p, s.data, c, a, b, eight)?
+        } else { head.mode = ((imode - 1) % 4).to_u8() }
+        chroma_mode = if c.cabac { cabac.chroma(mut p.r, s.data, both(a.chroma_mode != 0, b.chroma_mode != 0))? }
+            else { ue(s.data, mut p.pos)? }
+        if chroma_mode > 3 { fail Error { reason: "invalid chroma mode" } }
+        head.chroma_mode = chroma_mode.to_u8()
+    }
+    let cbp = if large {
+        ((imode - 1) / 4 % 3) * 16 + ((imode - 1) / 12) * 15
+    } else if c.cabac { cabac.pattern(mut p.r, s.data, a.pattern.to_u64(), b.pattern.to_u64())? }
+    else { pattern(ue(s.data, mut p.pos)?, intra)? }
+    if allow8 && cbp & 15 != 0 { eight = transform_flag(mut p, c.cabac, s.data, a, b)? }
+    let delta: i64 = 0
+    if cbp != 0 || large {
+        delta = if c.cabac { cabac.delta_qp(mut p.r, s.data, p.prev_delta)? } else { delta_qp(s.data, mut p.pos)? }
+        p.qp = (p.qp + delta + 52) % 52
+    }
+    p.prev_delta = delta != 0
+    p.side.pattern = cbp.to_u8()
+    p.side.eight = eight
+    p.side.chroma_mode = chroma_mode.to_u8()
+    p.foot.pattern = p.side.pattern
+    p.foot.eight = eight
+    p.foot.chroma_mode = p.side.chroma_mode
+    head.qp = p.qp.to_u8()
+    head.eight = eight
+    head.luma = p.used.to_u32()
+    if large || cbp & 15 != 0 { luma_levels(mut p, c, s.data, a, b, cbp, mut head)? }
+    head.chroma = p.used.to_u32()
+    if cbp >= 16 { chroma_levels(mut p, c, s.data, a, b, cbp, intra, mut head)? }
+    head
+}
+
+/// Decodes the macroblock at `addr`, and names it when something is wrong.
+fn step(mut p: Parser, c: Syntax, s: avchead.Slice, addr: u64, run: bool) fails { Error } {
+    let head = try { macroblock(mut p, c, s, addr, run)? }
+    catch {
+        Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
+        cabac.Error { reason } => fail Error { reason: "macroblock $addr: $reason" },
+        cavlc.Error { reason } => fail Error { reason: "macroblock $addr: CAVLC near bit ${p.pos}: $reason" }
+    }
+    p.heads.push(head)
+    p.above[addr % c.cols] = p.foot
+    p.left = p.side
+}
+
+/// Reads all macroblocks of a slice.
+fn parse_slice(c: Syntax, s: avchead.Slice) -> Parsed fails { Error } {
+    try { read_slice(c, s)? }
+    catch { cabac.Error { reason } => fail Error { reason }, Error { reason } => fail Error { reason } }
+}
+
+fn read_slice(c: Syntax, s: avchead.Slice) -> Parsed fails { Error, cabac.Error } {
+    if s.first_mb >= c.count { fail Error { reason: "slice starts outside the picture" } }
+    let p = Parser {
+        r: if c.cabac { cabac.start(s.data, s.pos, s.qp, !s.is_b && !s.is_p, s.cabac_init)? } else { cabac.idle() }
+        pos: s.pos, qp: s.qp
+        above: Vec.filled(c.cols, ABSENT), heads: [], words: Vec.filled<i32>(s.data.len() + ROOM, 0)
+    }
+    let stop = stop_bit(s.data)
+    let addr = s.first_mb
+    let more = true
+    while more {
+        if !c.cabac && (s.is_p || s.is_b) {
+            let run = ue(s.data, mut p.pos)?
+            if run > c.count - addr { fail Error { reason: "skip run extends beyond picture" } }
+            for _ in 0..run {
+                step(mut p, c, s, addr, true)?
+                addr += 1
+            }
+            // A run can end the slice. Otherwise a macroblock follows it.
+            if run > 0 && p.pos >= stop { break }
+        }
+        if addr >= c.count { fail Error { reason: "slice runs past the end of the picture" } }
+        step(mut p, c, s, addr, false)?
+        addr += 1
+        if c.cabac {
+            if cabac.terminate(mut p.r, s.data)? == 1 { more = false }
+            else if addr == c.count { fail Error { reason: "unexpected CABAC termination at macroblock ${addr - 1}" } }
+        } else { more = p.pos < stop }
+    }
+    if c.cabac {
+        // The engine consumes the stop bit. x264 sometimes also sets bit 0
+        // of the final byte, outside the coded data.
+        let pos = cabac.position(p.r) - 1
+        if bits(s.data, mut pos, 1)? != 1 || s.data.len() * 8 - pos > 7 {
+            fail Error { reason: "invalid CABAC slice ending" }
+        }
+        while pos + 1 < s.data.len() * 8 {
+            if bits(s.data, mut pos, 1)? != 0 { fail Error { reason: "bad CABAC padding" } }
+        }
+    } else { finish_slice(s.data, mut p.pos)? }
+    Parsed { first: s.first_mb, heads: p.heads, words: p.words }
+}

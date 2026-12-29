@@ -1,0 +1,378 @@
+namespace deblock
+
+// Filters whole planes from ready-made boundary strengths. All 16 samples along an edge are done
+// together: they are copied to small arrays, one for each distance from the edge, so that the same
+// code serves both directions and compiles to vector instructions.
+
+/// The edges of one macroblock. Four bits hold the strength of 4 luma samples: bits
+/// `16 * e + 4 * k` and up are for edge `e`, counted from the left or from the top, and part `k` along
+/// it, counted from the top or from the left. Strength 4 is only valid for a whole edge 0, and an edge
+/// 0 on the border of the picture must be 0.
+@derive(Copy)
+pub struct Edges {
+    pub vertical: u64 = 0
+    pub horizontal: u64 = 0
+    /// Luma QP, 0 for I_PCM.
+    pub qp: u8 = 0
+    /// FilterOffsetA and FilterOffsetB, already doubled.
+    pub alpha: i8 = 0
+    pub beta: i8 = 0
+}
+
+/// Limits for the four parts of an edge. A part with `tc` below 0 is not filtered.
+@derive(Copy)
+struct Bounds { alpha: i16, beta: i16, tc: [i16; 4] }
+
+/// Bounds for the strengths `bs` of one edge at an averaged QP, or `.None` when nothing is filtered.
+@inline
+fn bounds(qp: i64, bs: u64, m: Edges) -> Option<Bounds> {
+    let a = clip(qp + m.alpha.to_i64(), 0, 51)
+    let b = clip(qp + m.beta.to_i64(), 0, 51)
+    if a < 16 || b < 16 { return .None }
+    let i = (a - 16).to_u64()
+    let tc: [i16; 4] = [-1; 4]
+    for k in 0..4u64 {
+        let v = (bs >> (k * 4)) & 15
+        if v != 0 { tc[k] = (if v == 1 { TC1[i] } else if v == 2 { TC2[i] } else { TC3[i] }).to_i16() }
+    }
+    .Some(Bounds { alpha: ALPHA[i].to_i16(), beta: BETA[(b - 16).to_u64()].to_i16(), tc })
+}
+
+/// The QP that rules an edge between macroblocks, or inside one.
+@inline
+fn edge_qp(edges: [Edges], i: u64, back: u64) -> u64 {
+    if back == 0 { edges[i].qp.to_u64() } else { (edges[i].qp.to_u64() + edges[i - back].qp.to_u64() + 1) >> 1 }
+}
+
+/// Strength 4 all along the edge.
+const STRONG: u64 = 0x4444
+
+@inline
+fn wide(v: u8) -> i16 { v.to_i16() }
+
+@inline
+fn byte(v: i16) -> u8 { std.num.clamp(v, 0i16, 255i16).to_u8() }
+
+@inline
+@overflow(wrap)
+fn gap(a: i16, b: i16) -> i16 { if a > b { a - b } else { b - a } }
+
+@inline
+fn bound(v: i16, most: i16) -> i16 { std.num.clamp(v, -most, most) }
+
+/// Strengths 1 to 3 on 16 luma samples, 8.7.2.3. `tc` has the limit for each sample.
+@overflow(wrap)
+@inline(always)
+fn soft(a2: [u8; 16], mut a1: [u8; 16], mut a0: [u8; 16], mut b0: [u8; 16], mut b1: [u8; 16], b2: [u8; 16], m: Bounds, tc: [i16; 16]) {
+    for i in 0..16u64 {
+        let p2 = wide(a2[i])
+        let p1 = wide(a1[i])
+        let p0 = wide(a0[i])
+        let q0 = wide(b0[i])
+        let q1 = wide(b1[i])
+        let q2 = wide(b2[i])
+        let t = tc[i]
+        let on = (t >= 0) && (gap(p0, q0) < m.alpha) && (gap(p1, p0) < m.beta) && (gap(q1, q0) < m.beta)
+        let p_flat = gap(p2, p0) < m.beta
+        let q_flat = gap(q2, q0) < m.beta
+        let limit = t + (if p_flat { 1i16 } else { 0 }) + (if q_flat { 1i16 } else { 0 })
+        let most = if on { limit } else { 0i16 }
+        let delta = bound((4i16 * (q0 - p0) + p1 - q1 + 4i16) >> 3, most)
+        let middle = (p0 + q0 + 1i16) >> 1
+        let p_most = if on && p_flat { t } else { 0i16 }
+        let q_most = if on && q_flat { t } else { 0i16 }
+        a1[i] = (p1 + bound((p2 + middle - 2i16 * p1) >> 1, p_most)).to_u8()
+        b1[i] = (q1 + bound((q2 + middle - 2i16 * q1) >> 1, q_most)).to_u8()
+        a0[i] = byte(p0 + delta)
+        b0[i] = byte(q0 - delta)
+    }
+}
+
+/// Strength 4 on 16 luma samples, 8.7.2.4.
+@overflow(wrap)
+@inline(always)
+fn strong(a3: [u8; 16], mut a2: [u8; 16], mut a1: [u8; 16], mut a0: [u8; 16],
+          mut b0: [u8; 16], mut b1: [u8; 16], mut b2: [u8; 16], b3: [u8; 16], m: Bounds) {
+    let near = (m.alpha >> 2) + 2i16
+    for i in 0..16u64 {
+        let p3 = wide(a3[i])
+        let p2 = wide(a2[i])
+        let p1 = wide(a1[i])
+        let p0 = wide(a0[i])
+        let q0 = wide(b0[i])
+        let q1 = wide(b1[i])
+        let q2 = wide(b2[i])
+        let q3 = wide(b3[i])
+        let step = gap(p0, q0)
+        let on = (step < m.alpha) && (gap(p1, p0) < m.beta) && (gap(q1, q0) < m.beta)
+        let p_deep = on && (step < near) && (gap(p2, p0) < m.beta)
+        let q_deep = on && (step < near) && (gap(q2, q0) < m.beta)
+        let middle = p0 + q0
+        let p_near = if p_deep { (p2 + 2i16 * (p1 + middle) + q1 + 4i16) >> 3 } else { (2i16 * p1 + p0 + q1 + 2i16) >> 2 }
+        let q_near = if q_deep { (q2 + 2i16 * (q1 + middle) + p1 + 4i16) >> 3 } else { (2i16 * q1 + q0 + p1 + 2i16) >> 2 }
+        a0[i] = (if on { p_near } else { p0 }).to_u8()
+        b0[i] = (if on { q_near } else { q0 }).to_u8()
+        a1[i] = (if p_deep { (p2 + p1 + middle + 2i16) >> 2 } else { p1 }).to_u8()
+        b1[i] = (if q_deep { (q2 + q1 + middle + 2i16) >> 2 } else { q1 }).to_u8()
+        a2[i] = (if p_deep { (2i16 * p3 + 3i16 * p2 + p1 + middle + 4i16) >> 3 } else { p2 }).to_u8()
+        b2[i] = (if q_deep { (2i16 * q3 + 3i16 * q2 + q1 + middle + 4i16) >> 3 } else { q2 }).to_u8()
+    }
+}
+
+/// Spreads the limits of the four parts over 16 samples.
+@inline
+fn spread(tc: [i16; 4]) -> [i16; 16] {
+    let out: [i16; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = tc[i / 4] }
+    out
+}
+
+@inline
+fn load(s: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    if s.len() == 16 { for i in 0..16u64 { out[i] = s[i] } }
+    out
+}
+
+@inline
+fn save(mut d: [u8], s: [u8; 16]) { if d.len() == 16 { for i in 0..16u64 { d[i] = s[i] } } }
+
+@inline
+fn load8(s: [u8]) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    if s.len() == 8 { for i in 0..8u64 { out[i] = s[i] } }
+    out
+}
+
+@inline
+fn save8(mut d: [u8], s: [u8; 8]) { if d.len() == 8 { for i in 0..8u64 { d[i] = s[i] } } }
+
+/// A luma edge above the 16 samples at `at`.
+fn luma_row(mut plane: [u8], stride: u64, at: u64, whole: bool, m: Bounds) {
+    let p2 = load(plane[at - 3 * stride..at - 3 * stride + 16])
+    let p1 = load(plane[at - 2 * stride..at - 2 * stride + 16])
+    let p0 = load(plane[at - stride..at - stride + 16])
+    let q0 = load(plane[at..at + 16])
+    let q1 = load(plane[at + stride..at + stride + 16])
+    let q2 = load(plane[at + 2 * stride..at + 2 * stride + 16])
+    if whole {
+        let p3 = load(plane[at - 4 * stride..at - 4 * stride + 16])
+        let q3 = load(plane[at + 3 * stride..at + 3 * stride + 16])
+        strong(p3, mut p2, mut p1, mut p0, mut q0, mut q1, mut q2, q3, m)
+        save(mut plane[at - 3 * stride..at - 3 * stride + 16], p2)
+        save(mut plane[at + 2 * stride..at + 2 * stride + 16], q2)
+    } else {
+        soft(p2, mut p1, mut p0, mut q0, mut q1, q2, m, spread(m.tc))
+    }
+    save(mut plane[at - 2 * stride..at - 2 * stride + 16], p1)
+    save(mut plane[at - stride..at - stride + 16], p0)
+    save(mut plane[at..at + 16], q0)
+    save(mut plane[at + stride..at + stride + 16], q1)
+}
+
+/// Eight samples as one word, the first in the lowest byte.
+@inline(always)
+fn word(s: [u8]) -> u64 {
+    if s.len() != 8 { return 0 }
+    s[0].to_u64() | (s[1].to_u64() << 8) | (s[2].to_u64() << 16) | (s[3].to_u64() << 24)
+        | (s[4].to_u64() << 32) | (s[5].to_u64() << 40) | (s[6].to_u64() << 48) | (s[7].to_u64() << 56)
+}
+
+@inline(always)
+fn put_word(mut d: [u8], w: u64) {
+    if d.len() == 8 { for i in 0..8u64 { d[i] = (w >> (8 * i)).to_u8() } }
+}
+
+/// Turns 8 rows of 8 samples into columns, or back, by swapping blocks of 4, 2 and 1 samples.
+@inline(always)
+fn turn(mut w: [u64; 8]) {
+    for i in 0..4u64 {
+        let t = ((w[i] >> 32) ^ w[i + 4]) & 0xffff_ffff
+        w[i + 4] = w[i + 4] ^ t
+        w[i] = w[i] ^ (t << 32)
+    }
+    for k in 0..4u64 {
+        let i = k + (k & 2)
+        let t = ((w[i] >> 16) ^ w[i + 2]) & 0xffff_0000_ffff
+        w[i + 2] = w[i + 2] ^ t
+        w[i] = w[i] ^ (t << 16)
+    }
+    for k in 0..4u64 {
+        let i = 2 * k
+        let t = ((w[i] >> 8) ^ w[i + 1]) & 0x00ff_00ff_00ff_00ff
+        w[i + 1] = w[i + 1] ^ t
+        w[i] = w[i] ^ (t << 8)
+    }
+}
+
+/// Column `i` of two turned blocks, one below the other.
+@inline(always)
+fn column(top: [u64; 8], low: [u64; 8], i: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let a = top[i]
+    let b = low[i]
+    for y in 0..8u64 { out[y] = (a >> (8 * y)).to_u8() }
+    for y in 0..8u64 { out[y + 8] = (b >> (8 * y)).to_u8() }
+    out
+}
+
+/// A luma edge to the left of the 16 samples below `at`.
+fn luma_column(mut plane: [u8], stride: u64, at: u64, whole: bool, m: Bounds) {
+    let top: [u64; 8] = [0; 8]
+    let low: [u64; 8] = [0; 8]
+    for y in 0..8u64 { top[y] = word(plane[at + y * stride - 4..at + y * stride + 4]) }
+    for y in 0..8u64 { low[y] = word(plane[at + (y + 8) * stride - 4..at + (y + 8) * stride + 4]) }
+    turn(mut top)
+    turn(mut low)
+    let p2 = column(top, low, 1)
+    let p1 = column(top, low, 2)
+    let p0 = column(top, low, 3)
+    let q0 = column(top, low, 4)
+    let q1 = column(top, low, 5)
+    let q2 = column(top, low, 6)
+    if whole {
+        strong(column(top, low, 0), mut p2, mut p1, mut p0, mut q0, mut q1, mut q2, column(top, low, 7), m)
+    } else {
+        soft(p2, mut p1, mut p0, mut q0, mut q1, q2, m, spread(m.tc))
+    }
+    top = [top[0], word(p2[0..8]), word(p1[0..8]), word(p0[0..8]), word(q0[0..8]), word(q1[0..8]), word(q2[0..8]), top[7]]
+    low = [low[0], word(p2[8..16]), word(p1[8..16]), word(p0[8..16]), word(q0[8..16]), word(q1[8..16]), word(q2[8..16]), low[7]]
+    turn(mut top)
+    turn(mut low)
+    for y in 0..8u64 { put_word(mut plane[at + y * stride - 4..at + y * stride + 4], top[y]) }
+    for y in 0..8u64 { put_word(mut plane[at + (y + 8) * stride - 4..at + (y + 8) * stride + 4], low[y]) }
+}
+
+/// Deblocks a luma plane in place. `edges` has one entry per macroblock in raster order. Returns false
+/// without touching the plane when its size and `width` do not fit together.
+pub fn luma(mut plane: [u8], width: u64, edges: [Edges]) -> bool {
+    if width == 0 || width % 16 != 0 || edges.len() % (width / 16) != 0 || plane.len() != edges.len() * 256 {
+        return false
+    }
+    luma_rows(mut plane, width, edges, 0, edges.len() / (width / 16))
+}
+
+/// `luma` for the macroblock rows from `first` up to `end`. Doing them in turn, from the first to the
+/// last, gives the same plane as `luma`. The edges of a row also change the last 3 lines above it.
+pub fn luma_rows(mut plane: [u8], width: u64, edges: [Edges], first: u64, end: u64) -> bool {
+    if width == 0 || width % 16 != 0 || edges.len() % (width / 16) != 0 || plane.len() != edges.len() * 256
+        || first > end || end > edges.len() / (width / 16) {
+        return false
+    }
+    let cols = width / 16
+    for i in first * cols..end * cols {
+        let m = edges[i]
+        if (m.vertical | m.horizontal) == 0 { continue }
+        let at = i / cols * 16 * width + i % cols * 16
+        for e in 0..4u64 {
+            let bs = (m.vertical >> (e * 16)) & 0xffff
+            if bs == 0 || (e == 0 && i % cols == 0) { continue }
+            let qp = edge_qp(edges, i, if e == 0 { 1 } else { 0 }).to_i64()
+            if bounds(qp, bs, m) is .Some(b) { luma_column(mut plane, width, at + e * 4, bs == STRONG, b) }
+        }
+        for e in 0..4u64 {
+            let bs = (m.horizontal >> (e * 16)) & 0xffff
+            if bs == 0 || (e == 0 && i < cols) { continue }
+            let qp = edge_qp(edges, i, if e == 0 { cols } else { 0 }).to_i64()
+            if bounds(qp, bs, m) is .Some(b) { luma_row(mut plane, width, at + e * 4 * width, bs == STRONG, b) }
+        }
+    }
+    true
+}
+
+/// The two samples on each side of 8 chroma samples along an edge.
+@overflow(wrap)
+@inline(always)
+fn small_edge(p1: [u8; 8], mut a0: [u8; 8], mut b0: [u8; 8], q1: [u8; 8], whole: bool, m: Bounds) {
+    if whole {
+        for i in 0..8u64 {
+            let p = wide(a0[i])
+            let q = wide(b0[i])
+            let one = wide(p1[i])
+            let two = wide(q1[i])
+            let on = (gap(p, q) < m.alpha) && (gap(one, p) < m.beta) && (gap(two, q) < m.beta)
+            a0[i] = (if on { (2i16 * one + p + two + 2i16) >> 2 } else { p }).to_u8()
+            b0[i] = (if on { (2i16 * two + q + one + 2i16) >> 2 } else { q }).to_u8()
+        }
+        return
+    }
+    let tc: [i16; 8] = [0; 8]
+    for i in 0..8u64 { tc[i] = m.tc[i / 2] }
+    for i in 0..8u64 {
+        let p = wide(a0[i])
+        let q = wide(b0[i])
+        let one = wide(p1[i])
+        let two = wide(q1[i])
+        let on = (tc[i] >= 0) && (gap(p, q) < m.alpha) && (gap(one, p) < m.beta) && (gap(two, q) < m.beta)
+        let delta = bound((4i16 * (q - p) + one - two + 4i16) >> 3, if on { tc[i] + 1i16 } else { 0i16 })
+        a0[i] = byte(p + delta)
+        b0[i] = byte(q - delta)
+    }
+}
+
+/// A chroma edge above the 8 samples at `at`.
+fn chroma_row(mut plane: [u8], stride: u64, at: u64, whole: bool, m: Bounds) {
+    let p0 = load8(plane[at - stride..at - stride + 8])
+    let q0 = load8(plane[at..at + 8])
+    small_edge(load8(plane[at - 2 * stride..at - 2 * stride + 8]), mut p0, mut q0,
+               load8(plane[at + stride..at + stride + 8]), whole, m)
+    save8(mut plane[at - stride..at - stride + 8], p0)
+    save8(mut plane[at..at + 8], q0)
+}
+
+/// A chroma edge to the left of the 8 samples below `at`.
+fn chroma_column(mut plane: [u8], stride: u64, at: u64, whole: bool, m: Bounds) {
+    let r: [[u8; 8]; 4] = [[0; 8]; 4]
+    for y in 0..8u64 {
+        let s = plane[at + y * stride - 2..at + y * stride + 2]
+        for i in 0..4u64 { r[i][y] = s[i] }
+    }
+    let p0 = r[1]
+    let q0 = r[2]
+    small_edge(r[0], mut p0, mut q0, r[3], whole, m)
+    for y in 0..8u64 {
+        plane[at + y * stride - 1] = p0[y]
+        plane[at + y * stride] = q0[y]
+    }
+}
+
+/// Deblocks a 4:2:0 chroma plane in place, `width` samples wide, with the same edges as `luma`.
+/// `offset` is the plane's chroma QP offset. Returns false without touching the plane when its size and
+/// `width` do not fit together.
+pub fn chroma(mut plane: [u8], width: u64, edges: [Edges], offset: i64) -> bool {
+    if width == 0 || width % 8 != 0 || edges.len() % (width / 8) != 0 || plane.len() != edges.len() * 64 {
+        return false
+    }
+    chroma_rows(mut plane, width, edges, offset, 0, edges.len() / (width / 8))
+}
+
+/// `chroma` for the macroblock rows from `first` up to `end`, as with `luma_rows`.
+pub fn chroma_rows(mut plane: [u8], width: u64, edges: [Edges], offset: i64, first: u64, end: u64) -> bool {
+    if width == 0 || width % 8 != 0 || edges.len() % (width / 8) != 0 || plane.len() != edges.len() * 64
+        || first > end || end > edges.len() / (width / 8) {
+        return false
+    }
+    let table: [u8; 64] = [0; 64]
+    for i in 0..64u64 { table[i] = chroma_qp(i.to_i64(), offset).to_u8() }
+    let cols = width / 8
+    for i in first * cols..end * cols {
+        let m = edges[i]
+        // Edges 1 and 3 fall between chroma samples 4 apart, where no transform block ends.
+        if ((m.vertical | m.horizontal) & 0xffff_0000_ffff) == 0 { continue }
+        let at = i / cols * 8 * width + i % cols * 8
+        let qp = table[(m.qp & 63).to_u64()].to_i64()
+        for e in 0..2u64 {
+            let bs = (m.vertical >> (e * 32)) & 0xffff
+            if bs == 0 || (e == 0 && i % cols == 0) { continue }
+            let mean = if e == 1 { qp } else { (qp + table[(edges[i - 1].qp & 63).to_u64()].to_i64() + 1) >> 1 }
+            if bounds(mean, bs, m) is .Some(b) { chroma_column(mut plane, width, at + e * 4, bs == STRONG, b) }
+        }
+        for e in 0..2u64 {
+            let bs = (m.horizontal >> (e * 32)) & 0xffff
+            if bs == 0 || (e == 0 && i < cols) { continue }
+            let mean = if e == 1 { qp } else { (qp + table[(edges[i - cols].qp & 63).to_u64()].to_i64() + 1) >> 1 }
+            if bounds(mean, bs, m) is .Some(b) { chroma_row(mut plane, width, at + e * 4 * width, bs == STRONG, b) }
+        }
+    }
+    true
+}

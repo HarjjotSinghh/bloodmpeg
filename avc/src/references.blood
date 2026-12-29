@@ -1,51 +1,125 @@
 namespace avc
 
-// Keep reference pictures in decoding order, independent of MP4 presentation times.
-// A motion vector records the referenced POC, since list indices change every slice.
-struct Reference {
+// Which pictures are kept for reference, and the lists and settings that each slice makes of them
+// (8.2.1, 8.2.4 and 8.2.5). Nothing here needs the samples or motion of any picture.
+
+/// A picture that later ones may refer to.
+@derive(Copy)
+struct Held {
+    /// Where its samples and motion are.
+    slot: u64
+    /// Tells pictures apart. Below 2^22, so that it fits a `Cell` together with a reference index.
+    id: i32
+    /// Its frame number.
     number: u64
+    /// Its picture order count.
     poc: i64
-    pixels: Vec<u8>
-    motion: Vec<interpred.Pair>
+    /// Its long-term index. -1 while it is a short-term reference.
+    long: i64 = -1
+    /// It stands for a picture that the stream left out, and shows another one.
+    filler: bool = false
 }
 
-struct Lists {
-    poc: i64
-    zero: Vec<u64>
-    one: Vec<u64>
-    past: Vec<i64>
-    future: Vec<i64>
+/// The reference pictures in decoding order, and what the numbers of the next picture count from.
+struct Store {
+    held: Vec<Held>
+    next: i32 = 0
+    /// prevPicOrderCntMsb and prevPicOrderCntLsb, for order type 0.
+    high: i64 = 0
+    low: i64 = 0
+    /// prevFrameNumOffset and prevFrameNum, for types 1 and 2.
+    offset: i64 = 0
+    number: i64 = 0
+    /// PrevRefFrameNum: where a gap in the frame numbers counts from.
+    last: u64 = 0
 }
 
-fn order(dec: Decoder, s: avchead.Slice) -> i64 {
-    if dec.config.poc_type == 2 {
-        if s.idr { return 0 }
-        return dec.last_poc + (if s.is_ref { 2i64 } else { 1i64 })
+fn Store.snapshot(s: Store) -> Store {
+    Store {
+        held: [h for h in s.held], next: s.next, high: s.high, low: s.low, offset: s.offset, number: s.number
+        last: s.last
     }
-    let range = dec.config.max_poc_lsb.to_i64()
-    let low = s.poc_lsb.to_i64()
-    if s.idr { return low }
-    let prev = dec.last_poc & (range - 1)
-    let high = dec.last_poc - prev
-    if low - prev > range / 2 { high -= range }
-    if prev - low >= range / 2 { high += range }
-    high + low
 }
 
-fn reference_index(dpb: [Reference], number: u64) -> u64 fails { Error } {
+/// The picture order counts of a picture.
+@derive(Copy)
+struct Order {
+    /// Of the top field, and of the frame: the smaller one of its fields.
+    top: i64
+    poc: i64
+    high: i64 = 0
+    offset: i64 = 0
+}
+
+/// For order types 1 and 2: FrameNumOffset of a frame number, and the order count that follows from
+/// both without the differences that a slice adds.
+@overflow(wrap)
+priv fn expected(r: Store, c: avchead.Config, frame_num: u64, is_ref: bool, idr: bool) -> (i64, i64) {
+    let number = frame_num.to_i64()
+    let offset = if idr { 0i64 } else if r.number > number { r.offset + c.max_frame_num.to_i64() } else { r.offset }
+    if c.poc_type == 2 {
+        return (offset, if idr { 0i64 } else { 2 * (offset + number) - (if is_ref { 0i64 } else { 1i64 }) })
+    }
+    let count = c.poc_cycle.len()
+    let n = if count == 0 { 0i64 } else { offset + number }
+    if !is_ref && n > 0 { n -= 1 }
+    let top: i64 = 0
+    if n > 0 {
+        let whole: i64 = 0
+        for step in c.poc_cycle { whole += step }
+        top = (n - 1) / count.to_i64() * whole
+        for i in 0..((n - 1) % count.to_i64()).to_u64() + 1 { top += c.poc_cycle[i] }
+    }
+    (offset, if is_ref { top } else { top + c.poc_non_ref })
+}
+
+/// The picture order count of 8.2.1. Damaged numbers wrap at 32 bits.
+@overflow(wrap)
+fn order(r: Store, c: avchead.Config, s: avchead.Slice) -> Order {
+    if c.poc_type == 0 {
+        let range = c.max_poc_lsb.to_i64()
+        let low = s.poc_lsb.to_i64()
+        let high = if s.idr { 0i64 } else { r.high }
+        let prev = if s.idr { 0i64 } else { r.low }
+        if low - prev > range / 2 { high -= range }
+        if prev - low >= range / 2 { high += range }
+        let top = (high + low).to_i32().to_i64()
+        let bottom = (top + s.poc_delta[0]).to_i32().to_i64()
+        return Order { top, poc: std.num.min(top, bottom), high }
+    }
+    let (offset, base) = expected(r, c, s.frame_num, s.is_ref, s.idr)
+    if c.poc_type == 2 { return Order { top: base.to_i32().to_i64(), poc: base.to_i32().to_i64(), offset } }
+    let top = (base + s.poc_delta[0]).to_i32().to_i64()
+    let bottom = (top + c.poc_bottom + s.poc_delta[1]).to_i32().to_i64()
+    Order { top, poc: std.num.min(top, bottom), offset }
+}
+
+fn reference_index(dpb: [Held], number: u64) -> u64 fails { Error } {
     for i in 0..dpb.len() {
-        if dpb[i].number == number { return i }
+        if dpb[i].number == number && dpb[i].long < 0 { return i }
     }
     fail Error { reason: "reference picture $number is missing" }
 }
 
-// Insertion and duplicate removal for short-term reference list modifications (8.2.4).
-fn modify(mut list: Vec<u64>, dpb: [Reference], delta: [i64], count: u64, number: u64, limit: u64) fails { Error } {
+fn long_index(dpb: [Held], long: i64) -> u64 fails { Error } {
+    for i in 0..dpb.len() {
+        if dpb[i].long == long { return i }
+    }
+    fail Error { reason: "long-term reference picture $long is missing" }
+}
+
+/// Insertion and duplicate removal for the reference list modifications of 8.2.4.3. `count` is the
+/// length that the slice wants, which may be more than there are pictures.
+fn modify(mut list: Vec<u64>, dpb: [Held], delta: [i64], count: u64, number: u64, limit: u64) fails { Error } {
     let pred = number.to_i64()
     for i in 0..delta.len() {
-        pred = (pred + delta[i]) & (limit.to_i64() - 1)
-        let target = reference_index(dpb, pred.to_u64())?
-        let j = i
+        let target: u64 = 0
+        if delta[i] >= avchead.LONG_TERM { target = long_index(dpb, delta[i] - avchead.LONG_TERM)? }
+        else {
+            pred = (pred + delta[i]) & (limit.to_i64() - 1)
+            target = reference_index(dpb, pred.to_u64())?
+        }
+        let j = std.num.min(i, list.len())
         while j < list.len() && list[j] != target { j += 1 }
         if j == list.len() { list.push(target) }
         while j > i {
@@ -53,68 +127,253 @@ fn modify(mut list: Vec<u64>, dpb: [Reference], delta: [i64], count: u64, number
             j -= 1
         }
     }
-    if count > list.len() { fail Error { reason: "insufficient reference pictures" } }
+    if list.is_empty() { fail Error { reason: "insufficient reference pictures" } }
     list.truncate(count)
 }
 
-fn lists(dec: Decoder, s: avchead.Slice) -> Lists fails { Error } {
-    let poc = order(dec, s)
-    let z: Vec<u64> = []
-    let o: Vec<u64> = []
-    let a: Vec<i64> = []
-    let b: Vec<i64> = []
-    if s.is_p || s.is_b {
-        if s.is_b {
-            if !dec.config.direct8 { fail Error { reason: "4x4 direct inference is unsupported" } }
-            let before: Vec<u64> = []
-            let after: Vec<u64> = []
-            for i in 0..dec.dpb.len() {
-                let v = dec.dpb[i].poc
-                if v < poc {
-                    before.push(i)
-                    let j = before.len() - 1
-                    while j > 0 && dec.dpb[before[j-1]].poc < v {
-                        before.swap(j, j-1)
-                        j -= 1
-                    }
-                } else {
-                    after.push(i)
-                    let j = after.len() - 1
-                    while j > 0 && dec.dpb[after[j-1]].poc > v {
-                        after.swap(j, j-1)
-                        j -= 1
-                    }
-                }
-            }
-            for i in before { z.push(i) }
-            for i in after { z.push(i); o.push(i) }
-            for i in before { o.push(i) }
-            if o.len() > 1 && z == o { o.swap(0, 1) }
-            modify(mut o, dec.dpb, s.mods1, s.refs1, s.frame_num, dec.config.max_frame_num)?
-        } else {
-            for i in 0..dec.dpb.len() { z.push(dec.dpb.len() - 1 - i) }
-        }
-        modify(mut z, dec.dpb, s.mods0, s.refs0, s.frame_num, dec.config.max_frame_num)?
-        for i in z { a.push(dec.dpb[i].poc) }
-        for i in o { b.push(dec.dpb[i].poc) }
+/// Adds `i` to a list that is sorted by `key`, smallest first.
+fn insert_by(mut list: Vec<(i64, u64)>, key: i64, i: u64) {
+    list.push((key, i))
+    let j = list.len() - 1
+    while j > 0 && list[j - 1].0 > key {
+        list.swap(j, j - 1)
+        j -= 1
     }
-    Lists { poc, zero: z, one: o, past: a, future: b }
 }
 
-fn remember(mut dec: Decoder, s: avchead.Slice, move frame: Reference) fails { Error } {
-    if s.idr { dec.dpb.clear() }
-    if !s.is_ref { return }
-    let limit = dec.config.max_frame_num
-    let capacity = std.num.max(1u64, dec.config.max_refs)
-    if s.adaptive {
-        for diff in s.remove {
-            let idx = reference_index(dec.dpb, (s.frame_num + limit - diff) % limit)?
-            let _ = dec.dpb.try_remove(idx)
+/// The lists of a slice before modification, as places in `dpb`. The second one is empty in P slices.
+/// Fillers are in the lists of a B slice only where they have an order count of their own (`fillers`).
+priv fn first_lists(dpb: [Held], b: bool, fillers: bool, poc: i64, number: u64, limit: u64) -> (Vec<u64>, Vec<u64>) {
+    let before: Vec<(i64, u64)> = []
+    let after: Vec<(i64, u64)> = []
+    let long: Vec<(i64, u64)> = []
+    for i in 0..dpb.len() {
+        let h = dpb[i]
+        if h.filler && b && !fillers { continue }
+        if h.long >= 0 { insert_by(mut long, h.long, i) }
+        else if !b {
+            // Pictures with higher frame numbers are from before the last wrap.
+            let n = h.number.to_i64()
+            insert_by(mut before, if h.number > number { limit.to_i64() - n } else { -n }, i)
         }
-    } else if dec.dpb.len() == capacity {
-        let _ = dec.dpb.try_remove(0)
+        else if h.poc < poc { insert_by(mut before, -h.poc, i) }
+        else { insert_by(mut after, h.poc, i) }
     }
-    if dec.dpb.len() >= capacity { fail Error { reason: "reference buffer is full" } }
-    dec.last_poc = frame.poc
-    dec.dpb.push(move frame)
+    let zero: Vec<u64> = []
+    let one: Vec<u64> = []
+    for v in before { zero.push(v.1) }
+    for v in after { zero.push(v.1) }
+    for v in long { zero.push(v.1) }
+    if b {
+        for v in after { one.push(v.1) }
+        for v in before { one.push(v.1) }
+        for v in long { one.push(v.1) }
+        if one.len() > 1 && zero == one { one.swap(0, 1) }
+    }
+    (zero, one)
+}
+
+/// How a slice weighs its predictions.
+const EVEN: u8 = 0
+const TABLES: u8 = 1
+const DISTANCE: u8 = 2
+
+/// Everything that the motion and the samples of a slice need besides its macroblocks. Lists have 32
+/// places: list 1 starts at 32.
+struct Plan {
+    is_b: bool = false
+    /// The picture is one field of a frame.
+    field: bool = false
+    spatial: bool = false
+    /// List 1 starts with a short-term reference, so still blocks there keep direct blocks still.
+    moving: bool = false
+    /// Deblocks, and also across the edges to other slices.
+    filter: bool
+    across: bool
+    alpha: i8
+    beta: i8
+    /// The length of list 0.
+    count: u64 = 0
+    /// `Cell.r` for each reference index. -1 after the end.
+    names: [i32; 64] = [-1; 64]
+    slots: [u64; 64] = [0; 64]
+    /// DistScaleFactor for temporal direct prediction, or 256 to take vectors as they are.
+    scale: [i32; 32] = [256; 32]
+    weigh: u8 = EVEN
+    /// Implicit weights of list 1 at index 0 * 32 + index 1.
+    implicit: Vec<i32> = []
+    /// The slot of the co-located picture.
+    other: u64 = 0
+}
+
+/// How far picture `b` is from `a`, seen from `poc`, for 8.4.1.2.3 and 8.4.2.3.1. None without a distance.
+fn distance(poc: i64, a: Held, b: Held) -> Option<i64> {
+    let td = std.num.clamp(b.poc - a.poc, -128, 127)
+    if td == 0 || a.long >= 0 { return .None }
+    let tb = std.num.clamp(poc - a.poc, -128, 127)
+    let tx = (16384 + td.abs() / 2) / td
+    .Some(std.num.clamp((tb * tx + 32) >> 6, -1024, 1023))
+}
+
+/// The weight of list 1 from distances.
+fn implicit_weight(poc: i64, a: Held, b: Held) -> i64 {
+    if b.long >= 0 { return 32 }
+    let v = distance(poc, a, b)
+    if v is .Some(scale) {
+        // The range test applies to the six-bit prediction weight.
+        if scale >> 2 >= -64 && scale >> 2 <= 128 { return scale >> 2 }
+    }
+    32
+}
+
+fn plan_of(r: Store, c: avchead.Config, s: avchead.Slice, poc: i64) -> Plan fails { Error } {
+    let out = Plan { filter: s.deblock, across: s.across, alpha: s.alpha.to_i8(), beta: s.beta.to_i8() }
+    if !s.is_p && !s.is_b { return out }
+    if s.is_b && !c.direct8 { fail Error { reason: "4x4 direct inference is unsupported" } }
+    let (zero, one) = first_lists(r.held, s.is_b, c.poc_type != 0, poc, s.frame_num, c.max_frame_num)
+    modify(mut zero, r.held, s.mods0, std.num.min(s.refs0, 32u64), s.frame_num, c.max_frame_num)?
+    if s.is_b { modify(mut one, r.held, s.mods1, std.num.min(s.refs1, 32u64), s.frame_num, c.max_frame_num)? }
+    out.count = zero.len()
+    for i in 0..zero.len() {
+        out.names[i] = r.held[zero[i]].id << 8 | i.to_i32()
+        out.slots[i] = r.held[zero[i]].slot
+    }
+    for i in 0..one.len() {
+        out.names[32 + i] = r.held[one[i]].id << 8 | i.to_i32()
+        out.slots[32 + i] = r.held[one[i]].slot
+    }
+    if !s.weights0.is_empty() || !s.weights1.is_empty() {
+        out.weigh = TABLES
+        if zero.len() > s.weights0.len() || one.len() > s.weights1.len() {
+            fail Error { reason: "missing prediction weight" }
+        }
+    }
+    if s.is_b {
+        out.is_b = true
+        out.spatial = s.direct_spatial
+        let next = r.held[one[0]]
+        out.moving = next.long < 0
+        out.other = next.slot
+        for i in 0..zero.len() {
+            if distance(poc, r.held[zero[i]], next) is .Some(v) { out.scale[i] = v.to_i32() }
+        }
+        if c.weighted_bipred == 2 {
+            out.weigh = DISTANCE
+            out.implicit = Vec.filled<i32>(zero.len() * 32, 32)
+            for i in 0..zero.len() { for j in 0..one.len() {
+                out.implicit[i * 32 + j] = implicit_weight(poc, r.held[zero[i]], r.held[one[j]]).to_i32()
+            } }
+        }
+    }
+    out
+}
+
+/// Gives the long-term index `long` to nobody.
+fn Store.free_long(mut r: Store, long: i64) {
+    let i: u64 = 0
+    while i < r.held.len() {
+        if r.held[i].long == long { let _ = r.held.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// Makes the short-term reference `number` the long-term one with index `long`. Fillers that show the
+/// same picture stay as they are.
+fn Store.lengthen(mut r: Store, number: u64, long: i64) fails { Error } {
+    r.free_long(long)
+    let at = reference_index(r.held, number)?
+    r.held[at].long = long
+}
+
+/// Carries out the marking commands of a picture, 8.2.5.4. Returns the picture as it will be kept, and
+/// whether command 5 reset all numbers.
+fn Store.mark(mut r: Store, s: avchead.Slice, limit: u64, move frame: Held) -> (Held, bool) fails { Error } {
+    let reset = false
+    for m in s.marks {
+        if m.op == 1 || m.op == 3 {
+            let number = (s.frame_num + limit - m.a % limit) % limit
+            if m.op == 1 { let _ = r.held.try_remove(reference_index(r.held, number)?) }
+            else { r.lengthen(number, m.b.to_i64())? }
+        } else if m.op == 2 {
+            let at = long_index(r.held, m.a.to_i64())?
+            let _ = r.held.try_remove(at)
+        } else if m.op == 4 {
+            let i: u64 = 0
+            while i < r.held.len() {
+                if r.held[i].long >= m.a.to_i64() { let _ = r.held.try_remove(i) } else { i += 1 }
+            }
+        } else if m.op == 5 {
+            r.held.clear()
+            reset = true
+            frame.number = 0
+            frame.poc = 0
+        } else if m.op == 6 {
+            r.free_long(m.a.to_i64())
+            frame.long = m.a.to_i64()
+        }
+    }
+    (frame, reset)
+}
+
+/// Takes the oldest short-term pictures out until there is room for one more, 8.2.5.3.
+fn Store.slide(mut r: Store, capacity: u64) {
+    let i: u64 = 0
+    while r.held.len() >= capacity && i < r.held.len() {
+        if r.held[i].long < 0 { let _ = r.held.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// Puts fillers where frame numbers are missing before a picture, 8.2.5.2. A filler is the reference
+/// before it under another number, as in FFmpeg, for streams that use a picture they left out. That
+/// also covers streams that may not have gaps, where a picture was lost.
+fn Store.fill(mut r: Store, c: avchead.Config, frame_num: u64) {
+    let limit = c.max_frame_num
+    if frame_num == r.last { return }
+    let missing = (frame_num + limit - r.last - 1) % limit
+    let capacity = std.num.max(1u64, c.max_refs)
+    // Only the newest ones can stay.
+    for back in 0..std.num.min(missing, capacity) {
+        let number = (frame_num + limit - std.num.min(missing, capacity) + back) % limit
+        let (offset, top) = expected(r, c, number, true, false)
+        r.offset = offset
+        r.number = number.to_i64()
+        r.last = number
+        // Without any reference, later slices find their lists too short.
+        if r.held.is_empty() { continue }
+        let shown = r.held[r.held.len() - 1]
+        for h in r.held { if h.long < 0 { shown = h } }
+        r.slide(capacity)
+        if r.held.len() >= capacity { continue }
+        r.held.push(Held {
+            slot: shown.slot, id: shown.id, number, filler: true
+            poc: if c.poc_type == 0 { shown.poc } else { top.to_i32().to_i64() }
+        })
+    }
+}
+
+/// Marks references after a picture, and keeps it when later ones may refer to it.
+fn remember(mut r: Store, c: avchead.Config, s: avchead.Slice, o: Order, slot: u64, id: i32) fails { Error } {
+    r.offset = o.offset
+    r.number = s.frame_num.to_i64()
+    if !s.is_ref { return }
+    let frame = Held { slot, id, number: s.frame_num, poc: o.poc }
+    r.last = s.frame_num
+    r.high = o.high
+    r.low = s.poc_lsb.to_i64()
+    let capacity = std.num.max(1u64, c.max_refs)
+    if s.idr {
+        r.held.clear()
+        if s.long_idr { frame.long = 0 }
+    } else if s.adaptive {
+        let (kept, reset) = r.mark(s, c.max_frame_num, frame)?
+        frame = kept
+        if reset {
+            r.high = 0
+            r.low = o.top - o.poc
+            r.offset = 0
+            r.number = 0
+            r.last = 0
+        }
+    } else { r.slide(capacity) }
+    if r.held.len() >= capacity { fail Error { reason: "reference buffer is full" } }
+    r.held.push(frame)
 }
