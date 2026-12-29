@@ -8,6 +8,7 @@ const HLS_MAX_SEGMENTS: u64 = 10000
 const HLS_MAX_VERSION: u64 = 7
 /// Leaves room to add the number of segments.
 const HLS_MAX_SEQUENCE: u64 = 0x3FFFFFFFFFFFFFFF
+const HLS_MAX_MAPS: u64 = 1000
 const HLS_PIDS: u64 = 8192
 const HLS_NO_PID: u64 = 8191
 /// Clock samples are 33-bit counts of 1/90000 second. A longer step than an hour is a break.
@@ -16,8 +17,8 @@ const HLS_MAX_STEP: u64 = 3600 * 90000
 
 /// Tags that change what a segment holds, or that belong to a low-latency or a multivariant playlist.
 /// Other unknown tags have to be ignored (RFC 8216 section 6.3.1).
-const HLS_REFUSED: [str; 16] = [
-    "MAP", "GAP", "I-FRAMES-ONLY", "SESSION-KEY", "STREAM-INF", "I-FRAME-STREAM-INF", "MEDIA", "SESSION-DATA",
+const HLS_REFUSED: [str; 15] = [
+    "GAP", "I-FRAMES-ONLY", "SESSION-KEY", "STREAM-INF", "I-FRAME-STREAM-INF", "MEDIA", "SESSION-DATA",
     "CONTENT-STEERING", "DEFINE", "SKIP", "PART", "PART-INF", "PRELOAD-HINT", "RENDITION-REPORT", "SERVER-CONTROL",
 ]
 /// Largest start of a byte range in a segment file.
@@ -104,7 +105,10 @@ struct HlsWindow {
     /// Key of each segment: 0 for none, else the number in `key_list` plus one.
     keys: Vec<u64>
     key_list: Vec<HlsKey>
-    /// What makes a segment the same segment: file, range and key.
+    /// Initialization section of each segment: 0 for none, else the number in `map_list` plus one.
+    maps: Vec<u64>
+    map_list: Vec<HlsMap>
+    /// What makes a segment the same segment: file, range, key and initialization section.
     ids: Vec<str>
     /// The discontinuity sequence number of the first segment.
     breaks_before: u64
@@ -120,6 +124,17 @@ struct HlsWindow {
     ended: bool
 }
 
+/// An initialization section (EXT-X-MAP), which fragmented MP4 segments need before them.
+struct HlsMap {
+    /// Reference to the file, as written in the playlist.
+    uri: str
+    /// Where the section is in the file, and how long it is (0 for the whole file).
+    start: u64
+    size: u64
+    /// Its key, as the segments number theirs.
+    key: u64
+}
+
 /// Reads a media playlist, which may be live and may have no segments yet.
 fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
     for b in data { hls_need(b >= 32 && b != 127 || b == 9 || b == 10 || b == 13, "HLS playlist is not plain text")? }
@@ -133,6 +148,8 @@ fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
     let breaks: Vec<bool> = []
     let keys: Vec<u64> = []
     let key_list: Vec<HlsKey> = []
+    let maps: Vec<u64> = []
+    let map_list: Vec<HlsMap> = []
     let ids = Vec.new<str>()
     let key_now: u64 = 0
     let range: Option<HlsRange> = .None
@@ -179,12 +196,17 @@ fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
                 id.push("#${k.uri}")
                 for b in k.iv { id.push("${b} ") }
             }
+            if !map_list.is_empty() {
+                let m = map_list[map_list.len() - 1]
+                id.push("#${m.uri}@${m.start}+${m.size}")
+            }
             hls_need(known.insert(id.clone()), "HLS playlist repeats segment $line")?
             names.push(line)
             starts.push(start)
             sizes.push(size)
             breaks.push(before_break)
             keys.push(key_now)
+            maps.push(map_list.len())
             ids.push(id)
             before_break = false
             timed = false
@@ -206,6 +228,12 @@ fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
         hls_need(!refused(tag), "HLS EXT-X-$tag is not supported")?
         if tag == "KEY" {
             key_now = read_key(value, mut key_list)?
+        } else if tag == "MAP" {
+            hls_need(!timed, "HLS EXT-X-MAP comes between EXTINF and its segment")?
+            hls_need(map_list.len() < HLS_MAX_MAPS, "HLS playlist has too many initialization sections")?
+            // The media sequence number is no vector for a section that is not a segment.
+            hls_need(key_now == 0 || !key_list[key_now - 1].iv.is_empty(), "HLS EXT-X-MAP is encrypted without an IV")?
+            map_list.push(read_map_tag(value, key_now)?)
         } else if tag == "BYTERANGE" {
             hls_need(range is .None, "HLS segment has two byte ranges")?
             range = .Some(read_range(value)?)
@@ -239,7 +267,7 @@ fn playlist_window(data: [u8]) -> HlsWindow fails { Problem } {
     hls_need(range is .None, "HLS byte range has no segment")?
     HlsWindow {
         names: move names, lengths: move lengths, first: sequence, target, vod, ended, starts: move starts, sizes: move sizes,
-        breaks: move breaks, keys: move keys, key_list: move key_list, ids: move ids, breaks_before: dseq,
+        breaks: move breaks, keys: move keys, key_list: move key_list, maps: move maps, map_list: move map_list, ids: move ids, breaks_before: dseq,
     }
 }
 
@@ -263,6 +291,23 @@ priv fn read_range(value: str) -> HlsRange fails { Problem } {
 
 priv fn range_number(text: str) -> u64 fails { Problem } {
     try { number(text)? } catch { Problem { .. } => fail Problem { message: "bad HLS byte range" } }
+}
+
+/// Reads EXT-X-MAP. Its byte range is one attribute, and starts at 0 if that does not say.
+priv fn read_map_tag(value: str, key: u64) -> HlsMap fails { Problem } {
+    let a = hls_attributes(value)?
+    hls_need(hls_attr_quoted(a, "URI"), "HLS EXT-X-MAP has no URI")?
+    let uri = hls_attr(a, "URI") ?? ""
+    hls_check_reference(uri)?
+    let start: u64 = 0
+    let size: u64 = 0
+    if hls_attr(a, "BYTERANGE") is .Some(text) {
+        let range = read_range(text)?
+        size = range.size
+        start = range.offset ?? 0
+        hls_need(start <= HLS_MAX_OFFSET, "HLS byte range starts too far in")?
+    }
+    HlsMap { uri, start, size, key }
 }
 
 /// Reads EXT-X-KEY and answers the number of the key that segments use from now on: 0 for none, else
