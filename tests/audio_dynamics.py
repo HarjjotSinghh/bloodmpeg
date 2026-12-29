@@ -98,8 +98,11 @@ def outputs(source, spec):
 
 def compare(source, spec, tolerance=1):
     m, t = outputs(source, spec)
-    worst = max(abs(x - y) for x, y in zip(m, t))
+    apart = [abs(x - y) for x, y in zip(m, t) if x != y]
+    worst = max(apart, default=0)
     assert worst <= tolerance, (source.name, spec, "worst difference", worst, "allowed", tolerance)
+    # A difference of one is a value close to the middle between two steps, so it has to be rare.
+    assert len(apart) <= len(m) // 100, (source.name, spec, "samples that differ", len(apart), "of", len(m))
 
 
 def all_of(name, sources, bodies, tolerance=1):
