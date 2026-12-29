@@ -81,7 +81,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | fps, setpts, fade, trim | partial | `timing_filters.py` | In `-vf` only, fades to black only |
 | xfade | missing | | |
 | hue, gblur, unsharp, lutyuv | done | `timing_filters.py` | Exact on yuv420p |
-| drawtext, subtitles | missing | | |
+| drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Not in `-filter_complex`. Clips, blur, rotation, karaoke and drawings in ASS are left out with a warning |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |
 | loudnorm, atempo, acompressor, dynaudnorm, agate, alimiter | done | `audio_dynamics.py` | Within 1 step of FFmpeg. loudnorm away from 192 kHz is within 0.1 LU |
 | silenceremove, aecho, channelmap, volumedetect, ebur128 | done | `audio_dynamics.py` | |
@@ -96,7 +96,8 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Several outputs from one command | missing | | |
 | ffprobe style output | partial | `timeline.py` | `--probe` prints its own JSON |
 | SRT and WebVTT | done | `workflows.py` | |
-| ASS, embedded subtitles | missing | | |
+| Standalone ASS files | done | `ass_subtitles.py` | To and from SRT and WebVTT. SSA v4 styles are refused |
+| Embedded subtitles | missing | | |
 
 ## Needs a person
 
