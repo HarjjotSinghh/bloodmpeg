@@ -63,6 +63,18 @@ bmpeg -i broadcast.ts -c copy broadcast.mp4
 
 These inputs and fragmented MP4 are read into memory, up to 256 MiB. MOV carries AAC or integer PCM audio and no tags. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. HEVC in MKV or MPEG-TS copies whole files only.
 
+### Use AVI, Motion JPEG and older video
+
+```sh
+bmpeg -i old-camera.avi -crf 20 clip.mp4
+bmpeg -i recording.mpg -crf 20 recording.mp4
+bmpeg -i master.mov -crf 18 master.mp4
+bmpeg -i clip.mp4 -c:v mjpeg -q:v 3 edit.mov
+bmpeg -i clip.mp4 -c:a mp3 clip.avi
+```
+
+`bmpeg` reads Motion JPEG, MPEG-1, MPEG-2, MPEG-4 Part 2 (Xvid and DivX) and ProRes 422, up to 256 MiB per file. It always encodes them again; `-c:v copy` is refused. AVI output holds H.264 or Motion JPEG at a constant frame rate without B-frames, and PCM or MP3 sound. Pixels are treated as square. `-pix_fmt yuv422p10le` writes the 10-bit samples of a ProRes file to Y4M.
+
 ### Save and read pictures
 
 ```sh
