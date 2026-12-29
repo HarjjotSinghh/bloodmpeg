@@ -19,7 +19,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import multi_input as base
 
 ONLY = os.environ.get("BMPEG_TEST_ONLY")
-PASSTHROUGH = ("-fps_mode", "passthrough", "-enc_time_base", "1/1000")
 
 
 def psnr(got, want):
@@ -33,13 +32,28 @@ def psnr(got, want):
     return 10 * math.log10(255 * 255 * len(want) / total), worst
 
 
-def case(label, args, graph, extra=(), floor=None, sound=False):
+def near_chroma(label, out, ref, most):
+    """Equal times and equal luma, with chroma that is at most `most` away."""
+    base.differ_times(label, base.times(out), base.times(ref))
+    width, height = base.size(ref)
+    a, b = base.pixels(out), base.pixels(ref)
+    assert len(a) == len(b), (label, "length", len(a), len(b))
+    frame, luma = width * height * 3 // 2, width * height
+    for at in range(0, len(b), frame):
+        assert a[at:at + luma] == b[at:at + luma], (label, "luma differs in frame", at // frame)
+        worst = max(abs(x - y) for x, y in zip(a[at + luma:at + frame], b[at + luma:at + frame]))
+        assert worst <= most, (label, "chroma is", worst, "away in frame", at // frame)
+
+
+def case(label, args, graph, extra=(), floor=None, chroma=None, sound=False):
     """One graph through both programs. `args` are the inputs with their options."""
     ref, out = f"ref_{label}.mkv", f"out_{label}.mkv"
-    base.ffmpeg(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)), *PASSTHROUGH,
+    base.ffmpeg(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)),
                 "-c:v", "ffv1", "-pix_fmt", "yuv420p", *(("-c:a", "aac", "-b:a", "128k") if sound else ()), ref)
-    base.convert(*args, "-filter_complex", graph, *extra, out)
-    if floor is None:
+    base.convert(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)), out)
+    if chroma is not None:
+        near_chroma(label, out, ref, chroma)
+    elif floor is None:
         base.same_video(label, out, ref)
     else:
         base.differ_times(label, base.times(out), base.times(ref))
