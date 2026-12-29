@@ -202,7 +202,7 @@ def resample_cases():
              (wide, "aresample=96000"), (wide, "atrim=start=0.1,aresample=32000"),
              (work / "m22.wav", "aresample=8000"),
              # Samples above full scale and between two 16-bit steps survive a change of rate in a float chain.
-             (wide, "volume=4,aresample=48000,volume=0.25"), (wide, "volume=0.002,aresample=48000,volume=300")]
+             (wide, "volume=4,aresample=48000,volume=0.25"), (wide, "bass=g=20,aresample=48000,volume=0.1"), (wide, "volume=0.002,aresample=48000,volume=300")]
     for source, spec in cases:
         # The mono fixture has noise up to its Nyquist frequency; only its frame count is checked.
         compare("resample", source, spec, minimum_snr=50 if source == wide else -200)
@@ -214,8 +214,12 @@ def resample_cases():
 def chain_with_filters():
     """New filters before and after pass filters must keep the order FFmpeg applies them in."""
     stereo = work / "s44.wav"
-    for spec, tolerance in [("highpass=f=200,adelay=50", 1), ("lowpass=f=5000,pan=mono|c0=c0+c1", 1),
-                            ("afade=t=in:d=0.5,atrim=end=1.5", 1), ("adelay=50,afade=t=out:st=1.5:d=0.5", 1)]:
+    untimed = [("highpass=f=200,adelay=50", 1), ("lowpass=f=5000,pan=mono|c0=c0+c1", 1),
+               # Filters before a float filter that clip at 16 bits, and some that do not.
+               ("pan=mono|c0=3*c0,volume=0.25", 0), ("bass=g=20,acompressor", 3),
+               ("bass=g=20,volume=0.1", 1), ("bass=g=20,ebur128,volume=0.1", 1),
+               ("afade=t=in:d=0.5,atrim=end=1.5", 1), ("adelay=50,afade=t=out:st=1.5:d=0.5", 1)]
+    for spec, tolerance in untimed:
         compare("chain", stereo, spec, tolerance)
     # Samples keep their original times after atrim, and later filters read them, until asetpts resets them.
     timed = ["atrim=start=1,afade=d=2", "atrim=start=1,afade=t=out:st=1.5:d=0.5", "atrim=start=0.5,atrim=start=1",
@@ -226,8 +230,8 @@ def chain_with_filters():
              "atrim=start=1,aecho,afade=d=2", "atrim=start=0.3,atrim=start=0.6,atrim=end=1.1"]
     for spec in timed:
         compare("chain", stereo, spec)
-    print(f"ok {4 + len(timed)} chained cases")
-    return 4 + len(timed)
+    print(f"ok {len(untimed) + len(timed)} chained cases")
+    return len(untimed) + len(timed)
 
 
 def silence_lines(stderr):
