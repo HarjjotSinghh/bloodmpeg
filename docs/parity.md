@@ -38,7 +38,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping and scaling matrices work. No interlacing, long-term references, 10-bit or 4:2:2. 2 to 9 times slower than FFmpeg above 720p |
+| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping, scaling matrices, long-term references, order count types 0 to 2, frame number gaps and lossless 4:2:0 work. No PAFF, MBAFF, 10-bit, 4:2:2 or 4:4:4. About as fast as one-thread FFmpeg when using 4 threads. 2.5 to 3.3 times slower than FFmpeg on all threads at 720p and above |
 | H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | Smaller files than x264 at equal PSNR for the same preset name: 4% at medium, 11% at veryfast, on seven clips. 4 to 5 times slower than x264 at 720p. 8-bit 4:2:0 progressive only |
 | `-maxrate` and `-bufsize` | done | `h264_encode.py` | Native H.264 with CABAC |
 | Two passes with `-pass` and `-passlogfile` | done | `h264_encode.py` | Native H.264 with CABAC. The log is not x264's |
