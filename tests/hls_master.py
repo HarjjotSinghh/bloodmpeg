@@ -331,11 +331,11 @@ def master_refusals(server):
     # Too many variants.
     write("many.m3u8", master(*[(f"BANDWIDTH={n},RESOLUTION=2x2", "high/index.m3u8") for n in range(257)]))
     refused(url(server, "/many.m3u8"), "many.ts", "256")
-    # An audio rendition that has its own playlist: refused. One inside the video: fine.
+    # An audio rendition whose own playlist is not there: refused. One inside the video: fine.
     media_line = '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="en",DEFAULT=YES,AUTOSELECT=YES{}\n'
     stream = '#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=320x192,AUDIO="aud"\nhigh/index.m3u8\n'
-    write("aud.m3u8", "#EXTM3U\n" + media_line.format(',URI="a/index.m3u8"') + stream)
-    refused(url(server, "/aud.m3u8"), "aud.ts", "separate audio")
+    write("aud.m3u8", "#EXTM3U\n" + media_line.format(',URI="nosound/index.m3u8"') + stream)
+    refused(url(server, "/aud.m3u8"), "aud.ts", "nosound/index.m3u8")
     write("audmux.m3u8", "#EXTM3U\n" + media_line.format("") + stream)
     bmpeg_ok(url(server, "/audmux.m3u8"), "audmux.ts")
     assert without_counts(Path("audmux.ts").read_bytes()) == without_counts(plain("high"))
@@ -663,7 +663,7 @@ def damaged(server):
     server.routes.clear()
     # Playlists that this version does not read.
     good = Path("www/high/index.m3u8").read_text()
-    for tag, extra, words in (("map", '#EXT-X-MAP:URI="init.mp4"', "EXT-X-MAP"),
+    for tag, extra, words in (("map", '#EXT-X-MAP:URI="init.mp4"', "init.mp4"),
                               ("parts", "#EXT-X-PART-INF:PART-TARGET=0.5", "PART-INF"),
                               ("define", '#EXT-X-DEFINE:NAME="a",VALUE="b"', "DEFINE"),
                               ("skip", "#EXT-X-SKIP:SKIPPED-SEGMENTS=3", "SKIP"),
