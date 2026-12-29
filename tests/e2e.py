@@ -633,6 +633,22 @@ def audio_formats():
     subprocess.run([sys.executable, suites / "audio_formats.py", binary], check=True)
 
 
+def he_aac():
+    subprocess.run([sys.executable, suites / "he_aac.py", binary], check=True)
+
+
+def ac3():
+    subprocess.run([sys.executable, suites / "ac3.py", binary], check=True)
+
+
+def alac():
+    subprocess.run([sys.executable, suites / "alac.py", binary], check=True)
+
+
+def vorbis():
+    subprocess.run([sys.executable, suites / "vorbis.py", binary], check=True)
+
+
 def audio_filters():
     subprocess.run([sys.executable, suites / "audio_filters.py", binary], check=True)
 
@@ -713,6 +729,10 @@ with tempfile.TemporaryDirectory() as tmp:
     ts_input()
     mkv_codecs()
     audio_formats()
+    he_aac()
+    ac3()
+    alac()
+    vorbis()
     audio_filters()
     audio_dynamics()
     timing_filters()
