@@ -61,7 +61,7 @@ bmpeg -i show.mkv -map 0:v -map 0:a:1 -c copy second-language.mp4
 bmpeg -i broadcast.ts -c copy broadcast.mp4
 ```
 
-These inputs and fragmented MP4 are read into memory, up to 256 MiB. MOV carries AAC or integer PCM audio and no tags. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. HEVC in MKV or MPEG-TS copies whole files only.
+These inputs and fragmented MP4 are read into memory, up to 256 MiB. MOV carries AAC or integer PCM audio and no tags. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. HEVC in MKV or MPEG-TS copies whole files only; cuts and filters encode it again as H.264.
 
 ### Use AVI, Motion JPEG and older video
 
@@ -112,7 +112,7 @@ bmpeg -i talk.webm -vn decoded.wav
 - MP3 uses mpg123 and LAME. Ogg Opus uses libopus and encodes at 48 kHz. Audio filters include `volume`, `afade`, `highpass`, `lowpass`, `areverse`, `adelay`, `atrim`, `asetpts`, `aresample`, `pan`, `equalizer`, `bass`, `treble` and `silencedetect`. The CLI trims before filtering. Use `-ac 1` or `-ac 2` for mono or stereo, also to mix 5.1 down.
 - VP9 uses libvpx. AV1 decoding uses dav1d. Encoding requires SVT-AV1 3 or newer with matching headers and library versions. Use progressive 8-bit 4:2:0 video with even dimensions from 64 to 4096 and rates from 1 to 240 fps. The output is IVF or WebM.
 - WebM combines constant-rate VP9 or AV1 with one mono or stereo Opus track. Packet copy preserves the audio pre-skip and end trim. Use `-an` to drop audio when converting to video-only IVF. Laced tracks, timestamp gaps and multiple audio tracks are unsupported. For AAC in MP4 or FFV1 MKV, specify `-c:a opus` to include audio.
-- HEVC can be copied into MP4 from an MP4 or a raw stream on every platform, including Main 10. On Linux, a Blood decoder handles 8-bit 4:2:0 I, P and B pictures and refuses Main 10. On macOS, HEVC Main encoding and decoding use Apple VideoToolbox. The encoder can use Apple's software fallback. Output is raw Annex B with no container timestamps. Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
+- HEVC can be copied into MP4 from an MP4 or a raw stream on every platform, including Main 10. On Linux, a Blood decoder handles 4:2:0 I, P and B pictures in Main and Main 10. On macOS, HEVC Main encoding and decoding use Apple VideoToolbox. The encoder can use Apple's software fallback. Output is raw Annex B with no container timestamps. Raw `.hevc` and `.h265` inputs default to 25 fps. Copy from a regular HEVC MP4 with `-c:v copy`.
 - Keep clips short when encoding HEVC, AV1 or VP9. These paths buffer up to 256 MiB of Y4M frames before encoding.
 
 ### Mix audio

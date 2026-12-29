@@ -4,15 +4,15 @@
 
 ## What you can use today
 
-Convert between MP4, MOV, MKV and MPEG-TS, cut without re-encoding, decode 8-bit HEVC, encode H.264 with CRF and presets, save frames as pictures or GIF, change speed and frame rate, and filter and mix audio. Optional libraries add MP3, Opus, VP9 and AV1 support. The [user guide](guide.md) lists examples, dependencies and limits.
+Convert between MP4, MOV, MKV and MPEG-TS, cut without re-encoding, decode 8-bit and 10-bit HEVC, encode H.264 with CRF and presets, save frames as pictures or GIF, change speed and frame rate, and filter and mix audio. Optional libraries add MP3, Opus, VP9 and AV1 support. The [user guide](guide.md) lists examples, dependencies and limits.
 
 ## Next milestone
 
 1. Accept the everyday options `-to`, `-y`, `-n`, `-s` and `-loglevel`, and write several outputs.
-2. Speed up H.264 and HEVC decoding.
+2. Speed up H.264 decoding.
 3. Normalize loudness, change tempo and compress audio.
 4. Draw text and burn in subtitles.
-5. Decode 10-bit HEVC and interlaced H.264.
+5. Decode interlaced H.264.
 
 The [parity list](parity.md) shows every tracked FFmpeg feature with its state and test.
 
