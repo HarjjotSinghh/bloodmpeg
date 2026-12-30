@@ -28,7 +28,7 @@ FILTERS = (
     + ["setfield=tff"]
     # FFmpeg's fieldorder gives 4:2:2, which FFV1 would keep; bmpeg always goes back to 4:2:0.
     + [f"{spec},format=yuv420p" for spec in ("setfield=bff,fieldorder=tff", "setfield=tff,fieldorder=bff", "fieldorder=bff",
-                                             "setfield=0,fieldorder", "setfield=tff,fieldorder=bff,hflip")]
+                                             "setfield=0,fieldorder", "setfield=tff,fieldorder=bff,format=yuv420p,hflip")]
     + ["interlace", "interlace=bff", "interlace=tff:off", "interlace=lowpass=complex", "interlace=bff:2"]
     + [f"tinterlace={mode}" for mode in ("merge", "drop_even", "drop_odd", "pad", "interleave_top", "interleave_bottom",
                                         "interlacex2", "mergex2")]
