@@ -721,6 +721,18 @@ def prores():
     subprocess.run([sys.executable, suites / "prores.py", binary], check=True)
 
 
+def prores_encode():
+    subprocess.run([sys.executable, suites / "prores_encode.py", binary], check=True)
+
+
+def mpeg4_encode():
+    subprocess.run([sys.executable, suites / "mpeg4_encode.py", binary], check=True)
+
+
+def mpeg2_encode():
+    subprocess.run([sys.executable, suites / "mpeg2_encode.py", binary], check=True)
+
+
 def draw_text():
     subprocess.run([sys.executable, suites / "draw_text.py", binary], check=True)
 
@@ -799,6 +811,9 @@ with tempfile.TemporaryDirectory() as tmp:
     mpeg2()
     mpeg4()
     prores()
+    prores_encode()
+    mpeg4_encode()
+    mpeg2_encode()
     draw_text()
     ass_subtitles()
     cli_options()
