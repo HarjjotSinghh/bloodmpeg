@@ -25,11 +25,12 @@ def ff(*args):
 HASHES = ("md5", "sha160", "sha256", "sha384", "sha512")
 
 
-def compare(path, video=False):
+def compare(path, video=False, check_probe=True):
     fields = "codec_name,width,height,pix_fmt" if video else "codec_name,sample_rate,channels"
     probe = ["-show_entries", "stream=" + fields, "-of", "json", path]
     reference = json.loads(subprocess.check_output(["ffprobe", "-v", "error", *probe], timeout=30))
-    assert json.loads(invoke(*probe)) == reference, (path, reference)
+    if check_probe:
+        assert json.loads(invoke(*probe)) == reference, (path, reference)
     raw = ff("-i", path, "-f", "rawvideo" if video else "s16le", "-")
     extra = ["-map", "0:v:0", "-an", "-c:v", "rawvideo"] if video else ["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le"]
     digests = {}
@@ -81,9 +82,11 @@ def check():
     ff(*tone, "tone.flac")
     ff(*tone, "-metadata", "title=Not part of the digest", "same.wav")
     ff(*tone, "-ac", "2", "-c:a", "pcm_s24le", "wide.wav")
+    ff(*tone, "-c:a", "alac", "tone.m4a")
     ff("-f", "lavfi", "-i", "testsrc2=s=96x64:r=25:d=0.28", "film.y4m")
     ff("-f", "lavfi", "-i", "testsrc2=s=34x26:r=10:d=0.9", "odd-block.y4m")
     assert compare("tone.flac") == compare("same.wav")
+    compare("tone.m4a", check_probe=False)
     compare("wide.wav")
     compare("film.y4m", True)
     compare("odd-block.y4m", True)
