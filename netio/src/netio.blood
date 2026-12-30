@@ -1,0 +1,165 @@
+/// UDP, RTP and TCP addresses, and sockets for them with time limits.
+///
+/// The C side has only the system calls, which Blood's library does not offer. Data goes to and comes
+/// from the address in the URL and no other. There is no encryption.
+namespace netio
+
+@derive(Show, Eq)
+pub struct Error { pub reason: str }
+
+/// The C side, c/netio.c. Go through `Socket`: the operations here trust their handle.
+pub extern service Native {
+    fn open(host: [u8], port: u64, flags: u64, ttl: u64, timeout_ms: u64, mut handle: u64) -> u32 = "bmpeg_sock_open";
+    fn read(handle: u64, mut data: [u8], timeout_ms: u64, mut got: u64) -> u32 = "bmpeg_sock_read";
+    fn write(handle: u64, data: [u8], timeout_ms: u64) -> u32 = "bmpeg_sock_write";
+    fn close(handle: u64) -> () = "bmpeg_sock_close";
+    fn clock() -> u64 = "bmpeg_sock_clock";
+    fn pause(ms: u64) -> () = "bmpeg_sock_pause";
+    fn reason(code: u32, mut message: [u8], mut said: u64) -> () = "bmpeg_sock_reason";
+}
+
+@derive(Copy, Show, Eq)
+pub enum Kind { Udp, Rtp, Tcp }
+
+/// The largest payload of a UDP datagram.
+pub const MAX_DATAGRAM: u64 = 65507
+/// Longest wait that an address can ask for, an hour.
+pub const MAX_WAIT_MS: u64 = 3600000
+
+/// `udp://host:port?options` taken apart. An empty host means every address of this machine.
+@derive(Show, Eq)
+pub struct Address {
+    pub kind: Kind
+    pub host: str
+    pub port: u64
+    /// `listen=1`: wait for a TCP connection rather than make one.
+    pub listen: bool = false
+    /// `timeout=`, in milliseconds. 0 if the address has none.
+    pub timeout_ms: u64 = 0
+    /// `pkt_size=`: the bytes of a datagram.
+    pub packet: u64 = 1316
+    /// `ttl=`, 0 for the system's.
+    pub ttl: u64 = 0
+    /// `bitrate=`, bits in a second, 0 for as fast as possible.
+    pub bitrate: u64 = 0
+}
+
+/// Whether a name is an address that `parse` reads.
+pub fn is_url(name: str) -> bool { name.starts_with("udp://") || name.starts_with("rtp://") || name.starts_with("tcp://") }
+
+priv fn check(ok: bool, reason: str) fails { Error } { if !ok { fail Error { reason: reason.clone() } } }
+
+priv fn number_of(text: str, key: str, top: u64) -> u64 fails { Error } {
+    let n = std.num.parse_u64(text) ?? top + 1
+    check(n <= top, "expected a number up to $top for $key in the address")?
+    n
+}
+
+/// Reads an address. Options of FFmpeg that change nothing here are accepted, and others refused.
+pub fn parse(url: str) -> Address fails { Error } {
+    check(is_url(url), "expected udp://, rtp:// or tcp://")?
+    check(url.len() <= 1024, "the address is too long")?
+    let kind: Kind = if url.starts_with("udp") { .Udp } else if url.starts_with("rtp") { .Rtp } else { .Tcp }
+    let mark = url.find("?") ?? url.len()
+    let place = url[6..mark].clone()
+    if place.ends_with("/") { place = place[0..place.len() - 1].clone() }
+    if place.starts_with("@") { place = place[1..place.len()].clone() }
+    let colon = place.len()
+    while colon > 0 && place.byte(colon - 1) != 58 { colon -= 1 }
+    check(colon > 0, "expected a port in the address")?
+    let host = place[0..colon - 1].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    else { check(!host.contains(":"), "expected [ ] around an IPv6 address")? }
+    check(host.len() < 254, "the host name is too long")?
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let plain = (b >= 48 && b <= 58) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 37
+        check(plain, "the host name has a character that is not allowed")?
+    }
+    let port = number_of(place[colon..place.len()], "the port", 65535)?
+    check(port > 0, "expected a port above 0")?
+    let a = Address { kind, host, port }
+    if mark < url.len() {
+        let query = url[mark + 1..url.len()].clone()
+        for item in query.split("&") {
+            if item.is_empty() { continue }
+            let at = item.find("=") ?? item.len()
+            let value = if at < item.len() { item[at + 1..item.len()] } else { "1" }
+            address_option(mut a, item[0..at], value)?
+        }
+    }
+    check(kind != .Rtp || a.packet >= 200, "RTP needs a packet size of at least 200")?
+    a
+}
+
+priv fn address_option(mut a: Address, key: str, value: str) fails { Error } {
+    if key == "listen" && a.kind == .Tcp { a.listen = number_of(value, key, 1)? == 1; return }
+    if key == "timeout" || key == "rw_timeout" || key == "listen_timeout" {
+        // `listen_timeout` is in milliseconds and the others in microseconds.
+        let n = number_of(value, key, MAX_WAIT_MS * 1000)?
+        a.timeout_ms = std.num.min(if key == "listen_timeout" { n } else { (n + 999) / 1000 }, MAX_WAIT_MS)
+        return
+    }
+    if a.kind != .Tcp {
+        if key == "pkt_size" {
+            a.packet = number_of(value, key, MAX_DATAGRAM)?
+            check(a.packet >= 188, "expected pkt_size of at least 188")?
+            return
+        }
+        if key == "ttl" { a.ttl = number_of(value, key, 255)?; return }
+        if key == "bitrate" { a.bitrate = number_of(value, key, 10000000000)?; return }
+        if " buffer_size fifo_size overrun_nonfatal reuse reuse_socket burst_bits rtcpport ".contains(" $key ") { return }
+    }
+    if " tcp_nodelay send_buffer_size recv_buffer_size ".contains(" $key ") && a.kind == .Tcp { return }
+    fail Error { reason: "$key is not supported in the address" }
+}
+
+/// What reading gave.
+@derive(Copy, Show, Eq)
+pub enum Got { Bytes(u64), Late, End }
+
+/// An open socket. `close` it.
+pub struct Socket { priv handle: u64 }
+
+priv fn failure(code: u32, what: str) -> Error needs { Native } {
+    if code == 1 { return Error { reason: "network streams are not supported on this system" } }
+    if code == 2 { return Error { reason: "$what: the host name is not known" } }
+    if code == 3 { return Error { reason: "$what: nothing happened in time" } }
+    if code == 4 { return Error { reason: "$what: the other side closed the connection" } }
+    let message = Vec.zeroed_u8(200)
+    let said: u64 = 0
+    Native.reason(code, mut message, mut said)
+    Error { reason: "$what: ${std.text.from_utf8_slice(message[0..said]) ?? "unknown error"}" }
+}
+
+/// Opens a socket to receive or to send. A TCP address with `listen` waits for its peer up to `wait_ms`.
+pub fn open(a: Address, receive: bool, wait_ms: u64) -> Socket needs { Native } fails { Error } {
+    let flags: u64 = if a.kind == .Tcp { if a.listen { 3 } else { 1 } } else if receive { 4 } else { 0 }
+    let handle: u64 = 0
+    let code = Native.open(std.bytes.of_str(a.host), a.port, flags, a.ttl, wait_ms, mut handle)
+    if code != 0 { fail failure(code, if a.listen || flags == 4 { "cannot listen on port ${a.port}" } else { "cannot connect to ${a.host}:${a.port}" }) }
+    Socket { handle }
+}
+
+/// Reads what has arrived, or one datagram, into the front of `room`.
+pub fn Socket.read(s: Socket, mut room: Vec<u8>, wait_ms: u64) -> Got needs { Native } fails { Error } {
+    let got: u64 = 0
+    let code = Native.read(s.handle, mut room, wait_ms, mut got)
+    if code == 0 { return .Bytes(got) }
+    if code == 3 { return .Late }
+    if code == 4 { return .End }
+    fail failure(code, "cannot receive")
+}
+
+/// Sends one datagram, or more bytes of a connection.
+pub fn Socket.write(s: Socket, data: [u8], wait_ms: u64) needs { Native } fails { Error } {
+    let code = Native.write(s.handle, data, wait_ms)
+    if code != 0 { fail failure(code, "cannot send") }
+}
+
+pub fn Socket.close(s: Socket) needs { Native } { Native.close(s.handle) }
+
+/// Milliseconds on a clock that never goes back.
+pub fn clock_ms() -> u64 needs { Native } { Native.clock() }
+
+pub fn pause_ms(ms: u64) needs { Native } { Native.pause(std.num.min(ms, 60000)) }
