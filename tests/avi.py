@@ -25,12 +25,13 @@ def packets(path, stream="v:0"):
 
 def units(path):
     """The H.264 units of each picture chunk without their start codes, sorted: FFmpeg puts the parameter
-    sets after a message of the encoder, bmpeg puts them first."""
+    sets after a message of the encoder, bmpeg puts them first. Empty chunks are left out: FFmpeg
+    counts in the finer clock of the MP4 file and fills the periods between pictures with them."""
     data, found = path.read_bytes(), []
     at = data.index(b"movi") + 4
     while data[at:at + 4] in (b"00dc", b"01wb"):
         size = int.from_bytes(data[at + 4:at + 8], "little")
-        if data[at:at + 4] == b"00dc":
+        if data[at:at + 4] == b"00dc" and size:
             found.append(sorted(part for part in re.split(b"\0\0\0?\1", data[at + 8:at + 8 + size]) if part))
         at += 8 + size + size % 2
     assert found, path
