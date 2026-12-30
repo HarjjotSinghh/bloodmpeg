@@ -3,7 +3,9 @@ import array
 import json
 import math
 import os
+import platform
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -15,6 +17,15 @@ from pathlib import Path
 binary = Path(sys.argv[1]).resolve()
 suites = Path(__file__).resolve().parent
 failed = []
+
+if platform.machine() not in ("x86_64", "AMD64"):
+    # FFmpeg's ARM code rounds sound and pictures differently from its C code. bmpeg gives the results
+    # of the C code, so the tests compare with that.
+    plain = tempfile.TemporaryDirectory()
+    wrapper = Path(plain.name, "ffmpeg")
+    wrapper.write_text(f'#!/bin/sh\nexec "{shutil.which("ffmpeg")}" -cpuflags 0 "$@"\n')
+    wrapper.chmod(0o755)
+    os.environ["PATH"] = f"{plain.name}{os.pathsep}{os.environ['PATH']}"
 
 
 def suite(name):
