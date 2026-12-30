@@ -1,0 +1,366 @@
+namespace app
+
+// MOV and MP4 files with ProRes or MPEG-4 Part 2 video, and AAC or PCM sound beside it. The file is
+// written as an MP4; for `.mov` output `mov_quicktime` changes the finished file. The sound lies
+// behind the pictures, as in the Motion JPEG movies of `old_mux.blood`.
+
+/// Colour codes of H.273. 2 means unknown.
+@derive(Copy)
+struct VencColour {
+    primaries: u8 = 2
+    transfer: u8 = 2
+    matrix: u8 = 2
+}
+
+/// Encoded pictures in the order of the stream.
+struct VencMovie {
+    /// The four letters of the sample entry in a MOV file.
+    tag: str
+    width: u64
+    height: u64
+    frame_ns: u64
+    /// The headers that a file keeps apart from the pictures. Empty when there are none.
+    head: Vec<u8> = []
+    packets: Vec<Vec<u8>> = []
+    /// When each picture is shown, in nanoseconds.
+    stamps: Vec<u64> = []
+    keys: Vec<bool> = []
+    colour: VencColour = VencColour {}
+}
+
+/// Samples of a WAV file: 16 or 24 bits, little-endian and interleaved.
+struct VencPcm {
+    channels: u64
+    rate: u64
+    bits: u64
+    bytes: Vec<u8>
+}
+
+enum VencSound {
+    Silent
+    Aac(mp4read.Audio)
+    Pcm(VencPcm)
+    Mp3(avi.AudioOut)
+}
+
+/// When the pictures are decoded and shown, in ticks of `clock.scale`.
+struct VencTimes {
+    /// The times of the pictures in the order they are shown.
+    clock: OldClock
+    /// How much later than its decoding time each picture is shown, in stream order.
+    waits: Vec<u64>
+    /// The wait of the first picture shown, which the edit list takes away.
+    delay: u64
+}
+
+/// The times of pictures that are stored in another order than they are shown in. Pictures are
+/// decoded at the times at which pictures are shown, one after the other.
+fn venc_times(stamps: [u64], frame_ns: u64) -> VencTimes fails { Problem } {
+    let sorted = stamps.to_vec()
+    sorted.sort_u64()
+    let clock = old_clock_of(sorted, frame_ns)?
+    let ticks: Vec<u64> = [clock.first]
+    for n in clock.lasts { ticks.push(ticks[ticks.len() - 1] + n) }
+    let shown: Vec<u64> = []
+    let delay: u64 = 0
+    for i in 0..stamps.len() {
+        // The place of this picture among all, which are few steps away from it.
+        let at = i
+        while at > 0 && sorted[at] > stamps[i] { at -= 1 }
+        while at + 1 < sorted.len() && sorted[at] < stamps[i] { at += 1 }
+        shown.push(ticks[at])
+        if ticks[i] > ticks[at] { delay = std.num.max(delay, ticks[i] - ticks[at]) }
+    }
+    let waits = [shown[i] + delay - ticks[i] for i in 0..stamps.len()]
+    VencTimes { clock: move clock, waits: move waits, delay }
+}
+
+/// Writes runs of equal values, each as its length and the value.
+priv fn venc_runs(mut o: Vec<u8>, kind: str, values: [u64]) {
+    let table = old_open_full(mut o, kind, 0)
+    let count_at = o.len()
+    old_put32(mut o, [0])
+    let runs: u64 = 0
+    let i: u64 = 0
+    while i < values.len() {
+        let end = i + 1
+        while end < values.len() && values[end] == values[i] { end += 1 }
+        old_put32(mut o, [end - i, values[i]])
+        runs += 1
+        i = end
+    }
+    o.put_u32_be(count_at, runs.to_u32())
+    old_close(mut o, table)
+}
+
+/// A descriptor of ISO 14496-1 with its size in one byte. `body` is shorter than 128 bytes.
+priv fn venc_descriptor(mut o: Vec<u8>, kind: u8, body: [u8]) {
+    o.push(kind)
+    o.push(body.len().to_u8())
+    o.push_bytes(body)
+}
+
+/// The `esds` box of MPEG-4 Part 2 video.
+priv fn venc_esds(mut o: Vec<u8>, m: VencMovie) fails { Problem } {
+    old_refuse(m.head.len() > 80, "the video headers are too long")?
+    let most: u64 = 0
+    let total: u64 = 0
+    for p in m.packets { most = std.num.max(most, p.len()); total += p.len() }
+    let config: Vec<u8> = []
+    // Visual ISO 14496-2, a video stream, then the buffer and the peak and average bitrates.
+    config.push_bytes([0x20, 0x11])
+    let buffer = std.num.min(most, 0xFFFFFF)
+    config.push_bytes([(buffer >> 16).to_u8(), (buffer >> 8 & 255).to_u8(), (buffer & 255).to_u8()])
+    let per_second = 1000000000.0 / std.num.max(m.frame_ns, 1).to_f64() * 8.0
+    let average = std.num.min(total.to_f64() / m.packets.len().to_f64() * per_second, 4000000000.0)
+    let peak = std.num.min(most.to_f64() * per_second, 4000000000.0)
+    old_put32(mut config, [peak.to_u64(), average.to_u64()])
+    venc_descriptor(mut config, 5, m.head)
+    let stream: Vec<u8> = [0, 1, 0]
+    venc_descriptor(mut stream, 4, config)
+    venc_descriptor(mut stream, 6, [2])
+    let esds = old_open_full(mut o, "esds", 0)
+    venc_descriptor(mut o, 3, stream)
+    old_close(mut o, esds)
+}
+
+/// The description of the pictures.
+priv fn venc_entry(mut o: Vec<u8>, m: VencMovie) fails { Problem } {
+    let entry = old_open(mut o, m.tag)
+    let prores = m.tag != "mp4v"
+    let name = if prores { "Apple ProRes 422" } else { "MPEG-4 Part 2" }
+    old_put32(mut o, [0, 1, 0, 0, 0, 0, m.width << 16 | m.height, 0x480000, 0x480000, 0])
+    // One picture in each sample.
+    o.push_bytes([0, 1, name.len().to_u8()])
+    o.push_bytes(std.bytes.of_str(name))
+    for _ in name.len()..31 { o.push(0) }
+    old_put32(mut o, [24 << 16 | 0xFFFF])
+    if prores {
+        // One field in each picture.
+        let fiel = old_open(mut o, "fiel")
+        o.push_bytes([1, 0])
+        old_close(mut o, fiel)
+    } else {
+        venc_esds(mut o, m)?
+    }
+    let c = m.colour
+    if c.primaries != 2 && c.transfer != 2 && c.matrix != 2 {
+        let colr = old_open(mut o, "colr")
+        o.push_bytes(std.bytes.of_str(if prores { "nclc" } else { "nclx" }))
+        o.push_bytes([0, c.primaries, 0, c.transfer, 0, c.matrix])
+        // MP4 files also say whether the samples use the full range, which these never do.
+        if !prores { o.push(0) }
+        old_close(mut o, colr)
+    }
+    let pasp = old_open(mut o, "pasp")
+    old_put32(mut o, [1, 1])
+    old_close(mut o, pasp)
+    old_close(mut o, entry)
+}
+
+/// The sample tables of the pictures. Returns where the offsets belong.
+priv fn venc_tables(mut o: Vec<u8>, m: VencMovie, t: VencTimes) -> u64 fails { Problem } {
+    let stbl = old_open(mut o, "stbl")
+    let stsd = old_open_full(mut o, "stsd", 0)
+    old_put32(mut o, [1])
+    venc_entry(mut o, m)?
+    old_close(mut o, stsd)
+    venc_runs(mut o, "stts", t.clock.lasts)
+    let moved = false
+    for w in t.waits { if w != t.waits[0] { moved = true } }
+    if moved || t.delay > 0 { venc_runs(mut o, "ctts", t.waits) }
+    let keys: Vec<u64> = []
+    for i in 0..m.keys.len() { if m.keys[i] { keys.push(i + 1) } }
+    if keys.len() < m.packets.len() {
+        let stss = old_open_full(mut o, "stss", 0)
+        old_put32(mut o, [keys.len()])
+        old_put32(mut o, keys)
+        old_close(mut o, stss)
+    }
+    let stsc = old_open_full(mut o, "stsc", 0)
+    old_put32(mut o, [1, 1, 1, 1])
+    old_close(mut o, stsc)
+    let stsz = old_open_full(mut o, "stsz", 0)
+    old_put32(mut o, [0, m.packets.len()])
+    for p in m.packets { old_put32(mut o, [p.len()]) }
+    old_close(mut o, stsz)
+    let stco = old_open_full(mut o, "stco", 0)
+    old_put32(mut o, [m.packets.len()])
+    let table = o.len()
+    for _ in m.packets { old_put32(mut o, [0]) }
+    old_close(mut o, stco)
+    old_close(mut o, stbl)
+    table
+}
+
+/// The boxes of a track between its header and its sample tables. The caller closes the media and
+/// the media information boxes, which are returned.
+priv fn venc_media(mut o: Vec<u8>, kind: str, scale: u64, length: u64) -> (u64, u64) {
+    let video = kind == "vide"
+    let mdia = old_open(mut o, "mdia")
+    let mdhd = old_open_full(mut o, "mdhd", 0)
+    // The language is not known.
+    old_put32(mut o, [0, 0, scale, length, 0x55C40000])
+    old_close(mut o, mdhd)
+    let hdlr = old_open_full(mut o, "hdlr", 0)
+    old_put32(mut o, [0])
+    o.push_bytes(std.bytes.of_str(kind))
+    old_put32(mut o, [0, 0, 0])
+    o.push_bytes(std.bytes.of_str(if video { "video" } else { "sound" }))
+    o.push(0)
+    old_close(mut o, hdlr)
+    let minf = old_open(mut o, "minf")
+    let head = old_open_full(mut o, if video { "vmhd" } else { "smhd" }, if video { 1 } else { 0 })
+    old_put32(mut o, [0])
+    if video { old_put32(mut o, [0]) }
+    old_close(mut o, head)
+    let dinf = old_open(mut o, "dinf")
+    let dref = old_open_full(mut o, "dref", 0)
+    old_put32(mut o, [1])
+    let url = old_open_full(mut o, "url ", 1)
+    old_close(mut o, url)
+    old_close(mut o, dref)
+    old_close(mut o, dinf)
+    (mdia, minf)
+}
+
+/// The picture track. Returns where its offsets belong.
+priv fn venc_picture_track(mut o: Vec<u8>, m: VencMovie, t: VencTimes, movie_scale: u64) -> u64 fails { Problem } {
+    let c = t.clock
+    let total: u64 = 0
+    for n in c.lasts { total += n }
+    let wait = c.first * movie_scale / c.scale
+    let shown = (total * movie_scale + c.scale - 1) / c.scale
+    let trak = old_open(mut o, "trak")
+    let tkhd = old_open_full(mut o, "tkhd", 3)
+    old_put32(mut o, [0, 0, 1, 0, wait + shown, 0, 0, 0, 0])
+    old_matrix(mut o)
+    old_put32(mut o, [m.width << 16, m.height << 16])
+    old_close(mut o, tkhd)
+    let edts = old_open(mut o, "edts")
+    let elst = old_open_full(mut o, "elst", 0)
+    old_put32(mut o, [if wait > 0 { 2 } else { 1 }])
+    if wait > 0 { old_put32(mut o, [wait, 0xFFFFFFFF, 0x10000]) }
+    old_put32(mut o, [shown, t.delay, 0x10000])
+    old_close(mut o, elst)
+    old_close(mut o, edts)
+    let (mdia, minf) = venc_media(mut o, "vide", c.scale, total)
+    let table = venc_tables(mut o, m, t)?
+    old_close(mut o, minf)
+    old_close(mut o, mdia)
+    old_close(mut o, trak)
+    table
+}
+
+/// The description of PCM sound in a QuickTime file: `sowt` for 16 bits and `in24` for 24, whose
+/// byte order is in a box of its own.
+priv fn venc_pcm_entry(mut o: Vec<u8>, p: VencPcm) {
+    let wide = p.bits == 24
+    let entry = old_open(mut o, if wide { "in24" } else { "sowt" })
+    old_put32(mut o, [0, 1, if wide { 0x10000 } else { 0 }, 0, p.channels << 16 | 16, 0, p.rate << 16])
+    if wide {
+        old_put32(mut o, [1, 3, 3 * p.channels, 2])
+        let wave = old_open(mut o, "wave")
+        let frma = old_open(mut o, "frma")
+        o.push_bytes(std.bytes.of_str("in24"))
+        old_close(mut o, frma)
+        let enda = old_open(mut o, "enda")
+        o.push_bytes([0, 1])
+        old_close(mut o, enda)
+        // An empty box ends the list.
+        old_put32(mut o, [8, 0])
+        old_close(mut o, wave)
+    }
+    if p.channels <= 2 {
+        // The layouts of the sound of one loudspeaker and of two.
+        let chan = old_open_full(mut o, "chan", 0)
+        old_put32(mut o, [if p.channels == 1 { 100 << 16 | 1 } else { 101 << 16 | 2 }, 0, 0])
+        old_close(mut o, chan)
+    }
+    old_close(mut o, entry)
+}
+
+/// The track of PCM sound, in one chunk that starts at `from` in the file.
+priv fn venc_pcm_track(p: VencPcm, movie_scale: u64, from: u64) -> Vec<u8> {
+    let block = p.channels * p.bits / 8
+    let samples = p.bytes.len() / block
+    let o: Vec<u8> = []
+    let trak = old_open(mut o, "trak")
+    let tkhd = old_open_full(mut o, "tkhd", 3)
+    old_put32(mut o, [0, 0, 2, 0, samples * movie_scale / p.rate, 0, 0, 1, 0x1000000])
+    old_matrix(mut o)
+    old_put32(mut o, [0, 0])
+    old_close(mut o, tkhd)
+    let (mdia, minf) = venc_media(mut o, "soun", p.rate, samples)
+    let stbl = old_open(mut o, "stbl")
+    let stsd = old_open_full(mut o, "stsd", 0)
+    old_put32(mut o, [1])
+    venc_pcm_entry(mut o, p)
+    old_close(mut o, stsd)
+    for (kind, values) in [("stts", [1u64, samples, 1].to_vec()), ("stsc", [1u64, 1, samples, 1].to_vec()), ("stsz", [block + 0u64, samples].to_vec()), ("stco", [1u64, from].to_vec())] {
+        let table = old_open_full(mut o, kind, 0)
+        old_put32(mut o, values)
+        old_close(mut o, table)
+    }
+    old_close(mut o, stbl)
+    old_close(mut o, minf)
+    old_close(mut o, mdia)
+    old_close(mut o, trak)
+    o
+}
+
+/// Writes the movie with its sound. The caller keeps all of it below 4 GiB, so that the offsets have
+/// 32 bits.
+fn venc_movie(m: VencMovie, sound: VencSound) -> Vec<u8> fails { Problem } {
+    let t = venc_times(m.stamps, m.frame_ns)?
+    let track: Option<OldTrak> = if sound is .Aac(a) { .Some(old_trak(a)?) } else { .None }
+    let movie_scale = if track is .Some(s) { s.scale } else { std.num.max(t.clock.scale, 1000) }
+    let length = t.clock.first
+    for n in t.clock.lasts { length += n }
+    old_refuse(length / t.clock.scale * movie_scale > 0x7FFFFFFF, "the video is too long")?
+    length = (length * movie_scale + t.clock.scale - 1) / t.clock.scale
+    if track is .Some(s) { length = std.num.max(length, s.length) }
+    if sound is .Pcm(p) {
+        old_refuse(p.rate > 0xFFFF, "PCM sound in MOV takes at most 65535 Hz; add -ar 48000")?
+        length = std.num.max(length, p.bytes.len() / (p.channels * p.bits / 8) * movie_scale / p.rate)
+    }
+    let bytes: u64 = 8
+    for p in m.packets { bytes += p.len() }
+    let o: Vec<u8> = Vec.with_capacity<u8>(bytes + 65536)
+    let ftyp = old_open(mut o, "ftyp")
+    o.push_bytes(std.bytes.of_str("isom"))
+    old_put32(mut o, [512])
+    o.push_bytes(std.bytes.of_str("isom"))
+    old_close(mut o, ftyp)
+    let moov = old_open(mut o, "moov")
+    let mvhd = old_open_full(mut o, "mvhd", 0)
+    old_put32(mut o, [0, 0, movie_scale, length, 0x10000, 0x1000000, 0, 0])
+    old_matrix(mut o)
+    old_put32(mut o, [0, 0, 0, 0, 0, 0, 3])
+    old_close(mut o, mvhd)
+    let table = venc_picture_track(mut o, m, t, movie_scale)?
+    let tail: Vec<u8> = []
+    if track.take() is .Some(s) {
+        old_move_trak(mut s.trak, s.from, o.len() + s.trak.len() + bytes)?
+        o.push_bytes(s.trak)
+        tail = std.mem.take(mut s.data)
+    }
+    if sound is .Pcm(p) {
+        // The size of the track does not depend on the place of its samples.
+        let size = venc_pcm_track(p, movie_scale, 0).len()
+        o.push_bytes(venc_pcm_track(p, movie_scale, o.len() + size + bytes + 8))
+        old_put32(mut tail, [p.bytes.len() + 8])
+        tail.push_bytes(std.bytes.of_str("mdat"))
+        tail.push_bytes(p.bytes)
+    }
+    old_close(mut o, moov)
+    let mdat = old_open(mut o, "mdat")
+    for i in 0..m.packets.len() {
+        let at = o.len().to_u32()
+        o.put_u32_be(table + i * 4, at)
+        o.push_bytes(m.packets[i])
+    }
+    old_close(mut o, mdat)
+    o.push_bytes(tail)
+    o
+}
