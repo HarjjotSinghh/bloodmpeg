@@ -14,6 +14,8 @@ namespace mpeg4
 
 /// The most samples a picture may have.
 const MAX_SAMPLES: u64 = 4096 * 4096
+/// The start code of a picture.
+const PICTURE_CODE: u8 = 0xB6
 
 /// A decoded frame, in display order.
 pub struct Frame {
@@ -51,18 +53,17 @@ pub struct Decoder {
     pub repeats: u64
     tables: Tables
     maker: Maker
-    side: Side
     clock: Clock
-    packet: u32
     cur: Vec<u8>
     last: Vec<u8>
     next: Vec<u8>
     next_label: Option<Label>
     /// A B picture has come, so references wait for the next one before they are shown.
     delayed: bool
-    /// What the last picture had, kept for its memory.
-    cells: Vec<Cell>
-    list: Vec<i32>
+    /// The macroblocks of the last picture, and the side of the last reference.
+    now: Reading
+    /// Pictures that were read ahead.
+    store: Store
     /// The stream is H.263.
     short: bool
 }
@@ -76,9 +77,9 @@ pub fn Decoder.new(tag: str) -> Decoder {
     tables.inter.short = short
     Decoder {
         stream: stream_new(), pictures: 0, repeats: 0, tables,
-        maker: Maker { xvid, divx: 0, build: 0, named: false }, side: side_new(0, 0),
-        clock: Clock { base: 0, last_base: 0, reference: 0, span: 0, frame: 0 }, packet: 0, cur: [], last: [],
-        next: [], next_label: .None, delayed: false, cells: [], list: [], short
+        maker: Maker { xvid, divx: 0, build: 0, named: false },
+        clock: Clock { base: 0, last_base: 0, reference: 0, span: 0, frame: 0 }, cur: [], last: [],
+        next: [], next_label: .None, delayed: false, now: reading_new(0, 0), store: store_new(), short
     }
 }
 
@@ -91,16 +92,19 @@ pub fn Decoder.decode(mut v: Decoder, d: [u8], time: i64, mut out: Vec<Frame>) n
         let next = mpeg2.next_start(d, at + 4)
         let code = d[at + 3]
         let body = d[at + 4..next]
-        if code >= 0x20 && code <= 0x2F {
-            v.new_stream(read_stream(body)?)?
-        } else if code == 0xB2 {
-            v.maker.learn(body)
-        } else if code == 0xB3 {
-            v.read_group(body)
-        } else if code == 0xB6 {
-            v.picture(body, time, mut out)?
-        }
+        if code == PICTURE_CODE { v.picture(body, time, mut out)? } else { v.header(code, body)? }
         at = next
+    }
+}
+
+/// Takes the part of a stream after start code `code`, unless it is a picture.
+fn Decoder.header(mut v: Decoder, code: u8, d: [u8]) fails { mpeg2.Error } {
+    if code >= 0x20 && code <= 0x2F {
+        v.new_stream(read_stream(d)?)?
+    } else if code == 0xB2 {
+        v.maker.learn(d)
+    } else if code == 0xB3 {
+        v.read_group(d)
     }
 }
 
@@ -170,7 +174,7 @@ pub fn Unpacker.next(mut u: Unpacker, d: [u8]) -> Vec<u8> {
 
 /// Adds the frame that still waits for its turn at the end of the stream to `out`.
 pub fn Decoder.flush(mut v: Decoder, mut out: Vec<Frame>) {
-    if v.next_label is .Some(label) { out.push(crop(v.next, v.stream, v.side.columns, label)) }
+    if v.next_label is .Some(label) { out.push(crop(v.next, v.stream, v.now.side.columns, label)) }
     v.next_label = .None
 }
 
@@ -180,7 +184,7 @@ fn Decoder.new_stream(mut v: Decoder, move s: Stream) fails { mpeg2.Error } {
         let columns = (s.width + 15) / 16
         let rows = (s.height + 15) / 16
         mpeg2.refuse(columns * rows * 256 > MAX_SAMPLES, "the picture is larger than 4096x4096")?
-        v.side = side_new(columns, rows)
+        v.now = reading_new(columns, rows)
     } else {
         mpeg2.refuse(s.width != v.stream.width || s.height != v.stream.height, "the picture size changes in the stream")?
     }
@@ -241,55 +245,63 @@ fn Clock.advance(mut c: Clock, p: Plane, ticks: i64, interlaced: bool) -> Option
     .Some(Distance { span: c.span, ahead, field_span, field_ahead })
 }
 
-/// Decodes one picture.
-fn Decoder.picture(mut v: Decoder, d: [u8], time: i64, mut out: Vec<Frame>) needs { std.tasks.Tasks } fails { mpeg2.Error } {
+/// Reads the header of a picture and leaves `b` at its first macroblock. Gives `None` for a picture
+/// that is not shown, where `references` pictures, up to 2, can be predicted from.
+fn Decoder.begin(mut v: Decoder, mut b: mpeg2.Bits, d: [u8], references: u64) -> Option<Scene> fails { mpeg2.Error } {
     mpeg2.refuse(v.stream.width == 0, "a picture comes before the MPEG-4 stream header")?
-    let b = mpeg2.bits_at(0)
     let p = read_plane(mut b, d, v.stream)?
     v.pictures += 1
     let distance = v.clock.advance(p, v.stream.ticks.to_i64(), v.stream.interlaced)
     if !p.coded {
         v.repeats += 1
-        return
+        return .None
     }
     if p.kind == BOTH_PLANE {
         v.delayed = true
         v.stream.low_delay = false
     }
-    let .Some(far) = distance else { return }
+    let .Some(far) = distance else { return .None }
     // Pictures at the start may refer to frames from before it; FFmpeg skips them.
-    if p.kind != INTRA_PLANE && v.next.is_empty() { return }
-    if p.kind == BOTH_PLANE && v.last.is_empty() { return }
-    v.render(b, d, v.scene(p, far)?)?
+    if p.kind != INTRA_PLANE && references == 0 { return .None }
+    if p.kind == BOTH_PLANE && references == 1 { return .None }
+    .Some(v.scene(p, far)?)
+}
+
+/// Decodes one picture.
+fn Decoder.picture(mut v: Decoder, d: [u8], time: i64, mut out: Vec<Frame>) needs { std.tasks.Tasks } fails { mpeg2.Error } {
+    let b = mpeg2.bits_at(0)
+    let .Some(scene) = v.begin(mut b, d, v.references())? else { return }
+    let p = scene.plane
+    v.render(b, d, scene)?
     let label = Label { time, key: p.kind == INTRA_PLANE }
     if p.kind == BOTH_PLANE {
-        out.push(crop(v.cur, v.stream, v.side.columns, label))
+        out.push(crop(v.cur, v.stream, v.now.side.columns, label))
         return
     }
-    if v.next_label is .Some(old) { out.push(crop(v.next, v.stream, v.side.columns, old)) }
+    if v.next_label is .Some(old) { out.push(crop(v.next, v.stream, v.now.side.columns, old)) }
     std.mem.swap(mut v.last, mut v.next)
     std.mem.swap(mut v.next, mut v.cur)
     v.next_label = if v.stream.low_delay { .None } else { .Some(label) }
-    if v.stream.low_delay { out.push(crop(v.next, v.stream, v.side.columns, label)) }
+    if v.stream.low_delay { out.push(crop(v.next, v.stream, v.now.side.columns, label)) }
 }
 
-/// Reads the macroblocks of a picture, which begin at `b`, and paints them into `v.cur`.
+/// Reads the macroblocks of a picture, which begin at `b`, unless that was done ahead, and paints
+/// them into `v.cur`.
 fn Decoder.render(mut v: Decoder, b: mpeg2.Bits, d: [u8], s: Scene) needs { std.tasks.Tasks } fails { mpeg2.Error } {
-    let samples = v.side.columns * s.rows * 384
+    let samples = v.now.side.columns * s.rows * 384
     if v.cur.len() != samples { v.cur = Vec.filled<u8>(samples, 0) }
-    v.packet += 1
-    let w = Walk {
-        b, mb: 0, packet: v.packet, scale: s.plane.scale, last: [0; 8], cell: cell_new(0),
-        cells: std.mem.take(mut v.cells), list: std.mem.take(mut v.list)
+    if s.plane.kind == BOTH_PLANE {
+        if !v.store.take(v.pictures, d.len(), true, mut v.now) {
+            let own = reading_new(0, 0)
+            own.read_between(b, d, s, v.tables, v.now.side)?
+            std.mem.swap(mut v.now.cells, mut own.cells)
+            std.mem.swap(mut v.now.list, mut own.list)
+        }
+        paint(mut v.cur, v.last, v.next, s, v.now.cells, v.now.list)
+        return
     }
-    w.cells.clear()
-    w.list.clear()
-    if v.short { read_short(d, s, v.tables, mut w, mut v.side)? } else { read_picture(d, s, v.tables, mut w, mut v.side)? }
-    let Walk { packet, cells, list, .. } = move w
-    if s.plane.kind == BOTH_PLANE { paint(mut v.cur, v.last, v.next, s, cells, list) } else { paint(mut v.cur, v.next, [], s, cells, list) }
-    v.packet = packet
-    v.cells = cells
-    v.list = list
+    if !v.store.take(v.pictures, d.len(), false, mut v.now) { v.now.read_first(b, d, s, v.tables)? }
+    paint(mut v.cur, v.next, [], s, v.now.cells, v.now.list)
 }
 
 /// Collects what the macroblocks of a picture need.
@@ -315,7 +327,7 @@ fn Decoder.scene(v: Decoder, p: Plane, far: Distance) -> Scene fails { mpeg2.Err
         plane: p, rows, interlaced: s.interlaced, resync: s.resync, parts: s.parts, points: s.points, ticks: s.ticks, clock_bits: s.clock_bits,
         matrices: s.matrices, intra, inter, xvid: m.xvid, whole_direct: m.divx != 0,
         mover: Mover {
-            columns: v.side.columns, rows, width: s.width.to_i64(), height: s.height.to_i64(), quarter: s.quarter,
+            columns: v.now.side.columns, rows, width: s.width.to_i64(), height: s.height.to_i64(), quarter: s.quarter,
             down: p.down, quirks, warp
         },
         span: far.span.to_i32(), ahead: far.ahead.to_i32(), field_span: far.field_span.to_i32(),
