@@ -9,6 +9,7 @@ import struct
 import math
 import os
 import platform
+import random
 import subprocess
 import sys
 import tempfile
@@ -978,8 +979,10 @@ def check_bmp_ppm_input(work):
         for top_down in (False, True):
             data, expected = make_bmp(34, 18, mode, top_down)
             converted(work, f"bmp_{mode}_{int(top_down)}.bmp", data, expected)
-    # An odd side cannot become video.
+    # An odd side cannot become video, but it can become another picture.
     bmpeg_refuses(work, "bmp_odd.bmp", make_bmp(35, 18, 24)[0])
+    bmpeg("-i", str(work / "bmp_odd.bmp"), "-frames:v", "1", str(work / "bmp_odd.png"))
+    assert rgb(work / "bmp_odd.png") == rgb(work / "bmp_odd.bmp") and size_of(work / "bmp_odd.png") == (35, 18)
     for mode in (8, 24):
         data, expected = make_bmp(34, 18, mode, core=True)
         converted(work, f"bmp_core_{mode}.bmp", data, expected)
@@ -998,8 +1001,8 @@ def bmpeg_refuses(work, tag, data):
     """A picture with an odd side cannot become video: bmpeg says so."""
     src = work / tag
     src.write_bytes(data)
-    out = work / f"{tag}.out.png"
-    bmpeg("-i", str(src), "-frames:v", "1", str(out), reject=True)
+    out = work / f"{tag}.out.mp4"
+    bmpeg("-i", str(src), str(out), reject=True)
     assert not out.exists()
 
 
@@ -1098,6 +1101,208 @@ def check_input_refusals(work):
     assert not out.exists()
 
 
+def raw_picture(path, pix_fmt, w, h, seed=1):
+    """A picture file of random samples in one pixel format."""
+    sizes = {"gray": 1, "gray16be": 2, "ya8": 2, "ya16be": 4, "rgb24": 3, "rgb48be": 6, "rgba": 4, "rgba64be": 8, "monob": 0,
+             "gray16le": 2, "rgb48le": 6}
+    count = (w + 7) // 8 * h if pix_fmt == "monob" else w * h * sizes[pix_fmt]
+    data = random.Random(seed).randbytes(count)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-s", f"{w}x{h}", "-pix_fmt", pix_fmt, "-i", "-",
+                    "-frames:v", "1", "-update", "1", str(path)], input=data, check=True, timeout=60)
+
+
+def exact(path):
+    """(pixel format, size, bytes) as FFmpeg reads a picture."""
+    out = command("ffprobe", "-v", "error", "-show_entries", "stream=pix_fmt,width,height", "-of", "csv=p=0", str(path))
+    return out, ffmpeg("-i", str(path), "-f", "rawvideo", "-")
+
+
+def both(work, src, ext, *options):
+    """The same picture command run by bmpeg and by FFmpeg: the two output files."""
+    got, want = work / f"got.{ext}", work / f"want.{ext}"
+    got.unlink(missing_ok=True)
+    want.unlink(missing_ok=True)
+    bmpeg("-i", str(src), *options, "-frames:v", "1", str(got))
+    ffmpeg("-i", str(src), *options, "-filter_threads", "1", "-frames:v", "1", "-update", "1", str(want))
+    return got, want
+
+
+def check_exact_png(work):
+    """Every kind of PNG at sizes video cannot have goes to PNG, PAM, PPM, PGM and BMP as in FFmpeg."""
+    for pix_fmt in ("gray", "gray16be", "ya8", "ya16be", "rgb24", "rgb48be", "rgba", "rgba64be", "monob"):
+        for w, h in ((1, 1), (7, 5), (33, 19)):
+            src = work / "in.png"
+            raw_picture(src, pix_fmt, w, h, w)
+            for ext in ("png", "pam", "ppm", "bmp", "pgm"):
+                if ext == "pgm" and pix_fmt in ("rgb48be", "rgba64be"):
+                    bmpeg("-i", str(src), "-frames:v", "1", str(work / "deep.pgm"), reject=True)
+                    continue
+                if pix_fmt == "monob" and ext != "png":
+                    continue
+                got, want = both(work, src, ext)
+                a, b = exact(got), exact(want)
+                name = (pix_fmt, w, h, ext, a[0], b[0])
+                if pix_fmt == "monob":
+                    assert rgb(got) == rgb(want), name
+                    continue
+                assert a[0] == b[0] and len(a[1]) == len(b[1]), name
+                # FFmpeg does not round 16-bit colour exactly on its way to 8 bits.
+                near = 1 if pix_fmt in ("rgb48be", "rgba64be") and ext == "bmp" else 0
+                assert max(abs(x - y) for x, y in zip(a[1], b[1])) <= near, name
+                if ext != "png" and not near:
+                    assert got.read_bytes() == want.read_bytes(), name
+    got, want = both(work, src, "png", "-pix_fmt", "rgb24")
+    assert exact(got) == exact(want)
+
+
+def check_png_kinds(work):
+    """Palettes, transparent colours, low depths and interlacing keep their pixels and opacity."""
+    for color, depth in ((0, 1), (0, 2), (0, 4), (0, 8), (0, 16), (2, 8), (2, 16), (3, 1), (3, 2), (3, 4), (3, 8), (4, 8), (4, 16), (6, 8), (6, 16)):
+        for interlace in (False, True):
+            src = work / "in.png"
+            src.write_bytes(make_png(13, 9, color, depth, interlace))
+            got, want = both(work, src, "png")
+            # FFmpeg keeps one bit and palettes in the file, and does not read them as exactly 16 bits.
+            deep = "rgba" if color == 0 and depth == 1 or color == 3 else "rgba64be"
+            a, b = (ffmpeg("-i", str(p), "-pix_fmt", deep, "-f", "rawvideo", "-") for p in (got, want))
+            assert a == b, (color, depth, interlace)
+
+
+def check_pnm_kinds(work):
+    """PBM, PGM, PPM and PAM, text and binary, become PNG files with the pixels FFmpeg reads."""
+    noise = random.Random(4)
+    text = lambda n, top: " ".join(str(noise.randrange(top + 1)) for _ in range(n)).encode()
+    pam = lambda depth, top, kind: f"P7\n# note\nWIDTH 5\nHEIGHT 3\nDEPTH {depth}\nMAXVAL {top}\nTUPLTYPE {kind}\nENDHDR\n".encode()
+    cases = {
+        "bits.pbm": b"P4\n13 3\n" + noise.randbytes(6),
+        "gray.pgm": b"P5\n5 3\n255\n" + noise.randbytes(15),
+        "gray16.pgm": b"P5\n5 3\n65535\n" + noise.randbytes(30),
+        "gray2.pgm": b"P2\n5 3\n255\n" + text(15, 255),
+        "colour.ppm": b"P6\n5 3\n255\n" + noise.randbytes(45),
+        "colour16.ppm": b"P6\n5 3\n65535\n" + noise.randbytes(90),
+        "colour3.ppm": b"P3\n5 3\n255\n" + text(45, 255),
+        "gray.pam": pam(1, 255, "GRAYSCALE") + noise.randbytes(15),
+        "alpha.pam": pam(2, 255, "GRAYSCALE_ALPHA") + noise.randbytes(30),
+        "rgb.pam": pam(3, 255, "RGB") + noise.randbytes(45),
+        "rgba.pam": pam(4, 255, "RGB_ALPHA") + noise.randbytes(60),
+        "rgba16.pam": pam(4, 65535, "RGB_ALPHA") + noise.randbytes(120),
+    }
+    for name, data in cases.items():
+        src = work / name
+        src.write_bytes(data)
+        got, want = both(work, src, "png")
+        deep = "rgba" if name == "bits.pbm" else "rgba64be"
+        a, b = (ffmpeg("-i", str(p), "-pix_fmt", deep, "-f", "rawvideo", "-") for p in (got, want))
+        assert a == b, name
+        src.write_bytes(data[:-4])
+        bmpeg("-i", str(src), "-frames:v", "1", str(work / "cut.png"), reject=True)
+
+
+def check_bmp_rle(work):
+    """BMP files with run-length coding, 8 and 4 bits."""
+    palette = b"".join(bytes([i * 16, 255 - i * 9, i * 5, 0]) for i in range(16))
+    runs8 = bytes([3, 1, 0, 3, 4, 5, 6, 0, 1, 7, 0, 0, 0, 2, 2, 0, 5, 9, 0, 0, 7, 2, 0, 1])
+    runs4 = bytes([5, 0x12, 0, 3, 0x45, 0x60, 0, 0, 0, 2, 1, 0, 6, 0x9A, 0, 0, 8, 0x21, 0, 1])
+    for bits, runs in ((8, runs8), (4, runs4)):
+        head = struct.pack("<IiiHHIIiiII", 40, 8, 3, 1, bits, 1 if bits == 8 else 2, len(runs), 0, 0, 16, 0)
+        src = work / f"rle{bits}.bmp"
+        src.write_bytes(b"BM" + struct.pack("<III", 54 + 64 + len(runs), 0, 54 + 64) + head + palette + runs)
+        got, want = both(work, src, "png")
+        assert rgb(got) == rgb(want), bits
+
+
+def check_tiff(work):
+    """TIFF files of FFmpeg's encoder: packing, depths, sizes, and cut or damaged files."""
+    for pack in ("raw", "packbits", "lzw", "deflate"):
+        for pix_fmt in ("gray", "gray16le", "ya8", "rgb24", "rgb48le", "rgba", "monob"):
+            for w, h in ((1, 1), (35, 41)):
+                png, src = work / "in.png", work / "in.tiff"
+                raw_picture(png, {"gray16le": "gray16be", "rgb48le": "rgb48be"}.get(pix_fmt, pix_fmt), w, h, 3)
+                ffmpeg("-y", "-i", str(png), "-pix_fmt", pix_fmt, "-compression_algo", pack, "-frames:v", "1", "-update", "1", str(src))
+                got, want = both(work, src, "png")
+                deep = "rgba" if pix_fmt == "monob" else "rgba64be"
+                a, b = (ffmpeg("-i", str(p), "-pix_fmt", deep, "-f", "rawvideo", "-") for p in (got, want))
+                assert a == b, (pack, pix_fmt, w, h)
+        ffmpeg("-y", "-f", "lavfi", "-i", "testsrc2=size=64x48", "-pix_fmt", "rgb24", "-compression_algo", pack, "-frames:v", "1", "-update", "1", str(src))
+        bmpeg("-i", str(src), str(work / f"{pack}.mp4"))
+        assert size_of(work / f"{pack}.mp4") == (64, 48)
+        hostile(work, src)
+
+
+def check_webp(work):
+    """Lossless WebP, in all the forms the encoder picks. Lossy and animated files are refused."""
+    src = work / "in.webp"
+    flat = "color=c=red:s=31x17"
+    few = "testsrc=size=50x37,format=pal8"
+    for source, pix_fmt in (("testsrc2=size=64x48", "bgra"), ("color=c=blue:s=2x2,format=bgra,crop=1:1", "bgra"), ("mandelbrot=size=129x77", "bgra"), (flat, "bgra"),
+                            (few, "bgra"), ("testsrc2=size=90x60,noise=alls=40:all_seed=3", "bgra"),
+                            ("testsrc2=size=40x30,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='X*6'", "bgra")):
+        for level in ("0", "4", "6"):
+            ffmpeg("-y", "-f", "lavfi", "-i", source, "-pix_fmt", pix_fmt, "-c:v", "libwebp", "-lossless", "1", "-compression_level", level,
+                   "-frames:v", "1", "-update", "1", str(src))
+            got, want = both(work, src, "png")
+            a, b = (ffmpeg("-i", str(p), "-pix_fmt", "rgba", "-f", "rawvideo", "-") for p in (got, want))
+            assert a == b, (source, level)
+    hostile(work, src)
+    ffmpeg("-y", "-f", "lavfi", "-i", "testsrc2=size=64x48", "-pix_fmt", "yuv420p", "-c:v", "libwebp", "-frames:v", "1", "-update", "1", str(src))
+    assert "lossy" in bmpeg("-i", str(src), "-frames:v", "1", str(work / "lossy.png"), reject=True)
+
+
+def hostile(work, src):
+    """Cut files are refused; files with a changed byte are read or refused, and never crash bmpeg."""
+    data = src.read_bytes()
+    bad, out = work / f"bad{src.suffix}", work / "bad_out.png"
+    for i in range(12):
+        bad.write_bytes(data[:len(data) * i // 12])
+        bmpeg("-i", str(bad), "-frames:v", "1", str(out), reject=True)
+        assert not out.exists()
+    for i in range(40):
+        at = (i * i * 7 + i) % min(len(data), 400)
+        bad.write_bytes(data[:at] + bytes([data[at] ^ (i * 53 % 255 + 1)]) + data[at + 1:])
+        done = subprocess.run([binary, "-i", str(bad), "-frames:v", "1", str(out)], env={"PATH": "/nonexistent"}, capture_output=True, timeout=60)
+        assert done.returncode == 0 or done.returncode == 1 and b"bmpeg:" in done.stderr, (src, i, done.returncode, done.stderr[-300:])
+        out.unlink(missing_ok=True)
+
+
+def check_names(work):
+    """Glob patterns, -start_number, -framerate, -ss and -t when pictures go to pictures."""
+    folder = work / "names"
+    folder.mkdir()
+    for i in range(12):
+        raw_picture(folder / f"b{i}.png", "rgba", 9, 7, i)
+    raw_picture(folder / ".b5.png", "rgba", 9, 7, 99)
+
+    def run(tool, before, pattern, after):
+        out = work / "names_out"
+        out.mkdir(exist_ok=True)
+        for old in out.iterdir():
+            old.unlink()
+        tool(*before, "-i", str(folder / pattern), *after, str(out / "%02d.png"))
+        return [(p.name, exact(p)) for p in sorted(out.iterdir())]
+    for before, pattern, after in (([], "b%d.png", []), (["-start_number", "4"], "b%d.png", []), (["-framerate", "10"], "b%d.png", ["-t", "0.35"]),
+                                   (["-framerate", "10"], "b%d.png", ["-ss", "0.3", "-start_number", "7"]), (["-loop", "1"], "b%d.png", ["-frames:v", "20"]),
+                                   (["-pattern_type", "glob"], "b*.png", []), (["-pattern_type", "glob"], "b[13]?.png", []),
+                                   (["-pattern_type", "glob", "-framerate", "5"], "*[2-4].png", ["-frames:v", "2"])):
+        got, want = run(bmpeg, before, pattern, after), run(ffmpeg, before, pattern, after)
+        assert want and got == want, (before, pattern, after, [g[0] for g in got], [w[0] for w in want])
+    bmpeg("-pattern_type", "glob", "-i", str(folder / "none*.png"), str(work / "none.mp4"), reject=True)
+    bmpeg("-pattern_type", "glob", "-i", str(folder / "b*.png"), str(work / "small.mp4"), reject=True)
+    bmpeg("-pattern_type", "glob", "-framerate", "5", "-i", str(folder / "b*.png"), "-vf", "scale=32:32", str(work / "big.mp4"))
+    assert probe(work / "big.mp4")[0] == 12 and size_of(work / "big.mp4") == (32, 32)
+
+
+def check_video_to_pnm(work):
+    """Video frames as PGM and PAM files."""
+    video = work / "v.y4m"
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x48:rate=5", "-t", "0.4", "-pix_fmt", "yuv420p", str(video))
+    for ext in ("pgm", "pam"):
+        bmpeg("-i", str(video), "-frames:v", "1", str(work / f"g.{ext}"))
+        ffmpeg("-i", str(video), "-frames:v", "1", "-update", "1", "-filter_threads", "1", str(work / f"w.{ext}"))
+        a, b = exact(work / f"g.{ext}"), exact(work / f"w.{ext}")
+        assert a[0] == b[0], ext
+        same_rgb(a[1], b[1], f"video to {ext}")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -1118,6 +1323,8 @@ def main():
         check_bmp_ppm_input(work)
         check_bmp_ppm_refusals(work)
         check_gif_output(work)
+        for check in (check_exact_png, check_png_kinds, check_pnm_kinds, check_bmp_rle, check_tiff, check_webp, check_names, check_video_to_pnm):
+            check(work)
     print("ok: images")
 
 
