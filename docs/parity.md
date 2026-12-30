@@ -91,7 +91,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Replace sound alongside copied or encoded video | partial | `sound_mux.py` | Matroska, WebM, MP4, MOV and MPEG-TS inputs. MKV defaults to AAC instead of Vorbis. Audio tracks are limited to 256 MiB. No E-AC-3 encoder |
 | Sound and films from standard input | done | `raw_sound.py` | `-i -`, `pipe:` and `pipe:0`, for every kind of file that bmpeg reads. All but Y4M, and MPEG-TS and FLV named with `-f`, go through a temporary file next to the output |
 | HE-AAC v1 and v2 decoding | partial | `he_aac.py` | Generated samples only. Uncut local copies to MP4 and M4A preserve packet times. ADTS detection checks the first packet of an `.aac` file. Local MKV extraction to WAV supports uncut HE-AAC v1 and v2 tracks up to 256 MiB |
-| AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 with spectral extension, without 7.1 extension streams, enhanced coupling or adaptive hybrid transform |
+| AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 with spectral extension and common 7.1 dependent extension substreams (Lrs/Rrs chanmap), without enhanced coupling or adaptive hybrid transform |
 | Vorbis decoding | done | `vorbis.py` | Ogg up to 256 MiB, with chained streams and both floor types |
 | MP1 and MP2 files as input | done | `mp2.py` | Same samples as FFmpeg |
 | ALAC decoding and encoding | done | `alac.py` | Bit exact, in M4A up to 256 MiB |
