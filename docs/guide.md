@@ -87,7 +87,7 @@ Options that ask for what bmpeg does anyway, such as `-strict experimental`, `-a
 
 `-f null -` reads and filters the input and keeps nothing. Use it to measure with `silencedetect`, `volumedetect`, `ebur128` or `showinfo`, to check that a file decodes, or for the first of two passes.
 
-Use `-f hash` to compare the decoded content of two files. It writes one checksum for the whole stream. SHA-256 is the default. Use `-hash sha256`, `-hash sha384` or `-hash sha512` in any letter case, without a hyphen in the algorithm name. For MD5 use `-f md5`. WAV and FLAC samples become signed 16-bit little-endian PCM. Progressive 8-bit YUV420 Y4M contributes only the picture bytes. File headers, tags and frame markers are excluded.
+Use `-f hash` to compare the decoded content of two files. It writes one checksum for the whole stream. SHA-256 is the default. Use `-hash sha256`, `-hash sha384` or `-hash sha512` in any letter case, without a hyphen in the algorithm name. For MD5 use `-f md5`. WAV and FLAC samples, and ALAC sound in M4A, become signed 16-bit little-endian PCM. Progressive 8-bit YUV420 Y4M contributes only the picture bytes. File headers, tags and frame markers are excluded.
 
 ```sh
 bmpeg -i recording.flac -f hash -
