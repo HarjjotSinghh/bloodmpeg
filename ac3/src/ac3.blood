@@ -21,27 +21,76 @@ pub fn Decoder.new() -> Decoder {
     }
 }
 
-/// Decodes the frame that starts `data`; the bytes after its size are ignored. Returns the
+/// Decodes the frame or packet that starts `data`; bytes after its size are ignored. Returns the
 /// samples of all channels in turn, in the order of the speakers in a WAV file; full scale is 1
 /// and louder samples are not cut. A frame that is damaged or uses a missing feature fails, and
 /// then the decoder should not go on.
 pub fn Decoder.decode(mut d: Decoder, data: [u8]) -> Vec<f32> fails { Error } {
+    let (samples, _) = d.decode_packet(data)?
+    samples
+}
+
+/// Decodes a packet and returns samples and the combined head (mask/channels reflect all substreams).
+pub fn Decoder.decode_packet(mut d: Decoder, data: [u8]) -> (Vec<f32>, Head) fails { Error } {
     let head = read_head(data)?
     if head.size > data.len() { fail Error { reason: "the AC-3 frame ends too early" } }
-    if head.dependent { fail Error { reason: "E-AC-3 with more than 5.1 channels is not supported" } }
+    if head.dependent { fail Error { reason: "a dependent E-AC-3 substream must follow an independent one" } }
+    let (independent, _) = d.decode_frame(data[..head.size], head)?
+    let total = packet_size(data)?
+    let at = head.size
+    let out = independent
+    let out_mask = head.mask
+    let out_channels = head.channels
+    while at < total {
+        let dep = read_head(data[at..])?
+        if dep.size > total - at { fail Error { reason: "the AC-3 frame ends too early" } }
+        if !dep.dependent {
+            fail Error { reason: "E-AC-3 with more than one program is not supported" }
+        }
+        let (dep_samples, dep_head) = d.decode_frame(data[at..at + dep.size], dep)?
+        let dep_speakers = if dep_head.chanmap != 0 { chanmap_speakers(dep_head.chanmap)? } else { frame_speakers(dep_head) }
+        out = merge_channels(move out, out_mask, out_channels, dep_samples, dep_speakers)
+        out_mask = merged_mask(out_mask, dep_speakers)
+        out_channels = speaker_count(out_mask)
+        at += dep.size
+    }
+    let combined = Head {
+        size: total, samples: head.samples, rate: head.rate, channels: out_channels, mask: out_mask
+        enhanced: head.enhanced, program: head.program, dependent: false, full: head.full, mode: head.mode
+        halvings: head.halvings, rate_code: head.rate_code, converts: head.converts
+        extension_mask: 0, extension_channels: 0, chanmap: 0
+    }
+    d.levels = d.levels
+    (out, combined)
+}
+
+/// Decodes one E-AC-3/AC-3 frame and returns its samples and the parsed head (with extension info).
+priv fn Decoder.decode_frame(mut d: Decoder, data: [u8], head: Head) -> (Vec<f32>, Head) fails { Error } {
     let crc: u64 = 0
     for byte in data[2..head.size] { crc = (crc << 8 & 0xFFFF) ^ d.checks[crc >> 8 ^ byte.to_u64()] }
     if crc != 0 { fail Error { reason: "the AC-3 frame is damaged" } }
     let b = Bits { data: data[..head.size].to_vec(), pos: 16 }
     let levels = PLAIN_LEVELS
-    let plan = if head.enhanced { enhanced_plan(mut b, head, mut d.channels, mut levels)? } else { plain_plan(mut b, head, mut levels)? }
-    d.levels = levels
+    let extension_mask: u64 = 0
+    let extension_channels: u64 = 0
+    let chanmap: u64 = 0
+    let plan = if head.enhanced {
+        let (p, em, ec, cm) = enhanced_plan(mut b, head, mut d.channels, mut levels)?
+        extension_mask = em
+        extension_channels = ec
+        chanmap = cm
+        p
+    } else {
+        plain_plan(mut b, head, mut levels)?
+    }
+    if !head.dependent { d.levels = levels }
     let state = State {
         model: Model { slow_decay: SLOW_DECAY[2], fast_decay: FAST_DECAY[1], slow_gain: SLOW_GAIN[1], level_step: LEVEL_STEP[2], floor: FLOOR[7] }
         volume: [1.0, 1.0], coupling: false, joins: COUPLING_JOINS.to_vec(), sizes: [], turns: [], turning: false
         leaks: [0, 0], leaks_unset: head.enhanced, sums: [], high: Extension.new()
     }
-    let places = speaker_places(head)
+    let speakers = if chanmap != 0 { chanmap_speakers(chanmap)? } else { frame_speakers(head) }
+    let places = speaker_places_for(head, speakers)
     let out: Vec<f32> = Vec.filled(head.samples * head.channels, 0.0)
     for index in 0..head.samples / 256 {
         read_block(mut b, head, plan, index, mut state, mut d.channels)?
@@ -53,13 +102,26 @@ pub fn Decoder.decode(mut d: Decoder, data: [u8]) -> Vec<f32> fails { Error } {
             d.play(c, volume, mut out, at, head.channels)
         }
     }
-    out
+    let parsed = Head {
+        size: head.size, samples: head.samples, rate: head.rate, channels: head.channels, mask: head.mask
+        enhanced: head.enhanced, program: head.program, dependent: head.dependent, full: head.full, mode: head.mode
+        halvings: head.halvings, rate_code: head.rate_code, converts: head.converts
+        extension_mask, extension_channels, chanmap
+    }
+    (out, parsed)
 }
 
-/// The place of each channel of the stream among the samples of a moment.
-priv fn speaker_places(head: Head) -> Vec<u64> {
+/// Speaker bits in coded channel order for a frame's own acmod/lfeon.
+priv fn frame_speakers(head: Head) -> Vec<u64> {
     let speakers = MODES[head.mode][..head.full].to_vec()
     if head.channels > head.full { speakers.push(LFE) }
+    speakers
+}
+
+
+
+/// The place of each channel among samples of a moment, given speaker bits in coded order.
+priv fn speaker_places_for(head: Head, speakers: Vec<u64>) -> Vec<u64> {
     let places: Vec<u64> = []
     for s in speakers {
         let below: u64 = 0
@@ -67,6 +129,83 @@ priv fn speaker_places(head: Head) -> Vec<u64> {
         places.push(below)
     }
     places
+}
+
+/// The place of each channel of the stream among the samples of a moment.
+priv fn speaker_places(head: Head) -> Vec<u64> {
+    speaker_places_for(head, frame_speakers(head))
+}
+
+priv fn merged_mask(mask: u64, speakers: Vec<u64>) -> u64 {
+    let out = mask
+    for s in speakers { out |= s }
+    out
+}
+
+priv fn speaker_count(mask: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..64u64 { n += (mask >> i) & 1 }
+    n
+}
+
+/// Merges dependent-substream channels into an existing interleaved buffer.
+priv fn merge_channels(move base: Vec<f32>, base_mask: u64, base_channels: u64, dep: Vec<f32>, dep_speakers: Vec<u64>) -> Vec<f32> {
+    let dep_mask = merged_mask(0, dep_speakers)
+    let out_mask = merged_mask(base_mask, dep_speakers)
+    let out_channels = speaker_count(out_mask)
+    if out_channels == base_channels {
+        // Replacement only: overwrite matching speaker positions.
+        let out = base
+        let frames = dep.len() / dep_speakers.len()
+        for i in 0..frames {
+            for j in 0..dep_speakers.len() {
+                let src = speaker_place_in_mask(dep_mask, dep_speakers[j])
+                let dst = speaker_place_in_mask(out_mask, dep_speakers[j])
+                out[i * out_channels + dst] = dep[i * dep_speakers.len() + src]
+            }
+        }
+        return out
+    }
+    let samples = base.len() / base_channels
+    let out = Vec.filled<f32>(samples * out_channels, 0.0)
+    // Copy base channels.
+    let base_speakers = speakers_from_mask(base_mask)
+    for i in 0..samples {
+        for j in 0..base_speakers.len() {
+            let src = speaker_place_in_mask(base_mask, base_speakers[j])
+            let dst = speaker_place_in_mask(out_mask, base_speakers[j])
+            out[i * out_channels + dst] = base[i * base_channels + src]
+        }
+    }
+    // Add/replace dependent channels.
+    let dep_frames = dep.len() / dep_speakers.len()
+    for i in 0..dep_frames {
+        for j in 0..dep_speakers.len() {
+            let src = speaker_place_in_mask(dep_mask, dep_speakers[j])
+            let dst = speaker_place_in_mask(out_mask, dep_speakers[j])
+            out[i * out_channels + dst] = dep[i * dep_speakers.len() + src]
+        }
+    }
+    out
+}
+
+priv fn speakers_from_mask(mask: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..64u64 {
+        let bit = 1u64 << i
+        if mask & bit != 0 { out.push(bit) }
+    }
+    out
+}
+
+priv fn speaker_place_in_mask(mask: u64, speaker: u64) -> u64 {
+    let pos: u64 = 0
+    for i in 0..64u64 {
+        let bit = 1u64 << i
+        if bit == speaker { return pos }
+        if mask & bit != 0 { pos += 1 }
+    }
+    pos
 }
 
 /// Reads the rest of the header of an AC-3 frame.

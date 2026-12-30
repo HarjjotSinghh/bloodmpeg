@@ -48,7 +48,7 @@ Use this prototype with trusted files. Existing files are protected unless you p
 | --- | --- |
 | Video | H.264 and HEVC encoders write 8-bit 4:2:0. ProRes encoding stops at 422 HQ. |
 | Streaming | DASH input accepts one static period with unencrypted MP4 segments. SRT listener mode handles one client. |
-| Audio and subtitles | E-AC-3 decoding lacks 7.1 extension streams. Text rendering lacks ligatures and right-to-left layout. |
+| Audio and subtitles | E-AC-3 decoding supports common 7.1 dependent extension substreams (Lrs/Rrs chanmap); exotic channel maps and >8 channels are not supported. Text rendering lacks ligatures and right-to-left layout. |
 | CLI and checksums | bmpeg chooses its own thread counts. `-f hash` handles SHA-256, SHA-384 and SHA-512 for one local WAV, FLAC or progressive 8-bit YUV420 Y4M stream. |
 
 See [all documented limits](docs/guide.md#compatibility-and-limits) and the [roadmap](docs/roadmap.md). Apple VideoToolbox still needs verification on a Mac.
