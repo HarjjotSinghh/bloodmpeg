@@ -1,0 +1,153 @@
+namespace mpeg4
+
+// Data partitioning: a packet first has the kinds and vectors of all its macroblocks, then what
+// their blocks have, and at last the coefficients, so that damage near the end costs little. Here a
+// damaged packet is refused like any other.
+
+const DRAFT_SKIPPED: u64 = 0
+const DRAFT_INTRA: u64 = 1
+const DRAFT_INTER: u64 = 2
+
+/// What the first two parts of a packet say about a macroblock.
+@derive(Copy)
+struct Draft {
+    kind: u64
+    /// The quantizer changes in the second part.
+    step: bool
+    cover: u64
+    scale: u32
+    predicted: bool
+    /// The differences of the DC coefficients of an intra macroblock.
+    dc: [i32; 6]
+    cell: Cell
+}
+
+/// What ends the first part of a packet, and how many bits that has.
+const DC_MARKER: u64 = 0x6B001
+const MOTION_MARKER: u64 = 0x1F001
+
+/// Reads all macroblocks of an I, P or S picture in partitions.
+fn read_parts(d: [u8], s: Scene, t: Tables, mut w: Walk, mut side: Side) fails { mpeg2.Error } {
+    let total = side.columns * s.rows
+    let drafts: Vec<Draft> = []
+    let from: u64 = 0
+    while from < total {
+        w.mb = from
+        if from != 0 {
+            let before = w.packet
+            w.packet_start(d, s, side.columns, false)?
+            mpeg2.refuse(w.packet == before, "macroblocks are missing between two packets")?
+        }
+        drafts.clear()
+        while from + drafts.len() < total && !w.part_ends(d, s) {
+            w.mb = from + drafts.len()
+            drafts.push(if s.plane.kind == INTRA_PLANE { w.draft_intra(d, t, mut side)? } else { w.draft_motion(d, s, t, mut side)? })
+            mpeg2.refuse(w.b.overrun(), "a picture is cut short")?
+        }
+        w.pass_marker(d, s)?
+        for i in 0..drafts.len() {
+            let draft = drafts[i]
+            w.draft_cover(d, s, t, mut draft)?
+            drafts[i] = draft
+        }
+        let scale = w.scale
+        for i in 0..drafts.len() {
+            w.mb = from + i
+            w.draft_blocks(d, s, t, mut side, drafts[i])?
+            mpeg2.refuse(w.b.overrun(), "a picture is cut short")?
+            w.cells.push(w.cell)
+        }
+        w.scale = scale
+        mpeg2.refuse(drafts.is_empty(), "a packet has no macroblocks")?
+        from += drafts.len()
+    }
+}
+
+/// Skips stuffing and tells whether the marker behind the first part comes next.
+fn Walk.part_ends(mut w: Walk, d: [u8], s: Scene) -> bool {
+    let fill: u64 = if s.plane.kind == INTRA_PLANE { 9 } else { 10 }
+    w.b.more(d)
+    while w.b.peek(fill) == 1 {
+        w.b.skip(fill)
+        w.b.more(d)
+    }
+    if s.plane.kind == INTRA_PLANE { w.b.peek(19) == DC_MARKER } else { w.b.peek(17) == MOTION_MARKER }
+}
+
+/// Skips the marker behind the first part.
+fn Walk.pass_marker(mut w: Walk, d: [u8], s: Scene) fails { mpeg2.Error } {
+    mpeg2.refuse(!w.part_ends(d, s) || w.b.overrun(), "the parts of a packet do not meet")?
+    w.b.skip(if s.plane.kind == INTRA_PLANE { 19 } else { 17 })
+}
+
+/// The first part of a macroblock in an I picture.
+fn Walk.draft_intra(mut w: Walk, d: [u8], t: Tables, mut side: Side) -> Draft fails { mpeg2.Error } {
+    let kind = w.read_kind(d, t.kind_i, 8)?
+    if kind & 4 != 0 { w.read_step(d) }
+    side.packet[w.mb] = w.packet
+    let draft = Draft { kind: DRAFT_INTRA, step: false, cover: kind & 3, scale: w.scale, predicted: false, dc: [0; 6], cell: cell_new(0) }
+    w.draft_dc(d, t, mut draft)?
+    draft
+}
+
+fn Walk.draft_dc(mut w: Walk, d: [u8], t: Tables, mut draft: Draft) fails { mpeg2.Error } {
+    for n in 0u64..6 { draft.dc[n] = read_dc(mut w.b, d, if n < 4 { t.dc_luma } else { t.dc_chroma })? }
+}
+
+/// The first part of a macroblock in a P or S picture.
+fn Walk.draft_motion(mut w: Walk, d: [u8], s: Scene, t: Tables, mut side: Side) -> Draft fails { mpeg2.Error } {
+    w.cell = cell_new(0)
+    side.packet[w.mb] = w.packet
+    let draft = Draft { kind: DRAFT_SKIPPED, step: false, cover: 0, scale: w.scale, predicted: false, dc: [0; 6], cell: w.cell }
+    if w.b.flag(d) {
+        w.leave_out(s, mut side)
+        draft.cell = w.cell
+        return draft
+    }
+    w.b.more(d)
+    let kind = w.b.code(t.kind_p)
+    mpeg2.refuse(kind >= 20, "a macroblock is damaged")?
+    draft.cover = kind & 3
+    draft.step = kind & 8 != 0
+    side.kinds[w.mb] = 0
+    side.intra[w.mb] = 0
+    if kind & 4 != 0 {
+        draft.kind = DRAFT_INTRA
+        side.still(w.mb)
+        return draft
+    }
+    draft.kind = DRAFT_INTER
+    let global = s.plane.kind == SPRITE_PLANE && kind & 16 == 0 && w.b.flag(d)
+    w.cell.uses = FROM_FIRST
+    if global { w.follow(s, mut side) } else { w.cell.first = w.read_motion(d, s, t, mut side, kind & 16 != 0)? }
+    draft.cell = w.cell
+    draft
+}
+
+/// The second part of a macroblock.
+fn Walk.draft_cover(mut w: Walk, d: [u8], s: Scene, t: Tables, mut draft: Draft) fails { mpeg2.Error } {
+    if draft.kind == DRAFT_SKIPPED { return }
+    let intra = draft.kind == DRAFT_INTRA
+    if intra { draft.predicted = w.b.flag(d) }
+    w.b.more(d)
+    let luma = w.b.code(t.cover)
+    mpeg2.refuse(luma > 15, "a macroblock is damaged")?
+    draft.cover = draft.cover | ((if intra { luma } else { luma ^ 15 }) * 4)
+    if s.plane.kind == INTRA_PLANE { return }
+    if draft.step { w.read_step(d) }
+    draft.scale = w.scale
+    if intra { w.draft_dc(d, t, mut draft)? }
+}
+
+/// The last part of a macroblock: its coefficients.
+fn Walk.draft_blocks(mut w: Walk, d: [u8], s: Scene, t: Tables, mut side: Side, draft: Draft) fails { mpeg2.Error } {
+    w.cell = draft.cell
+    w.cell.from = w.list.len()
+    w.scale = draft.scale
+    if draft.kind == DRAFT_SKIPPED { return }
+    if draft.kind == DRAFT_INTER { return w.add_blocks(d, s, t, draft.cover)? }
+    w.begin_intra(mut side)
+    for n in 0u64..6 {
+        w.intra_block(d, s, t, mut side, n, (draft.cover >> (5 - n)) & 1 == 1, .Some(draft.dc[n]), draft.predicted)?
+    }
+}
