@@ -1,0 +1,328 @@
+namespace av1dec
+
+// Predictions from other pictures, and from the decoded part of the same one.
+
+const PRED_SIDE: u64 = 128
+
+/// How a reference is read: its size against this frame, in units of 1/16384, and the split of the
+/// motion of the whole frame towards it.
+@derive(Copy)
+struct Scale {
+    on: bool = false
+    x: i64 = 16384
+    y: i64 = 16384
+    shear: Shear = Shear {}
+}
+
+/// Room for the predictions of a block.
+struct Pred {
+    /// Two predictions with rows as long as the block is wide, in sixteenths of a sample for pairs.
+    out: Vec<Vec<i32>> = []
+    mid: Vec<i32> = []
+    line: Vec<u16> = []
+    /// Weights of the first prediction from 0 to 64, for the luma samples of the block.
+    mask: Vec<u8> = []
+    /// The largest sample value.
+    top: i32 = 255
+}
+
+fn new_pred(bits: u64) -> Pred {
+    let area = PRED_SIDE * PRED_SIDE
+    let p = Pred { mid: Vec.filled<i32>(PRED_SIDE * 264, 0), line: Vec.filled<u16>(PRED_SIDE + 8, 0), mask: Vec.filled<u8>(area, 0) }
+    p.top = (1i32 << bits.to_i32()) - 1
+    p.out.push(Vec.filled<i32>(area, 0))
+    p.out.push(Vec.filled<i32>(area, 0))
+    p
+}
+
+/// The limits of a plane that is predicted from; positions past them repeat the edge.
+@derive(Copy)
+struct Source {
+    half: u64
+    last_x: i64
+    last_y: i64
+}
+
+/// What to predict: a rectangle of a plane, its vector and its filters (down, then across).
+@derive(Copy)
+struct Cut {
+    x: i64
+    y: i64
+    w: u64
+    h: u64
+    mv: Mv
+    filter: [u64; 2]
+    /// Whether this is one of two predictions, which keep four more bits.
+    pair: bool
+}
+
+/// Finds the scale of a reference. The header parser has checked that the sizes are in range.
+fn find_scale(h: Header, from: Header, name: u64) -> Scale {
+    let x = ((from.up_w << 14) + h.w / 2) / h.w
+    let y = ((from.h << 14) + h.h / 2) / h.h
+    let shear = if h.gm[name].kind > GM_TRANSLATION { shear(h.gm[name]) } else { Shear {} }
+    Scale { on: x != 16384 || y != 16384, x: x.to_i64(), y: y.to_i64(), shear }
+}
+
+fn Frame.source(f: Frame, name: u64, p: u64) -> Source {
+    let half = if p == 0 { 0u64 } else { 1u64 }
+    let from = f.stores[f.refs[name]].h
+    Source { half, last_x: ((from.up_w + half) >> half).to_i64() - 1, last_y: ((from.h + half) >> half).to_i64() - 1 }
+}
+
+// ---- the filter ----
+
+// Where the taps of a filter for a side of `n` samples start.
+@inline
+fn filter_taps(kind: u64, n: u64, part: u64) -> u64 {
+    let set = if n > 4 || kind == 3 { kind } else if kind == 1 { 5 } else { 4 }
+    (set * 16 + part) * 8
+}
+
+/// Predicts `cut` into output `i`.
+@overflow(wrap)
+fn Pred.fetch(mut p: Pred, plane: Plane, src: Source, cut: Cut, i: u64) {
+    let px = (cut.x << 4) + ((cut.mv.x.to_i64() * 2) >> src.half.to_i64())
+    let py = (cut.y << 4) + ((cut.mv.y.to_i64() * 2) >> src.half.to_i64())
+    let part_x = (px & 15).to_u64()
+    let part_y = (py & 15).to_u64()
+    let w = cut.w
+    let taps_x = filter_taps(cut.filter[1], w, part_x)
+    let rows = if part_y > 0 { cut.h + 7 } else { cut.h }
+    let top = (py >> 4) - (if part_y > 0 { 3i64 } else { 0i64 })
+    let ix = (px >> 4) - 3
+    let inside = ix >= 0 && ix + w.to_i64() + 6 <= src.last_x
+    for y in 0..rows {
+        let row = std.num.clamp(top + y.to_i64(), 0, src.last_y).to_u64() * plane.stride
+        let to = y * w
+        if inside {
+            let at = row + ix.to_u64()
+            filter_row(plane.data[at..at + w + 7], part_x, taps_x, mut p.mid[to..to + w])
+        }
+        else {
+            for x in 0..w + 7 { p.line[x] = plane.data[row + std.num.clamp(ix + x.to_i64(), 0, src.last_x).to_u64()] }
+            filter_row(p.line[0..w + 7], part_x, taps_x, mut p.mid[to..to + w])
+        }
+    }
+    let shift: i32 = if cut.pair { 7 } else { 11 }
+    if part_y == 0 {
+        let less = shift - 7
+        let half = (1i32 << less) >> 1
+        let n = w * cut.h
+        let out = p.out[i].slice_mut(0, n)
+        let mid = p.mid[0..n]
+        for x in 0..n { out[x] = (mid[x] + half) >> less }
+        return
+    }
+    let taps = filter_taps(cut.filter[0], cut.h, part_y)
+    for y in 0..cut.h { filter_column(p.mid[y * w..(y + 8) * w], w, taps, shift, mut p.out[i][y * w..(y + 1) * w]) }
+}
+
+@overflow(wrap)
+fn filter_row(from: [u16], part: u64, taps: u64, mut to: [i32]) {
+    let n = to.len()
+    if part == 0 {
+        let v = from[3..n + 3]
+        for x in 0..n { to[x] = v[x].to_i32() * 16 }
+        return
+    }
+    let k = SUBPEL[taps..taps + 8]
+    let k0 = k[0].to_i32()
+    let k1 = k[1].to_i32()
+    let k2 = k[2].to_i32()
+    let k3 = k[3].to_i32()
+    let k4 = k[4].to_i32()
+    let k5 = k[5].to_i32()
+    let k6 = k[6].to_i32()
+    let k7 = k[7].to_i32()
+    let v0 = from[0..n]
+    let v1 = from[1..n + 1]
+    let v2 = from[2..n + 2]
+    let v3 = from[3..n + 3]
+    let v4 = from[4..n + 4]
+    let v5 = from[5..n + 5]
+    let v6 = from[6..n + 6]
+    let v7 = from[7..n + 7]
+    for x in 0..n {
+        let a = v0[x].to_i32() * k0 + v1[x].to_i32() * k1 + v2[x].to_i32() * k2 + v3[x].to_i32() * k3
+        let b = v4[x].to_i32() * k4 + v5[x].to_i32() * k5 + v6[x].to_i32() * k6 + v7[x].to_i32() * k7
+        to[x] = (a + b + 4) >> 3
+    }
+}
+
+@overflow(wrap)
+fn filter_column(from: [i32], w: u64, taps: u64, shift: i32, mut to: [i32]) {
+    let k = SUBPEL[taps..taps + 8]
+    let k0 = k[0].to_i32()
+    let k1 = k[1].to_i32()
+    let k2 = k[2].to_i32()
+    let k3 = k[3].to_i32()
+    let k4 = k[4].to_i32()
+    let k5 = k[5].to_i32()
+    let k6 = k[6].to_i32()
+    let k7 = k[7].to_i32()
+    let v0 = from[0..w]
+    let v1 = from[w..2 * w]
+    let v2 = from[2 * w..3 * w]
+    let v3 = from[3 * w..4 * w]
+    let v4 = from[4 * w..5 * w]
+    let v5 = from[5 * w..6 * w]
+    let v6 = from[6 * w..7 * w]
+    let v7 = from[7 * w..8 * w]
+    let half = (1i32 << shift) >> 1
+    for x in 0..w {
+        let a = v0[x] * k0 + v1[x] * k1 + v2[x] * k2 + v3[x] * k3
+        let b = v4[x] * k4 + v5[x] * k5 + v6[x] * k6 + v7[x] * k7
+        to[x] = (a + b + half) >> shift
+    }
+}
+
+/// Predicts `cut` into output `i` from a reference of another size.
+@overflow(wrap)
+fn Pred.fetch_scaled(mut p: Pred, plane: Plane, src: Source, scale: Scale, cut: Cut, i: u64) {
+    let start_x = scaled_start(cut.x, cut.mv.x, src.half, scale.x)
+    let start_y = scaled_start(cut.y, cut.mv.y, src.half, scale.y)
+    let step_x = round_signed(scale.x, 4)
+    let step_y = round_signed(scale.y, 4)
+    let w = cut.w
+    let rows = ((cut.h - 1) * step_y.to_u64() + 1023 >> 10) + 8
+    for y in 0..rows {
+        let row = std.num.clamp((start_y >> 10) + y.to_i64() - 3, 0, src.last_y).to_u64() * plane.stride
+        for x in 0..w {
+            let pos = start_x + step_x * x.to_i64()
+            let taps = filter_taps(cut.filter[1], w, ((pos >> 6) & 15).to_u64())
+            let sum: i32 = 4
+            for k in 0..8 {
+                let at = std.num.clamp((pos >> 10) + k.to_i64() - 3, 0, src.last_x).to_u64()
+                sum += SUBPEL[taps + k].to_i32() * plane.data[row + at].to_i32()
+            }
+            p.mid[y * w + x] = sum >> 3
+        }
+    }
+    let shift: i32 = if cut.pair { 7 } else { 11 }
+    for y in 0..cut.h {
+        let pos = (start_y & 1023) + step_y * y.to_i64()
+        let taps = filter_taps(cut.filter[0], cut.h, ((pos >> 6) & 15).to_u64())
+        let from = (pos >> 10).to_u64() * w
+        filter_column(p.mid[from..from + 8 * w], w, taps, shift, mut p.out[i][y * w..(y + 1) * w])
+    }
+}
+
+@overflow(wrap)
+fn scaled_start(at: i64, mv: i16, half: u64, scale: i64) -> i64 {
+    let from = (at << 4) + ((mv.to_i64() * 2) >> half.to_i64()) + 8
+    round_signed(from * scale - (8 << 14), 8) + 32
+}
+
+// ---- blocks ----
+
+/// Predicts all planes of the current block, which is already stored in the unit array.
+fn Tile.predict_inter_block(mut t: Tile, f: Frame) {
+    t.predict_plane(f, 0)
+    if !t.b.chroma { return }
+    let parts = (t.b.w4 == 1 || t.b.h4 == 1) && t.parts_are_inter()
+    for p in 1..3 { if parts { t.predict_parts(f, p) } else { t.predict_plane(f, p) } }
+}
+
+// The first unit and the size in units of the luma that the chroma of the block belongs to.
+fn Tile.chroma_units(t: Tile) -> [u64; 4] {
+    let b = t.b
+    let r = if b.h4 == 1 { b.r & ~1 } else { b.r }
+    let c = if b.w4 == 1 { b.c & ~1 } else { b.c }
+    [r, c, std.num.max(b.h4, 2), std.num.max(b.w4, 2)]
+}
+
+fn Tile.parts_are_inter(t: Tile) -> bool {
+    let u = t.chroma_units()
+    for r in u[0]..t.b.r + 1 {
+        for c in u[1]..t.b.c + 1 { if t.mi[r * t.stride + c].refs[0] <= 0 { return false } }
+    }
+    true
+}
+
+// Chroma of blocks with a side of 4: every luma block it covers predicts its own part.
+fn Tile.predict_parts(mut t: Tile, f: Frame, p: u64) {
+    let u = t.chroma_units()
+    let w = if t.b.w4 == 1 { 2u64 } else { t.b.w4 * 2 }
+    let h = if t.b.h4 == 1 { 2u64 } else { t.b.h4 * 2 }
+    for r in u[0]..t.b.r + 1 {
+        for c in u[1]..t.b.c + 1 {
+            let m = t.mi[r * t.stride + c]
+            let y = u[0] * 2 + (r - u[0]) * 2
+            let x = u[1] * 2 + (c - u[1]) * 2
+            t.fetch_neighbour(f, p, m, [y, x, h, w], 0)
+            t.put(p, [y, x, h, w])
+        }
+    }
+}
+
+// Predicts a rectangle (row, column, height, width in samples of the tile) with the first vector of
+// another block.
+fn Tile.fetch_neighbour(mut t: Tile, f: Frame, p: u64, m: Mi, at: [u64; 4], i: u64) {
+    let filter = [m.filter[0].to_u64(), m.filter[1].to_u64()]
+    let cut = t.cut(p, at, m.mv[0], filter, false)
+    let name = m.refs[0].to_u64()
+    t.fetch(f, p, name, cut, i)
+}
+
+// A rectangle of the tile as one of the frame.
+fn Tile.cut(t: Tile, p: u64, at: [u64; 4], mv: Mv, filter: [u64; 2], pair: bool) -> Cut {
+    let s = if p == 0 { 0u64 } else { 1u64 }
+    let x = (t.c0 * 4 >> s) + at[1]
+    let y = (t.r0 * 4 >> s) + at[0]
+    Cut { x: x.to_i64(), y: y.to_i64(), w: at[3], h: at[2], mv, filter, pair }
+}
+
+fn Tile.fetch(mut t: Tile, f: Frame, p: u64, name: u64, cut: Cut, i: u64) {
+    let src = f.source(name, p)
+    if f.scales[name].on { t.pred.fetch_scaled(f.stores[f.refs[name]].planes[p], src, f.scales[name], cut, i) }
+    else { t.pred.fetch(f.stores[f.refs[name]].planes[p], src, cut, i) }
+}
+
+fn Tile.predict_plane(mut t: Tile, f: Frame, p: u64) {
+    let b = t.b
+    let s = if p == 0 { 0u64 } else { 1u64 }
+    let u = if p == 0 { [b.r, b.c, b.h4, b.w4] } else { t.chroma_units() }
+    let at = [u[0] * 4 >> s, u[1] * 4 >> s, u[2] * 4 >> s, u[3] * 4 >> s]
+    if b.intrabc {
+        let cut = Cut { x: at[1].to_i64(), y: at[0].to_i64(), w: at[3], h: at[2], mv: b.mv[0], filter: [3, 3], pair: false }
+        let src = Source { half: s, last_x: t.planes[p].w.to_i64() - 1, last_y: t.planes[p].h.to_i64() - 1 }
+        t.pred.fetch(t.planes[p], src, cut, 0)
+        return t.put(p, at)
+    }
+    let pair = b.refs[1] > 0
+    for i in 0..(if pair { 2u64 } else { 1u64 }) {
+        let name = b.refs[i].to_u64()
+        let cut = t.cut(p, at, b.mv[i], b.filter, pair)
+        let big = at[2] >= 8 && at[3] >= 8
+        let moves = (b.mode == GLOBALMV || b.mode == GLOBAL_GLOBAL) && f.scales[name].shear.ok
+        if big && b.motion == MOTION_WARP && b.warp_ok {
+            warp_block(f.stores[f.refs[name]].planes[p], f.source(name, p), b.warp, shear(b.warp), cut, mut t.pred.out[i])
+        }
+        else if big && moves && !f.h.integer_mv && !f.scales[name].on {
+            let model = f.h.gm[name]
+            warp_block(f.stores[f.refs[name]].planes[p], f.source(name, p), model, f.scales[name].shear, cut, mut t.pred.out[i])
+        }
+        else { t.fetch(f, p, name, cut, i) }
+    }
+    if pair { return t.blend_pair(f, p, at) }
+    if b.ii { return t.blend_intra(f, p, at) }
+    t.put(p, at)
+    if b.motion == MOTION_OVERLAP { t.overlap(f, p, at) }
+}
+
+/// Stores the first prediction in its plane.
+fn Tile.put(mut t: Tile, p: u64, at: [u64; 4]) {
+    let top = t.pred.top
+    for y in 0..at[2] {
+        let to = (at[0] + y) * t.planes[p].stride + at[1]
+        put_samples(t.pred.out[0][y * at[3]..(y + 1) * at[3]], top, mut t.planes[p].data[to..to + at[3]])
+    }
+}
+
+@overflow(wrap)
+fn put_samples(from: [i32], top: i32, mut to: [u16]) {
+    let n = to.len()
+    let v = from[0..n]
+    for x in 0..n { to[x] = std.num.clamp(v[x], 0, top).to_u16() }
+}
