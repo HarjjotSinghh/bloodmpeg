@@ -1,0 +1,197 @@
+namespace avcquant
+
+// Quantizing and rebuilding four 4x4 blocks at a time. Values stay in the order of `strip_weigh`,
+// so column `c` and row `r` of block `i` is value `c * 16 + i * 4 + r`, until a block is scanned.
+
+/// Scan positions in a block that is stored by columns.
+const STRIP_SCAN: [u64; 16] = [0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15]
+
+/// Sums of the sizes of four values in a row of a block that 16 bits hold through the inverse
+/// transform, even if all four rows have as much.
+const STRIP_SAFE: i32 = 8180
+
+/// The largest sum of level sizes in a block that may not be worth its bits.
+const STRIP_FEW: i64 = 4
+
+/// The tables of a picture: for luma, and from `TABLE_CHROMA` on for chroma.
+const TABLE_INTER: u64 = 0
+const TABLE_INTRA: u64 = 1
+const TABLE_CHROMA: u64 = 2
+
+/// What quantizing with one QP needs, by column and row like the blocks.
+@derive(Copy)
+struct StripTable {
+    /// The quantizer, whose QP is -1 before the first use.
+    quant: Quant
+    limits: StripLimits
+    multipliers: [i32; 64]
+    scales: [i32; 64]
+}
+
+fn StripTable.empty(round: i64) -> StripTable {
+    StripTable {
+        quant: Quant { qp: -1, round }, limits: StripLimits { even: [0; 16], odd: [0; 16], first: [0; 16] }
+        multipliers: [0; 64], scales: [0; 64]
+    }
+}
+
+/// Readies the table for a QP. `apart` means that DC values are coded on their own.
+fn StripTable.tune(mut t: StripTable, qp: i64, apart: bool) {
+    if t.quant.qp == qp { return }
+    t.quant.qp = qp
+    t.limits = t.quant.limits(apart)
+    let row = (qp.to_u64() % 6) * 3
+    for i in 0u64..64 {
+        let kind = i / 16 % 2 + i % 2
+        t.multipliers[i] = MULTIPLIERS[row + kind].to_i32()
+        t.scales[i] = (FACTORS[row + kind] << (qp / 6)).to_i32()
+    }
+}
+
+/// Quantizes the four blocks of `strip_weigh` like `Quant.level`, without DC values if they are
+/// coded `apart`. Returns whether a level reached the limit.
+@overflow(wrap)
+fn strip_quantize(w: [i16; 64], t: StripTable, apart: bool, mut out: [i16; 64]) -> bool {
+    let shift = (15 + t.quant.qp / 6).to_i32()
+    let round = t.quant.round.to_i32() << (shift - 6)
+    let limit = MAX_LEVEL.to_i32()
+    let most: i32 = 0
+    let v = w
+    if apart { for i in 0u64..4 { v[i * 4] = 0 } }
+    for i in 0..64 {
+        let x = v[i].to_i32()
+        let level = std.num.min(((if x < 0 { -x } else { x }) * t.multipliers[i] + round) >> shift, limit)
+        most = std.num.max(most, level)
+        out[i] = (if x < 0 { -level } else { level }).to_i16()
+    }
+    most >= limit
+}
+
+/// The levels of block `i` in scan order. Fifteen levels leave out the DC value. Returns the sum of
+/// their sizes.
+@overflow(wrap)
+fn strip_scan(v: [i16; 64], i: u64, mut levels: [i64]) -> i64 {
+    let b: [i16; 16] = [0; 16]
+    for c in 0u64..4 { for r in 0u64..4 { b[c * 4 + r] = v[c * 16 + (i & 3) * 4 + r] } }
+    let sum: i64 = 0
+    let first = 16 - levels.len()
+    for k in 0..levels.len() {
+        let level = b[STRIP_SCAN[first + k]].to_i64()
+        levels[k] = level
+        sum += if level < 0 { -level } else { level }
+    }
+    sum
+}
+
+/// One pass of the inverse transform (8.5.12.2) over four vectors.
+@inline(always)
+@overflow(wrap)
+priv fn strip_undo(mut v: [i16; 64]) {
+    for i in 0u64..16 {
+        let e = v[i] + v[32 + i]
+        let f = v[i] - v[32 + i]
+        let g = (v[16 + i] >> 1) - v[48 + i]
+        let h = v[16 + i] + (v[48 + i] >> 1)
+        v[i] = e + h
+        v[16 + i] = f + g
+        v[32 + i] = f - g
+        v[48 + i] = e - h
+    }
+}
+
+/// The differences that the levels of four blocks stand for: column `c` and row `r` of block `i` is
+/// `out[r * 16 + i * 4 + c]`. `dcs` are DC values, already scaled, that replace those of the levels
+/// when they are coded `apart`.
+@overflow(wrap)
+fn strip_rebuild(levels: [i16; 64], dcs: [i32; 4], apart: bool, t: StripTable, mut out: [i16; 64]) {
+    let v: [i32; 64] = [0; 64]
+    for i in 0..64 { v[i] = levels[i].to_i32() * t.scales[i] }
+    if apart { for i in 0u64..4 { v[i * 4] = dcs[i] } }
+    let most: i32 = 0
+    for i in 0u64..16 {
+        let sum: i32 = 0
+        for c in 0u64..4 {
+            let x = v[c * 16 + i]
+            sum += if x < 0 { -x } else { x }
+        }
+        most = std.num.max(most, sum)
+    }
+    if most > STRIP_SAFE {
+        strip_rebuild_wide(v, mut out)
+        return
+    }
+    let n: [i16; 64] = [0; 64]
+    for i in 0..64 { n[i] = v[i].to_i16() }
+    strip_undo(mut n)
+    let (a, b, c, d) = strip_turn(
+        std.simd.i16x16.load_slice(n, 0), std.simd.i16x16.load_slice(n, 16)
+        std.simd.i16x16.load_slice(n, 32), std.simd.i16x16.load_slice(n, 48)
+    )
+    std.simd.i16x16.store_slice(a, mut n, 0)
+    std.simd.i16x16.store_slice(b, mut n, 16)
+    std.simd.i16x16.store_slice(c, mut n, 32)
+    std.simd.i16x16.store_slice(d, mut n, 48)
+    strip_undo(mut n)
+    for i in 0..64 { out[i] = (n[i] + 32) >> 6 }
+}
+
+/// `strip_rebuild` for values that need more than 16 bits.
+@inline(never)
+@overflow(wrap)
+priv fn strip_rebuild_wide(v: [i32; 64], mut out: [i16; 64]) {
+    for i in 0u64..4 {
+        let b: [i32; 16] = [0; 16]
+        for k in 0u64..16 { b[k] = v[k % 4 * 16 + i * 4 + k / 4] }
+        inverse(mut b)
+        // A difference of more than 255 has the same effect as 255.
+        for k in 0u64..16 { out[k / 4 * 16 + i * 4 + k % 4] = std.num.clamp((b[k] + 32) >> 6, -255, 255).to_i16() }
+    }
+}
+
+/// Replaces the differences of block `i` by what its DC value alone gives.
+@overflow(wrap)
+fn strip_flatten(mut d: [i16; 64], i: u64, dc: i32) {
+    let v = std.num.clamp((dc + 32) >> 6, -255, 255).to_i16()
+    for r in 0u64..4 { for c in 0u64..4 { d[r * 16 + (i & 3) * 4 + c] = v } }
+}
+
+/// Adds `n` differences to samples.
+@inline(always)
+@overflow(wrap)
+priv fn strip_add_row(mut out: [u8], d: [i16], n: u64) {
+    if out.len() != n || d.len() != n { return }
+    for i in 0..n { out[i] = std.num.clamp(out[i].to_i16() + d[i], 0, 255).to_u8() }
+}
+
+/// Adds the differences of four blocks to the samples from `at` on. The blocks are a row, or with
+/// `half` two rows of two.
+fn strip_add(mut cur: [u8], at: u64, stride: u64, half: bool, d: [i16; 64]) {
+    for r in 0u64..4 {
+        let to = at + r * stride
+        if half {
+            strip_add_row(mut cur[to..to + 8], d[r * 16..r * 16 + 8], 8)
+            strip_add_row(mut cur[to + 4 * stride..to + 4 * stride + 8], d[r * 16 + 8..r * 16 + 16], 8)
+        } else { strip_add_row(mut cur[to..to + 16], d[r * 16..r * 16 + 16], 16) }
+    }
+}
+
+/// Whether dropping the few small levels of block `i` of four costs less than coding them. The
+/// block is at `at`, and `d` has the differences its levels give. Without them it keeps those of
+/// its DC value `dc`.
+@overflow(wrap)
+fn Picture.useless(p: Picture, source: [u8], at: u64, stride: u64, levels: [i64], d: [i16; 64], i: u64, dc: i32) -> bool {
+    let flat = std.num.clamp((dc + 32) >> 6, -255, 255)
+    let gain: i64 = 0
+    for r in 0u64..4 {
+        let from = at + r * stride
+        let s = source[from..from + 4]
+        let c = p.cur[from..from + 4]
+        for k in 0u64..4 {
+            let before = c[k].to_i32()
+            let a = s[k].to_i32() - std.num.clamp(before + flat, 0, 255)
+            let b = s[k].to_i32() - std.num.clamp(before + d[r * 16 + (i & 3) * 4 + k].to_i32(), 0, 255)
+            gain += (a * a - b * b).to_i64()
+        }
+    }
+    gain * 16 <= p.lambda2 * (strip_bits(0, levels).to_i64() - 1)
+}
