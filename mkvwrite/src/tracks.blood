@@ -43,6 +43,15 @@ pub struct TrackInfo {
     /// The payload of a video track's Projection element, which says how to turn the picture. Empty
     /// leaves it out.
     pub projection: Vec<u8> = []
+    /// The size to show the picture in, both zero when that is its own size.
+    pub shown_width: u64 = 0
+    pub shown_height: u64 = 0
+    /// DisplayUnit: 0 for pixels, 3 when the size only gives the aspect.
+    pub shown_unit: u64 = 0
+    /// Whole elements to add to the video settings, such as the colour.
+    pub look: Vec<u8> = []
+    /// Whole elements about block additions to add to the track. Needed when a frame has some.
+    pub additions: Vec<u8> = []
 }
 
 /// One packet of a track. `mux_tracks` takes the frames of each track in file order, which is
@@ -59,11 +68,17 @@ pub struct FrameInfo {
     pub discard_ns: u64
     /// BlockDuration. Needs `key`. Zero leaves it out, and the track's default applies.
     pub duration_ms: u64
+    /// How many of the `len` bytes, at their end, are the payload of BlockAdditions and not the packet.
+    pub more_len: u64 = 0
+    /// How long before this frame the one lies that it needs. Only for frames with `more_len` that are
+    /// not `key`.
+    pub needs_ms: u64 = 0
 }
 
 const GEN_MAX_FRAMES: u64 = 2000000
 const GEN_MAX_TRACKS: u64 = 64
 const GEN_MAX_PRIVATE: u64 = 1048576
+const GEN_MAX_SHOWN: u64 = 0x7FFFFFFF
 /// Two years. `gen_merge` sorts on keys with 36 bits for the time.
 const GEN_MAX_TIME_MS: u64 = 68719476735
 /// Clusters open at a video keyframe once they last this long, and at the latest after the second
@@ -157,10 +172,13 @@ priv fn gen_validate(tracks: [TrackInfo], frames: [FrameInfo]) fails { TrackErro
         if k.codec.is_empty() || k.codec.len() > 64 { fail TrackError { reason: "bad codec name" } }
         if k.language.len() > 64 || k.name.len() > 65535 { fail TrackError { reason: "track name is too long" } }
         if k.projection.len() > GEN_MAX_PRIVATE { fail TrackError { reason: "projection is too long" } }
-        if k.private.len() > GEN_MAX_PRIVATE { fail TrackError { reason: "codec data is too long" } }
+        if k.private.len() > GEN_MAX_PRIVATE || k.look.len() > GEN_MAX_PRIVATE || k.additions.len() > GEN_MAX_PRIVATE { fail TrackError { reason: "codec data is too long" } }
         if k.kind == 1 {
             if k.width == 0 || k.height == 0 || k.width > 65535 || k.height > 65535 {
                 fail TrackError { reason: "video size is zero or above 65535" }
+            }
+            if k.shown_width > GEN_MAX_SHOWN || k.shown_height > GEN_MAX_SHOWN || (k.shown_width == 0) != (k.shown_height == 0) {
+                fail TrackError { reason: "display size is out of range" }
             }
         } else if k.kind == 2 {
             if k.rate == 0 || k.rate > 1000000 || k.channels == 0 || k.channels > 255 {
@@ -179,6 +197,11 @@ priv fn gen_validate(tracks: [TrackInfo], frames: [FrameInfo]) fails { TrackErro
         if f.time_ms > GEN_MAX_TIME_MS || f.duration_ms > GEN_MAX_TIME_MS { fail TrackError { reason: "packet $i is too late" } }
         if f.discard_ns != 0 && (!f.key || f.duration_ms == 0 || f.discard_ns > 4611686018427387904) {
             fail TrackError { reason: "packet $i cannot carry padding" }
+        }
+        if f.more_len != 0 {
+            if f.more_len >= f.len { fail TrackError { reason: "packet $i is empty" } }
+            if tracks[f.track].additions.is_empty() { fail TrackError { reason: "packet $i has additions that its track does not" } }
+            if !f.key && (f.needs_ms == 0 || f.needs_ms > GEN_REACH_MS) { fail TrackError { reason: "packet $i does not say what it needs" } }
         }
         if f.duration_ms != 0 && !f.key { fail TrackError { reason: "packet $i cannot carry a duration" } }
         if tracks[f.track].kind == 2 && seen[f.track] && f.time_ms < last[f.track] {
@@ -237,6 +260,7 @@ priv fn gen_plan(tracks: [TrackInfo], frames: [FrameInfo], end_ms: f64, extras: 
     let about = std.bytes.Bytes.new()
     push_chapters(mut about, extras)
     push_tags(mut about, extras)
+    push_files(mut about, extras)
 
     // Every position is relative to the start of the Segment payload.
     let info_at = SEEK_HEAD
@@ -249,7 +273,7 @@ priv fn gen_plan(tracks: [TrackInfo], frames: [FrameInfo], end_ms: f64, extras: 
         at += element_len(4, c.size)
     }
     let head = std.bytes.Bytes.new()
-    push_ebml_header(mut head)
+    push_ebml_header(mut head, extras.webm)
     push_header(mut head, 0x18538067, at + element_len(4, cues.len()))
     push_seek_head(mut head, info_at, tracks_at, at)
     push_binary(mut head, 0x1549A966, info)
@@ -302,13 +326,25 @@ priv fn gen_clusters(frames: [FrameInfo], order_ms: [u64], order: [u64], video: 
 }
 
 priv fn gen_block_len(f: FrameInfo) -> u64 {
-    let len = element_len(1, BLOCK_HEADER + f.len)
-    if f.duration_ms == 0 { len } else { element_len(1, len + gen_group_len(f)) }
+    let len = element_len(1, BLOCK_HEADER + f.len - f.more_len)
+    if gen_is_group(f) { element_len(1, len + gen_group_len(f)) } else { len }
 }
 
-/// Bytes that a BlockGroup has besides its block: BlockDuration and DiscardPadding.
+/// Whether the packet needs a BlockGroup, for it has more to say than a SimpleBlock can.
+priv fn gen_is_group(f: FrameInfo) -> bool { f.duration_ms != 0 || f.more_len != 0 }
+
+/// Bytes of a ReferenceBlock's number, which is negative, so its top bit is set.
+priv fn gen_needs_len(f: FrameInfo) -> u64 { if f.needs_ms <= 128 { 1 } else if f.needs_ms <= 32768 { 2 } else { 3 } }
+
+/// Bytes that a BlockGroup has besides its block: BlockAdditions, BlockDuration, ReferenceBlock and
+/// DiscardPadding.
 priv fn gen_group_len(f: FrameInfo) -> u64 {
-    uint_element_len(1, f.duration_ms) + if f.discard_ns == 0 { 0 } else { element_len(2, be_len(f.discard_ns * 2)) }
+    let len: u64 = 0
+    if f.more_len != 0 { len += element_len(2, f.more_len) }
+    if f.duration_ms != 0 { len += uint_element_len(1, f.duration_ms) }
+    if !f.key { len += element_len(1, gen_needs_len(f)) }
+    if f.discard_ns != 0 { len += element_len(2, be_len(f.discard_ns * 2)) }
+    len
 }
 
 /// Writes cluster `c` with the packets of its frames. `packets` is indexed by frame number when
@@ -323,18 +359,26 @@ priv fn gen_push_cluster(mut out: std.bytes.Bytes, frames: [FrameInfo], order: [
     }
 }
 
-/// Writes a SimpleBlock, or a BlockGroup when the packet has a duration of its own.
+/// Writes a SimpleBlock, or a BlockGroup when the packet has a duration or additions of its own.
 priv fn gen_push_block(mut out: std.bytes.Bytes, f: FrameInfo, cluster_ms: u64, data: [u8]) {
-    let grouped = f.duration_ms != 0
+    let grouped = gen_is_group(f)
+    let size = f.len - f.more_len
     if grouped {
-        push_header(mut out, 0xA0, element_len(1, BLOCK_HEADER + f.len) + gen_group_len(f))
+        push_header(mut out, 0xA0, element_len(1, BLOCK_HEADER + size) + gen_group_len(f))
     }
-    push_header(mut out, if grouped { 0xA1 } else { 0xA3 }, BLOCK_HEADER + f.len)
+    push_header(mut out, if grouped { 0xA1 } else { 0xA3 }, BLOCK_HEADER + size)
     out.push_byte((0x80 | (f.track + 1)).to_u8())
     out.push_u16_be((f.time_ms - cluster_ms).to_u16())
     out.push_byte(if f.key && !grouped { 0x80 } else { 0 })
-    out.push_bytes(data)
-    if grouped { push_uint(mut out, 0x9B, f.duration_ms) }
+    out.push_bytes(data[0..size])
+    if !grouped { return }
+    if f.more_len != 0 { push_binary(mut out, 0x75A1, data[size..f.len]) }
+    if f.duration_ms != 0 { push_uint(mut out, 0x9B, f.duration_ms) }
+    if !f.key {
+        let n = gen_needs_len(f)
+        push_header(mut out, 0xFB, n)
+        push_be(mut out, (1u64 << (8 * n)) - f.needs_ms, n)
+    }
     if f.discard_ns != 0 {
         // DiscardPadding is signed, so its top bit must stay clear.
         let n = be_len(f.discard_ns * 2)
@@ -374,10 +418,17 @@ priv fn gen_push_track(mut tracks: std.bytes.Bytes, t: TrackInfo, number: u64) {
     if !t.private.is_empty() { push_binary(mut entry, 0x63A2, t.private) }
     if t.delay_ns != 0 { push_uint(mut entry, 0x56AA, t.delay_ns) } // CodecDelay
     if t.preroll_ns != 0 { push_uint(mut entry, 0x56BB, t.preroll_ns) } // SeekPreRoll
+    entry.push_bytes(t.additions)
     let body = std.bytes.Bytes.new()
     if t.kind == 1 {
         push_uint(mut body, 0xB0, t.width)
         push_uint(mut body, 0xBA, t.height)
+        if t.shown_width != 0 {
+            push_uint(mut body, 0x54B0, t.shown_width)
+            push_uint(mut body, 0x54BA, t.shown_height)
+            if t.shown_unit != 0 { push_uint(mut body, 0x54B2, t.shown_unit) }
+        }
+        body.push_bytes(t.look)
         if !t.projection.is_empty() { push_binary(mut body, 0x7670, t.projection) }
         push_binary(mut entry, 0xE0, body)
     } else if t.kind == 2 {
