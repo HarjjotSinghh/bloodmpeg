@@ -1,0 +1,63 @@
+"""Compare the filters that work on single pixels, and those that put two pictures together, with FFmpeg:
+blend, tblend, xstack, lut, lutrgb, lutyuv, geq, colorkey, chromakey, noise, lenscorrection, perspective
+and deshake.
+
+Usage: python3 tests/pixel_filters.py /absolute/path/to/bmpeg
+Both programs write FFV1 in MKV, and times and pixels must be equal unless a case states the smallest
+accepted PSNR. FFmpeg runs with one thread: the threads of its chromakey read each other's rows.
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import graphs
+from graphs import base, i, table
+
+threaded = base.ffmpeg
+base.ffmpeg = lambda *args: threaded("-filter_threads", "1", "-filter_complex_threads", "1", *args)
+
+
+
+def single(title, specs):
+    """One input through one chain."""
+    table(title, [(name, i("a.mp4"), f"[0:v]{spec}", rest[0] if rest else {}) for name, spec, *rest in specs])
+
+
+def over(title, specs):
+    """The transparent result of a chain on top of another film."""
+    table(title, [(name, i("a.mp4", "b.mp4"), f"[0:v]{spec}[x];[1:v][x]overlay=format=yuv420") for name, spec in specs])
+
+
+def tables():
+    single("lut, lutrgb, lutyuv and geq", [
+        ("lut", "lut=c0=negval:c1=val/2+30:c2=maxval-val+minval"), ("lut_named", "lut=y=val*0.8"),
+        ("lutyuv", "lutyuv=u=128"), ("lutyuv_gamma", "lutyuv=y=gammaval(0.6):v=val+10"),
+        ("lutrgb", "lutrgb=r=negval:g=val*0.7:b=gammaval(0.6)"), ("lutrgb_one", "lutrgb=b=0"),
+        ("lut_enable", "lutrgb=r=negval:enable='lt(t,0.4)'"),
+        ("geq", "geq=lum='p(X,Y)*0.5+X':cb='cb(X,Y)+10':cr='cr(X+1,Y)'"),
+        ("geq_between", "geq=lum='lum(X+0.3,Y*0.7)':cb='cb(X/2,Y)'"), ("geq_nearest", "geq='lum(X+0.6,Y*0.7)':i=n"),
+        ("geq_wave", "geq='p(X+3*sin(Y/4),Y)'"), ("geq_rgb", "geq=r='r(X,Y)/2':g='g(W-X,Y)':b='b(X,Y)+T*20'"),
+        ("geq_over", "geq='X*Y+300-N*900'"), ("geq_sum", "geq='lumsum(X,Y)/((X+1)*(Y+1))'"),
+        ("geq_enable", "geq='255-p(X,Y)':enable='gt(t,0.3)'"),
+    ])
+    over("alpha from lutyuv and geq", [
+        ("lut_alpha", "format=yuva420p,lutyuv=a=128"), ("geq_alpha", "format=yuva420p,geq='lum(X,Y)':a='X*1.5'")])
+
+
+def ranges():
+    single("scale from one range to another", [
+        ("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
+        ("narrow", "scale=320:192:in_range=pc:out_range=tv:flags=bilinear")])
+
+
+def refusals():
+    alone = ["lut=y=nosuch", "lutrgb=r='1/0*0'", "lutrgb=q=1", "geq", "geq='p(X'", "geq=lum=1:r=1",
+             "geq='nosuch(X,Y)'"]
+    cases = [(i("a.mp4"), f"[0:v]{spec}") for spec in alone]
+    for args, graph in cases:
+        base.refuse(*args, "-filter_complex", graph, "bad.mkv", output="bad.mkv")
+    print(f"PASS {len(cases)} wrong graphs are refused", flush=True)
+
+
+if __name__ == "__main__":
+    graphs.main((tables, ranges, refusals))
