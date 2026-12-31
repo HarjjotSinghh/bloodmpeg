@@ -1,0 +1,212 @@
+namespace app
+
+// Filters that move the pixels of a picture: `lenscorrection` and `perspective`.
+
+/// `cx` and `cy` are the centre in parts of the size, `k1` and `k2` the correction in 24-bit
+/// fixed point, `fill` the colour of what lies outside the picture: Y, U, V and alpha.
+struct LensJob { cx: f64, cy: f64, k1: i64, k2: i64, fill: Vec<u8>, smooth: bool }
+
+fn lens_parse(text: str) -> LensJob fails { Problem } {
+    let args = parse_args("lenscorrection", text, ["cx", "cy", "k1", "k2", "i", "fc"])?
+    let smooth = match args.text("i", "nearest") {
+        "nearest" => false, "0" => false, "bilinear" => true, "1" => true,
+        _ => fail Problem { message: "lenscorrection i must be nearest or bilinear" },
+    }
+    let k1 = pixel_number(args, "k1", "0", -1.0, 1.0)?
+    let k2 = pixel_number(args, "k2", "0", -1.0, 1.0)?
+    LensJob {
+        cx: pixel_number(args, "cx", "0.5", 0.0, 1.0)?, cy: pixel_number(args, "cy", "0.5", 0.0, 1.0)?,
+        k1: std.f64.trunc(k1 * 16777216.0).to_i64(), k2: std.f64.trunc(k2 * 16777216.0).to_i64(),
+        fill: lens_color(color_parts(args.text("fc", "black@0"))?), smooth,
+    }
+}
+
+// FFmpeg takes the fill colour as BT.709.
+priv fn lens_color(c: Rgba) -> Vec<u8> {
+    let (r, g, b) = (c.r.to_f64() / 255.0, c.g.to_f64() / 255.0, c.b.to_f64() / 255.0)
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    [lens_level(y, 219.0, 16.0), lens_level((b - y) / 1.8556, 224.0, 128.0), lens_level((r - y) / 1.5748, 224.0, 128.0), c.a]
+}
+
+priv fn lens_level(v: f64, scale: f64, base: f64) -> u8 { std.f64.floor(v * scale + base + 0.5).to_i64().to_u8() }
+
+fn lens_cel(job: LensJob, move c: Cel) -> Cel {
+    let out: Vec<u8> = Vec.with_capacity(c.pix.len())
+    let planes = pixel_planes(c.w, c.h)
+    for k in 0u64..3 { lens_plane(job, c.pix, planes[k], job.fill[k], mut out) }
+    let alpha: Vec<u8> = []
+    if !c.alpha.is_empty() { lens_plane(job, c.alpha, planes[0], job.fill[3], mut alpha) }
+    Cel { w: c.w, h: c.h, pix: out, alpha, state: [], site: c.site, wide: [] }
+}
+
+// The value at `x`, `y`, which are not negative; past the right and lower edge it is the last one.
+priv fn lens_pixel(src: [u8], at: ExprPlane, x: i64, y: i64) -> i64 {
+    src[at.base + std.num.min(y.to_u64(), at.h - 1) * at.w + std.num.min(x.to_u64(), at.w - 1)].to_i64()
+}
+
+priv fn lens_plane(job: LensJob, src: [u8], at: ExprPlane, blank: u8, mut out: Vec<u8>) {
+    let (w, h) = (at.w.to_i64(), at.h.to_i64())
+    let one: i64 = (1 << 24) - 1 // FFmpeg weighs with one step less than a whole pixel.
+    let span = (4i64 << 60) / (w * w + h * h)
+    let xc = std.f64.trunc(job.cx * at.w.to_f64()).to_i64()
+    let yc = std.f64.trunc(job.cy * at.h.to_f64()).to_i64()
+    for j in 0..h {
+        for i in 0..w {
+            let ox = i - xc
+            let oy = j - yc
+            let r2 = ((ox * ox + oy * oy) * span + (1 << 31)) >> 32
+            let r4 = (r2 * r2 + (1 << 27)) >> 28
+            let scale = (r2 * job.k1 + r4 * job.k2 + (1 << 27) + (1 << 52)) >> 28
+            let px = (xc << 24) + scale * ox + (1 << 23)
+            let py = (yc << 24) + scale * oy + (1 << 23)
+            let x = px >> 24
+            let y = py >> 24
+            if x < 0 || x >= w || y < 0 || y >= h { out.push(blank); continue }
+            if !job.smooth { out.push(lens_pixel(src, at, x, y).to_u8()); continue }
+            let u = px & one
+            let v = py & one
+            let sum = (one - u) * (one - v) * lens_pixel(src, at, x, y) + u * (one - v) * lens_pixel(src, at, x + 1, y)
+                + (one - u) * v * lens_pixel(src, at, x, y + 1) + u * v * lens_pixel(src, at, x + 1, y + 1)
+            out.push(((sum + (1 << 47)) >> 48).to_u8())
+        }
+    }
+}
+
+/// Where each pixel of the picture comes from, in 256ths of a pixel, and the weights of the cubic
+/// filter for every 256th, or none for the linear one.
+struct WarpJob { x: Vec<i32>, y: Vec<i32>, cubic: Vec<i64> }
+
+/// `perspective`: the four corners top left, top right, bottom left and bottom right, as
+/// expressions of W and H. They are worked out once, so `eval=frame` is refused.
+fn warp_parse(text: str, size: Geometry) -> WarpJob fails { Problem } {
+    let args = parse_args("perspective", text, ["x0", "y0", "x1", "y1", "x2", "y2", "x3", "y3", "interpolation", "sense", "eval"])?
+    if !graph_among(["init", "0"], args.text("eval", "init")) { fail Problem { message: "perspective supports only eval=init" } }
+    let cubic = warp_choice(args, "interpolation", "linear", "cubic")?
+    let far = warp_choice(args, "sense", "source", "destination")?
+    let vars = Vars.new()
+    vars.set("W", size.w.to_f64())
+    vars.set("H", size.h.to_f64())
+    let names = ["x0", "y0", "x1", "y1", "x2", "y2", "x3", "y3"]
+    let whole_ = ["0", "0", "W", "0", "0", "H", "W", "H"]
+    let at: Vec<f64> = []
+    for k in 0u64..8 { at.push(evaluate(args.text(names[k], whole_[k]), vars)?) }
+    let m = warp_matrix(at, size.w.to_f64(), size.h.to_f64(), far)
+    let job = WarpJob { x: Vec.with_capacity(size.w * size.h), y: Vec.with_capacity(size.w * size.h), cubic: if cubic { warp_cubic() } else { [] } }
+    for j in 0..size.h {
+        for i in 0..size.w {
+            let (x, y) = (i.to_f64(), j.to_f64())
+            let z = m[6] * x + m[7] * y + m[8]
+            job.x.push(warp_place((m[0] * x + m[1] * y + m[2]) / z)?)
+            job.y.push(warp_place((m[3] * x + m[4] * y + m[5]) / z)?)
+        }
+    }
+    job
+}
+
+priv fn warp_choice(args: Args, key: str, first: str, second: str) -> bool fails { Problem } {
+    let v = args.text(key, first)
+    if v == first || v == "0" { return false }
+    if v == second || v == "1" { return true }
+    fail Problem { message: "perspective $key must be $first or $second" }
+}
+
+priv fn warp_place(v: f64) -> i32 fails { Problem } {
+    if !(v.abs() < 1000000.0) { fail Problem { message: "perspective: these corners do not span a picture" } }
+    hue_rint(v * 256.0).to_i32()
+}
+
+// The projection of the picture to the corners, or back when `far` is set.
+priv fn warp_matrix(at: Vec<f64>, w: f64, h: f64, far: bool) -> Vec<f64> {
+    let t0 = at[0] - at[2] - at[4] + at[6]
+    let t1 = at[1] - at[3] - at[5] + at[7]
+    let g = (t0 * (at[5] - at[7]) - t1 * (at[4] - at[6])) * h
+    let k = (t1 * (at[2] - at[6]) - t0 * (at[3] - at[7])) * w
+    let q = (at[2] - at[6]) * (at[5] - at[7]) - (at[4] - at[6]) * (at[3] - at[7])
+    let a = q * (at[2] - at[0]) * h + g * at[2]
+    let b = q * (at[4] - at[0]) * w + k * at[4]
+    let c = q * at[0] * w * h
+    let d = q * (at[3] - at[1]) * h + g * at[3]
+    let e = q * (at[5] - at[1]) * w + k * at[5]
+    let f = q * at[1] * w * h
+    let i = q * w * h
+    if !far { return [a, b, c, d, e, f, g, k, i] }
+    [e * i - f * k, c * k - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * k - e * g, b * g - a * k, a * e - b * d]
+}
+
+priv fn warp_weight(far: f64) -> f64 {
+    let d = far.abs()
+    let a = -0.6
+    if d < 1.0 { 1.0 - (a + 3.0) * d * d + (a + 2.0) * d * d * d }
+    else if d < 2.0 { -4.0 * a + 8.0 * a * d - 5.0 * a * d * d + a * d * d * d }
+    else { 0.0 }
+}
+
+priv fn warp_cubic() -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0u64..256 {
+        let row: Vec<f64> = [warp_weight(j.to_f64() - i.to_f64() / 256.0 - 1.0) for j in 0u64..4]
+        let sum = row[0] + row[1] + row[2] + row[3]
+        for v in row { out.push(hue_rint(2048.0 * v / sum)) }
+    }
+    out
+}
+
+fn warp_cel(job: WarpJob, move c: Cel) -> Cel {
+    let out: Vec<u8> = Vec.with_capacity(c.pix.len())
+    let planes = pixel_planes(c.w, c.h)
+    for k in 0u64..3 { warp_plane(job, c.pix, planes[k], if k == 0 { 1 } else { 2 }, mut out) }
+    let alpha: Vec<u8> = []
+    if !c.alpha.is_empty() { warp_plane(job, c.alpha, planes[0], 1, mut alpha) }
+    Cel { w: c.w, h: c.h, pix: out, alpha, state: [], site: c.site, wide: [] }
+}
+
+// A plane with one sample for `sub` pixels in either direction.
+priv fn warp_plane(job: WarpJob, src: [u8], at: ExprPlane, sub: u64, mut out: Vec<u8>) {
+    let plane = src[at.base..at.base + at.w * at.h]
+    let half: i32 = if sub == 2 { 1 } else { 0 }
+    for j in 0..at.h {
+        for i in 0..at.w {
+            let k = j * sub * (at.w * sub) + i * sub
+            let x = (job.x[k] >> half).to_i64()
+            let y = (job.y[k] >> half).to_i64()
+            out.push(if job.cubic.is_empty() { warp_linear(plane, at.w, x, y) } else { warp_smooth(plane, at.w, job.cubic, x, y) })
+        }
+    }
+}
+
+// Outside the picture the edge goes on, mixed along the edge only.
+priv fn warp_linear(plane: [u8], w: u64, x: i64, y: i64) -> u8 {
+    let right = w.to_i64() - 1
+    let low = (plane.len() / w).to_i64() - 1
+    let u = x & 255
+    let v = y & 255
+    let px = x >> 8
+    let py = y >> 8
+    let across = px >= 0 && px < right
+    let along = py >= 0 && py < low
+    let k = std.num.clamp(py, 0, low).to_u64() * w + std.num.clamp(px, 0, right).to_u64()
+    let a = plane[k].to_i64()
+    if across && along {
+        let top = (256 - u) * a + u * plane[k + 1].to_i64()
+        let end = (256 - u) * plane[k + w].to_i64() + u * plane[k + w + 1].to_i64()
+        return (((256 - v) * top + v * end + 32768) >> 16).to_u8()
+    }
+    if across { return (((256 - u) * a + u * plane[k + 1].to_i64() + 128) >> 8).to_u8() }
+    if along { return (((256 - v) * a + v * plane[k + w].to_i64() + 128) >> 8).to_u8() }
+    plane[k]
+}
+
+priv fn warp_smooth(plane: [u8], w: u64, weights: Vec<i64>, x: i64, y: i64) -> u8 {
+    let right = w.to_i64() - 1
+    let low = (plane.len() / w).to_i64() - 1
+    let across = weights[((x & 255) * 4).to_u64()..((x & 255) * 4 + 4).to_u64()]
+    let along = weights[((y & 255) * 4).to_u64()..((y & 255) * 4 + 4).to_u64()]
+    let sum: i64 = 0
+    for j in 0u64..4 {
+        let row = std.num.clamp((y >> 8) + j.to_i64() - 1, 0, low).to_u64() * w
+        let line: i64 = 0
+        for i in 0u64..4 { line += across[i] * plane[row + std.num.clamp((x >> 8) + i.to_i64() - 1, 0, right).to_u64()].to_i64() }
+        sum += along[j] * line
+    }
+    clip8((sum + (1 << 21)) >> 22)
+}
