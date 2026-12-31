@@ -742,6 +742,10 @@ def h264_encode():
     suite("h264_encode.py")
 
 
+def hevc_encode():
+    suite("hevc_encode.py")
+
+
 def images():
     suite("images.py")
 
@@ -868,6 +872,7 @@ with tempfile.TemporaryDirectory() as tmp:
     audio_dynamics()
     timing_filters()
     h264_encode()
+    hevc_encode()
     images()
     flv()
     gif_input()
