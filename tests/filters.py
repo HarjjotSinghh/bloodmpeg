@@ -108,6 +108,14 @@ CASES = [
     ("scale=iw:32", None, 0, 0),
     ("scale=64:ih", None, 0, 0),
     ("scale=48:32:flags=print_info+area+full_chroma_int", None, 0, 0),
+    ("scale=in_range=tv:out_range=pc", None, 0, 0),
+    ("scale=in_range=full:out_range=limited", None, 0, 0),
+    ("scale=in_range=pc:out_range=jpeg", None, 0, 0),
+    ("scale=48:32:in_range=limited:out_range=full", None, 0, 0),
+    ("scale=48:32:in_range=pc:out_range=tv:flags=lanczos", None, 0, 0),
+    ("scale=iw*2:ih*2:in_range=tv:out_range=pc:flags=bilinear", None, 0, 0),
+    ("scale=48:32:in_range=tv:out_range=pc:flags=neighbor", None, 0, 0),
+    ("scale=48:32:in_range=pc", None, 0, 0),
     ("pad=iw+16:ih+8:8:4:color=red", None, 0, 0),
     ("pad=iw+20:ih+10:(ow-iw)/2:(oh-ih)/2", None, 0, 0),
     ("pad=iw+20:ih+10:-1:-1:color=0x3366cc", None, 0, 0),
@@ -229,7 +237,7 @@ CASES = [
 ]
 
 REFUSALS = [
-    "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=64:32:flags=nosuch", "scale=64:32:flags=bicubic+lanczos", "scale=64:32:flags=experimental", "scale=0:0:0:0:0:0:0:0:0",
+    "scale=1e300:-1", "scale=1e18:-1", "dance", "scale=64:32:bogus=1", "scale=out_range=pc", "scale=in_range=most", "scale=64:32:flags=nosuch", "scale=64:32:flags=bicubic+lanczos", "scale=64:32:flags=experimental", "scale=0:0:0:0:0:0:0:0:0",
     "scale=iw*0.75:ih*0.75", "scale=64:32:force_original_aspect_ratio=maybe", "scale=1/0:32",
     "pad=iw-2:ih", "pad=iw+4:ih:0:0:color=nosuchcolour",
     "transpose=4", "transpose=sideways", "crop=iw+2:ih", "crop=16:16:1:0", "crop=16:16:500:0",
