@@ -16,8 +16,36 @@ from graphs import base, i, table
 threaded = base.ffmpeg
 base.ffmpeg = lambda *args: threaded("-filter_threads", "1", "-filter_complex_threads", "1", *args)
 
-
+MODES = """normal addition and average bleach burn darken difference divide dodge exclusion extremity freeze geometric glow
+grainextract grainmerge hardlight hardmix hardoverlay harmonic heat interpolate lighten linearlight multiply multiply128
+negation or overlay phoenix pinlight reflect screen softlight softdifference stain subtract vividlight xor""".split()
 CORNERS = "x0=5:y0=3:x1=W-4:y1=6:x2=2:y2=H-3:x3=W:y3=H-8"
+# A cosine of FFmpeg's `interpolate` table rounds the other way in one pixel of 9000.
+ROUNDS = {"interpolate": {"floor": 80}}
+
+
+def blends():
+    ab = i("a.mp4", "b.mp4")
+    rows = [(f"b_{m}", ab, f"[0:v][1:v]blend=all_mode={m}", ROUNDS.get(m, {})) for m in MODES]
+    rows += [(f"bo_{m}", ab, f"[0:v][1:v]blend=all_mode={m}:all_opacity=0.6", ROUNDS.get(m, {})) for m in MODES]
+    rows += [(name, ab, f"[0:v][1:v]{spec}") for name, spec in [
+        ("b_expr", "blend=all_expr='A*(X/W)+B*(1-X/W)+SW*10+T*5'"),
+        ("b_checks", "blend=all_expr='if(eq(mod(X,2),mod(Y,2)),A,B)+N'"),
+        ("b_mixed", "blend=c0_mode=multiply:c1_mode=screen:c1_opacity=0.5"),
+        ("b_one_expr", "blend=all_mode=screen:c0_expr='(A+B)/2'"),
+        ("b_shortest", "blend=all_mode=average:shortest=1"),
+        ("b_enable", "blend=all_mode=average:enable='between(t,0.2,0.6)'"),
+        ("x_layout", "xstack=inputs=2:layout=0_0|w0_h0:fill=red"),
+        ("x_row", "xstack=inputs=2:layout=0_0|w0_0"),
+        ("x_apart", "xstack=inputs=2:layout=0_0|w0+20_10:fill=blue"),
+    ]]
+    rows += [
+        ("x_grid", i("a.mp4", "b.mp4", "b.mp4", "a.mp4"), "[0:v][1:v][2:v][3:v]xstack=grid=2x2"),
+        ("t_difference", i("a.mp4"), "[0:v]tblend=all_mode=difference"),
+        ("t_average", i("a.mp4"), "[0:v]tblend=average"),
+        ("t_expr", i("a.mp4"), "[0:v]tblend=all_expr='(A+2*B)/3'"),
+    ]
+    table("blend, tblend and xstack", rows)
 
 
 def single(title, specs):
@@ -73,16 +101,20 @@ def ranges():
 
 
 def refusals():
-    alone = ["lut=y=nosuch", "lutrgb=r='1/0*0'", "lutrgb=q=1", "geq", "geq='p(X'", "geq=lum=1:r=1",
-             "geq='nosuch(X,Y)'", "colorkey=nocolor", "colorkey=red:2", "chromakey=red:-1", "chromakey=red:0.1:3",
-             "noise=alls=101", "noise=allf=q", "noise=alls=-1", "lenscorrection=k1=5", "lenscorrection=i=cubic",
-             "lenscorrection=fc=nocolor", "perspective=x0=nosuch", "perspective=eval=frame",
+    ab = i("a.mp4", "b.mp4")
+    pair = ["blend=all_mode=nosuch", "blend=all_opacity=2", "blend=all_expr='A+'", "blend=all_expr=nosuch(A)", "blend=bogus=1",
+            "xstack=inputs=2:layout=0_0", "xstack=inputs=2:layout=0_0|w9_0", "xstack=inputs=2:layout=a_b|0_0",
+            "xstack=inputs=2:layout=0_0|9999_0", "xstack=grid=0x2", "xstack=grid=2", "xstack=grid=2x1:layout=0_0|w0_0"]
+    alone = ["tblend=all_mode=nosuch", "lut=y=nosuch", "lutrgb=r='1/0*0'", "lutrgb=q=1", "geq", "geq='p(X'",
+             "geq=lum=1:r=1", "geq='nosuch(X,Y)'", "colorkey=nocolor", "colorkey=red:2", "chromakey=red:-1",
+             "chromakey=red:0.1:3", "noise=alls=101", "noise=allf=q", "noise=alls=-1", "lenscorrection=k1=5",
+             "lenscorrection=i=cubic", "lenscorrection=fc=nocolor", "perspective=x0=nosuch", "perspective=eval=frame",
              "perspective=interpolation=none", "perspective=x0=0:y0=0:x1=0:y1=0:x2=0:y2=0:x3=0:y3=0"]
-    cases = [(i("a.mp4"), f"[0:v]{spec}") for spec in alone]
+    cases = [(ab, f"[0:v][1:v]{spec}") for spec in pair] + [(i("a.mp4"), f"[0:v]{spec}") for spec in alone]
     for args, graph in cases:
         base.refuse(*args, "-filter_complex", graph, "bad.mkv", output="bad.mkv")
     print(f"PASS {len(cases)} wrong graphs are refused", flush=True)
 
 
 if __name__ == "__main__":
-    graphs.main((tables, keys, moved, ranges, refusals))
+    graphs.main((blends, tables, keys, moved, ranges, refusals))

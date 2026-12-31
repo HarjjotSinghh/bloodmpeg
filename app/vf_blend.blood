@@ -1,0 +1,350 @@
+namespace app
+
+// `blend` and `tblend`: every pixel of the result comes from the same pixel of two pictures. The
+// modes and their roundings are those of FFmpeg's 8-bit code. `interpolate` works with FFmpeg's
+// 32-bit floats and can differ by 1 where its cosine rounds the other way.
+
+/// The names of the blend modes.
+const BLEND_NAMES: [str; 42] = [
+    "normal", "addition", "and", "average", "burn", "darken", "difference", "difference128", "divide", "dodge",
+    "exclusion", "hardlight", "lighten", "multiply", "negation", "or", "overlay", "phoenix", "pinlight", "reflect",
+    "screen", "softlight", "subtract", "vividlight", "xor", "hardmix", "linearlight", "glow", "addition128",
+    "multiply128", "heat", "freeze", "extremity", "softdifference", "geometric", "harmonic", "bleach", "stain",
+    "interpolate", "hardoverlay", "grainmerge", "grainextract",
+]
+
+/// How one plane is blended: by an expression, or by a table with a result for every pair of
+/// samples, `table[top * 256 + bottom]`. A plane that keeps the top picture has neither.
+struct BlendPlane { table: Vec<u8>, code: Option<ExprCode> }
+
+/// The planes Y, U, V and alpha.
+struct BlendJob { planes: Vec<BlendPlane> }
+
+priv fn blend_clip(v: i64) -> i64 { std.num.clamp(v, 0, 255) }
+
+priv fn blend_burn(a: i64, b: i64) -> i64 { if a == 0 { a } else { std.num.max(0, 255 - ((255 - b) << 8) / a) } }
+
+priv fn blend_dodge(a: i64, b: i64) -> i64 { if a == 255 { a } else { std.num.min(255, (b << 8) / (255 - a)) } }
+
+// The cosine of `v` of 255 parts of half a circle.
+priv fn blend_cos(v: i64) -> f32 { std.f64.cos((v.to_f64() * std.f64.PI / 255.0).to_f32().to_f64()).to_f32() }
+
+// The result of `mode` for top sample `a` and bottom sample `b`. `bleach` and `stain` leave the
+// range of a byte on purpose; FFmpeg keeps their lowest eight bits.
+priv fn blend_pixel(mode: str, a: i64, b: i64) -> i64 {
+    match mode {
+        "addition" => std.num.min(255, a + b),
+        "addition128" => blend_clip(a + b - 128),
+        "grainmerge" => blend_clip(a + b - 128),
+        "and" => a & b,
+        "average" => (a + b) / 2,
+        "burn" => blend_burn(a, b),
+        "darken" => std.num.min(a, b),
+        "difference" => (a - b).abs(),
+        "difference128" => blend_clip(128 + a - b),
+        "grainextract" => blend_clip(128 + a - b),
+        "divide" => if b == 0 { 255 } else { blend_clip(255 * a / b) },
+        "dodge" => blend_dodge(a, b),
+        "exclusion" => a + b - 2 * a * b / 255,
+        "extremity" => (255 - a - b).abs(),
+        "freeze" => if b == 0 { 0 } else { 255 - std.num.min((255 - a) * (255 - a) / b, 255) },
+        "geometric" => blend_root(a * b),
+        "glow" => if a == 255 { a } else { std.num.min(255, b * b / (255 - a)) },
+        "hardlight" => if b < 128 { 2 * (b * a / 255) } else { 255 - 2 * ((255 - b) * (255 - a) / 255) },
+        "hardmix" => if a < 255 - b { 0 } else { 255 },
+        "hardoverlay" => if a == 255 { 255 } else if a > 128 { std.num.min(255, 255 * b / (510 - 2 * a)) } else { 2 * a * b / 255 },
+        "harmonic" => if a + b == 0 { 0 } else { 2 * a * b / (a + b) },
+        "heat" => if a == 0 { 0 } else { 255 - std.num.min((255 - b) * (255 - b) / a, 255) },
+        "interpolate" => {
+            let sum: f32 = (2.0f32 - blend_cos(a)) - blend_cos(b)
+            std.f64.round_ties_even(((255.0f32 * sum) * 0.25f32).to_f64()).to_i64()
+        },
+        "lighten" => std.num.max(a, b),
+        "linearlight" => if b < 128 { blend_clip(b + 2 * a - 255) } else { blend_clip(b + 2 * (a - 128)) },
+        "multiply" => a * b / 255,
+        // FFmpeg divides by 32 as a float, adds 128 and cuts the fraction off.
+        "multiply128" => blend_clip(std.f64.trunc(((a - 128) * b).to_f64() / 32.0 + 128.0).to_i64()),
+        "negation" => 255 - (255 - a - b).abs(),
+        "or" => a | b,
+        "overlay" => if a < 128 { 2 * (a * b / 255) } else { 255 - 2 * ((255 - a) * (255 - b) / 255) },
+        "phoenix" => std.num.min(a, b) - std.num.max(a, b) + 255,
+        "pinlight" => if b < 128 { std.num.min(a, 2 * b) } else { std.num.max(a, 2 * (b - 128)) },
+        "reflect" => if b == 255 { b } else { std.num.min(255, a * a / (255 - b)) },
+        "screen" => 255 - (255 - a) * (255 - b) / 255,
+        "softdifference" => if a > b { if b == 255 { 0 } else { (a - b) * 255 / (255 - b) } }
+            else if b == 0 { 0 } else { (b - a) * 255 / b },
+        "softlight" => a * a / 255 + 2 * (b * (a * (255 - a) / 255) / 255),
+        "subtract" => std.num.max(0, a - b),
+        "vividlight" => if a < 128 { blend_burn(2 * a, b) } else { blend_dodge(2 * (a - 128), b) },
+        "xor" => a ^ b,
+        "bleach" => 255 - a - b,
+        "stain" => 510 - a - b,
+        _ => a,
+    }
+}
+
+// The square root rounded to the nearest whole number.
+priv fn blend_root(v: i64) -> i64 { std.f64.floor(std.f64.sqrt(v.to_f64()) + 0.5).to_i64() }
+
+/// The results of `mode` for all pairs of samples. `share` is the part the mode has in the result,
+/// the rest is the top picture; for `normal` it is the part of the top picture itself.
+fn blend_table(mode: str, share: f64) -> Vec<u8> {
+    let part = share.to_f32()
+    let out: Vec<u8> = Vec.with_capacity(65536)
+    for a in 0i64..256 {
+        for b in 0i64..256 {
+            let v = blend_pixel(mode, a, b)
+            if share < 1.0 {
+                let top = a.to_f64().to_f32()
+                let mixed: f32 = if mode == "normal" { top * part + b.to_f64().to_f32() * (1.0f32 - part) }
+                    else { top + (v - a).to_f64().to_f32() * part }
+                v = std.f64.trunc(mixed.to_f64()).to_i64()
+            }
+            out.push((v & 255).to_u8())
+        }
+    }
+    out
+}
+
+/// Reads the options that `blend` and `tblend` share. What `all_` options say wins over the
+/// options of one plane, except for expressions.
+fn blend_parse(args: Args) -> BlendJob fails { Problem } {
+    let planes: Vec<BlendPlane> = []
+    for k in 0u64..4 {
+        let mode = args.get("all_mode") ?? args.text("c${k}_mode", "normal")
+        if !graph_among(BLEND_NAMES, mode) { fail Problem { message: "unknown blend mode '$mode'" } }
+        let share = blend_share(args, "c${k}_opacity")?
+        let all = blend_share(args, "all_opacity")?
+        if all < 1.0 { share = all }
+        let text = args.get("c${k}_expr") ?? args.text("all_expr", "")
+        if !text.is_empty() {
+            let names = ExprNames { vars: ["X", "Y", "W", "H", "SW", "SH", "T", "N", "A", "B", "TOP", "BOTTOM"], pixels: [], sums: [] }
+            planes.push(BlendPlane { table: [], code: .Some(expr_code(text, move names)?) })
+        } else if mode == "normal" && share == 1.0 {
+            planes.push(BlendPlane { table: [], code: .None })
+        } else { planes.push(BlendPlane { table: blend_table(mode, share), code: .None }) }
+    }
+    BlendJob { planes }
+}
+
+priv fn blend_share(args: Args, key: str) -> f64 fails { Problem } {
+    let v = evaluate(args.text(key, "1"), Vars.new())?
+    if !(v >= 0.0 && v <= 1.0) { fail Problem { message: "$key must be from 0 to 1" } }
+    v
+}
+
+/// The options of `blend` and `tblend` in FFmpeg's order. Whoever takes them adds their own.
+const BLEND_KEYS: [str; 15] = ["c0_mode", "c1_mode", "c2_mode", "c3_mode", "all_mode", "c0_expr", "c1_expr", "c2_expr",
+    "c3_expr", "all_expr", "c0_opacity", "c1_opacity", "c2_opacity", "c3_opacity", "all_opacity"]
+
+/// Blends `top` with `bottom`, which has the same size. `t` is the time in seconds and `n` the
+/// number of the picture for expressions. A picture without alpha counts as opaque.
+fn blend_cel(job: BlendJob, move top: Cel, bottom: Cel, t: f64, n: f64) -> Cel fails { Problem } {
+    let Cel { w, h, pix, alpha, site, .. } = move top
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    let out: Vec<u8> = Vec.with_capacity(pix.len())
+    let base: u64 = 0
+    for k in 0u64..3 {
+        let pw = if k == 0 { w } else { cw }
+        let ph = if k == 0 { h } else { ch }
+        let end = base + pw * ph
+        let values = [pw.to_f64(), ph.to_f64(), pw.to_f64() / w.to_f64(), ph.to_f64() / h.to_f64(), t, n]
+        blend_plane(job.planes[k], pix[base..end], bottom.pix[base..end], values, mut out)?
+        base = end
+    }
+    let veil: Vec<u8> = []
+    if !alpha.is_empty() || !bottom.alpha.is_empty() {
+        let solid: Vec<u8> = if alpha.is_empty() || bottom.alpha.is_empty() { Vec.filled<u8>(w * h, 255) } else { [] }
+        let above = if alpha.is_empty() { solid[..] } else { alpha[..] }
+        let below = if bottom.alpha.is_empty() { solid[..] } else { bottom.alpha[..] }
+        blend_plane(job.planes[3], above, below, [w.to_f64(), h.to_f64(), 1.0, 1.0, t, n], mut veil)?
+    }
+    Cel { w, h, pix: out, alpha: veil, state: [], site, wide: [] }
+}
+
+// `values` are W, H, SW, SH, T and N.
+priv fn blend_plane(plane: BlendPlane, a: [u8], b: [u8], values: [f64], mut out: Vec<u8>) fails { Problem } {
+    let .Some(code) = plane.code else {
+        if plane.table.is_empty() { out.push_bytes(a); return }
+        for i in 0..a.len() { out.push(plane.table[a[i].to_u64() * 256 + b[i].to_u64()]) }
+        return
+    }
+    let vars = Vec.filled<f64>(12, 0.0)
+    for k in 0..6 { vars[k + 2] = values[k] }
+    let pixels = expr_no_pixels()
+    let run = ExprRun.new()
+    let w = values[0].to_u64()
+    for i in 0..a.len() {
+        vars[0] = (i % w).to_f64()
+        vars[1] = (i / w).to_f64()
+        vars[8] = a[i].to_f64()
+        vars[9] = b[i].to_f64()
+        vars[10] = vars[8]
+        vars[11] = vars[9]
+        let v = code.run(vars, pixels, mut run)?
+        out.push(if v >= 255.0 { 255 } else if v > 0.0 { v.to_u8() } else { 0 })
+    }
+}
+
+/// `blend`: blends the first input with the second one.
+fn build_blend(mut board: Board, text: str, reels: [Reel]) -> Reel fails { Problem } {
+    let keys = [k.clone() for k in BLEND_KEYS]
+    for k in ["eof_action", "shortest", "repeatlast", "enable"] { keys.push(k.clone()) }
+    let args = parse_args("blend", text, keys)?
+    let job = blend_parse(args)?
+    if reels[0].w != reels[1].w || reels[0].h != reels[1].h {
+        fail Problem { message: "blend inputs must have the same size: ${reels[0].w}x${reels[0].h} and ${reels[1].w}x${reels[1].h}" }
+    }
+    let action = args.text("eof_action", "repeat")
+    if !graph_among(["repeat", "endall", "pass"], action) { fail Problem { message: "unsupported eof_action '$action'" } }
+    let shortest = video_flag(args, "shortest")?
+    let main = ReelSync { before: .Stop, after: .Hold, sync: 2 }
+    let under = ReelSync { before: .Null, after: .Hold, sync: 1 }
+    if args.text("repeatlast", "1") == "0" || action == "pass" { under.after = .Null; under.sync = 0 }
+    if shortest || action == "endall" { main.after = .Stop; under.after = .Stop }
+    let join = reel_join(reels, [main, under])?
+    let r = reel_like(reels[0], [], reel_near(join.end, join.tb, reels[0].tb))
+    r.endless = join.endless
+    r.alpha = reels[0].alpha || reels[1].alpha
+    let enable = args.get("enable")
+    let op = board.op(.Blend { job })
+    for i in 0..join.meets.len() {
+        let meet = join.meets[i]
+        let above = reels[0].shots[meet.at[0]]
+        let t = reel_near(meet.t, join.tb, r.tb)
+        let shot = Shot { t, dur: above.dur, pic: above.pic }
+        let on = if enable is .Some(e) { video_enabled(e, reels[0], i, t)? } else { true }
+        if on && meet.at[1] != REEL_NONE {
+            // FFmpeg has already counted the picture when it works the expressions out.
+            shot.pic = board.pic(BoardPic { op, a: above.pic, b: reels[1].shots[meet.at[1]].pic, p: reel_seconds(t, r.tb),
+                x: (meet.at[0] + 1).to_i64(), y: 0 })?
+        }
+        reel_push(mut r.shots, shot)?
+    }
+    r
+}
+
+/// `tblend`: blends every picture, on top, with the one before it. The first picture only serves the second.
+fn video_tblend(mut board: Board, text: str, enable: Option<str>, r: Reel) -> Reel fails { Problem } {
+    let job = blend_parse(parse_args("tblend", text, BLEND_KEYS)?)?
+    let op = board.op(.Blend { job })
+    let made = reel_like(r, [], r.end)
+    for i in 1..r.shots.len() {
+        let s = r.shots[i]
+        let shot = Shot { t: s.t, dur: s.dur, pic: s.pic }
+        let on = if enable is .Some(e) { video_enabled(e, r, i, s.t)? } else { true }
+        if on {
+            shot.pic = board.pic(BoardPic { op, a: s.pic, b: r.shots[i - 1].pic, p: reel_seconds(s.t, r.tb), x: i.to_i64() + 1, y: 0 })?
+        }
+        reel_push(mut made.shots, shot)?
+    }
+    made
+}
+
+/// `xstack`: `count` pictures at the places that `layout` or `grid` gives them.
+fn build_xstack(mut board: Board, text: str, reels: [Reel]) -> Reel fails { Problem } {
+    let args = parse_args("xstack", text, ["inputs", "layout", "shortest", "fill", "grid"])?
+    let shortest = video_flag(args, "shortest")?
+    let places = xstack_places(args, reels)?
+    let w: u64 = 0
+    let h: u64 = 0
+    let rate = reels[0].rate
+    let how: Vec<ReelSync> = []
+    for k in 0..reels.len() {
+        let r = reels[k]
+        if r.w % 2 != 0 || r.h % 2 != 0 || places[k].0 % 2 != 0 || places[k].1 % 2 != 0 {
+            fail Problem { message: "xstack needs even picture sizes and places" }
+        }
+        w = std.num.max(w, places[k].0 + r.w)
+        h = std.num.max(h, places[k].1 + r.h)
+        if r.rate.num != rate.num || r.rate.den != rate.den { rate = TimingRate { num: 0, den: 1 } }
+        how.push(ReelSync { before: .Stop, after: if shortest { .Stop } else { .Hold }, sync: 1 })
+    }
+    if w > 4096 || h > 4096 { fail Problem { message: "xstack makes a picture larger than 4096x4096" } }
+    let fill = args.text("fill", "none")
+    // Without a fill colour FFmpeg leaves the gaps as they are; here they are green like empty memory.
+    let ground = if fill == "none" { Yuv { y: 0, u: 0, v: 0 } } else { parse_color(fill)? }
+    let join = reel_join(reels, how)?
+    let op = board.op(.Place { count: reels.len(), w, h, ground, places })
+    let made = Reel { shots: [], tb: join.tb, rate, end: join.end, endless: join.endless, w, h, alpha: false }
+    let dur = reel_frame(rate, join.tb)
+    for meet in join.meets {
+        let first = board.links.len()
+        for k in 0..reels.len() { board.links.push(reels[k].shots[meet.at[k]].pic) }
+        reel_push(mut made.shots, Shot { t: meet.t, dur, pic: board.pic(board_plain(op, first))? })?
+    }
+    made
+}
+
+/// The inputs of an `xstack`: a grid tells their number, else `count` does.
+fn xstack_count(text: str, count: u64) -> u64 fails { Problem } {
+    let args = parse_args("xstack", text, ["inputs", "layout", "shortest", "fill", "grid"])?
+    let .Some(grid) = args.get("grid") else { return count }
+    let sides = grid.split("x")
+    if sides.len() != 2 { fail Problem { message: "xstack grid must look like 2x2" } }
+    let cols = number(sides[0])?
+    let rows = number(sides[1])?
+    if cols > 16 || rows > 16 || cols * rows < 2 || cols * rows > 16 { fail Problem { message: "xstack needs a grid of 2 to 16 inputs" } }
+    cols * rows
+}
+
+// The corner of every input. A layout is one `x_y` for each input, both sums of whole numbers and
+// the sizes `wN` and `hN` of the inputs.
+priv fn xstack_places(args: Args, reels: [Reel]) -> Vec<(u64, u64)> fails { Problem } {
+    let out: Vec<(u64, u64)> = []
+    if args.get("grid") is .Some(grid) {
+        if args.get("layout").is_some() { fail Problem { message: "xstack takes a layout or a grid, not both" } }
+        let sides = grid.split("x")
+        if sides.len() != 2 { fail Problem { message: "xstack grid must look like 2x2" } }
+        let cols = number(sides[0])?
+        let rows = number(sides[1])?
+        if cols > 16 || rows > 16 || cols * rows != reels.len() { fail Problem { message: "xstack grid $grid does not fit ${reels.len()} inputs" } }
+        let y: u64 = 0
+        for row in 0..rows {
+            let x: u64 = 0
+            let tall = reels[row * cols].h
+            for col in 0..cols {
+                let r = reels[row * cols + col]
+                if r.h != tall { fail Problem { message: "xstack grid needs one height in every row" } }
+                out.push((x, y))
+                x += r.w
+            }
+            y += tall
+        }
+        return move out
+    }
+    let layout = args.get("layout") ?? (if reels.len() == 2 { "0_0|w0_0" } else { "" })
+    if layout.is_empty() { fail Problem { message: "xstack with more than two inputs needs a layout" } }
+    let items = layout.split("|")
+    if items.len() != reels.len() { fail Problem { message: "xstack layout has ${items.len()} places for ${reels.len()} inputs" } }
+    for item in items {
+        let sides = item.split("_")
+        if sides.len() != 2 { fail Problem { message: "invalid xstack place '$item'" } }
+        out.push((xstack_sum(sides[0], reels)?, xstack_sum(sides[1], reels)?))
+    }
+    out
+}
+
+priv fn xstack_sum(text: str, reels: [Reel]) -> u64 fails { Problem } {
+    let sum: u64 = 0
+    for part in text.split("+") {
+        if part.starts_with("w") || part.starts_with("h") {
+            let k = number(part[1..part.len()].clone())?
+            if k >= reels.len() { fail Problem { message: "xstack layout names input $k of ${reels.len()}" } }
+            sum += if part.starts_with("w") { reels[k].w } else { reels[k].h }
+        } else { sum += std.num.min(number(part)?, 65536) }
+    }
+    sum
+}
+
+/// Draws `parts` at `places` on a picture filled with `ground`.
+fn cel_place(move parts: Vec<Cel>, w: u64, h: u64, ground: Yuv, places: [(u64, u64)]) -> Cel {
+    let sheet = cel_blank(w, h, ground)
+    sheet.site = parts[0].site
+    for k in 0..parts.len() {
+        parts[k].alpha = []
+        cel_overlay(mut sheet, parts[k], places[k].0.to_i64(), places[k].1.to_i64())
+    }
+    sheet
+}
