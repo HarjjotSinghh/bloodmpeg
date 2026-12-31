@@ -634,6 +634,22 @@ def more_filters():
     suite("more_filters.py")
 
 
+def rate_filters():
+    suite("rate_filters.py")
+
+
+def interlace():
+    suite("interlace.py")
+
+
+def graph_text():
+    suite("graph_text.py")
+
+
+def graph_sound_in():
+    suite("graph_sound_in.py")
+
+
 def hevc_inter():
     suite("hevc_inter.py")
 
@@ -813,6 +829,10 @@ with tempfile.TemporaryDirectory() as tmp:
     graphs()
     xfade()
     more_filters()
+    rate_filters()
+    interlace()
+    graph_text()
+    graph_sound_in()
     hevc_inter()
     hevc_main10()
     h264_streams()
