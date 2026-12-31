@@ -91,6 +91,16 @@ bmpeg -i clip.mp4 -c:a mp3 clip.avi
 
 `bmpeg` reads Motion JPEG, MPEG-1, MPEG-2, MPEG-4 Part 2 (Xvid and DivX), ProRes 422 and ProRes 4444 from AVI, MOV, MP4, MKV and MPEG files. It always encodes them again; `-c:v copy` is refused. AVI output holds H.264 or Motion JPEG, with PCM, MP3, AC-3 or AAC sound. H.264 in AVI is limited to 256 MiB. Pixels are treated as square. `-pix_fmt yuv422p10le` writes the 10-bit samples of a ProRes file to Y4M.
 
+### Encode ProRes, MPEG-2 and MPEG-4
+
+```sh
+bmpeg -i clip.mp4 -c:v prores -profile:v hq -c:a pcm_s16le edit.mov
+bmpeg -i clip.mp4 -c:v mpeg4 -q:v 4 clip.avi
+bmpeg -i clip.mp4 -c:v mpeg2video -b:v 6M disc.mpg
+```
+
+`-c:v prores` and `prores_ks` write the 422 profiles `proxy`, `lt`, `standard` and `hq` to MOV. `mpeg4` and `libxvid` go to MP4, MOV, AVI or MKV. `mpeg2video` and `mpeg1video` go to MPEG-TS, MKV, `.mpg`, `.m2v` or `.m1v`. A `.mpg` file is an MPEG-2 program stream with MP3 sound. Set the quality with `-q:v`, or the bitrate with `-b:v`, `-maxrate` and `-bufsize`; without either the target is 200 kb/s, as in FFmpeg. Pictures are progressive, and MPEG-1 and MPEG-2 need one of their coded frame rates. The packets of a file may take up to 1 GiB.
+
 ### Work with FLV and Ogg video
 
 ```sh
@@ -186,7 +196,7 @@ bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:dur
 bmpeg -i one.mp4 -i music.wav -filter_complex "[0:v]hflip[v];[0:a][1:a]amix=inputs=2:duration=first[a]" -map "[v]" -map "[a]" scored.mp4
 ```
 
-Every branch can use the filters of `-vf`, except `drawtext`, `subtitles` and `ass`, and the filters of `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `concat`, `xfade`, `acrossfade` and `amix`. `xfade` knows `fade`, `dissolve`, `fadeblack`, `fadewhite`, and `wipe` and `slide` to the left, right, up and down. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
+Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `concat`, `xfade`, `acrossfade` and `amix`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 ### Encode and remux
 
@@ -259,7 +269,7 @@ bmpeg -i out/archive.mkv -vf gray out/gray.mkv
 
 Y4M input accepts progressive 8-bit 4:2:0 with untagged frames. Matroska supports FFV1 v3 video with an optional AAC-LC track, including files written by `bmpeg`. Use unlaced video SimpleBlocks, millisecond timestamps and a default frame duration.
 
-Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif` (progressive pictures only), `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
+Chain up to 16 filters in order. Options use FFmpeg syntax: positional or `name=value`, quotes and backslash escapes, and expressions such as `iw/2`. Unknown options are refused by name. Filters: `hflip`, `vflip`, `gray` (neutral chroma), `negate`, `crop`, `scale` (FFmpeg's `-1`/`-2`, `force_original_aspect_ratio`, and `flags=` neighbor, bilinear, bicubic (default) or lanczos), `pad`, `transpose`, `drawbox`, `format=yuv420p|gray`, `setsar`/`setdar` (only values that change nothing), `eq` (contrast, brightness, saturation, gamma), `boxblur`, `gblur`, `unsharp`, `hue`, `lutyuv`, `fps`, `setpts`, `trim`, `fade` (to black, or in alpha), `reverse`, `loop`, `tpad`, `select`, `tile`, `zoompan`, `rotate`, `curves`, `colorchannelmixer`, `vignette`, `hqdn3d`, `yadif`, `bwdif`, `interlace`, `tinterlace`, `setfield`, `fieldorder`, `framerate`, `minterpolate` (`mi_mode` `dup` or `blend`), `thumbnail`, `drawtext`, `subtitles` and `ass`. `-r` sets the output frame rate. Output sizes must be even and at least 16. `eq`, `boxblur`, `crop`, `pad`, `drawbox`, `transpose` and `scale` with `flags=neighbor` match FFmpeg exactly on yuv420p; the other scale kernels stay within 6 levels.
 
 Draw text or burn in a subtitle file with `-vf`:
 
