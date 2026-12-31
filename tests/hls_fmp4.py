@@ -202,6 +202,32 @@ def test_read_fragmented_mp4(tmp):
         reads(tmp, kind, playlist(tmp, f"{kind}-in", source(tmp, kind), *FMP4, *tag))
 
 
+def test_read_negative_offsets(tmp):
+    """FFmpeg writes pictures that show before they are decoded as negative numbers in version 0 boxes."""
+    seed, long, folder = tmp / "seed.mkv", tmp / "long.mkv", tmp / "negative"
+    folder.mkdir()
+    # Sound lasts a little longer than pictures, so the pictures of two rounds lie on top of each other.
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25", "-f", "lavfi", "-i", "sine=440:sample_rate=48000", "-t", "2", *X264, "-g", "25", "-c:a", "aac", seed)
+    ffmpeg("-stream_loop", "3", "-i", seed, "-c", "copy", long)
+    given = folder / "in.m3u8"
+    ffmpeg("-i", long, "-c", "copy", "-hls_time", "2", "-hls_segment_type", "fmp4", "-hls_playlist_type", "vod", given)
+    shifts = []
+    for path in folder.glob("*.m4s"):
+        data, at = path.read_bytes(), 0
+        while (at := data.find(b"trun", at)) >= 0:
+            flags = int.from_bytes(data[at + 5:at + 8], "big")
+            width = 4 * sum(bool(flags & bit) for bit in (0x100, 0x200, 0x400, 0x800))
+            first = at + 12 + 4 * bool(flags & 1) + 4 * bool(flags & 4)
+            if data[at + 4] == 0 and flags & 0x800:
+                shifts += [int.from_bytes(data[first + (k + 1) * width - 4:first + (k + 1) * width], "big") for k in range(int.from_bytes(data[at + 8:at + 12], "big"))]
+            at += 4
+    assert any(v >= 1 << 31 for v in shifts), "FFmpeg wrote no negative offset"
+    reads(tmp, "negative-pictures", given, "-map", "0:v", kinds=("mp4", "mkv"))
+    # The second segment says that its sound starts 5.3 ms before the sound of the first one ends. We
+    # start it there. FFmpeg starts that one packet where the packet before it ends.
+    reads(tmp, "negative", given, kinds=("mp4", "mkv"), slack=0.0065)
+
+
 def test_read_byte_ranges(tmp):
     for kind in ("fmp4", "mpegts"):
         given = playlist(tmp, kind, source(tmp), "-hls_segment_type", kind, "-hls_playlist_type", "vod", "-hls_flags", "single_file")
@@ -390,8 +416,11 @@ def folders(tmp, name, src, *flags, output="out.m3u8", vary=()):
 
 
 def short(name):
-    """Our numbers have five digits by default, those of FFmpeg as many as they need."""
-    return re.sub(r"-?0*(\d+)\.(ts|m4s)$", r"\1.\2", name.replace('"out-init.mp4"', '"init.mp4"'))
+    """Our numbers have five digits by default, those of FFmpeg as many as they need. A dash keeps ours
+    apart from a name that ends in a digit. Our initialization segments have the name of their
+    playlist, those of FFmpeg the number of their variant."""
+    name = re.sub(r"\bgrp_(0|low|en|3)-init\.mp4", lambda m: f"init_{('0', 'low', 'en', '3').index(m[1])}.mp4", name)
+    return re.sub(r"-?(\d{5})\.(ts|m4s)$", lambda m: f"{int(m[1])}.{m[2]}", name.replace('"out-init.mp4"', '"init.mp4"'))
 
 
 def plain(list_lines):
@@ -560,9 +589,11 @@ def test_write_master(tmp):
             if path.name != master:
                 # FFmpeg ends the last segment with the last picture that is stored, not the last shown.
                 close_lists(path, theirs / path.relative_to(ours), 0.1)
+        # All streams at once: FFmpeg stumbles over the first packet of a fragmented variant that nobody
+        # asks for, in its own files too.
+        shown = [ffmpeg("-i", d / master, "-map", "0:v", "-map", "0:a", "-fps_mode", "passthrough", "-f", "framemd5", "-") for d in (ours, theirs)]
         for k in range(2 if streams else 1):
-            a, b = (ffmpeg("-i", d / master, "-map", f"0:v:{k}", "-fps_mode", "passthrough", "-f", "framemd5", "-") for d in (ours, theirs))
-            a, b = ([q.split(b",")[4:] for q in text.splitlines() if q[:1] != b"#"] for text in (a, b))
+            a, b = ([q.split(b",")[4:] for q in text.splitlines() if q.startswith(b"%d," % k)] for text in shown)
             assert a == b and len(a) >= 150, (name, k, len(a), len(b))
 
 
