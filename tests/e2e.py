@@ -778,6 +778,18 @@ def prores():
     suite("prores.py")
 
 
+def prores_encode():
+    suite("prores_encode.py")
+
+
+def mpeg4_encode():
+    suite("mpeg4_encode.py")
+
+
+def mpeg2_encode():
+    suite("mpeg2_encode.py")
+
+
 def draw_text():
     suite("draw_text.py")
 
@@ -865,6 +877,9 @@ with tempfile.TemporaryDirectory() as tmp:
     mpeg2()
     mpeg4()
     prores()
+    prores_encode()
+    mpeg4_encode()
+    mpeg2_encode()
     draw_text()
     ass_subtitles()
     cli_options()
