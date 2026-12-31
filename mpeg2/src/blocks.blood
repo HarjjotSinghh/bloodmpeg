@@ -12,30 +12,68 @@ struct Tables {
     type_i: Codes
     type_p: Codes
     type_b: Codes
-    ac_one: Codes
-    ac_two: Codes
+    ac_one: Levels
+    ac_two: Levels
 }
 
 fn tables_new() -> Tables {
     Tables {
         increment: codes_of(INCREMENT, 11), pattern: codes_of(PATTERN, 9), motion: codes_of(MOTION, 10),
         dc_luma: codes_of(DC_LUMA, 9), dc_chroma: codes_of(DC_CHROMA, 10), type_i: codes_of(TYPE_I, 9),
-        type_p: codes_of(TYPE_P, 9), type_b: codes_of(TYPE_B, 9), ac_one: codes_of(AC_ONE, 16),
-        ac_two: codes_of(AC_TWO, 16)
+        type_p: codes_of(TYPE_P, 9), type_b: codes_of(TYPE_B, 9), ac_one: levels_of(AC_ONE),
+        ac_two: levels_of(AC_TWO)
     }
 }
 
 const ESCAPE: u64 = 4094
 const END: u64 = 4095
 
-/// How a block's coefficients are scaled.
+/// Bits looked up at once for a coefficient, its sign included, and the most a code can have.
+const NEAR: u64 = 10
+const FAR: u64 = 17
+
+/// The coefficient codes with their signs. An entry is level * 65536 + run * 256 + length, or 0 for
+/// no code. The end of a block has the run 64 and the escape 96, both with a level of zero.
+struct Levels {
+    near: Vec<i32>
+    far: Vec<i32>
+}
+
+fn levels_of(entries: [(u64, u64, u64)]) -> Levels {
+    let near: Vec<i32> = Vec.filled<i32>(1u64 << NEAR, 0)
+    let far: Vec<i32> = Vec.filled<i32>(1u64 << FAR, 0)
+    for (code, length, value) in entries {
+        if value == END || value == ESCAPE {
+            let entry = (if value == END { 64i32 } else { 96 }) * 256 + length.to_i32()
+            levels_fill(mut near, NEAR, code, length, entry)
+            levels_fill(mut far, FAR, code, length, entry)
+            continue
+        }
+        let low = (value >> 6).to_i32() * 256 + length.to_i32() + 1
+        let size = (value & 63).to_i32() * 65536
+        for sign in 0u64..2 {
+            let entry = if sign == 0 { size + low } else { low - size }
+            levels_fill(mut near, NEAR, code * 2 + sign, length + 1, entry)
+            levels_fill(mut far, FAR, code * 2 + sign, length + 1, entry)
+        }
+    }
+    Levels { near, far }
+}
+
+/// Sets every place of a table of `size` bits that begins with a code, unless the code is longer.
+fn levels_fill(mut t: Vec<i32>, size: u64, code: u64, length: u64, entry: i32) {
+    if length > size { return }
+    let first = code << (size - length)
+    for i in first..first + (1u64 << (size - length)) { t[i] = entry }
+}
+
+/// How the coefficients of one kind of block are scaled.
 @derive(Copy)
 struct Scaling {
     /// The quantizer scale, already doubled for the linear table.
     q: i32
+    intra: bool
     mpeg2: bool
-    alternate: bool
-    second_table: bool
 }
 
 /// Reads the run and signed level that follow an escape code.
@@ -59,69 +97,87 @@ fn read_escape(mut b: Bits, d: [u8], mpeg2: bool) -> (u64, i32) fails { Error } 
 /// Keeps the low 16 bits as a signed number, the width FFmpeg keeps coefficients in.
 @overflow(wrap)
 @inline(always)
-fn narrow(v: i32) -> i32 {
-    (v << 16) >> 16
+fn narrow(v: i32) -> i16 {
+    ((v << 16) >> 16).to_i16()
 }
 
-/// Scales the size of an intra level.
+/// Scales a level as FFmpeg does: its size first, and then the sign.
 @overflow(wrap)
 @inline(always)
-fn scale_intra(size: i32, step: i32, k: Scaling) -> i32 {
-    let v = (size * k.q * step) >> 4
-    if k.mpeg2 { v } else { (v - 1) | 1 }
-}
-
-/// Scales the size of an inter level.
-@overflow(wrap)
-@inline(always)
-fn scale_inter(size: i32, step: i32, k: Scaling) -> i32 {
-    let v = ((size * 2 + 1) * k.q * step) >> 5
-    if k.mpeg2 { v } else { (v - 1) | 1 }
+fn scale_level(level: i32, step: i32, k: Scaling) -> i16 {
+    let sign = level >> 31
+    let size = (level ^ sign) - sign
+    let v = if k.intra { (size * k.q * step) >> 4 } else { ((size * 2 + 1) * k.q * step) >> 5 }
+    if !k.mpeg2 { v = (v - 1) | 1 }
+    narrow((v ^ sign) - sign)
 }
 
 /// Reads the coefficients after the DC value of an intra block, or all of an inter block, into
-/// the zeroed block `c`. The DC value of an intra block is in place already.
-fn read_block(mut b: Bits, d: [u8], mut c: [i32], t: Codes, steps: [i32; 64], intra: bool, k: Scaling) fails { Error } {
+/// the zeroed block `c`. `steps` and `place` go by the coding order. The DC value of an intra block
+/// is in place already. Returns the position in coding order of the last coefficient.
+@inline(always)
+@overflow(wrap)
+fn read_levels(mut b: Bits, d: [u8], mut c: [i16; 64], t: Levels, steps: [i32; 64], place: [u64; 64], k: Scaling) -> u64 fails { Error } {
+    let r = b
     let i: u64 = 0
     let odd: i32 = 1
-    if intra {
-        odd = c[0] ^ 1
+    r.more(d)
+    if k.intra {
+        odd = c[0].to_i32() ^ 1
+        i = 1
+    } else if r.peek(1) == 1 {
+        // The first coefficient of an inter block cannot be the end, so 1 stands for a one.
+        let v = scale_level(if r.peek(2) == 3 { -1 } else { 1 }, steps[0], k)
+        r.skip(2)
+        c[0] = v
+        odd ^= v.to_i32()
         i = 1
     }
     loop {
-        b.more(d)
-        let run: u64 = 0
-        let level: i32 = 1
-        if !intra && i == 0 && b.peek(1) == 1 {
-            // The first coefficient of an inter block cannot be the end, so 1 stands for a one.
-            b.skip(1)
-            if b.get(1) == 1 { level = -1 }
-        } else {
-            let code = b.code(t)
-            if code == END { break }
-            if code == ESCAPE {
-                let far = read_escape(mut b, d, k.mpeg2)?
-                run = far.0
-                level = far.1
-            } else {
-                refuse(code > END, "a coefficient has no valid code")?
-                run = code >> 6
-                level = (code & 63).to_i32()
-                if b.get(1) == 1 { level = -level }
-            }
+        r.more(d)
+        let entry = t.near[r.peek(NEAR)]
+        if entry == 0 {
+            entry = t.far[r.peek(FAR)]
+            refuse(entry == 0, "a coefficient has no valid code")?
         }
-        i += run
-        refuse(i > 63, "a block has more than 64 coefficients")?
-        let place = if k.alternate { ALTERNATE[i] } else { ZIGZAG[i] }
-        let size = if level < 0 { -level } else { level }
-        let v = if intra { scale_intra(size, steps[place], k) } else { scale_inter(size, steps[place], k) }
-        v = narrow(if level < 0 { -v } else { v })
-        c[place] = v
-        odd ^= v
+        r.skip((entry & 255).to_u64())
+        let level = entry >> 16
+        i += ((entry >> 8) & 255).to_u64()
+        if i > 63 {
+            refuse(level != 0, "a block has more than 64 coefficients")?
+            if entry & 0x2000 == 0 { break }
+            let far = read_escape(mut r, d, k.mpeg2)?
+            i += far.0 - 96
+            level = far.1
+            refuse(i > 63, "a block has more than 64 coefficients")?
+        }
+        let v = scale_level(level, steps[i & 63], k)
+        c[place[i & 63] & 63] = v
+        odd ^= v.to_i32()
         i += 1
     }
+    b = r
+    // The run of the end code is 64.
+    let last = if i > 64 { i - 65 } else { 0 }
     // MPEG-2 makes the sum of all coefficients odd by changing the last one.
-    if k.mpeg2 { c[63] ^= odd & 1 }
+    if k.mpeg2 && odd & 1 == 1 {
+        c[63] = c[63] ^ 1
+        return 63
+    }
+    last
+}
+
+/// `read_levels`, compiled for each of its four cases.
+fn read_block(mut b: Bits, d: [u8], mut c: [i16; 64], t: Levels, steps: [i32; 64], place: [u64; 64], k: Scaling) -> u64 fails { Error } {
+    let q = k.q
+    if k.mpeg2 {
+        if k.intra { read_levels(mut b, d, mut c, t, steps, place, Scaling { q, intra: true, mpeg2: true })? }
+        else { read_levels(mut b, d, mut c, t, steps, place, Scaling { q, intra: false, mpeg2: true })? }
+    } else if k.intra {
+        read_levels(mut b, d, mut c, t, steps, place, Scaling { q, intra: true, mpeg2: false })?
+    } else {
+        read_levels(mut b, d, mut c, t, steps, place, Scaling { q, intra: false, mpeg2: false })?
+    }
 }
 
 /// Reads a DC difference.
