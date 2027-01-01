@@ -1,0 +1,154 @@
+namespace mp3dec
+
+/// The bytes of earlier frames that a frame can take its sound from.
+const MOST_BACK: u64 = 511
+/// Zeros behind the data, so that damaged data is not read past its end. Scale factors take 20 bytes.
+const SPARE: u64 = 64
+
+struct Tables {
+    books: Books
+    fours: [u8; 64]
+    powers: Vec<f32>
+    quarters: Vec<f32>
+    shares: Shares
+    hybrid: Hybrid
+    synth: Synth
+}
+
+/// What is kept for one channel.
+struct Voice {
+    lines: Vec<f32>
+    steps: Vec<f32>
+    scales: [u8; 40]
+    /// The second halves of the last granule, for `Hybrid.transform`.
+    halves: Vec<f32>
+    /// Samples of the subbands: 18 rows of 32.
+    bands: Vec<f32>
+    /// The last blocks of the filter bank.
+    blocks: Vec<f32>
+    sound: Vec<f32>
+}
+
+fn voice_new() -> Voice {
+    Voice {
+        lines: Vec.filled<f32>(576, 0.0), steps: Vec.filled<f32>(288, 0.0), scales: [0; 40]
+        halves: Vec.filled<f32>(576, 0.0), bands: Vec.filled<f32>(576, 0.0)
+        blocks: Vec.filled<f32>(1024, 0.0), sound: Vec.filled<f32>(576, 0.0)
+    }
+}
+
+/// Turns Layer III frames into sound. Frames depend on the ones before them, so one decoder takes all
+/// frames of a stream in order.
+pub struct Decoder {
+    tables: Tables
+    left: Voice
+    right: Voice
+    /// The end of the sound data of the frames so far.
+    data: Vec<u8>
+    /// Where the filter bank writes its next block.
+    at: u64
+}
+
+pub fn decoder_new() -> Decoder {
+    Decoder {
+        tables: Tables {
+            books: books_new(), fours: fours_new(), powers: powers_new(), quarters: quarters_new()
+            shares: shares_new(), hybrid: hybrid_new(), synth: synth_new()
+        }
+        left: voice_new(), right: voice_new(), data: Vec.with_capacity<u8>(8192), at: 0
+    }
+}
+
+/// Decodes one frame, header included, and adds its samples to `out` as 16-bit PCM, the channels in turn.
+///
+/// A frame always gives as many samples as its header says. Where the data is damaged, or the frames
+/// with its beginning are missing, there is silence. Bytes without a header give nothing.
+pub fn Decoder.frame(mut d: Decoder, frame: [u8], mut out: Vec<u8>) {
+    let .Some(h) = read_head(frame, 0) else { return }
+    let count = h.samples / 576
+    let first: u64 = if h.checked { 6 } else { 4 }
+    let start = std.num.min(first + side_size(h), frame.len())
+    let granules: [Granule; 4] = [EMPTY; 4]
+    let back: u64 = 0
+    if start == first + side_size(h) {
+        // The reader looks at 8 bytes at once.
+        let side: [u8; 48] = [0; 48]
+        for i in first..start { side[i - first] = frame[i] }
+        let read = read_side(side, 0, h, mut granules)
+        if read is .Some(b) { back = b } else { granules = [EMPTY; 4] }
+    }
+    let ready = d.data.len() * 8
+    d.data.push_bytes(frame[start..frame.len()])
+    let end = d.data.len() * 8
+    std.Vec.resize_u8(mut d.data, d.data.len() + SPARE, 0)
+
+    let to = out.len()
+    std.Vec.resize_u8(mut out, to + h.samples * h.channels * 2, 0)
+    let at: u64 = 0
+    let missing = true
+    for n in 0..count {
+        let a = granules[n * 2]
+        let b = granules[n * 2 + 1]
+        if missing && ready >> 3 < back {
+            // This granule starts in a frame that is not there.
+            ready += a.bits + (if h.channels == 2 { b.bits } else { 0 })
+            a = EMPTY
+            b = EMPTY
+            clear(mut d.left.lines)
+            clear(mut d.right.lines)
+        } else {
+            if missing { at = ready - back * 8 }
+            missing = false
+            read_part(d.tables, d.data, mut at, end, h, mut a, false, mut d.left)
+            if h.channels == 2 {
+                read_part(d.tables, d.data, mut at, end, h, mut b, true, mut d.right)
+                if h.intensity {
+                    split_intensity(h, b, d.right.scales, d.tables.shares, mut d.left.lines, mut d.right.lines)
+                } else if h.sums {
+                    split_sums(mut d.left.lines, mut d.right.lines, 576)
+                }
+            }
+        }
+        d.left.play(d.tables, a, h.bands, d.at)
+        if h.channels == 2 { d.right.play(d.tables, b, h.bands, d.at) }
+        d.at = (d.at + 1024 - 128) & 1023
+        write_pcm(d.left.sound, d.right.sound, h.channels, 576, mut out, to + n * 576 * h.channels * 2)
+    }
+
+    let size = end / 8
+    let keep = std.num.min(size, MOST_BACK)
+    for i in 0..keep { d.data[i] = d.data[size - keep + i] }
+    d.data.truncate(keep)
+}
+
+fn clear(mut lines: [f32]) {
+    for i in 0..lines.len() { lines[i] = 0.0 }
+}
+
+/// Reads the scale factors and the lines of one channel, which start at bit `at`, and moves `at` past them.
+fn read_part(t: Tables, d: [u8], mut at: u64, end: u64, h: Head, mut g: Granule, second: bool, mut v: Voice) {
+    let from = std.num.min(at, end)
+    let stop = std.num.min(at + g.bits, end)
+    if h.samples == 1152 { read_scales(d, mut from, g, mut v.scales) } else {
+        read_scales_2(d, mut from, mut g, second && h.intensity, mut v.scales)
+    }
+    fill_steps(g, h.bands, v.scales, if h.sums && !h.intensity { 2 } else { 0 }, t.quarters, mut v.steps)
+    read_lines(d, from, stop, g, t.books, t.fours, t.powers, v.steps, mut v.lines)
+    at += g.bits
+}
+
+/// Turns the lines of one granule into 576 samples in `sound`. The filter bank goes on at `at`.
+fn Voice.play(mut v: Voice, t: Tables, g: Granule, bands: u64, at: u64) {
+    reorder(g, bands, mut v.lines)
+    let used: u64 = 576
+    while used > 0 && v.lines[used - 1] == 0.0 { used -= 1 }
+    used = (used + 17) / 18
+    t.hybrid.unalias(g, used, mut v.lines)
+    // The aliases reach one subband further.
+    t.hybrid.transform(g, std.num.min(used + 1, 32), v.lines, mut v.halves, mut v.bands)
+    let block = at
+    for n in 0u64..18 {
+        t.synth.block(v.bands, n * 32, mut v.blocks, block, mut v.sound, n * 32)
+        block = (block + 1024 - 64) & 1023
+    }
+}
