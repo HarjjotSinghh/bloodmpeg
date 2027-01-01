@@ -1,0 +1,375 @@
+namespace mp4write
+
+// Copies as fragmented files. The tables of the file are empty, and each fragment has a small table
+// for its own samples. FFmpeg lays these files out in the same way, and like it nothing here writes an
+// edit list, which many players ignore in such files. The times are moved instead: the earliest sample
+// is decoded at zero.
+
+/// Sample flags: decoding can start here.
+const FRAGC_KEY: u64 = 0x2000000
+/// Sample flags: earlier samples are needed.
+const FRAGC_REST: u64 = 0x1010000
+/// Media data after which a fragment ends even without a picture to start from. Offsets inside a
+/// fragment have 31 bits.
+const FRAGC_MOST: u64 = 1073741824
+
+/// How a file is cut into fragments.
+@derive(Copy)
+pub struct FragmentForm {
+    /// Whether each sample gets a fragment of its own. If not, one starts at each picture that decoding
+    /// can start from.
+    pub each: bool
+    /// Whether offsets count from the start of the fragment and not from the start of the file.
+    pub local: bool
+    /// Whether sound that would play before zero is left out, for a file that was cut.
+    pub cut: bool
+    /// Whether pictures before the first one that decoding can start from, and that plays at zero or
+    /// later, are left out.
+    pub late: bool = false
+}
+
+/// The samples of one pick on the clock of the movie.
+priv struct FragcTrack {
+    /// When the next sample is decoded in the source, in ticks of the track. Samples before the start of
+    /// the movie are below zero.
+    at: i64
+    /// The next sample to write.
+    next: u64
+    /// The decode time of the next sample in the new file.
+    time: u64
+    /// How much longer the first sample lasts, so that the track itself starts at zero.
+    lead: u64
+    bias: i64
+    /// For `mfra`: the time and the place of each fragment.
+    marks: Vec<(u64, u64)>
+}
+
+/// The samples of one track in a fragment.
+@derive(Copy)
+priv struct FragcRun {
+    pick: u64
+    first: u64
+    end: u64
+}
+
+/// The time `ticks` in nanoseconds, also below zero.
+priv fn fragc_ns(ticks: i64, scale: u64) -> i64 {
+    if ticks < 0 { 0 - convert((0 - ticks).to_u64(), scale, NS, false).to_i64() } else { convert(ticks.to_u64(), scale, NS, false).to_i64() }
+}
+
+/// `ticks` of one clock on another, rounded down, also below zero.
+priv fn fragc_floor(ticks: i64, from: u64, to: u64) -> i64 {
+    if ticks < 0 { return 0 - convert((0 - ticks).to_u64(), from, to, true).to_i64() }
+    let v = ticks.to_u64()
+    (v / from * to + v % from * to / from).to_i64()
+}
+
+/// Moments of uncompressed sound in a packet.
+const FRAGC_PIECE: u64 = 1024
+
+/// Cuts uncompressed sound into packets of 1024 moments, as FFmpeg reads it. Every packet is a sample of
+/// its own in a fragment. Other tracks stay as they are.
+pub fn copy_pieces(mut t: mp4read.TrackInfo) {
+    let .Some(format) = t.pcm else { return }
+    let unit = format.bytes * t.channels
+    let spans: Vec<mp4read.Span> = []
+    let deltas: Vec<u64> = []
+    for i in 0..std.num.min(t.spans.len(), t.deltas.len()) {
+        let done: u64 = 0
+        while done < t.deltas[i] {
+            let count = std.num.min(FRAGC_PIECE, t.deltas[i] - done)
+            // The pieces of a source may be split anywhere, so a short one is filled up from the next.
+            let last = deltas.len()
+            let at = t.spans[i].at + done * unit
+            if last > 0 && deltas[last - 1] < FRAGC_PIECE && spans[last - 1].at + spans[last - 1].size == at {
+                count = std.num.min(count, FRAGC_PIECE - deltas[last - 1])
+                deltas[last - 1] += count
+                spans[last - 1].size += count * unit
+            } else {
+                spans.push(mp4read.Span { at, size: count * unit })
+                deltas.push(count)
+            }
+            done += count
+        }
+    }
+    t.spans = spans
+    t.deltas = deltas
+}
+
+/// The least ticks per second of pictures in fragments, as in FFmpeg.
+const FRAGC_CLOCK: u64 = 10000
+/// Edits from here on are left on their own clock, so that no time overflows.
+const FRAGC_FAR: u64 = 1125899906842624
+
+/// Doubles the ticks per second of a picture track until there are enough. Fragments move times instead
+/// of having an edit list, and a clock that only counts frames would move the pictures by a whole one.
+pub fn copy_fine(mut t: mp4read.TrackInfo) {
+    if !t.pictures() || t.scale == 0 || t.wait >= FRAGC_FAR || t.start >= FRAGC_FAR || t.length >= FRAGC_FAR || t.early >= FRAGC_FAR { return }
+    let by: u64 = 1
+    while t.scale * by < FRAGC_CLOCK { by *= 2 }
+    if by == 1 { return }
+    t.scale *= by
+    for d in mut t.deltas { d *= by }
+    for s in mut t.shifts { s *= by.to_i64() }
+    t.wait *= by
+    t.start *= by
+    t.length *= by
+    t.early *= by
+}
+
+/// Writes the picked tracks to a new fragmented file at `path` and returns its size.
+///
+/// The file must not exist, and nothing is left of it when this fails. Memory is needed for the tables
+/// of one fragment and for 64 MiB of samples at most, besides what `files` holds.
+pub fn copy_fragments(files: [mp4read.TrackFile], picks: [CopyPick], form: CopyForm, how: FragmentForm, path: str) -> u64
+    needs { std.sys.Fs } fails { Error, mp4read.Error, std.sys.IoError }
+{
+    if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+    check(picks.len() > 0, "no tracks to copy")?
+    let head = fragc_head(files, picks, form, how)?
+    let tracks = fragc_start(files, picks, how)
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer remove_quiet(path)
+    let total = head.len()
+    try {
+        std.sys.Fs.write_all(fd, head)?
+        let number: u64 = 0
+        loop {
+            let runs = fragc_next(files, picks, mut tracks, how)
+            if runs.is_empty() { break }
+            number += 1
+            let moof = fragc_moof(files, picks, mut tracks, runs, how, number, total)?
+            std.sys.Fs.write_all(fd, moof)?
+            total += moof.len()
+            for r in runs {
+                let p = picks[r.pick]
+                let i = r.first
+                while i < r.end {
+                    let end = copy_near(files[p.file].tracks[p.track].spans, i, r.end)
+                    let media = copy_media(files[p.file], p.track, i, end)?
+                    std.sys.Fs.write_all(fd, media)?
+                    total += media.len()
+                    i = end
+                }
+            }
+        }
+        let tail = fragc_index(tracks)
+        std.sys.Fs.write_all(fd, tail)?
+        total += tail.len()
+    } catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e }
+    }
+    std.sys.Fs.close(move fd)?
+    total
+}
+
+/// The ftyp and moov boxes, with tables that have no samples.
+priv fn fragc_head(files: [mp4read.TrackFile], picks: [CopyPick], form: CopyForm, how: FragmentForm) -> Vec<u8> fails { Error } {
+    let o: Vec<u8> = []
+    let avc = false
+    for p in picks { if entry_in(files[p.file].tracks[p.track].kind, ["avc1", "avc3"]) { avc = true } }
+    if form.quicktime || form.sound_only {
+        copy_brand(mut o, files, picks, form)
+    } else {
+        let ftyp = open(mut o, "ftyp")
+        o.push_bytes(std.bytes.of_str(if how.local { "iso5" } else { "isom" }))
+        put(mut o, 512, 4)
+        o.push_bytes(std.bytes.of_str(if how.local { "iso5iso6mp41" } else if avc { "isomiso6iso2avc1mp41" } else { "isomiso6iso2mp41" }))
+        close(mut o, ftyp)
+    }
+    // Every fragment says everything itself, so the defaults are zero.
+    let extra: Vec<u8> = []
+    let mvex = open(mut extra, "mvex")
+    for k in 0..picks.len() {
+        let trex = open_full(mut extra, "trex", 0, 0)
+        put(mut extra, k + 1, 4)
+        put(mut extra, 1, 4)
+        for _ in 0..3 { put(mut extra, 0, 4) }
+        close(mut extra, trex)
+    }
+    close(mut extra, mvex)
+    extra.push_bytes(form.extra)
+    let blank: Vec<CopyPick> = [CopyPick { file: p.file, track: p.track, first: p.first, end: p.first, wait: 0, start: 0, length: 0 } for p in picks]
+    let scales: Vec<u64> = [files[p.file].tracks[p.track].scale for p in picks]
+    let clock = copy_clock(scales)
+    let _ = copy_moov(mut o, files, blank, CopyForm { quicktime: form.quicktime, sound_only: form.sound_only, extra }, [], clock, false)?
+    o
+}
+
+/// When the sample `i` plays that is decoded at `at`.
+priv fn fragc_shown(t: mp4read.TrackInfo, i: u64, at: i64) -> i64 { at + if t.shifts.is_empty() { 0 } else { t.shifts[i] } }
+
+/// Where each track starts.
+priv fn fragc_start(files: [mp4read.TrackFile], picks: [CopyPick], how: FragmentForm) -> Vec<FragcTrack> {
+    let tracks: Vec<FragcTrack> = []
+    let least: u64 = 0
+    for p in picks {
+        let t = files[p.file].tracks[p.track]
+        let bias = copy_bias(t, p).to_i64()
+        // A picked track starts with its first picture, but a cut one with the time of the cut.
+        let edited = how.late && t.pictures() && p.first == 0 && t.start <= p.start && (t.start != 0 || t.wait != 0)
+        let at = (if edited { t.wait } else { p.wait }).to_i64() - (if edited { t.start } else { p.start }).to_i64() - bias
+        let next = p.first
+        if how.cut && t.sound {
+            while next + 1 < p.end && at < 0 {
+                at += t.deltas[next].to_i64()
+                next += 1
+            }
+        }
+        if how.late && t.pictures() && fragc_shown(t, next, at + bias) < 0 {
+            let k = next
+            let time = at
+            while k < p.end && !(t.is_key(k) && fragc_shown(t, k, time + bias) >= 0) {
+                time += t.deltas[k].to_i64()
+                k += 1
+            }
+            if k < p.end { next = k; at = time }
+        }
+        tracks.push(FragcTrack { at, next, time: 0, lead: 0, bias, marks: [] })
+        let first = files[picks[least].file].tracks[picks[least].track].scale
+        if fragc_ns(at, t.scale) < fragc_ns(tracks[least].at, first) { least = tracks.len() - 1 }
+    }
+    let from = files[picks[least].file].tracks[picks[least].track].scale
+    let zero = tracks[least].at
+    for k in 0..picks.len() {
+        let scale = files[picks[k].file].tracks[picks[k].track].scale
+        tracks[k].lead = std.num.max(0i64, tracks[k].at - fragc_floor(zero, from, scale)).to_u64()
+    }
+    tracks
+}
+
+/// Takes the samples of the next fragment, in the order of their decode times. Empty at the end.
+priv fn fragc_next(files: [mp4read.TrackFile], picks: [CopyPick], mut tracks: Vec<FragcTrack>, how: FragmentForm) -> Vec<FragcRun> {
+    let runs: Vec<FragcRun> = [FragcRun { pick: k, first: tracks[k].next, end: tracks[k].next } for k in 0..picks.len()]
+    let times: Vec<i64> = [fragc_ns(tracks[k].at, files[picks[k].file].tracks[picks[k].track].scale) for k in 0..picks.len()]
+    let size: u64 = 0
+    loop {
+        let best: Option<u64> = .None
+        for k in 0..picks.len() {
+            if runs[k].end == picks[k].end { continue }
+            if if best is .Some(b) { times[k] < times[b] } else { true } { best = .Some(k) }
+        }
+        let .Some(k) = best else { break }
+        let t = files[picks[k].file].tracks[picks[k].track]
+        let i = runs[k].end
+        let more = t.spans[i].size
+        // A keyframe starts a fragment only if this one already has pictures of its track.
+        if size > 0 && (how.each || (t.pictures() && t.is_key(i) && i > runs[k].first) || size + more > FRAGC_MOST) { break }
+        size += std.num.max(more, 1)
+        runs[k].end = i + 1
+        tracks[k].at += t.deltas[i].to_i64()
+        times[k] = fragc_ns(tracks[k].at, t.scale)
+    }
+    for r in runs { tracks[r.pick].next = r.end }
+    [r for r in runs if r.end > r.first]
+}
+
+/// The moof box for `runs`, and the header of the media data behind it. `place` is where it goes.
+priv fn fragc_moof(files: [mp4read.TrackFile], picks: [CopyPick], mut tracks: Vec<FragcTrack>, runs: [FragcRun], how: FragmentForm, number: u64, place: u64)
+    -> Vec<u8> fails { Error } {
+    let o: Vec<u8> = []
+    let moof = open(mut o, "moof")
+    let mfhd = open_full(mut o, "mfhd", 0, 0)
+    put(mut o, number, 4)
+    close(mut o, mfhd)
+    let offsets: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for r in runs {
+        let t = files[picks[r.pick].file].tracks[picks[r.pick].track]
+        let size: u64 = 0
+        for i in r.first..r.end { size += t.spans[i].size }
+        sizes.push(size)
+        offsets.push(fragc_traf(mut o, t, mut tracks[r.pick], r, how, place)?)
+    }
+    close(mut o, moof)
+    let at = o.len() + 8
+    let media: u64 = 0
+    for k in 0..runs.len() {
+        check(at + media < 0x80000000, "fragment is too large")?
+        o.put_u32_be(offsets[k], (at + media).to_u32())
+        media += sizes[k]
+    }
+    check(media + 8 <= MAX_32, "fragment is too large")?
+    put(mut o, media + 8, 4)
+    o.push_bytes(std.bytes.of_str("mdat"))
+    o
+}
+
+/// The table of one track in a fragment. Returns where the offset of its media data goes.
+priv fn fragc_traf(mut o: Vec<u8>, t: mp4read.TrackInfo, mut place: FragcTrack, r: FragcRun, how: FragmentForm, moof: u64) -> u64 fails { Error } {
+    let count = r.end - r.first
+    let durations: Vec<u64> = [t.deltas[i] for i in r.first..r.end]
+    let sizes: Vec<u64> = [t.spans[i].size for i in r.first..r.end]
+    durations[0] += place.lead
+    place.lead = 0
+    let keys = [!t.pictures() || t.is_key(i) for i in r.first..r.end]
+    let mixed = false
+    for i in 1u64..keys.len() { if keys[i] == t.pictures() { mixed = true } }
+    let shifts: Vec<u64> = if t.shifts.is_empty() { [] } else { [(t.shifts[i] + place.bias).to_u64() for i in r.first..r.end] }
+    let flags: u64 = 1
+    if t.pictures() && !mixed && keys[0] { flags |= 4 }
+    if !fragc_same(durations) { flags |= 0x100 }
+    if !fragc_same(sizes) { flags |= 0x200 }
+    if mixed { flags |= 0x400 }
+    if !shifts.is_empty() && (shifts[0] != 0 || !fragc_same(shifts)) { flags |= 0x800 }
+
+    let traf = open(mut o, "traf")
+    let tfhd = open_full(mut o, "tfhd", 0, if how.local { 0x20038 } else { 0x39 })
+    put(mut o, r.pick + 1, 4)
+    if !how.local { put(mut o, moof, 8) }
+    check(durations[0] <= MAX_32, "sample lasts too long")?
+    put(mut o, durations[0], 4)
+    put(mut o, sizes[0], 4)
+    put(mut o, if t.pictures() { FRAGC_REST } else { FRAGC_KEY }, 4)
+    close(mut o, tfhd)
+    let tfdt = open_full(mut o, "tfdt", 1, 0)
+    put(mut o, place.time, 8)
+    close(mut o, tfdt)
+    let trun = open_full(mut o, "trun", 0, flags)
+    put(mut o, count, 4)
+    let at = o.len()
+    put(mut o, 0, 4)
+    if flags & 4 != 0 { put(mut o, FRAGC_KEY, 4) }
+    if flags & 0xf00 != 0 {
+        for i in 0..count {
+            if flags & 0x100 != 0 { put(mut o, durations[i], 4) }
+            if flags & 0x200 != 0 { put(mut o, sizes[i], 4) }
+            if flags & 0x400 != 0 { put(mut o, if keys[i] { FRAGC_KEY } else { FRAGC_REST }, 4) }
+            if flags & 0x800 != 0 { put(mut o, shifts[i], 4) }
+        }
+    }
+    close(mut o, trun)
+    close(mut o, traf)
+    place.marks.push((place.time + if shifts.is_empty() { 0 } else { shifts[0] }, moof))
+    for d in durations { place.time += d }
+    at
+}
+
+priv fn fragc_same(values: [u64]) -> bool {
+    for v in values { if v != values[0] { return false } }
+    true
+}
+
+/// The mfra box at the end, which says where the fragments are so that players can jump.
+priv fn fragc_index(tracks: [FragcTrack]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let mfra = open(mut o, "mfra")
+    for k in 0..tracks.len() {
+        let tfra = open_full(mut o, "tfra", 1, 0)
+        put(mut o, k + 1, 4)
+        put(mut o, 0, 4)
+        put(mut o, tracks[k].marks.len(), 4)
+        for (time, at) in tracks[k].marks {
+            put(mut o, time, 8)
+            put(mut o, at, 8)
+            // The first table, run and sample.
+            for _ in 0..3 { put(mut o, 1, 1) }
+        }
+        close(mut o, tfra)
+    }
+    let mfro = open_full(mut o, "mfro", 0, 0)
+    put(mut o, o.len() - mfra + 4, 4)
+    close(mut o, mfro)
+    close(mut o, mfra)
+    o
+}

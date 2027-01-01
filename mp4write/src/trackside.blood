@@ -1,0 +1,155 @@
+namespace mp4write
+
+// Subtitle and timecode tracks in copies. MP4 names the descriptions of subtitles `tx3g`. QuickTime names them
+// `text` and knows both, so a copy into it keeps the name. The fields behind the name are the same.
+
+/// The bytes of a subtitle description up to its font table: the header of the box, the reserved
+/// bytes, the data reference and the fixed fields.
+const SIDE_FIXED: u64 = 46
+/// The font in which QuickTime shows a timecode.
+const SIDE_FONT: str = "Lucida Grande"
+
+/// The sample description of the subtitle or timecode track `t` for a file of the kind that `quicktime` says.
+///
+/// Fails when it is neither, or is damaged.
+priv fn side_copy(t: mp4read.TrackInfo, quicktime: bool) -> Vec<u8> fails { Error } {
+    if side_is_timecode(t) { return side_clock(t)? }
+    if !entry_in(t.kind, ["tx3g", "text"]) { fail entry_refuse(t, quicktime) }
+    let d = t.entry
+    let start = entry_body(d)
+    check(d.len() >= start + SIDE_FIXED - 8, "subtitle description is cut off")?
+    let o: Vec<u8> = []
+    let entry = open(mut o, if side_is_plain(t, quicktime) { "text" } else { "tx3g" })
+    // FFmpeg counts the bits again for MP4 only. In QuickTime the old count stays.
+    o.push_bytes(d[start..if quicktime { d.len() } else { side_end(d) }])
+    if !quicktime { side_rate(mut o, t) }
+    close(mut o, entry)
+    o
+}
+
+/// Whether the track `t` is one of the plain text tracks that only QuickTime has.
+priv fn side_is_plain(t: mp4read.TrackInfo, quicktime: bool) -> bool { quicktime && entry_is(t.kind, "text") }
+
+/// Where the description `d` ends without the `btrt` box that MP4 files have at its end. The box says
+/// how many bytes the samples take, which another file counts again.
+priv fn side_end(d: [u8]) -> u64 {
+    let end = d.len()
+    if end >= SIDE_FIXED + 20 && std.bytes.eq(d[end - 20..end - 12], b"\x00\x00\x00\x14btrt") { end - 20 } else { end }
+}
+
+/// The btrt box: how many bits the samples of `t` take per second.
+priv fn side_rate(mut o: Vec<u8>, t: mp4read.TrackInfo) {
+    let bits: u64 = 0
+    for s in t.spans { bits += s.size * 8 }
+    let ticks: u64 = 0
+    for d in t.deltas { ticks += d }
+    // Halved together until the product below fits.
+    while ticks > 0xffffffff {
+        ticks /= 2
+        bits /= 2
+    }
+    // Rounded down like in FFmpeg.
+    let rate = if ticks == 0 {
+        0
+    } else if bits / ticks >= 0xffffffff / std.num.max(t.scale, 1) {
+        0xffffffff
+    } else {
+        bits / ticks * t.scale + bits % ticks * t.scale / ticks
+    }
+    let btrt = open(mut o, "btrt")
+    put(mut o, 0, 4)
+    put(mut o, rate, 4)
+    put(mut o, rate, 4)
+    close(mut o, btrt)
+}
+
+/// The bytes of a timecode description: the header, the reserved bytes, the data reference, and then
+/// a reserved word, the flags, the clock, the duration of a frame, the frames in a second and a zero.
+const SIDE_CLOCK: u64 = 34
+/// The flag of a timecode that skips numbers to stay with the clock at 29.97 frames per second.
+const SIDE_DROPS: u64 = 1
+/// The flag of a track that counts tape turns or the like instead of giving the time of day.
+const SIDE_COUNTS: u64 = 8
+
+/// Whether `t` says at which time of day the pictures were taken.
+priv fn side_is_timecode(t: mp4read.TrackInfo) -> bool { entry_is(t.handler, "tmcd") }
+
+/// The timecode description of `t`, made again from the fields that matter.
+priv fn side_clock(t: mp4read.TrackInfo) -> Vec<u8> fails { Error } {
+    let d = t.entry
+    let start = entry_body(d)
+    check(entry_is(t.kind, "tmcd") && d.len() >= start + SIDE_CLOCK - 8, "timecode description is cut off")?
+    let o: Vec<u8> = []
+    let entry = open(mut o, "tmcd")
+    put(mut o, 0, 6)
+    put(mut o, 1, 2)
+    put(mut o, 0, 4)
+    put(mut o, qt_be(d, start + 12, 4) & SIDE_DROPS, 4)
+    o.push_bytes(d[start + 16..start + 25])
+    put(mut o, 0, 1)
+    close(mut o, entry)
+    o
+}
+
+/// The timecode of `file` for a copy whose pictures play for `length_ns`: a track with the number of the
+/// first frame, held in memory. None when the file has no timecode or a damaged one, because the
+/// pictures do not depend on it.
+///
+/// The number stays the same when the copy starts later, as in FFmpeg.
+pub fn side_timecode(file: mp4read.TrackFile, length_ns: u64) -> Option<mp4read.TrackFile>
+    needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    for t in file.others {
+        if !side_is_timecode(t) || t.spans.is_empty() || t.spans[0].size != 4 { continue }
+        let d = t.entry
+        let start = entry_body(d)
+        if d.len() < start + SIDE_CLOCK - 8 || qt_be(d, start + 12, 4) & SIDE_COUNTS != 0 { continue }
+        let scale = qt_be(d, start + 16, 4)
+        if scale == 0 || length_ns / NS >= MAX_32 / scale { continue }
+        let bytes = file.bytes(t.spans[0].at, 4)?
+        let info = t.clone()
+        info.scale = scale
+        info.language = 0
+        info.name = std.slice.to_vec(std.bytes.of_str("VideoHandler"))
+        info.title = []
+        info.enabled = false
+        info.spans = [mp4read.Span { at: 0, size: 4 }]
+        info.deltas = [std.num.max(convert(length_ns, NS, scale, false), 1)]
+        info.shifts = []
+        info.keys = []
+        info.wait = 0
+        info.start = 0
+        info.length = 0
+        info.early = 0
+        return .Some(mp4read.track_held(move info, move bytes)?)
+    }
+    .None
+}
+
+/// The media header of a subtitle or timecode track: `gmhd` for plain text and timecodes in QuickTime, and
+/// `nmhd` for all others. `gmhd` has the header of plain text and, for a timecode, the font to show it in.
+priv fn side_media(mut o: Vec<u8>, t: mp4read.TrackInfo, quicktime: bool) {
+    if !side_is_plain(t, quicktime) && !(quicktime && side_is_timecode(t)) {
+        let nmhd = open_full(mut o, "nmhd", 0, 0)
+        close(mut o, nmhd)
+        return
+    }
+    let gmhd = open(mut o, "gmhd")
+    // How the picture is drawn over others: copied, in middle grey.
+    let gmin = open_full(mut o, "gmin", 0, 0)
+    for word in [0x0040u64, 0x8000, 0x8000, 0x8000, 0, 0] { put(mut o, word, 2) }
+    close(mut o, gmin)
+    let text = open(mut o, "text")
+    put_matrix(mut o)
+    close(mut o, text)
+    if side_is_timecode(t) {
+        let tmcd = open(mut o, "tmcd")
+        let tcmi = open_full(mut o, "tcmi", 0, 0)
+        // The usual font and face at 12 points, black on white.
+        for word in [0u64, 0, 12, 0, 0, 0, 0, 0xffff, 0xffff, 0xffff] { put(mut o, word, 2) }
+        put(mut o, SIDE_FONT.len(), 1)
+        o.push_bytes(std.bytes.of_str(SIDE_FONT))
+        close(mut o, tcmi)
+        close(mut o, tmcd)
+    }
+    close(mut o, gmhd)
+}

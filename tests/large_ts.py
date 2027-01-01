@@ -188,7 +188,18 @@ def test_cuts_at_key_frames(tmp):
                 shown, all_of = ([p[2:] for p in side[2]] for side in (x, y))
             assert x[2][0][3] == "K" and shown == all_of[:len(shown)] and len(all_of) - len(shown) <= 3, name
             assert decoded(ours, "v")
-            bmpeg("-i", src, "-ss", "2.5", "-t", "1.5", "-c", "copy", tmp / f"bad-{name}", reject="key")
+            late = ("-i", src, "-ss", "2.5", "-t", "1.5", "-c", "copy")
+            if src.suffix == ".ts":
+                bmpeg(*late, tmp / f"bad-{name}", reject="key")
+                continue
+            # From Matroska the copy starts at the next key picture, as in FFmpeg.
+            bmpeg(*late, tmp / f"ours-late-{name}")
+            ffmpeg(*late, tmp / f"theirs-late-{name}")
+            sides = [tmp / f"{who}-late-{name}" for who in ("ours", "theirs")]
+            x, y = ([p[2:] for p in streams(side)[0][2]] for side in sides)
+            assert len(x) == len(y) and x[0][1] == "K", (name, len(x), len(y))
+            assert units(sides[0], kind) == units(sides[1], kind) if out == "ts" else x == y, name
+            assert decoded(tmp / f"ours-late-{name}", "v")
 
 
 def test_stdin(tmp):
