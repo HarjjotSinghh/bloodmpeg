@@ -1,0 +1,115 @@
+/// A transport stream that carries one coded sound and nothing else, which `tswrite` does not do because
+/// it needs a picture.
+///
+/// The layout is the one of FFmpeg: the programme map on 0x1000, the sound on 0x100 with the clock, the
+/// first sound at 1.4 seconds and the clock 0.7 seconds before it. A PES packet holds as many sound frames
+/// as fit into 2930 bytes and start within 0.35 seconds, or one larger frame.
+namespace app
+
+const ENC_TS_PID: u64 = 0x100
+const ENC_TS_MAP: u64 = 0x1000
+const ENC_TS_FIRST: u64 = 126000
+const ENC_TS_EARLY: u64 = 63000
+/// The tables come again after this many ticks.
+const ENC_TS_TABLES: u64 = 9000
+/// The most bytes, and ticks from the first frame on, that share a PES packet.
+const ENC_TS_LOAD: u64 = 2930
+const ENC_TS_WAIT: u64 = 31500
+
+priv struct EncTs { out: Vec<u8>, count: u8 = 0, tables: u8 = 0 }
+
+/// The CRC that ends a table: the polynomial of Ethernet without any reflection.
+priv fn enc_ts_crc(d: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    for b in d {
+        crc ^= b.to_u32() << 24
+        for _ in 0..8 { crc = if crc >> 31 != 0 { (crc & 0x7FFFFFFF) << 1 ^ 0x04C11DB7 } else { crc << 1 } }
+    }
+    crc
+}
+
+priv fn enc_ts_table(mut t: EncTs, pid: u64, id: u8, body: [u8]) {
+    let d: Vec<u8> = [id, 0xB0, (body.len() + 4).to_u8()]
+    d.push_bytes(body)
+    d.push_u32_be(enc_ts_crc(d))
+    let start = t.out.len()
+    t.out.push_bytes([0x47, (0x40 | pid >> 8).to_u8(), (pid & 255).to_u8(), 0x10 | t.tables, 0])
+    t.out.push_bytes(d)
+    t.out.resize_u8(start + 188, 0xFF)
+}
+
+/// What the programme map says about the codec: the stream type, then its descriptors.
+priv fn enc_ts_kind(s: EncSound) -> Vec<u8> {
+    if s.codec == "ac3" { return [0x81, 0xE1, 0, 0xF0, 6, 5, 4, 0x41, 0x43, 0x2D, 0x33] }
+    [if s.rate < 32000 { 4u8 } else { 3 }, 0xE1, 0, 0xF0, 0]
+}
+
+priv fn enc_ts_tables(mut t: EncTs, s: EncSound) {
+    enc_ts_table(mut t, 0, 0, [0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0])
+    let map: Vec<u8> = [0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0]
+    map.push_bytes(enc_ts_kind(s))
+    enc_ts_table(mut t, ENC_TS_MAP, 2, map)
+    t.tables = t.tables + 1 & 15
+}
+
+/// The adaptation field of `size` bytes, its length byte included. It holds the clock if there is one.
+priv fn enc_ts_field(mut out: Vec<u8>, size: u64, clock: Option<u64>) {
+    let end = out.len() + size
+    out.push((size - 1).to_u8())
+    if size == 1 { return }
+    if clock is .Some(c) {
+        out.push(0x50)
+        out.push_u32_be((c >> 1 & 0xFFFFFFFF).to_u32())
+        out.push(((c & 1) << 7 | 0x7E).to_u8())
+        out.push(0)
+    } else { out.push(0) }
+    out.resize_u8(end, 0xFF)
+}
+
+/// One PES packet, cut into transport packets.
+priv fn enc_ts_pes(mut t: EncTs, stream: u8, pts: u64, data: [u8]) {
+    let pes: Vec<u8> = [0, 0, 1, stream]
+    let len = data.len() + 8
+    pes.push_u16_be(if len > 0xFFFF { 0 } else { len.to_u16() })
+    pes.push_bytes([0x84, 0x80, 5, (0x21 | (pts >> 30 & 7) << 1).to_u8(), (pts >> 22 & 255).to_u8(),
+        ((pts >> 15 & 127) << 1 | 1).to_u8(), (pts >> 7 & 255).to_u8(), ((pts & 127) << 1 | 1).to_u8()])
+    pes.push_bytes(data)
+    let at: u64 = 0
+    while at < pes.len() {
+        let first = at == 0
+        let least: u64 = if first { 8 } else { 0 }
+        let field = std.num.max(least, 184 - std.num.min(184, pes.len() - at))
+        let take = 184 - field
+        t.out.push_bytes([0x47, if first { 0x41 } else { 1 }, 0, (if field != 0 { 0x30u8 } else { 0x10 }) | t.count])
+        if field != 0 { enc_ts_field(mut t.out, field, if first { .Some(pts - ENC_TS_EARLY) } else { .None }) }
+        t.out.push_bytes(pes[at..at + take])
+        t.count = t.count + 1 & 15
+        at += take
+    }
+}
+
+priv fn enc_ts_ticks(samples: u64, rate: u64) -> u64 { (samples * 90000 + rate / 2) / rate }
+
+/// The whole transport stream.
+fn enc_ts(s: EncSound) -> Vec<u8> {
+    let t = EncTs { out: Vec.with_capacity<u8>(s.data.len() + s.data.len() / 8 + s.units.len() * 200) }
+    let stream: u8 = if s.codec == "ac3" { 0xBD } else { 0xC0 }
+    let samples: u64 = 0
+    let next: u64 = 0
+    let i: u64 = 0
+    while i < s.units.len() {
+        let time = enc_ts_ticks(samples, s.rate)
+        if time >= next { enc_ts_tables(mut t, s); next = time + ENC_TS_TABLES }
+        let load = std.slice.to_vec(s.packet(i))
+        samples += s.units[i].dur
+        i += 1
+        while i < s.units.len() && load.len() + s.units[i].len <= ENC_TS_LOAD && enc_ts_ticks(samples, s.rate) - time < ENC_TS_WAIT {
+            load.push_bytes(s.packet(i))
+            samples += s.units[i].dur
+            i += 1
+        }
+        enc_ts_pes(mut t, stream, ENC_TS_FIRST + time & 0x1FFFFFFFF, load)
+    }
+    let EncTs { out, .. } = move t
+    out
+}

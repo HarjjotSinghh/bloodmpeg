@@ -1,0 +1,331 @@
+namespace avc
+
+// The slice loop and the macroblock layer of the general decoder (7.3.4 and 7.3.5). Each macroblock is
+// read and decoded before the next one.
+
+/// coded_block_pattern of a CAVLC code in 4:4:4 video, for intra and for inter macroblocks.
+const BROAD_INTRA_CBP: [u8; 16] = [15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9]
+const BROAD_INTER_CBP: [u8; 16] = [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9]
+
+fn broad_se(d: [u8], mut pos: u64) -> i64 fails { Error } {
+    let v = ue(d, mut pos)?.to_i64()
+    if v % 2 == 1 { (v + 1) / 2 } else { -(v / 2) }
+}
+
+/// Decodes one slice. `w` holds its reference lists.
+fn broad_slice(mut w: BroadWork, s: avchead.Slice) fails { Error } {
+    try { broad_read_slice(mut w, s)? }
+    catch {
+        Error { reason } => fail Error { reason },
+        cabac.Error { reason } => fail Error { reason },
+        cavlc.Error { reason } => fail Error { reason },
+    }
+}
+
+/// What the slice loop remembers from one macroblock to the next.
+struct BroadRun {
+    /// Skipped macroblocks still to come, in CAVLC.
+    left: u64 = 0
+    /// The next macroblock follows a run, so it is not skipped and has no run of its own.
+    owed: bool = false
+    /// The field flag of the pair is read.
+    known: bool = false
+    /// The skip flag of the lower macroblock, when the upper one had to look at it.
+    ahead: Option<bool> = .None
+}
+
+priv fn broad_read_slice(mut w: BroadWork, s: avchead.Slice) fails { Error, cabac.Error, cavlc.Error } {
+    let count = if w.parity == 3 { w.cols * w.rows } else { w.cols * w.rows / 2 }
+    let first = if w.paired { s.first_mb * 2 } else { s.first_mb }
+    if first >= count { fail Error { reason: "slice starts outside the picture" } }
+    std.slice.fill(mut w.coef, 0)
+    w.pos = s.pos
+    w.qp = s.qp
+    w.prev_delta = false
+    if w.c.cabac {
+        w.wide = cabac.start_wide(s.data, s.pos, std.num.max(s.qp, 0), !s.is_b && !s.is_p, s.cabac_init)?
+    }
+    let stop = stop_bit(s.data)
+    let run = BroadRun {}
+    let addr = first
+    loop {
+        if addr >= count { fail Error { reason: "slice runs past the end of the picture" } }
+        broad_enter(mut w, addr)?
+        let skip = if w.c.cabac { broad_skip_cabac(mut w, s, mut run)? } else { broad_skip_cavlc(mut w, s, mut run, count - addr, stop)? }
+        if skip { broad_skipped(mut w, s)? } else {
+            broad_coded(mut w, s)?
+            w.mbs[w.at].skipped = false
+        }
+        addr += 1
+        if w.c.cabac {
+            // Both macroblocks of a pair belong to one slice, so nothing is asked between them.
+            if w.paired && addr % 2 == 1 { continue }
+            if cabac.terminate(mut w.wide.main, s.data)? == 1 { break }
+        } else if run.left > 0 { continue }
+        else if w.pos >= stop { break }
+    }
+    if w.paired && addr % 2 == 1 { fail Error { reason: "slice ends inside a macroblock pair" } }
+    if !w.c.cabac {
+        finish_slice(s.data, mut w.pos)?
+        return
+    }
+    let pos = cabac.position(w.wide.main) - 1
+    if bits(s.data, mut pos, 1)? != 1 || s.data.len() * 8 - pos > 7 { fail Error { reason: "invalid CABAC slice ending" } }
+    while pos + 1 < s.data.len() * 8 {
+        if bits(s.data, mut pos, 1)? != 0 { fail Error { reason: "bad CABAC padding" } }
+    }
+}
+
+/// Moves to macroblock `addr` of the picture and guesses whether it is a field one.
+priv fn broad_enter(mut w: BroadWork, addr: u64) fails { Error } {
+    let (row, col) = broad_place(w, addr)
+    w.row = row
+    w.col = col
+    w.at = row * w.cols + col
+    if w.mbs[w.at].slice != 0 { fail Error { reason: "macroblock is in two slices" } }
+    if !w.paired { w.field = false } else if row % 2 == 0 { w.field = broad_guess(w) }
+    broad_begin(mut w)
+}
+
+/// Starts the macroblock over with the present field flag.
+priv fn broad_begin(mut w: BroadWork) {
+    w.mbs[w.at] = BroadMb { slice: w.number, field: w.field, skipped: true, qp: w.qp }
+    broad_look(mut w)
+}
+
+priv fn broad_set_field(mut w: BroadWork, field: bool) {
+    if w.field == field { return }
+    w.field = field
+    broad_begin(mut w)
+}
+
+/// Whether the macroblock is skipped, in CAVLC. Reads the field flag of the pair where it stands.
+priv fn broad_skip_cavlc(mut w: BroadWork, s: avchead.Slice, mut run: BroadRun, most: u64, stop: u64) -> bool
+    fails { Error } {
+    let upper = w.paired && w.row % 2 == 0
+    if upper { run.known = false }
+    let skip = false
+    if (s.is_p || s.is_b) && !run.owed {
+        if run.left == 0 {
+            run.left = ue(s.data, mut w.pos)?
+            if run.left > most { fail Error { reason: "skip run extends beyond picture" } }
+        }
+        if run.left > 0 {
+            skip = true
+            run.left -= 1
+            run.owed = run.left == 0
+        }
+    } else { run.owed = false }
+    // The flag of a pair whose upper macroblock is skipped comes before the lower one, but counts for both.
+    if w.paired && !run.known && (!skip || (upper && run.owed && w.pos < stop)) {
+        broad_set_field(mut w, bits(s.data, mut w.pos, 1)? == 1)
+        run.known = true
+    }
+    skip
+}
+
+/// The same in CABAC.
+priv fn broad_skip_cabac(mut w: BroadWork, s: avchead.Slice, mut run: BroadRun) -> bool fails { Error, cabac.Error } {
+    let upper = w.paired && w.row % 2 == 0
+    if upper { run.known = false }
+    let skip = false
+    if s.is_p || s.is_b {
+        if run.ahead is .Some(known) { skip = known } else { skip = broad_skip_flag(mut w, s)? }
+        run.ahead = .None
+        if skip && upper {
+            w.at += w.cols
+            w.row += 1
+            broad_look(mut w)
+            let next = broad_skip_flag(mut w, s)?
+            w.at -= w.cols
+            w.row -= 1
+            broad_look(mut w)
+            run.ahead = .Some(next)
+            if next { return true }
+        }
+    }
+    if w.paired && !run.known && (!skip || upper) {
+        broad_set_field(mut w, cabac.bin(mut w.wide.main, s.data, 70 + broad_field_ctx(w))? == 1)
+        run.known = true
+    }
+    skip
+}
+
+priv fn broad_skip_flag(mut w: BroadWork, s: avchead.Slice) -> bool fails { Error, cabac.Error } {
+    let ctx: u64 = if s.is_b { 24 } else { 11 }
+    if w.near.left && !w.mbs[w.near.a[0]].skipped { ctx += 1 }
+    if w.near.above && !w.mbs[w.near.b].skipped { ctx += 1 }
+    cabac.bin(mut w.wide.main, s.data, ctx)? == 1
+}
+
+priv fn broad_skipped(mut w: BroadWork, s: avchead.Slice) fails { Error } {
+    w.prev_delta = false
+    w.mbs[w.at].direct = s.is_b
+    if s.is_b { broad_direct_whole(mut w, s)? } else { broad_skip_motion(mut w)? }
+    broad_predict(mut w, s)?
+}
+
+/// Reads and decodes a macroblock that is not skipped.
+priv fn broad_coded(mut w: BroadWork, s: avchead.Slice) fails { Error, cabac.Error, cavlc.Error } {
+    let kind = broad_type(mut w, s)?
+    let offset: u64 = if s.is_b { 23 } else if s.is_p { 5 } else { 0 }
+    if kind >= offset + 26 { fail Error { reason: "bad macroblock type" } }
+    if kind == offset + 25 { return broad_pcm(mut w, s.data)? }
+    if kind < offset {
+        broad_motion(mut w, s, kind)?
+        broad_finish(mut w, s, .None)?
+        return broad_predict_inter(mut w, s)?
+    }
+    let large: Option<u64> = if kind > offset { .Some(kind - offset - 1) } else { .None }
+    broad_no_motion(mut w)
+    w.mbs[w.at].kind = if large.is_some() { INTRA16 } else { INTRA4 }
+    w.mbs[w.at].large = large.is_some()
+    if large.is_none() { broad_modes(mut w, s.data)? }
+    if w.c.chroma != 3 { broad_chroma_mode(mut w, s.data)? }
+    broad_finish(mut w, s, large)?
+    broad_intra(mut w, if large is .Some(v) { v % 4 } else { 0 })?
+}
+
+priv fn broad_type(mut w: BroadWork, s: avchead.Slice) -> u64 fails { Error, cabac.Error } {
+    if !w.c.cabac { return ue(s.data, mut w.pos)? }
+    let ctx: u64 = 0
+    for (there, mb) in [(w.near.left, w.near.a[0]), (w.near.above, w.near.b)] {
+        if !there { continue }
+        let m = w.mbs[mb]
+        if s.is_b && !m.skipped && !m.direct { ctx += 1 }
+        if !s.is_b && !s.is_p && m.large { ctx += 1 }
+    }
+    cabac.mb_type(mut w.wide.main, s.data, if s.is_b { 1 } else if s.is_p { 0 } else { 2 }, ctx)?
+}
+
+/// Samples without prediction or transform.
+priv fn broad_pcm(mut w: BroadWork, data: [u8]) fails { Error, cabac.Error } {
+    let pos = if w.c.cabac { cabac.position(w.wide.main) } else { w.pos }
+    while pos % 8 != 0 {
+        if bits(data, mut pos, 1)? != 0 && !w.c.cabac { fail Error { reason: "bad I_PCM alignment" } }
+    }
+    let depth = w.c.depth_luma
+    let total = (256 + 2 * w.chroma_w * w.chroma_h) * depth
+    if pos + total > data.len() * 8 { fail Error { reason: "truncated I_PCM" } }
+    broad_no_motion(mut w)
+    for p in 0..3u64 {
+        let (at, stride) = broad_base(w, w.row, w.col, w.field, p)
+        let (wide, high) = if p == 0 { (16u64, 16u64) } else { (w.chroma_w, w.chroma_h) }
+        for y in 0..high { for x in 0..wide {
+            w.frames[w.slot].planes[p][at + y * stride + x] = bits(data, mut pos, depth)?.to_u16()
+        } }
+    }
+    w.pos = pos
+    if w.c.cabac { cabac.restart(mut w.wide.main, data, pos)? }
+    w.prev_delta = false
+    w.mbs[w.at].kind = PCM
+    w.mbs[w.at].large = true
+    w.mbs[w.at].cbp = 47
+    w.mbs[w.at].dc = 7
+    w.mbs[w.at].counts = [16; 48]
+    // The deblocking filter takes QP' as 0.
+    w.mbs[w.at].qp = -w.luma_off
+}
+
+/// Whether the neighbours use the 8x8 transform.
+priv fn broad_eight_flag(mut w: BroadWork, data: [u8]) -> bool fails { Error, cabac.Error } {
+    if !w.c.cabac { return bits(data, mut w.pos, 1)? == 1 }
+    let ctx: u64 = 399
+    if w.near.left && w.mbs[w.near.a[0]].eight { ctx += 1 }
+    if w.near.above && w.mbs[w.near.b].eight { ctx += 1 }
+    cabac.bin(mut w.wide.main, data, ctx)? == 1
+}
+
+/// The prediction modes of an I_NxN macroblock.
+priv fn broad_modes(mut w: BroadWork, data: [u8]) fails { Error, cabac.Error } {
+    let eight = w.c.transform8 && broad_eight_flag(mut w, data)?
+    w.mbs[w.at].eight = eight
+    if eight { w.mbs[w.at].kind = INTRA8 }
+    let step: u64 = if eight { 4 } else { 1 }
+    let i: u64 = 0
+    while i < 16 {
+        let x = i % 2 + i / 4 % 2 * 2
+        let y = i / 2 % 2 + i / 8 * 2
+        let left = if x > 0 { w.mbs[w.at].modes[y * 4 + x - 1] }
+            else if w.near.left { broad_mode_of(w, w.near.a[y], w.near.ay[y] * 4 + 3) } else { 255u8 }
+        let top = if y > 0 { w.mbs[w.at].modes[y * 4 + x - 4] }
+            else if w.near.above { broad_mode_of(w, w.near.b, 12 + x) } else { 255u8 }
+        let guess = if left == 255 || top == 255 { 2u8 } else { std.num.min(left, top) }
+        let mode = if w.c.cabac { cabac.mode(mut w.wide.main, data, guess)? } else { mode4(data, mut w.pos, guess)? }
+        for k in 0..step { w.mbs[w.at].modes[(y + k / 2) * 4 + x + k % 2] = mode }
+        i += step
+    }
+}
+
+priv fn broad_mode_of(w: BroadWork, mb: u64, i: u64) -> u8 {
+    if w.mbs[mb].kind == INTER && w.c.constrained_intra { 255 } else { w.mbs[mb].modes[i] }
+}
+
+priv fn broad_chroma_mode(mut w: BroadWork, data: [u8]) fails { Error, cabac.Error } {
+    let mode = if w.c.cabac {
+        let ctx: u64 = 0
+        if w.near.left && w.mbs[w.near.a[0]].chroma_mode != 0 { ctx += 1 }
+        if w.near.above && w.mbs[w.near.b].chroma_mode != 0 { ctx += 1 }
+        cabac.chroma(mut w.wide.main, data, ctx)?
+    } else { ue(data, mut w.pos)? }
+    if mode > 3 { fail Error { reason: "bad chroma prediction mode" } }
+    w.mbs[w.at].chroma_mode = mode
+}
+
+/// Reads coded_block_pattern.
+priv fn broad_pattern(mut w: BroadWork, data: [u8]) -> u64 fails { Error, cabac.Error } {
+    let intra = w.mbs[w.at].kind != INTER
+    if !w.c.cabac {
+        let code = ue(data, mut w.pos)?
+        if w.c.chroma != 3 { return pattern(code, intra)? }
+        if code >= 16 { fail Error { reason: "bad coded block pattern" } }
+        return (if intra { BROAD_INTRA_CBP[code] } else { BROAD_INTER_CBP[code] }).to_u64()
+    }
+    let out: u64 = 0
+    for k in 0..4u64 {
+        let left = if k % 2 == 1 { out >> (k - 1) } else if !w.near.left { 1u64 }
+            else { w.mbs[w.near.a[k]].cbp >> (w.near.ay[k] / 2 * 2 + 1) }
+        let top = if k >= 2 { out >> (k - 2) } else if !w.near.above { 1u64 }
+            else { w.mbs[w.near.b].cbp >> (k + 2) }
+        let ctx = 73 + (1 - (left & 1)) + 2 * (1 - (top & 1))
+        out |= cabac.bin(mut w.wide.main, data, ctx)? << k
+    }
+    if w.c.chroma == 3 { return out }
+    let left = if w.near.left { w.mbs[w.near.a[0]].cbp >> 4 } else { 0u64 }
+    let top = if w.near.above { w.mbs[w.near.b].cbp >> 4 } else { 0u64 }
+    let ctx = 77 + (if left != 0 { 1u64 } else { 0 }) + (if top != 0 { 2 } else { 0 })
+    if cabac.bin(mut w.wide.main, data, ctx)? == 0 { return out }
+    ctx = 81 + (if left == 2 { 1u64 } else { 0 }) + (if top == 2 { 2 } else { 0 })
+    out + 16 + 16 * cabac.bin(mut w.wide.main, data, ctx)?
+}
+
+/// Reads what follows the prediction: the coded block pattern, the QP and the levels. `large` is the
+/// type of an Intra_16x16 macroblock, from 0.
+priv fn broad_finish(mut w: BroadWork, s: avchead.Slice, large: Option<u64>) fails { Error, cabac.Error, cavlc.Error } {
+    let cbp = if large is .Some(v) { v / 4 % 3 * 16 + (if v >= 12 { 15u64 } else { 0 }) } else { broad_pattern(mut w, s.data)? }
+    if large.is_some() && w.c.chroma == 3 && cbp & 48 != 0 { fail Error { reason: "bad macroblock type" } }
+    w.mbs[w.at].cbp = cbp
+    if w.mbs[w.at].kind == INTER && cbp & 15 != 0 && w.c.transform8 && w.can_eight {
+        w.mbs[w.at].eight = broad_eight_flag(mut w, s.data)?
+    }
+    let delta: i64 = 0
+    if cbp != 0 || large.is_some() {
+        delta = if w.c.cabac { cabac.wide_delta_qp(mut w.wide.main, s.data, w.prev_delta, w.c.depth_luma)? }
+            else { broad_se(s.data, mut w.pos)? }
+        let half = 26 + w.luma_off / 2
+        if delta < -half || delta >= half { fail Error { reason: "bad QP change" } }
+        let span = 52 + w.luma_off
+        w.qp = (w.qp + delta + w.luma_off + span) % span - w.luma_off
+    }
+    w.prev_delta = delta != 0
+    w.mbs[w.at].qp = w.qp
+    w.qps = [w.qp + w.luma_off, broad_chroma_qp(w, w.qp, 1) + w.chroma_off, broad_chroma_qp(w, w.qp, 2) + w.chroma_off]
+    w.lossless = w.c.bypass && w.qps[0] == 0
+    if cbp != 0 || large.is_some() { broad_residue(mut w, s.data)? }
+}
+
+/// QP of chroma component `p` for luma QP `qp`, both without the offset for deep samples.
+fn broad_chroma_qp(w: BroadWork, qp: i64, p: u64) -> i64 {
+    let v = std.num.clamp(qp + (if p == 1 { w.c.chroma_offset } else { w.c.chroma_offset2 }), -w.chroma_off, 51)
+    if v < 30 { v } else { CHROMA_QP[(v - 30).to_u64()] }
+}

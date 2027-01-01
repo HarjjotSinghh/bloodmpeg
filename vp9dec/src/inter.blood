@@ -1,0 +1,169 @@
+namespace vp9dec
+
+// Motion compensation, section 8.5.2. Samples outside the reference repeat its edge without end: where
+// a block reaches outside, its source is copied into a patch first.
+
+/// Room for the prediction of one block.
+struct Mover<S> {
+    /// The source with its edges repeated.
+    patch: Vec<S>
+    /// Rows after the horizontal pass.
+    pass: Vec<S>
+}
+
+/// Samples from one row of the patch and of the pass to the next.
+const PATCH: u64 = 160
+
+/// How positions in a picture map to a reference of another size.
+@derive(Copy, Eq)
+struct Scale {
+    /// The ratio of the sizes with 14 bits of fraction.
+    x: i64 = 16384
+    y: i64 = 16384
+    /// The distance between two samples in the reference in sixteenths.
+    step_x: u64 = 16
+    step_y: u64 = 16
+    /// The sizes differ.
+    on: bool = false
+    /// The reference may be used: at most 2 times larger, at most 16 times smaller, same format.
+    fits: bool = false
+}
+
+fn Scale.new(from: Shape, to: Shape) -> Scale {
+    let s = Scale {}
+    if from.width == 0 || from.sx != to.sx || from.sy != to.sy { return s }
+    s.fits = to.width * 2 >= from.width && to.height * 2 >= from.height && to.width <= from.width * 16 && to.height <= from.height * 16
+    if !s.fits { return s }
+    s.on = from.width != to.width || from.height != to.height
+    s.x = ((from.width << 14) / to.width).to_i64()
+    s.y = ((from.height << 14) / to.height).to_i64()
+    s.step_x = ((s.x * 16) >> 14).to_u64()
+    s.step_y = ((s.y * 16) >> 14).to_u64()
+    s
+}
+
+/// The source of a block: the position of its first sample in plane `plane` of a reference, whole and
+/// in sixteenths.
+@derive(Copy)
+struct Spot { plane: u64, x: i64, y: i64, fx: u64, fy: u64 }
+
+fn Mover.new<S: Sample + std.Copy + std.Storable>() -> Mover<S> {
+    Mover { patch: Vec.filled<S>(PATCH * 144, Sample.cut<S>(0)), pass: Vec.filled<S>(PATCH * 144, Sample.cut<S>(0)) }
+}
+
+/// Predicts `w` by `h` samples at `at` of `d`. Up to 12 samples past the end of each row may change.
+/// `kind` is the filter, 0 to 3.
+fn Mover.predict<S: Sample + std.Copy + std.Storable>(mut m: Mover<S>, mut d: [S], at: u64, stride: u64, r: Picture<S>, s: Spot, w: u64, h: u64, kind: u64, scale: Scale, top: i32) {
+    if scale.on {
+        m.scaled(mut d, at, stride, r, s, w, h, kind, scale, top)
+        return
+    }
+    let wide = r.shape.wide(s.plane).to_i64()
+    let high = r.shape.high(s.plane).to_i64()
+    if s.x >= 3 && s.y >= 3 && s.x + w.to_i64() + 4 <= wide && s.y + h.to_i64() + 4 <= high {
+        let gap = r.shape.stride(s.plane)
+        let from = r.shape.origin(s.plane) + s.y.to_u64() * gap + s.x.to_u64()
+        filter(mut m.pass, mut d, at, stride, r.data, from, gap, s, w, h, kind, top)
+    } else {
+        m.repeat(r, s.plane, s.x - 3, s.y - 3, w + 7, h + 7)
+        filter(mut m.pass, mut d, at, stride, m.patch, PATCH * 3 + 3, PATCH, s, w, h, kind, top)
+    }
+}
+
+/// Copies `w` by `h` samples from (x, y) of a plane to the patch.
+@cold
+priv fn Mover.repeat<S: Sample + std.Copy + std.Storable>(mut m: Mover<S>, r: Picture<S>, plane: u64, x: i64, y: i64, w: u64, h: u64) {
+    let wide = r.shape.wide(plane).to_i64()
+    let high = r.shape.high(plane).to_i64()
+    // How many samples lie before the plane, and how many before its end.
+    let first = std.num.clamp(0 - x, 0, w.to_i64()).to_u64()
+    let last = std.num.clamp(wide - x, 0, w.to_i64()).to_u64()
+    for j in 0..h {
+        let line = r.shape.origin(plane) + std.num.clamp(y + j.to_i64(), 0, high - 1).to_u64() * r.shape.stride(plane)
+        let row = r.data[line..line + wide.to_u64()]
+        let to = j * PATCH
+        if first > 0 { std.slice.fill(mut m.patch[to..to + first], own(row[0])) }
+        if last > first {
+            let from = (x + first.to_i64()).to_u64()
+            Sample.lay<S>(mut m.patch[to + first..to + last], row[from..from + last - first])
+        }
+        if last < w { std.slice.fill(mut m.patch[to + last..to + w], own(row[row.len() - 1])) }
+    }
+}
+
+priv fn row_of(kind: u64, phase: u64) -> [i16; 8] {
+    let at = (kind * 16 + phase) * 8
+    let f = FILTERS[at..at + 8]
+    [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]]
+}
+
+/// Copies or filters a block whose source is complete.
+priv fn filter<S: Sample + std.Copy + std.Storable>(mut pass: [S], mut d: [S], at: u64, stride: u64, r: [S], from: u64, gap: u64, s: Spot, w: u64, h: u64, kind: u64, top: i32) {
+    if s.fx == 0 && s.fy == 0 {
+        for y in 0..h { Sample.lay<S>(mut d[at + y * stride..at + y * stride + w], r[from + y * gap..from + y * gap + w]) }
+    } else if s.fy == 0 {
+        run(mut d, at, stride, r, from - 3, gap, 1, row_of(kind, s.fx), w, h, top)
+    } else if s.fx == 0 {
+        run(mut d, at, stride, r, from - gap * 3, gap, gap, row_of(kind, s.fy), w, h, top)
+    } else {
+        run(mut pass, 0, PATCH, r, from - gap * 3 - 3, gap, 1, row_of(kind, s.fx), w, h + 7, top)
+        run(mut d, at, stride, pass, 0, PATCH, PATCH, row_of(kind, s.fy), w, h, top)
+    }
+}
+
+/// One pass of a filter over a block. The taps read samples that are `gap` apart.
+priv fn run<S: Sample + std.Copy + std.Storable>(mut d: [S], at: u64, stride: u64, s: [S], from: u64, next: u64, gap: u64, c: [i16; 8], w: u64, h: u64, top: i32) {
+    for y in 0..h {
+        let to = at + y * stride
+        let line = from + y * next
+        let x: u64 = 0
+        while x + 16 <= w {
+            Sample.taps<S>(mut d[to + x..to + x + 16], s, line + x, gap, c, 16, top)
+            x += 16
+        }
+        while x < w {
+            Sample.taps<S>(mut d[to + x..to + x + 8], s, line + x, gap, c, 8, top)
+            x += 8
+        }
+    }
+}
+
+/// Predicts from a reference of another size: every sample has a phase of its own.
+@cold
+priv fn Mover.scaled<S: Sample + std.Copy + std.Storable>(mut m: Mover<S>, mut d: [S], at: u64, stride: u64, r: Picture<S>, s: Spot, w: u64, h: u64, kind: u64, scale: Scale, top: i32) {
+    let wide = ((w - 1) * scale.step_x + s.fx) / 16 + 8
+    let high = ((h - 1) * scale.step_y + s.fy) / 16 + 8
+    m.repeat(r, s.plane, s.x - 3, s.y - 3, wide, high)
+    for y in 0..high {
+        let row = m.patch[y * PATCH..y * PATCH + wide]
+        for x in 0..w {
+            let q = s.fx + x * scale.step_x
+            m.pass[y * PATCH + x] = weigh(row, q / 16, 1, kind, q & 15, top)
+        }
+    }
+    for y in 0..h {
+        let q = s.fy + y * scale.step_y
+        for x in 0..w { d[at + y * stride + x] = weigh(m.pass, q / 16 * PATCH + x, PATCH, kind, q & 15, top) }
+    }
+}
+
+@inline
+priv fn weigh<S: Sample + std.Copy + std.Storable>(s: [S], at: u64, gap: u64, kind: u64, phase: u64, top: i32) -> S {
+    let f = (kind * 16 + phase) * 8
+    let v: i32 = 64
+    for k in 0u64..8 { v += s[at + k * gap].wide() * FILTERS[f + k].to_i32() }
+    Sample.cut<S>(std.num.clamp(v >> 7, 0, top))
+}
+
+/// Mixes the second prediction of a block into the first one.
+@overflow(wrap)
+fn mix<S: Sample + std.Copy + std.Storable>(mut d: [S], at: u64, stride: u64, s: [S], w: u64, h: u64) {
+    for y in 0..h { mix_row(mut d[at + y * stride..at + y * stride + w], s[y * PATCH..y * PATCH + w]) }
+}
+
+@overflow(wrap)
+priv fn mix_row<S: Sample + std.Copy + std.Storable>(mut a: [S], s: [S]) {
+    let n = a.len()
+    let b = s[0..n]
+    for x in 0..n { a[x] = Sample.cut<S>((a[x].wide() + b[x].wide() + 1) >> 1) }
+}

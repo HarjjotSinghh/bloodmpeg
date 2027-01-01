@@ -28,12 +28,6 @@ WIDTH, HEIGHT, FRAMES = 192, 112, 30
 
 # Cases bmpeg refuses on purpose. Keep this list short; each entry is a limit.
 REFUSED = {
-    "interlaced ildct": "macroblock-adaptive frame and field coding is not supported",
-    "interlaced mbaff": "macroblock-adaptive frame and field coding is not supported",
-    "high 10": "profile is not Baseline, Main or High",
-    "high 422": "profile is not Baseline, Main or High",
-    "high 444": "only 4:2:0 chroma is supported",
-    "lossless 444": "only 4:2:0 chroma is supported",
     # FFmpeg conceals these. They are damaged, and bmpeg says where.
     "damaged list names a missing picture": "reference picture 15 is missing",
     "damaged list names a missing long-term picture": "long-term reference picture 3 is missing",
@@ -52,13 +46,13 @@ def ffmpeg(*args):
     return run("ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror", *args).stdout
 
 
-def frame_md5(path):
-    """MD5 of every decoded frame in presentation order, as FFmpeg sees it.
+def frame_md5(path, *options):
+    """MD5 of every decoded frame in presentation order, as FFmpeg sees it with these input options.
 
     `-flags unaligned` makes FFmpeg crop exactly as the stream says. Without it FFmpeg keeps
     some of a left or top crop to hold its buffers aligned, so its picture is larger than the
     one the stream describes."""
-    out = ffmpeg("-flags", "unaligned", "-i", path, "-fps_mode", "passthrough", "-f", "framemd5", "-").decode()
+    out = ffmpeg("-flags", "unaligned", *options, "-i", path, "-fps_mode", "passthrough", "-f", "framemd5", "-").decode()
     return [line.split(",")[-1].strip() for line in out.splitlines() if line and not line.startswith("#")]
 
 
@@ -94,8 +88,9 @@ def decode_native(path, target):
     return result.returncode, result.stderr.decode(errors="replace").strip().splitlines()[-1:]
 
 
-def check(name, path, directory):
-    """Returns a status string: match, refused: MESSAGE, mismatch: DETAIL, crash: DETAIL."""
+def check(name, path, directory, *options):
+    """Returns a status string: match, refused: MESSAGE, mismatch: DETAIL, crash: DETAIL. `options` go
+    to FFmpeg only."""
     out = directory / "native.y4m"
     out.unlink(missing_ok=True)
     try:
@@ -107,7 +102,7 @@ def check(name, path, directory):
         if code != 1 or "bmpeg:" not in text:
             return f"crash: exit {code} {text[:160]}"
         return "crash: output left behind" if out.exists() else "refused: " + text[:160]
-    want = frame_md5(path)
+    want = frame_md5(path, *options)
     got = frame_md5(out)
     if not want:
         return "mismatch: FFmpeg decoded no frames"

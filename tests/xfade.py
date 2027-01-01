@@ -3,8 +3,8 @@ filters of bmpeg with FFmpeg.
 
 Usage: python3 tests/xfade.py /absolute/path/to/bmpeg
 Both programs write FFV1 in MKV. Packet times must be equal to the millisecond, and pixels equal
-unless a case states the smallest accepted PSNR. FFmpeg crossfades in 4:4:4, so chroma is resampled
-twice there; bmpeg does the same and the chroma may be at most CHROMA levels away.
+unless a case states the smallest accepted PSNR. The chroma of a crossfade may be CHROMA levels away.
+Processors other than x86 round blends in another way: see `near_chroma` in graphs.py.
 """
 import sys
 from pathlib import Path
@@ -44,7 +44,7 @@ def crossings():
         ("x_fps", i("a.mp4", "c10.mp4"), "[0:v]fps=20[x];[1:v]fps=20[y];[x][y]xfade=duration=0.5:offset=0.6"),
         ("x_scaled", i("a.mp4", "small.mp4"), "[1:v]pad=160:96:48:24[y];[0:v][y]xfade=duration=0.4:offset=1"),
     ]
-    table("xfade", [(*row, {"chroma": CHROMA}) for row in rows])
+    table("xfade", [(*row, {"chroma": CHROMA, "noise": row[0] == "x_dissolve"}) for row in rows])
 
 
 def sound_crossings():

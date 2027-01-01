@@ -1,0 +1,216 @@
+namespace hevcwrite
+
+// Rate control: every group of pictures gets a base quantizer, either from a constant rate factor
+// or from an average bit rate. Bits are modelled as `work / step(qp)`, where the work of a group is
+// learned from the groups before it and from the cost that the look ahead finds.
+
+/// How an encoder chooses its quantizers.
+@derive(Copy)
+pub enum Quality {
+    /// One quantizer for P pictures, 0 to 51.
+    Fixed(i64)
+    /// Constant quality, 0 to 51.
+    Factor(f64)
+    /// Bits per second on average.
+    Average(u64)
+}
+
+/// What the base quantizer lies above the rate factor, because worth to other pictures lowers it again.
+/// Measured so that a factor gives about the size and PSNR that x265 gives.
+const TREE_LIFT: f64 = 7.9
+/// The same for presets that do not look at that worth.
+const PLAIN_LIFT: f64 = 5.0
+/// Bits per unit of cost at step 1 before anything was coded.
+const FIRST_WORK: f64 = 5.0
+
+struct Rate {
+    quality: Quality
+    /// Bits per picture, and pictures per second.
+    share: f64
+    second: f64
+    wanted: f64
+    spent: f64
+    /// Fading sums of the work and of the cost of the coded groups.
+    work: f64
+    cost: f64
+    /// The base of the last group, or a negative number.
+    base: f64
+    /// The same sums for each kind of picture, which fade faster. They serve the buffer.
+    works: [f64; 4]
+    costs: [f64; 4]
+    /// The work of every coded picture in display order, for a second pass.
+    log: Vec<u64>
+    /// What a first pass found for every picture, and all of it. Empty without a first pass.
+    plan: Vec<u64>
+    total: f64
+    /// What it found for the pictures still to be coded, and what this and the first pass found for
+    /// the ones just coded, fading.
+    left: f64
+    real: f64
+    told: f64
+}
+
+fn Rate.make(quality: Quality, second: f64) -> Rate {
+    let share = if quality is .Average(b) { b.to_f64() / second } else { 0.0 }
+    Rate {
+        quality, share, second, wanted: 0.0, spent: 0.0, work: 0.0, cost: 0.0, base: -1.0,
+        works: [0.0; 4], costs: [0.0; 4], log: [], plan: [], total: 0.0, left: 0.0, real: 0.0, told: 0.0
+    }
+}
+
+/// The quantizer step relative to quantizer 4.
+priv fn step_of(qp: f64) -> f64 { std.f64.exp2((qp - 4.0) / 6.0) }
+
+/// Costs of coded pictures count more than their share: key pictures and P pictures are coded finer.
+priv fn weight(shot: Shot, key: bool) -> f64 {
+    let c = shot.cost.to_f64()
+    if key { c * 1.2 } else if shot.turn.used { c } else { c * 0.7 }
+}
+
+/// The base quantizer of a group. `ahead` is the mean cost of a waiting picture.
+fn Rate.next(mut r: Rate, shots: [Shot], key: bool, ahead: f64, tree: bool) -> f64 {
+    match r.quality {
+        .Fixed(qp) => { return qp.to_f64() },
+        .Factor(f) => { return f + if tree { TREE_LIFT } else { PLAIN_LIFT } },
+        .Average(_) => {}
+    }
+    if !r.plan.is_empty() { return r.planned() }
+    let cost = 0.0
+    for s in shots { cost += weight(s, key) }
+    let n = shots.len().to_f64()
+    // The learned work per cost, with a little of the first guess.
+    let calm = 20000.0
+    let per = (r.work + FIRST_WORK * calm) / (r.cost + calm)
+    // What a picture may take, so that an error in the past is made up for in about three seconds.
+    let window = std.num.max(r.second * 3.0, 20.0)
+    let room = std.num.clamp(r.share + (r.wanted - r.spent) / window, r.share * 0.3, r.share * 2.5)
+    let mean = std.num.max((cost + ahead * 20.0) / (n + 20.0), 1.0)
+    let base = 4.0 + 6.0 * std.f64.log2(std.num.max(per * mean / room, 0.001))
+    if r.base >= 0.0 { base = std.num.clamp(base, r.base - 4.0, r.base + 4.0) }
+    base = std.num.clamp(base, 1.0, 51.0)
+    r.base = base
+    base
+}
+
+/// The base quantizer of a group in a second pass: the one that gives all pictures that are left
+/// the bits that are left, if the first pass was right about them.
+priv fn Rate.planned(mut r: Rate) -> f64 {
+    let all = r.share * r.plan.len().to_f64()
+    let calm = std.num.max(r.total * 0.05, 1.0)
+    let fix = (r.real + calm) / (r.told + calm)
+    let even = 4.0 + 6.0 * std.f64.log2(std.num.max(r.total * fix / all, 0.001))
+    // Late in the stream little is left to make up for errors, so the quality may not swing far.
+    let room = std.num.max(all - r.spent, all * 0.002)
+    let base = 4.0 + 6.0 * std.f64.log2(std.num.max(r.left * fix / room, 0.001))
+    base = std.num.clamp(base, even - 3.0, even + 6.0)
+    if r.base >= 0.0 { base = std.num.clamp(base, r.base - 2.0, r.base + 4.0) }
+    base = std.num.clamp(base, 1.0, 51.0)
+    r.base = base
+    base
+}
+
+/// Which pictures are alike in the bits that they take for their cost.
+priv fn kind_of(turn: Turn, key: bool) -> u64 {
+    if key { 0 } else if turn.depth == 0 { 1 } else if turn.used { 2 } else { 3 }
+}
+
+/// How much coarser the blocks of a shot are on average than its base.
+priv fn mean_offset(shot: Shot) -> f64 {
+    let sum: i64 = 0
+    for o in shot.offsets { sum += o }
+    sum.to_f64() / 256.0 / std.num.max(shot.offsets.len(), 1).to_f64()
+}
+
+/// Raises the base quantizer of a group until the buffer is likely to hold its pictures and is not
+/// drained by them for good.
+fn Rate.guard(r: Rate, tank: Tank, shots: [Shot], key: bool, base: f64) -> f64 {
+    let calm = 5000.0
+    // The bits of each picture at a base quantizer of 4.
+    let needs: Vec<f64> = []
+    for s in shots {
+        let k = kind_of(s.turn, key)
+        let cost = std.num.max(s.cost.to_f64(), 1.0)
+        let first = FIRST_WORK * weight(s, key) / cost
+        needs.push((r.works[k] + first * calm) / (r.costs[k] + calm) * cost / step_of(4.0 + mean_offset(s)))
+    }
+    let gain = tank.refill * shots.len().to_f64() * 0.1
+    let floor = if key { tank.size * 0.1 } else { std.num.min(tank.size * 0.5, tank.fill + gain) }
+    let up = base
+    while up < 51.0 {
+        let step = step_of(up)
+        let sizes: Vec<f64> = [n / step for n in needs]
+        let (least, end) = tank.after(sizes)
+        if least >= tank.size * 0.05 && end >= floor { break }
+        up += 0.25
+    }
+    std.num.min(up, std.num.max(base, 51.0))
+}
+
+/// Learns from the bits that the pictures of a group took. Each was coded `raised` steps above
+/// what the base asked for.
+fn Rate.learn(mut r: Rate, shots: [Shot], key: bool, base: f64, bits: [f64], raised: [f64]) {
+    let n = shots.len().to_f64()
+    let work = 0.0
+    let cost = 0.0
+    for i in 0..shots.len() {
+        let s = shots[i]
+        let own = bits[i] * step_of(base + raised[i])
+        let k = kind_of(s.turn, key)
+        r.works[k] = r.works[k] * 0.7 + own * step_of(4.0 + mean_offset(s))
+        r.costs[k] = r.costs[k] * 0.7 + s.cost.to_f64()
+        r.note(s.turn.at, own)
+        r.spent += bits[i]
+        work += own
+        cost += weight(s, key)
+    }
+    if r.share == 0.0 { return }
+    r.wanted += r.share * n
+    let fade = std.f64.pow(0.985, n)
+    r.work = r.work * fade + work
+    r.cost = r.cost * fade + cost
+}
+
+/// Keeps the work of picture `at` for the log and compares it with the first pass.
+priv fn Rate.note(mut r: Rate, at: u64, work: f64) {
+    while r.log.len() <= at { r.log.push(0) }
+    r.log[at] = work.to_u64()
+    if at >= r.plan.len() { return }
+    let told = r.plan[at].to_f64()
+    r.left = std.num.max(r.left - told, 0.0)
+    r.told = r.told * 0.95 + told
+    r.real = r.real * 0.95 + work
+}
+
+/// The first line of the log of a first pass, before the size of the pictures.
+const LOG_HEAD: str = "bmpeg-hevc-pass 1"
+/// Most pictures in a log, and the most work of one.
+const LOG_MOST: u64 = 10000000
+const WORK_MOST: u64 = 1 << 50
+
+/// The log for a second pass, as text: a line that names the format and the picture size, then the
+/// work of each picture in display order.
+fn Rate.told(r: Rate, width: u64, height: u64) -> str {
+    let lines: Vec<str> = ["$LOG_HEAD ${width}x${height}"]
+    for w in r.log { lines.push("$w") }
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// Follows the log of a first pass over pictures of the same size.
+fn Rate.follow(mut r: Rate, log: str, width: u64, height: u64) fails { Error } {
+    let first = true
+    for line in log.split("\n") {
+        if first {
+            refuse(line != "$LOG_HEAD ${width}x${height}", "the first pass log is not one of an HEVC stream of this size")?
+            first = false
+            continue
+        }
+        if line.is_empty() { continue }
+        let work = try { std.num.parse_u64(line)? } catch { _ => fail Error { reason: "bad number in the first pass log" } }
+        refuse(work > WORK_MOST || r.plan.len() >= LOG_MOST, "the first pass log is out of range")?
+        r.plan.push(work)
+        r.total += work.to_f64()
+    }
+    refuse(r.plan.is_empty(), "the first pass log has no pictures")?
+    r.left = r.total
+}
