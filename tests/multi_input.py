@@ -117,7 +117,7 @@ def video_case(label, paths, graph, extra=()):
     """The same graph through both programs into lossless MKV, which must match exactly."""
     ref, out = f"ref_{label}.mkv", f"out_{label}.mkv"
     ffmpeg(*inputs(*paths), "-filter_complex", graph, *extra, "-an", "-c:v", "ffv1", ref)
-    convert(*inputs(*paths), "-filter_complex", graph, *extra, out)
+    convert(*inputs(*paths), "-filter_complex", graph, *extra, "-c:v", "ffv1", out)
     same_video(label, out, ref)
     return len(times(ref))
 

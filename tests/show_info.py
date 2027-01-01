@@ -50,7 +50,7 @@ def printed():
     for name, option, spec in cases:
         want = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", *i("a.mp4"), option, spec, "-an", "-c:v", "ffv1",
                                "-pix_fmt", "yuv420p", f"ref_{name}.mkv"], check=True, capture_output=True, timeout=300).stderr
-        got = base.bmpeg(*i("a.mp4"), option, spec, "-an", f"out_{name}.mkv")
+        got = base.bmpeg(*i("a.mp4"), option, spec, "-an", "-c:v", "ffv1", f"out_{name}.mkv")
         assert got.returncode == 0, (name, got.stderr)
         ours, theirs = lines(got.stderr), lines(want)
         assert len(ours) == len(theirs), (name, len(ours), len(theirs))

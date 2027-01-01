@@ -45,7 +45,7 @@ def both(label, args, graph, floor):
     """The graph through both programs. Only FFmpeg gets the option that turns hinting off."""
     ref, out = f"ref_{label}.mkv", f"out_{label}.mkv"
     base.ffmpeg(*args, "-filter_complex", graph, "-an", "-c:v", "ffv1", "-pix_fmt", "yuv420p", ref)
-    base.convert(*args, "-filter_complex", graph.replace(T, OURS), "-an", out)
+    base.convert(*args, "-filter_complex", graph.replace(T, OURS), "-an", "-c:v", "ffv1", out)
     base.differ_times(label, base.times(out), base.times(ref))
     a, b = base.pixels(out), base.pixels(ref)
     assert len(a) == len(b), (label, "length", len(a), len(b))
@@ -68,9 +68,9 @@ def equal_to_vf():
         "chain": "hflip," + OURS + "text=x:fontsize=30:fontcolor=white,fps=10,negate",
     }
     for name, spec in cases.items():
-        base.convert("-i", "a.mp4", "-vf", spec, "-an", f"vf_{name}.mkv")
-        base.convert("-i", "a.mp4", "-filter_complex", spec, "-an", f"fc_{name}.mkv")
-        base.convert("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", f"map_{name}.mkv")
+        base.convert("-i", "a.mp4", "-vf", spec, "-an", "-c:v", "ffv1", f"vf_{name}.mkv")
+        base.convert("-i", "a.mp4", "-filter_complex", spec, "-an", "-c:v", "ffv1", f"fc_{name}.mkv")
+        base.convert("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", "-c:v", "ffv1", f"map_{name}.mkv")
         base.differ_times(name, base.times(f"fc_{name}.mkv"), base.times(f"vf_{name}.mkv"))
         want = base.pixels(f"vf_{name}.mkv")
         assert want != base.pixels("a.mp4"), (name, "nothing was drawn")
@@ -100,8 +100,8 @@ def chains():
     """-vf chains that need the engine for another filter."""
     for name, spec in {"tile": f"{OURS}text='%{{n}}':fontsize=40:fontcolor=white,tile=2x2",
                        "reverse": f"reverse,{OURS}text='%{{n}}':fontsize=40:fontcolor=white"}.items():
-        base.convert("-i", "a.mp4", "-vf", spec, "-an", f"cv_{name}.mkv")
-        base.convert("-i", "a.mp4", "-filter_complex", spec, "-an", f"cg_{name}.mkv")
+        base.convert("-i", "a.mp4", "-vf", spec, "-an", "-c:v", "ffv1", f"cv_{name}.mkv")
+        base.convert("-i", "a.mp4", "-filter_complex", spec, "-an", "-c:v", "ffv1", f"cg_{name}.mkv")
         assert base.pixels(f"cv_{name}.mkv") == base.pixels(f"cg_{name}.mkv"), name
     print("PASS text next to filters of the graph engine in -vf")
 
