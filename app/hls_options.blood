@@ -7,11 +7,20 @@ struct HlsOpts {
     used: bool = false
     fmp4: bool = false
     vod: bool = false
+    event: bool = false
     /// Segments that the playlist lists, 0 for all.
     list: Option<u64> = .None
     pattern: str = ""
     init: str = ""
     delete: bool = false
+    single: bool = false
+    append: bool = false
+    open_end: bool = false
+    /// Number of the first segment.
+    start: u64 = 0
+    base_url: str = ""
+    /// Path of a key info file: a URI, the path of the key, and optionally an IV, on a line each.
+    key_info: str = ""
 }
 
 /// Segments that `delete_segments` leaves without `-hls_list_size`, as in FFmpeg.
@@ -23,8 +32,9 @@ fn hls_option(mut h: HlsOpts, key: str, value: str) -> bool fails { Problem } {
         if value != "mpegts" && value != "fmp4" { fail Problem { message: "expected -hls_segment_type mpegts or fmp4" } }
         h.fmp4 = value == "fmp4"
     } else if key == "-hls_playlist_type" {
-        if value != "vod" { fail Problem { message: "expected -hls_playlist_type vod" } }
-        h.vod = true
+        if value != "vod" && value != "event" { fail Problem { message: "expected -hls_playlist_type vod or event" } }
+        h.vod = value == "vod"
+        h.event = value == "event"
     } else if key == "-hls_list_size" {
         let n = number(value)?
         if n > 100000 { fail Problem { message: "expected -hls_list_size up to 100000" } }
@@ -36,19 +46,89 @@ fn hls_option(mut h: HlsOpts, key: str, value: str) -> bool fails { Problem } {
     } else if key == "-hls_flags" {
         for flag in value.split("+") {
             if flag == "delete_segments" { h.delete = true }
+            else if flag == "single_file" { h.single = true }
+            else if flag == "append_list" { h.append = true }
+            else if flag == "omit_endlist" { h.open_end = true }
             // Segments always start at a keyframe here, so the playlist says so without being asked.
             else if flag != "independent_segments" && !flag.is_empty() { fail Problem { message: "unsupported -hls_flags $flag" } }
         }
+    } else if key == "-start_number" {
+        h.start = number(value)?
+        if h.start > 0x7FFFFFFF { fail Problem { message: "expected -start_number up to 2147483647" } }
+    } else if key == "-hls_base_url" {
+        h.base_url = value.clone()
+    } else if key == "-hls_key_info_file" {
+        h.key_info = value.clone()
     } else { return false }
     h.used = true
     true
 }
 
-/// The settings of the playlist writer for segments of `seconds`.
-fn HlsOpts.settings(h: HlsOpts, seconds: u64) -> hls.Options fails { Problem } {
-    if h.vod && h.delete { fail Problem { message: "a VOD playlist keeps its segments, leave out delete_segments" } }
+/// Longest key info file.
+priv const HLS_KEY_INFO: u64 = 65536
+
+/// The settings of the playlist writer for segments of `seconds`. Reads the key if there is one.
+fn HlsOpts.settings(h: HlsOpts, seconds: u64) -> hls.Options needs { std.sys.Fs } fails { Problem } {
+    let o = h.shape(seconds)?
+    if !h.key_info.is_empty() { o.key = .Some(hls_read_key(h.key_info)?) }
+    o
+}
+
+/// The settings that need no file.
+fn HlsOpts.shape(h: HlsOpts, seconds: u64) -> hls.Options fails { Problem } {
+    let whole = h.vod || h.event
+    if whole && h.delete { fail Problem { message: "this -hls_playlist_type keeps its segments, leave out delete_segments" } }
     if !h.init.is_empty() && !h.fmp4 { fail Problem { message: "-hls_fmp4_init_filename requires -hls_segment_type fmp4" } }
-    // FFmpeg lists every segment of a VOD playlist, whatever the list size.
-    let list = if h.vod { 0 } else if h.list is .Some(n) { n } else if h.delete { HLS_LIST } else { 0 }
-    hls.Options { seconds, vod: h.vod, list_size: list, delete: h.delete && list > 0, pattern: h.pattern.clone(), init: h.init.clone() }
+    if h.append && (h.fmp4 || h.single || h.vod) {
+        fail Problem { message: "-hls_flags append_list requires transport stream segments in files of their own, and no VOD playlist" }
+    }
+    if h.single && h.delete { fail Problem { message: "-hls_flags single_file leaves no segments for delete_segments" } }
+    if !h.key_info.is_empty() && (h.fmp4 || h.single) {
+        fail Problem { message: "-hls_key_info_file requires transport stream segments in files of their own" }
+    }
+    // FFmpeg lists every segment of a playlist with a type, whatever the list size.
+    let list = if whole { 0 } else if h.list is .Some(n) { n } else if h.delete { HLS_LIST } else { 0 }
+    hls.Options { seconds, vod: h.vod, list_size: list, delete: h.delete && list > 0, pattern: h.pattern.clone(), init: h.init.clone(),
+        single: h.single, append: h.append, start: h.start, base_url: h.base_url.clone(), open_end: h.open_end }
+}
+
+/// Reads a key info file and the key that it names. The path of the key is relative to the folder
+/// that the program runs in, as in FFmpeg.
+priv fn hls_read_key(path: str) -> hls.Key needs { std.sys.Fs } fails { Problem } {
+    let info = hls_key_file(path, HLS_KEY_INFO)?
+    let text = try { std.text.from_utf8_slice(info)? } catch { _ => fail Problem { message: "the key info file $path is not text" } }
+    let lines = [line.trim() for line in text.split("\n")]
+    if lines.len() < 2 || lines[0].is_empty() || lines[1].is_empty() {
+        fail Problem { message: "the key info file $path needs a URI and the path of a key" }
+    }
+    if lines[0].contains("\"") { fail Problem { message: "the key URI in $path has a quote" } }
+    let secret = hls_key_file(lines[1], 16)?
+    if secret.len() != 16 { fail Problem { message: "the key ${lines[1]} is not 16 bytes long" } }
+    let iv: Vec<u8> = if lines.len() > 2 && !lines[2].is_empty() { hls_key_iv(lines[2])? } else { [] }
+    hls.Key { uri: lines[0].clone(), secret, iv }
+}
+
+/// An initialization vector in hexadecimal, up to 32 digits, with or without 0x.
+fn hls_key_iv(text: str) -> Vec<u8> fails { Problem } {
+    let all = std.bytes.of_str(text)
+    let digits = all[(if text.starts_with("0x") || text.starts_with("0X") { 2 } else { 0 })..]
+    if digits.is_empty() || digits.len() > 32 { fail Problem { message: "the IV in the key info file is not 16 bytes in hexadecimal" } }
+    let out: Vec<u8> = Vec.filled(16, 0u8)
+    for i in 0..digits.len() {
+        let c = digits[i]
+        let v = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail Problem { message: "the IV in the key info file is not hexadecimal" } }
+        let place = 32 - digits.len() + i
+        out[place / 2] = out[place / 2] * 16 + v
+    }
+    out
+}
+
+/// A small file, refused when it is longer than `limit`.
+priv fn hls_key_file(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    let data = try {
+        if std.sys.Fs.stat(path)?.len > limit { fail Problem { message: "$path is too long for an HLS key" } }
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => fail Problem { message: "cannot read $path" }, _ => ? }
+    data
 }

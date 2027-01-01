@@ -1,0 +1,236 @@
+/// Jobs that need two steps: encoding into a file next to the output, and then the packaging that the
+/// copy engine does. `run` hands every command line here first.
+namespace app
+
+/// A command line with one output, taken apart.
+struct StreamLine {
+    /// `-y`, `-n`, `-loglevel` and other options for the whole program.
+    globals: Vec<str> = []
+    /// Everything else, in FFmpeg's spelling.
+    job: Vec<str> = []
+    overwrite: bool = false
+    /// `-re`: at the speed of the stream.
+    paced: bool = false
+}
+
+/// Takes a command line apart. `.None` when it has no input or not exactly one output, which are for
+/// `cli_split` to judge.
+fn stream_line(args: [str]) -> Option<StreamLine> {
+    let line = StreamLine {}
+    let i: u64 = 0
+    let inputs: u64 = 0
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if key == "-re" { line.paced = true; continue }
+        if key == "-y" || key == "-n" || key == "-hide_banner" || key == "-nostdin" || key == "-stdin" || key == "-stats" || key == "-nostats" {
+            if key == "-y" { line.overwrite = true }
+            line.globals.push(key.clone())
+            continue
+        }
+        if key == "-dn" { continue }
+        if !key.starts_with("-") || key == "-" {
+            if i != args.len() || inputs == 0 { return .None }
+            line.job.push(key.clone())
+            return .Some(line)
+        }
+        if cli_flag(key) { line.job.push(key.clone()); continue }
+        if i == args.len() { return .None }
+        for item in args[i - 1..i + 1] {
+            if key == "-loglevel" || key == "-v" { line.globals.push(item.clone()) } else { line.job.push(item.clone()) }
+        }
+        if key == "-i" { inputs += 1 }
+        i += 1
+    }
+    .None
+}
+
+/// `run`, which takes every command line that one step can serve, after the ones that need several.
+fn stream_run(args: Vec<str>) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    if !ffprobe_wanted(args) && stream_call(args)? { return }
+    run(args)?
+}
+
+/// Runs a command line that needs more than one step. False leaves it to `run`.
+fn stream_call(args: [str]) -> bool needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let .Some(line) = stream_line(args) else { return false }
+    if net_call(line)? { return true }
+    let output = line.job[line.job.len() - 1].clone()
+    for i in 0..line.job.len() - 1 {
+        if line.job[i] == "-var_stream_map" || line.job[i] == "-master_pl_name" {
+            if carry_format(output, stream_value(line.job, "-f")) != "hls" { fail Problem { message: "${line.job[i]} requires HLS output" } }
+            hls_many(line)?
+            return true
+        }
+    }
+    if !pack_takes(line)? {
+        if !line.paced { return false }
+        // Files are written as fast as they can be: nobody waits for them.
+        let next = line.globals.clone()
+        for item in line.job { next.push(item.clone()) }
+        stream_run(next)?
+        return true
+    }
+    pack_run(line)?
+    true
+}
+
+/// The last value of an option of the output, or nothing.
+fn stream_value(job: [str], key: str) -> str {
+    let found = ""
+    let i: u64 = 0
+    while i + 1 < job.len() {
+        if cli_flag(job[i]) { i += 1; continue }
+        if job[i] == "-i" { found = "" }
+        if cli_key(job[i]) == key { found = job[i + 1].clone() }
+        i += 2
+    }
+    found
+}
+
+/// Whether an option is for the second step.
+priv fn pack_key(key: str, value: str) -> bool fails { Problem } {
+    let d = DashOpts {}
+    key.starts_with("-hls_") || key == "-start_number" || dash_option(mut d, key, value)?
+}
+
+/// Whether the output gets no pictures, as far as the command line tells.
+priv fn pack_no_video(s: OutStreams) -> bool {
+    for o in s.options { if o.key == "-vn" { return true } }
+    if !s.maps.is_empty() { return s.count(1) == 0 }
+    for i in 0..s.head.len() - 1 {
+        if s.head[i] != "-i" { continue }
+        let sound = false
+        for ext in [".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".ac3", ".eac3", ".mp2"] { sound = sound || s.head[i + 1].ends_with(ext) }
+        if !sound { return false }
+    }
+    true
+}
+
+/// Whether the job encodes something that the writers of `stream.blood` cannot, or adds to a playlist.
+priv fn pack_takes(line: StreamLine) -> bool fails { Problem } {
+    let job = line.job
+    let format = carry_format(job[job.len() - 1], stream_value(job, "-f"))
+    if format != "hls" && format != "mpegts" && format != "dash" { return false }
+    if format == "hls" && stream_value(job, "-hls_flags").contains("append_list") { return true }
+    let many = format == "dash" && pack_many(job)?
+    if many { return true }
+    let codec = stream_value(job, "-c:v")
+    let sound = stream_value(job, "-c:a")
+    let all = stream_value(job, "-c")
+    if all == "copy" && (codec.is_empty() || codec == "copy") && (sound.is_empty() || sound == "copy") { return false }
+    if format == "dash" || !stream_value(job, "-filter_complex").is_empty() { return true }
+    // Whatever cannot be read here is refused by the path that would have taken it.
+    let s = try { out_streams(job)? } catch { Problem { .. } => { return false } }
+    if pack_no_video(s) { return sound != "copy" }
+    codec == "copy" && !sound.is_empty() && sound != "copy"
+}
+
+/// Whether the output has more than one stream of video, for which the copy engine has no room.
+priv fn pack_many(job: [str]) -> bool fails { Problem } {
+    let videos: u64 = 0
+    for m in out_streams(job)?.maps { if m.sort == 1 { videos += 1 } }
+    videos > 1
+}
+
+/// Makes each output stream in a file of its own, and puts them all into one DASH presentation. For
+/// `-map` values that each name one kind of stream.
+priv fn pack_parts(line: StreamLine, s: OutStreams, job: CarryJob) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let temps: Vec<str> = []
+    defer pack_remove(temps)
+    let parts: Vec<DashPart> = []
+    let videos: u64 = 0
+    let sounds: u64 = 0
+    for m in s.maps {
+        let video = m.sort == 1
+        let ext: str = "mp4"
+        if !video {
+            ext = "m4a"
+            for o in s.options { if o.key == "-c:a" && (o.number ?? sounds) == sounds { ext = if o.value == "libmp3lame" { "mp3" } else { "m4a" } } }
+        }
+        let temp = carry_temp(job.o, ext)?
+        temps.push(temp.clone())
+        let args = ["-loglevel", "error"].to_vec()
+        let only = if video { s.only([videos], [], [], temp)? } else { s.only([], [sounds], [], temp)? }
+        for item in only { args.push(item.clone()) }
+        stream_run(args)?
+        if video { videos += 1 } else { sounds += 1 }
+        let input = if video { carry_open_tracks(temp)? } else { carry_open_sound(temp)? }
+        parts.push(DashPart { plan: carry_plan(mut input, [], true, job.o)?, from: input.from })
+    }
+    if line.overwrite {
+        provide { std.sys.Fs.CliOverwrite([job.o.output.clone()], []) } { carry_to_dash(parts, job)? }
+    } else { carry_to_dash(parts, job)? }
+}
+
+priv fn pack_remove(paths: [str]) needs { std.sys.Fs } { for p in paths { carry_remove(p) } }
+
+/// Encodes into a file next to the output, and packages it.
+priv fn pack_run(line: StreamLine) needs { av1enc.Native, hevcenc.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, vtenc.Native, vtdec.Toolbox, mp3.Native, opus.Native, netinput.Native, netio.Native, vp9.Native, av1.Native, hevc.Native, std.os.Libc, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let s = out_streams(line.job)?
+    let pack: Vec<str> = []
+    let rest: Vec<OutOption> = []
+    let encode = s.head.clone()
+    let quiet = pack_no_video(s)
+    let mp3 = false
+    for m in s.maps { encode.push("-map"); encode.push(m.text.clone()) }
+    if !s.graph.is_empty() { encode.push("-filter_complex"); encode.push(s.graph.clone()) }
+    for o in s.options {
+        if o.key == "-f" || o.key == "-movflags" { continue }
+        if pack_key(o.key, o.value)? { pack.push(o.key.clone()); pack.push(o.value.clone()); continue }
+        rest.push(o.clone())
+        if o.key == "-c:a" && o.value == "libmp3lame" { mp3 = true }
+        encode.push(o.key.clone())
+        if !cli_flag(o.key) { encode.push(o.value.clone()) }
+    }
+    let format = carry_format(s.output, stream_value(line.job, "-f"))
+    let job = pack_job(pack, s.output, format)?
+    if !line.overwrite && !job.hls.append { carry_free(job.o)? }
+    let apart = format == "dash" && !s.maps.is_empty()
+    for m in s.maps { if m.sort != 1 && m.sort != 2 { apart = false } }
+    if apart {
+        s.options = rest
+        pack_parts(line, s, job)?
+        return
+    }
+    let temp = carry_temp(job.o, if !quiet { "mp4" } else if mp3 { "mp3" } else { "m4a" })?
+    defer carry_remove(temp)
+    let args = ["-loglevel", "error"].to_vec()
+    for item in encode { args.push(item.clone()) }
+    if quiet && !args.contains("-vn") && s.maps.is_empty() { args.push("-vn") }
+    args.push(temp.clone())
+    stream_run(args)?
+    let input = if quiet { carry_open_sound(temp)? } else { carry_open_tracks(temp)? }
+    if line.overwrite && !job.hls.append {
+        provide { std.sys.Fs.CliOverwrite([job.o.output.clone()], []) } { carry_write(job, move input)? }
+    } else { carry_write(job, move input)? }
+}
+
+/// The copy job for the second step.
+priv fn pack_job(pack: [str], output: str, format: str) -> CarryJob fails { Problem } {
+    let args = ["-i", "packed.mp4"].to_vec()
+    for item in pack { args.push(item.clone()) }
+    for item in ["-c", "copy", "-f", format.clone(), output.clone()] { args.push(item.clone()) }
+    let .Some(job) = carry_job(args)? else { fail Problem { message: "unsupported options for $format output" } }
+    job
+}
+
+test "a command line is taken apart" {
+    let .Some(line) = stream_line(["-y", "-re", "-i", "a.mp4", "-loglevel", "error", "-an", "-c", "copy", "b.ts"]) else { assert false; return }
+    assert line.overwrite && line.paced && line.globals.len() == 3
+    assert std.text.join(line.job, " ") == "-i a.mp4 -an -c copy b.ts"
+    assert stream_line(["-i", "a.mp4", "b.mp4", "c.mp4"]).is_none() && stream_line(["b.mp4"]).is_none() && stream_line(["-i", "a"]).is_none()
+}
+
+priv fn pack_two(text: str) -> bool fails { Problem } {
+    let .Some(line) = stream_line(text.split(" ")) else { return false }
+    pack_takes(line)?
+}
+
+test "jobs that need two steps" {
+    for yes in ["-i a.mp4 -vn o.m3u8", "-i a.wav o.m3u8", "-i a.mp4 -map 0:a o.ts", "-i a.mp4 -c:v copy -c:a aac o.m3u8",
+        "-i a.mp4 -c copy -hls_flags append_list o.m3u8", "-i a.mp4 o.mpd", "-i a.mp4 -c:v copy -c:a aac -f dash o.mpd",
+        "-i a.mp4 -map 0:v:0 -map 0:v:1 -c copy o.mpd"] { assert pack_two(yes)? }
+    for no in ["-i a.mp4 o.m3u8", "-i a.mp4 -c copy o.m3u8", "-i a.mp4 -vn o.mp3", "-i a.mp4 -c copy -vn o.m3u8", "-i a.mp4 -c:v h264 -an o.ts",
+        "-i a.mp4 -map 0:v -map 0:a -c copy o.mpd"] { assert !pack_two(no)? }
+}

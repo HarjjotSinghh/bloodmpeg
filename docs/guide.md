@@ -180,7 +180,7 @@ bmpeg -i https://example.org/show.m3u8 -c copy show.ts
 bmpeg -i https://example.org/live.m3u8 -t 30 -c copy capture.ts
 ```
 
-Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and expects a 200 response without redirects. The filename must end in the format extension. Downloads are buffered up to 256 MiB. HLS accepts live or finished playlists with TS segments on the same origin. Each segment can be up to 64 MiB. A master playlist selects the variant with the largest picture. Discontinuities, AES-128 keys and byte ranges work. Separate audio renditions, SAMPLE-AES, fragmented MP4 segments and low-latency parts are refused. A local `.m3u8` path works too.
+Replace the example URLs with trusted direct links. HTTP(S) uses libcurl and expects a 200 response. Only HLS playlists, keys and segments may redirect, up to five times and within the same origin. The filename must end in the format extension. Downloads are buffered up to 256 MiB. HLS accepts live or finished playlists with MPEG-TS, fragmented MP4, AAC, MP3 or AC-3 segments on the same origin. Each segment can be up to 64 MiB. A master playlist selects the variant with the largest picture. Separate audio renditions, discontinuities, AES-128 keys, byte ranges and a changing initialization section work. SAMPLE-AES and low-latency parts are refused. A local `.m3u8` path works too, and so does a static MPEG-DASH manifest (`.mpd`) with MP4 segments.
 
 Live capture starts with the last three listed segments and writes each segment as it arrives. Use `-f mpegts -` to pipe it. With `-t` capture stops after the segment that reaches the requested duration. Otherwise it follows updates until the playlist ends. A missing sequence number or stalled stream stops capture with an error and leaves complete segments on disk.
 
@@ -247,11 +247,17 @@ ffmpeg -v error -i out/source.mp4 -f yuv4mpegpipe - | bmpeg -i - -b:v 600k -f mp
 bmpeg -i out/source.mp4 -c copy out/transport.ts
 bmpeg -i out/source.mp4 -g 24 -hls_time 1 -b:v 600k -c:a aac -b:a 96k out/show.m3u8
 bmpeg -i out/source.mp4 -movflags +empty_moov out/fragmented.mp4
+bmpeg -i out/source.mp4 -c copy -f dash out/show.mpd
+bmpeg -re -i out/source.mp4 -c copy -f mpegts udp://127.0.0.1:5000
 ```
 
 Y4M files and stdin (`-` or `pipe:0`) are read one frame at a time. Send Annex B H.264, MPEG-TS or fragmented MP4 to stdout with `-f h264`, `-f mpegts` or `-f mp4` and `-` or `pipe:1`. The first frame can leave before the next one arrives. Fragmented MP4 uses one fragment per packet. Use `-c copy` to preserve H.264 packets, including B-frames, when converting a regular MP4 to fragmented MP4. ADTS audio can also go to stdout with `-f adts` after encoding finishes.
 
 HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory. Use `-hls_segment_type fmp4` for fragmented MP4 segments, `-hls_playlist_type vod` for a finished playlist, or `-hls_list_size N` to keep only the last segments in it. Serve those files with a separate HTTP server. Segments start at IDR pictures, so use a regular keyframe interval close to `-hls_time` (1–60 seconds, default 2). An unexpectedly long keyframe gap can exceed the published target duration and stop the stream. Each segment is limited to 64 MiB, with up to 100,000 segments. MPEG-TS and HLS stop with the video. Fragmented MP4 keeps the full audio track. They can leave partial output if a later frame fails.
+
+`-var_stream_map` writes several HLS playlists from one input, with `%v` in the output name, and `-master_pl_name` adds the master playlist. `agroup:NAME` makes a group of separate sound. `-hls_key_info_file` encrypts MPEG-TS segments with AES-128. The rate of a variant in the master playlist includes the sound of its group.
+
+DASH output is a static manifest that appears when everything is written, with fragmented MP4 segments for each stream. `udp://`, `rtp://` and `tcp://` addresses carry MPEG-TS, and a TCP input may also be Matroska. A UDP or RTP input ends after five seconds of silence. An output to the network is made in full before the first byte is sent. There is no RTMP, RTSP or SRT.
 
 ### Use the Mac's video hardware
 

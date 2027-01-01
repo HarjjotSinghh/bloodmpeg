@@ -139,10 +139,20 @@ def test_refuses_empty_and_garbage(tmp):
     bmpeg("-i", str(tmp / "noise.ts"), "-c", "copy", str(tmp / "n.mp4"), reject=True)
 
 
-def test_refuses_audio_only(tmp):
-    ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "1", "-c:a", "aac", "-f", "mpegts",
-           str(tmp / "a.ts"))
-    bmpeg("-i", str(tmp / "a.ts"), "-c", "copy", str(tmp / "a.mp4"), reject=True)
+def test_copy_audio_only(tmp):
+    """Sound alone, of each codec that the MP4 writer has a box for, in and out of transport streams."""
+    for codec in ("aac", "mp2", "libmp3lame", "ac3"):
+        ts = tmp / f"{codec}.ts"
+        ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "3", "-c:a", codec, "-f", "mpegts", str(ts))
+        for out in ("mp4", "mkv", "ts"):
+            ours, theirs = tmp / f"{codec}_ours.{out}", tmp / f"{codec}_ref.{out}"
+            bmpeg("-i", str(ts), "-c", "copy", str(ours))
+            ffmpeg("-i", str(ts), "-c", "copy", str(theirs))
+            assert close(packets(ours), packets(theirs)), (codec, out, diff(packets(ours), packets(theirs)))
+            assert pcm(ours) == pcm(theirs), (codec, out)
+        # One bad packet in the middle of nothing else is still refused.
+        (tmp / "cut.ts").write_bytes(ts.read_bytes()[:188 * 2])
+        bmpeg("-i", str(tmp / "cut.ts"), "-c", "copy", str(tmp / "cut.mp4"), reject=True)
 
 
 def pixels(path, *args):

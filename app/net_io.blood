@@ -1,0 +1,179 @@
+/// Brings a network stream into a file, and sends a file to the network.
+///
+/// Limits: UDP and RTP carry MPEG-TS only. A stream without `timeout=` in its address may stay away for
+/// ten minutes at the start, and ends after five seconds of silence. There is no RTCP.
+namespace app
+
+const NET_FIRST_MS: u64 = 600000
+const NET_QUIET_MS: u64 = 5000
+/// Most bytes of one input, 16 GiB.
+const NET_MAX_INPUT: u64 = 17179869184
+const NET_CHUNK: u64 = 65536
+/// Without a pace, a pause of a millisecond after this many datagrams lets the receiver keep up.
+const NET_BURST: u64 = 24
+
+/// Looks through a transport stream for its clock. Bytes may come in pieces of any size.
+priv struct NetClock {
+    rest: Vec<u8> = []
+    last: Option<u64> = .None
+    /// Time since the first clock value, 90 kHz.
+    passed: u64 = 0
+    pid: u64 = 0
+}
+
+/// The clock of a packet, in ticks of 90 kHz, and the stream it belongs to.
+priv fn net_pcr(p: [u8]) -> Option<(u64, u64)> {
+    if p.len() < 188 || p[0] != 0x47 || p[3] & 0x20 == 0 || p[4] < 7 || p[5] & 0x10 == 0 { return .None }
+    let base: u64 = 0
+    for i in 6..10u64 { base = base << 8 | p[i].to_u64() }
+    .Some(((p[1] & 31).to_u64() << 8 | p[2].to_u64(), base << 1 | (p[10] >> 7).to_u64()))
+}
+
+priv fn NetClock.see(mut c: NetClock, packet: [u8]) {
+    let .Some((pid, now)) = net_pcr(packet) else { return }
+    let .Some(last) = c.last else { c.last = .Some(now); c.pid = pid; return }
+    if pid != c.pid { return }
+    let step = (now + (1u64 << 33) - last) % (1u64 << 33)
+    // Clock values come at least ten times a second. One that jumps by more than ten seconds has started again.
+    if step < 90000 * 10 { c.passed += step }
+    c.last = .Some(now)
+}
+
+priv fn NetClock.feed(mut c: NetClock, data: [u8]) {
+    c.rest.push_bytes(data)
+    let at: u64 = 0
+    while c.rest.len() - at >= 188 {
+        if c.rest[at] != 0x47 { at += 1; continue }
+        c.see(c.rest[at..at + 188])
+        at += 188
+    }
+    c.rest = c.rest[at..c.rest.len()].to_vec()
+}
+
+priv fn net_problem(e: netio.Error) -> Problem { Problem { message: "network: ${e.reason}" } }
+
+/// Tells by its first bytes what a connection brings.
+priv fn net_extension(data: [u8]) -> str {
+    if data.len() >= 4 && data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3 { return "mkv" }
+    if data.len() >= 8 && std.bytes.cmp(data[4..8], std.bytes.of_str("ftyp")) == .Equal { return "mp4" }
+    "ts"
+}
+
+/// Reads a stream into a new file next to `place`, whose path comes back. It ends as the address says,
+/// or once the stream has lasted `bound` seconds.
+fn net_receive(url: str, place: Options, bound: Option<u64>) -> str needs { std.sys.Fs, netio.Native } fails { Problem, std.sys.IoError } {
+    let a = try { netio.parse(url)? } catch { e => fail net_problem(e) }
+    let first = if a.timeout_ms > 0 { a.timeout_ms } else { NET_FIRST_MS }
+    let s = try { netio.open(a, true, first)? } catch { e => fail net_problem(e) }
+    defer s.close()
+    let room = Vec.zeroed_u8(NET_CHUNK)
+    let start = net_read(s, mut room, first)?
+    let .Some(n) = start else { fail Problem { message: "network: no data arrived" } }
+    let path = carry_temp(place, if a.kind == .Tcp { net_extension(room[0..n]) } else { "ts" })?
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer carry_remove(path)
+    let order = netio.Reorder.new()
+    let clock = NetClock {}
+    let total: u64 = 0
+    let ready: Vec<u8> = []
+    let size = n
+    while true {
+        if a.kind == .Rtp { order.take(room[0..size], mut ready) } else { ready.push_bytes(room[0..size]) }
+        clock.feed(ready)
+        total += ready.len()
+        if total > NET_MAX_INPUT { fail Problem { message: "network: the stream is longer than 16 GiB" } }
+        std.sys.Fs.write_all(fd, ready)?
+        ready.clear()
+        if bound is .Some(seconds) { if clock.passed >= seconds * 90000 { break } }
+        let wait = if a.timeout_ms > 0 { a.timeout_ms } else if a.kind == .Tcp { NET_FIRST_MS } else { NET_QUIET_MS }
+        let .Some(more) = net_read(s, mut room, wait)? else { break }
+        size = more
+    }
+    order.finish(mut ready)
+    std.sys.Fs.write_all(fd, ready)?
+    path
+}
+
+/// The next bytes. `.None` at the end of a connection, and when nothing came in time.
+priv fn net_read(s: netio.Socket, mut room: Vec<u8>, wait_ms: u64) -> Option<u64> needs { netio.Native } fails { Problem } {
+    let got = try { s.read(mut room, wait_ms)? } catch { e => fail net_problem(e) }
+    match got {
+        .Bytes(n) => .Some(n),
+        _ => .None
+    }
+}
+
+/// Refuses an output that the address cannot carry, before anything is encoded.
+fn net_check_format(url: str, format: str) fails { Problem } {
+    let a = try { netio.parse(url)? } catch { e => fail net_problem(e) }
+    if format == "rtp_mpegts" && a.kind == .Rtp { return }
+    if format != "mpegts" { fail Problem { message: "network output requires -f mpegts" } }
+}
+
+/// Sends a transport stream: in the time that it plays when `paced`, else as fast as the receiver may
+/// be able to take it.
+fn net_send(url: str, path: str, paced: bool) needs { std.sys.Fs, netio.Native } fails { Problem, std.sys.IoError } {
+    let a = try { netio.parse(url)? } catch { e => fail net_problem(e) }
+    let wait = if a.timeout_ms > 0 { a.timeout_ms } else { netinput.MAX_MS }
+    let s = try { netio.open(a, false, wait)? } catch { e => fail net_problem(e) }
+    defer s.close()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Fs.stat(path)?.len
+    let part = if a.kind == .Tcp { 188 * 340u64 } else { (a.packet - if a.kind == .Rtp { netio.RTP_HEADER } else { 0 }) / 188 * 188 }
+    let clock = NetClock {}
+    let begun = netio.clock_ms()
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < end {
+        let n = std.num.min(part, end - at)
+        let chunk = std.bytes.Bytes.with_capacity(n)
+        if std.sys.Fs.read_at(fd, at, n, mut chunk)? != n { fail Problem { message: "cannot read back $path" } }
+        let data = chunk.view_of()
+        for k in 0..n / 188 { clock.see(data[k * 188..k * 188 + 188]) }
+        // `bitrate=` in the address sets a pace of its own.
+        let due = if a.bitrate > 0 { at * 8000 / a.bitrate } else if paced { clock.passed / 90 } else { 0 }
+        let now = netio.clock_ms() - begun
+        if due > now { netio.pause_ms(due - now) }
+        else if a.kind != .Tcp && !paced && count % NET_BURST == NET_BURST - 1 { netio.pause_ms(1) }
+        let packet: Vec<u8> = if a.kind == .Rtp { netio.rtp_header(count, clock.passed, 0x626d7067) } else { [] }
+        packet.push_bytes(data)
+        try { s.write(packet, wait)? } catch { e => fail net_problem(e) }
+        at += n
+        count += 1
+    }
+}
+
+priv fn net_test_packet(pid: u8, base: u64) -> Vec<u8> {
+    let p = Vec.zeroed_u8(188)
+    p[0] = 0x47
+    p[2] = pid
+    p[3] = 0x20
+    p[4] = 183
+    p[5] = 0x10
+    for i in 0..4u64 { p[6 + i] = (base >> (25 - 8 * i) & 255).to_u8() }
+    p[10] = ((base & 1) << 7).to_u8()
+    p
+}
+
+test "the clock of a transport stream" {
+    let c = NetClock {}
+    let data = net_test_packet(5, (1u64 << 33) - 90000)
+    data.push_bytes(net_test_packet(6, 5))
+    data.push_bytes(net_test_packet(5, 90001))
+    for i in 0..data.len() { c.feed(data[i..i + 1]) }
+    assert c.passed == 180001 && c.rest.is_empty()
+    c.see(net_test_packet(5, 1u64 << 32))
+    assert c.passed == 180001
+    c.feed(Vec.zeroed_u8(400))
+    assert c.rest.len() < 188
+}
+
+test "network outputs that cannot work" {
+    for bad in [("udp://a:5", "mp4"), ("udp://a:5", ""), ("udp://a:5", "rtp_mpegts"), ("udp://a", "mpegts")] {
+        assert try { net_check_format(bad.0, bad.1)?; false } catch { Problem { .. } => true }
+    }
+    net_check_format("rtp://a:5", "rtp_mpegts")?
+    assert net_extension([0x1a, 0x45, 0xdf, 0xa3]) == "mkv" && net_extension([0x47]) == "ts"
+}
