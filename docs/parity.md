@@ -95,6 +95,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py`, `graphs.py` | MP4, MOV, MKV, TS, PNG and JPEG inputs. Odd and moving overlay positions, `enable` |
 | concat with audio | done | `multi_input.py`, `graphs.py` | |
 | amix | done | `mixing.py`, `graphs.py` | Also next to pictures in one graph |
+| Graphs with only sound | done | `sound_graphs.py` | Into every sound format, and into MP4 and MKV. 24-bit inputs become 16-bit, and the tags of the input are not copied |
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |
 | fps, setpts, fade, trim | partial | `timing_filters.py`, `graphs.py` | In `-vf` and in graphs. Fades to black, or in alpha |
 | xfade and acrossfade | done | `xfade.py` | Every transition and `custom` expressions. Pictures equal FFmpeg |
