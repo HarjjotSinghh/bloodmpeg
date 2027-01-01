@@ -1,0 +1,238 @@
+namespace hevcdec
+
+// The way of a picture from its slices to the output: a `Job` collects what decoding needs, `Dec.run`
+// decodes it, and `Decoder.retire` puts the result in line for output. Pictures wait until some of
+// them can be decoded side by side: `Decoder.wave` takes all those whose references are complete.
+
+/// A slice segment: its header and its payload.
+struct Part {
+    sl: Slice = Slice {}
+    data: Vec<u8> = []
+}
+
+/// A picture to decode, and the picture once it is decoded.
+struct Job {
+    sps: Sps = Sps {}
+    pps: Pps = Pps {}
+    parts: Vec<Part> = []
+    refs: RefSet = RefSet {}
+    poc: i64 = 0
+    // The picture starts a sequence, and those before it that still wait are dropped.
+    restart: bool = false
+    drops: bool = false
+    shown: bool = true
+    // The caller's tag.
+    tag: u64 = 0
+    // The slot of the picture in the decoded picture buffer, and its content.
+    slot: u64 = 0
+    pic: Pic = Pic {}
+    // The copy for output.
+    out: Picture = Picture {}
+    // Its place among the pictures that wait, whether it is decoded, and what went wrong.
+    place: u64 = 0
+    done: bool = false
+    failure: Option<str> = .None
+}
+
+/// Decodes the picture `job` with its references in `dpb`. The samples and the motion go to `job.pic`,
+/// and to `job.out` when the picture is shown.
+fn Dec.run(mut d: Dec, mut job: Job, dpb: [Pic]) fails { Error } {
+    std.mem.swap(mut d.planes, mut job.pic.planes)
+    std.mem.swap(mut d.wide, mut job.pic.wide)
+    d.refs_of = job.refs.clone()
+    d.cur_poc = job.poc
+    d.start(job.sps.clone(), std.mem.replace(mut job.pps, Pps {}))?
+    let parts = std.mem.take(mut job.parts)
+    for p in move parts {
+        d.sl = p.sl
+        d.segment(p.data, dpb)?
+    }
+    for i in 0..d.ctb_slice.len() { refuse(d.ctb_slice[i] == 0, "picture is missing slices")? }
+    d.filter()
+    if job.shown { d.show(mut job.out)? }
+    d.compress_motion(mut job.pic)
+    std.mem.swap(mut d.planes, mut job.pic.planes)
+    std.mem.swap(mut d.wide, mut job.pic.wide)
+}
+
+/// The most pictures that wait for decoding, and the most luma samples in them.
+const AHEAD: u64 = 8
+const AHEAD_LUMA: u64 = 32 * 1024 * 1024
+/// The most pictures decoded at the same time.
+const SIDE_BY_SIDE: u64 = 4
+
+/// Decodes one picture after another. `done` holds the pictures it has decoded.
+struct Worker {
+    dec: Dec = Dec.new()
+    done: Vec<Job> = []
+}
+
+/// Decodes `job` and leaves what is wrong with it in `job.failure`.
+fn Worker.decode(mut w: Worker, move job: Job, dpb: [Pic]) {
+    try { w.dec.run(mut job, dpb)? } catch { Error { reason } => job.failure = .Some(reason) }
+    w.done.push(move job)
+}
+
+/// The most complete pictures of the present size that may wait.
+fn Decoder.window(r: Decoder) -> u64 {
+    std.num.clamp(AHEAD_LUMA / std.num.max(r.dpb.w * r.dpb.h, 1), 1, AHEAD)
+}
+
+/// Ends the open picture: it gets a slot and waits for decoding. When enough pictures wait, those that
+/// can be decoded are.
+fn Decoder.queue(mut r: Decoder) needs { std.tasks.Tasks } fails { Error } {
+    if !r.open { return }
+    r.open = false
+    let job = std.mem.replace(mut r.job, Job {})
+    job.slot = r.dpb.free_slot()?
+    r.dpb.pics[job.slot].poc = job.poc
+    r.dpb.pics[job.slot].mark = 1
+    r.dpb.pics[job.slot].coming = true
+    r.dpb.pics[job.slot].users = 1
+    for s in job.refs.slots { r.dpb.pics[s.to_u64()].users += 1 }
+    r.pending.push(move job)
+    let most = if std.tasks.Tasks.width() < 2 { 1 } else { std.num.min(r.ramp, r.window()) }
+    while r.undecoded() >= most || r.pending.len() >= 2 * most { r.wave()? }
+}
+
+/// Decodes all complete pictures.
+fn Decoder.catch_up(mut r: Decoder) needs { std.tasks.Tasks } fails { Error } {
+    while r.undecoded() > 0 { r.wave()? }
+}
+
+fn Decoder.undecoded(r: Decoder) -> u64 {
+    let n: u64 = 0
+    for job in r.pending { if !job.done { n += 1 } }
+    n
+}
+
+/// Decodes the waiting pictures whose references are complete. The first one always is among them.
+fn Decoder.wave(mut r: Decoder) needs { std.tasks.Tasks } fails { Error } {
+    let jobs: Vec<Job> = []
+    for k in 0..r.pending.len() {
+        if r.pending[k].done { continue }
+        let settled = true
+        for s in r.pending[k].refs.slots { if r.dpb.pics[s.to_u64()].coming { settled = false } }
+        if settled { jobs.push(r.check_out(k)) }
+    }
+    let width = std.num.min(std.num.min(jobs.len(), SIDE_BY_SIDE), std.num.max(std.tasks.Tasks.width(), 1))
+    while r.workers.len() < width { r.workers.push(Worker {}) }
+    let workers = std.mem.take(mut r.workers)
+    if width < 2 {
+        for job in move jobs { workers[0].decode(move job, r.dpb.pics) }
+    } else {
+        let line = std.sync.Channel.new<Job>(jobs.len())
+        for job in move jobs { let _ = line.try_send(move job) }
+        std.tasks.par_for_chunks_mut(mut workers[0..width], 1, |_, mut c| {
+            while line.try_recv() is .Ok(job) { c[0].decode(move job, r.dpb.pics) }
+        })
+        std.sync.Channel.release(move line)
+    }
+    for w in mut workers {
+        let done = std.mem.take(mut w.done)
+        for job in move done { r.check_in(move job) }
+    }
+    r.workers = move workers
+    r.ramp = std.num.min(r.ramp * 2, AHEAD)
+    r.retire()?
+}
+
+/// Takes the waiting picture `k` out for decoding, with the memory of its slot and for the output.
+fn Decoder.check_out(mut r: Decoder, k: u64) -> Job {
+    let job = std.mem.replace(mut r.pending[k], Job {})
+    job.place = k
+    job.pic.planes = std.mem.take(mut r.dpb.pics[job.slot].planes)
+    job.pic.wide = std.mem.take(mut r.dpb.pics[job.slot].wide)
+    job.pic.cmv = std.mem.take(mut r.dpb.pics[job.slot].cmv)
+    job.pic.cpoc = std.mem.take(mut r.dpb.pics[job.slot].cpoc)
+    job.pic.cflag = std.mem.take(mut r.dpb.pics[job.slot].cflag)
+    if job.shown { job.out = r.spare.pop() ?? Picture {} }
+    job
+}
+
+/// Puts a decoded picture back in its place and its samples and motion into its slot.
+fn Decoder.check_in(mut r: Decoder, move job: Job) {
+    for s in job.refs.slots { r.dpb.pics[s.to_u64()].users -= 1 }
+    let at = job.slot
+    r.dpb.pics[at].users -= 1
+    // What refers to a damaged picture stays behind until the damage is reported.
+    r.dpb.pics[at].coming = job.failure is .Some(_)
+    r.dpb.pics[at].planes = std.mem.take(mut job.pic.planes)
+    r.dpb.pics[at].wide = std.mem.take(mut job.pic.wide)
+    r.dpb.pics[at].cmv = std.mem.take(mut job.pic.cmv)
+    r.dpb.pics[at].cpoc = std.mem.take(mut job.pic.cpoc)
+    r.dpb.pics[at].cflag = std.mem.take(mut job.pic.cflag)
+    job.done = true
+    let k = job.place
+    r.pending[k] = move job
+}
+
+/// Puts the decoded pictures in line for output, in decoding order up to the first that waits. Fails
+/// at a damaged one, and with it go the later ones, as they may refer to it.
+fn Decoder.retire(mut r: Decoder) fails { Error } {
+    let n: u64 = 0
+    while n < r.pending.len() && r.pending[n].done { n += 1 }
+    let late = std.mem.take(mut r.pending)
+    let k: u64 = 0
+    for job in move late {
+        if k >= n {
+            r.pending.push(move job)
+        } else {
+            if job.failure is .Some(reason) { fail Error { reason: reason.clone() } }
+            if job.restart {
+                if job.drops { r.waiting = [] }
+                r.release(0)?
+            }
+            if job.shown { r.keep(move job)? }
+        }
+        k += 1
+    }
+}
+
+/// Fails for good when the stream is damaged behind the pictures already taken.
+fn Decoder.report(r: Decoder) fails { Error } {
+    if r.fault is .Some(reason) { fail Error { reason: reason.clone() } }
+}
+
+/// Handles damage in the unit just read. Complete pictures before it are still decoded. The damage is
+/// reported at once when none of them is due, and else by the next call.
+fn Decoder.damaged(mut r: Decoder, reason: str) needs { std.tasks.Tasks } fails { Error } {
+    let first = reason.clone()
+    try { r.catch_up()? } catch { Error { reason: earlier } => first = earlier }
+    // Later slices may refer to what is lost, so decoding starts anew at a random access point.
+    r.pending = []
+    r.dpb = Dpb {}
+    r.open = false
+    r.started = false
+    if r.ready.is_empty() { fail Error { reason: first } }
+    r.fault = .Some(first)
+}
+
+fn Decoder.keep(mut r: Decoder, move job: Job) fails { Error } {
+    let held = (r.waiting.len() + 1) * job.sps.width * job.sps.height
+    refuse(held > HELD_LUMA, "pictures waiting for output need too much memory")?
+    let p = std.mem.replace(mut job.out, Picture {})
+    if r.bits == 0 {
+        r.width = p.width
+        r.height = p.height
+        r.bits = p.bits
+    }
+    refuse(p.width != r.width || p.height != r.height, "the picture size changes inside the stream")?
+    refuse(p.bits != r.bits, "the bit depth changes inside the stream")?
+    p.tag = job.tag
+    p.order = job.poc
+    r.waiting.push(move p)
+    r.release(job.sps.reorder)?
+}
+
+// Makes the first pictures in display order due until at most `keep` are waiting.
+fn Decoder.release(mut r: Decoder, keep: u64) fails { Error } {
+    while r.waiting.len() > keep {
+        let k: u64 = 0
+        for i in 1..r.waiting.len() {
+            if r.waiting[i].order < r.waiting[k].order { k = i }
+        }
+        let p = try { r.waiting.swap_remove(k)? } catch { _ => fail Error { reason: "no picture waits for output" } }
+        r.ready.push_back(move p)
+    }
+}
