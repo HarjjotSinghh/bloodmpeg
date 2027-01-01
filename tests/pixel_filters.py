@@ -59,9 +59,12 @@ if not graphs.SAME_ROUNDING:
 
 
 def blends():
+    # An opacity below 1 is a multiplication and an addition, which compilers for ARM join into one step that
+    # rounds once. FFmpeg built that way is 1 away from its x86 build in at most 1430 of 15360 luma samples of
+    # a frame, and never more than 1. So SCALED allows 1 there, and nothing on x86.
     ab = i("a.mp4", "b.mp4")
     rows = [(f"b_{m}", ab, f"[0:v][1:v]blend=all_mode={m}", ROUNDS.get(m, {})) for m in MODES]
-    rows += [(f"bo_{m}", ab, f"[0:v][1:v]blend=all_mode={m}:all_opacity=0.6", ROUNDS.get(m, {})) for m in MODES]
+    rows += [(f"bo_{m}", ab, f"[0:v][1:v]blend=all_mode={m}:all_opacity=0.6", ROUNDS.get(m, SCALED)) for m in MODES]
     rows += [(name, ab, f"[0:v][1:v]{spec}") for name, spec in [
         ("b_expr", "blend=all_expr='A*(X/W)+B*(1-X/W)+SW*10+T*5'"),
         ("b_checks", "blend=all_expr='if(eq(mod(X,2),mod(Y,2)),A,B)+N'"),
@@ -100,7 +103,7 @@ def tables():
         ("lutrgb", "lutrgb=r=negval:g=val*0.7:b=gammaval(0.6)", SCALED), ("lutrgb_one", "lutrgb=b=0", SCALED),
         ("lut_enable", "lutrgb=r=negval:enable='lt(t,0.4)'", SCALED),
         ("geq", "geq=lum='p(X,Y)*0.5+X':cb='cb(X,Y)+10':cr='cr(X+1,Y)'"),
-        ("geq_between", "geq=lum='lum(X+0.3,Y*0.7)':cb='cb(X/2,Y)'"), ("geq_nearest", "geq='lum(X+0.6,Y*0.7)':i=n"),
+        ("geq_between", "geq=lum='lum(X+0.3,Y*0.7)':cb='cb(X/2,Y)'", SCALED), ("geq_nearest", "geq='lum(X+0.6,Y*0.7)':i=n"),
         ("geq_wave", "geq='p(X+3*sin(Y/4),Y)'"), ("geq_rgb", "geq=r='r(X,Y)/2':g='g(W-X,Y)':b='b(X,Y)+T*20'", SCALED),
         ("geq_low", "geq=r='r(X,Y)/2':g='g(W-X,Y)':b='b(X,Y)/2+T*20'", SCALED),
         ("geq_over", "geq='X*Y+300-N*900'"), ("geq_sum", "geq='lumsum(X,Y)/((X+1)*(Y+1))'"),
@@ -147,7 +150,8 @@ def steadied():
                 "-c:v", "libx264", "-qp", "6", "-pix_fmt", "yuv420p", "shaky.mp4")
     base.ffmpeg("-i", "shaky.mp4", "-vf", "deshake=contrast=40", "-c:v", "ffv1", "moved.mkv")
     assert base.pixels("moved.mkv") != base.pixels("shaky.mp4"), "the shaky film does not shake"
-    table("deshake", [(name, i("shaky.mp4"), f"[0:v]{spec}") for name, spec in [
+    # The samples between two others are sums of products, as in `blends`: up to 7 of 20480 are 1 away on ARM.
+    table("deshake", [(name, i("shaky.mp4"), f"[0:v]{spec}", SCALED) for name, spec in [
         ("shake", "deshake"), ("shake_low", "deshake=contrast=40"),
         ("shake_blank", "deshake=edge=blank:rx=32:ry=32:contrast=60"),
         ("shake_original", "deshake=edge=original:contrast=40:blocksize=16"),
