@@ -23,6 +23,10 @@ ONLY = os.environ.get("BMPEG_TEST_ONLY")
 # bmpeg rounds after each step of a blend, as FFmpeg does on x86. On other processors the C compiler
 # joins a multiplication and an addition into one step, so FFmpeg itself gives other pictures there.
 SAME_ROUNDING = platform.machine() in ("x86_64", "AMD64")
+# Options for the cases that scale a picture or turn RGB into YUV. bmpeg rounds there as the x86 code of
+# FFmpeg's scaler does, and must be equal to it. The C code for other processors gives some samples the
+# next value, so there every sample may be 1 away.
+SCALED = {} if SAME_ROUNDING else {"chroma": 0}
 
 
 def psnr(got, want):
@@ -143,8 +147,8 @@ def branches():
         ("fade_branch", ab, "[1:v]fade=in:0:10[y];[0:v][y]hstack"),
         ("fade_out", ab, "[0:v]fade=t=out:st=0.8:d=0.5[x];[x][1:v]vstack"),
         ("fade_joined", ab, "[0:v][1:v]concat=n=2:v=1:a=0,fade=in:0:5,fade=out:st=2:d=0.5"),
-        ("scale_branch", ab, "[1:v]scale=64:48[y];[0:v][y]overlay=90:40"),
-        ("scale_alone", i("a.mp4"), "[0:v]scale=64:48"),
+        ("scale_branch", ab, "[1:v]scale=64:48[y];[0:v][y]overlay=90:40", SCALED),
+        ("scale_alone", i("a.mp4"), "[0:v]scale=64:48", SCALED),
         ("crop_pad", ab, "[0:v]crop=80:96:20:0[x];[1:v]crop=60:96,pad=80:96:10:0:red[y];[x][y]hstack"),
         ("transpose", i("a.mp4", "narrow.mp4"), "[1:v]transpose=1,crop=80:80[y];[0:v][y]overlay=10:8"),
         ("many_filters", ab, "[0:v]hflip,negate,boxblur=2[x];[1:v]vflip,drawbox=10:10:40:30:red[y];[x][y]hstack"),
@@ -183,21 +187,21 @@ def overlays():
 def stills():
     a = i("a.mp4")
     table("PNG and JPEG inputs, with alpha", [
-        ("png_plain", a + i("plain.png"), "[0:v][1:v]overlay=10:10"),
-        ("png_logo", a + i("logo.png"), "[0:v][1:v]overlay=20:12"),
-        ("png_logo_odd", a + i("logo.png"), "[0:v][1:v]overlay=21:13"),
-        ("png_logo_corner", a + i("logo.png"), "[0:v][1:v]overlay=W-w-10:H-h-10"),
-        ("png_logo_enable", a + i("logo.png"), "[0:v][1:v]overlay=8:8:enable='between(t,0.3,0.9)'"),
+        ("png_plain", a + i("plain.png"), "[0:v][1:v]overlay=10:10", SCALED),
+        ("png_logo", a + i("logo.png"), "[0:v][1:v]overlay=20:12", SCALED),
+        ("png_logo_odd", a + i("logo.png"), "[0:v][1:v]overlay=21:13", SCALED),
+        ("png_logo_corner", a + i("logo.png"), "[0:v][1:v]overlay=W-w-10:H-h-10", SCALED),
+        ("png_logo_enable", a + i("logo.png"), "[0:v][1:v]overlay=8:8:enable='between(t,0.3,0.9)'", SCALED),
         ("png_logo_scaled", a + i("logo.png"), "[1:v]scale=96:64[l];[0:v][l]overlay=20:12", {"floor": 36}),
         ("png_logo_turned", a + i("logo.png"), "[1:v]rotate=PI/6:ow=64:oh=64[l];[0:v][l]overlay=20:12", {"floor": 34}),
         ("png_logo_turning", a + ["-loop", "1", "-t", "0.8", "-i", "logo.png"], "[1:v]rotate=t:ow=64:oh=64[l];[0:v][l]overlay=20:12", {"floor": 34}),
         ("png_logo_faint", a + i("logo.png"), "[1:v]format=rgba,colorchannelmixer=aa=0.5[l];[0:v][l]overlay=20:12", {"floor": 38}),
-        ("png_edge", a + i("logo.png"), "[0:v][1:v]overlay=-10:80"),
+        ("png_edge", a + i("logo.png"), "[0:v][1:v]overlay=-10:80", SCALED),
         ("jpeg", a + i("photo.jpg"), "[0:v][1:v]overlay=10:10", {"floor": 38}),
         ("png_looped", a + ["-loop", "1", "-t", "0.8", "-i", "logo.png"], "[1:v]fade=in:0:10:alpha=1[l];[0:v][l]overlay=20:12", {"floor": 38}),
-        ("png_main", ["-loop", "1", "-t", "1", "-i", "wide.png"] + i("small.mp4"), "[0:v][1:v]overlay=30:20"),
-        ("png_rate", ["-loop", "1", "-framerate", "10", "-t", "1", "-i", "wide.png"] + i("small.mp4"), "[0:v][1:v]overlay=30:20"),
-        ("png_intro", ["-loop", "1", "-t", "0.4", "-i", "wide.png"] + a, "[0:v][1:v]concat=n=2:v=1:a=0"),
+        ("png_main", ["-loop", "1", "-t", "1", "-i", "wide.png"] + i("small.mp4"), "[0:v][1:v]overlay=30:20", SCALED),
+        ("png_rate", ["-loop", "1", "-framerate", "10", "-t", "1", "-i", "wide.png"] + i("small.mp4"), "[0:v][1:v]overlay=30:20", SCALED),
+        ("png_intro", ["-loop", "1", "-t", "0.4", "-i", "wide.png"] + a, "[0:v][1:v]concat=n=2:v=1:a=0", SCALED),
     ])
 
 
