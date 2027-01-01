@@ -2,7 +2,8 @@
 (`-f lavfi -i`) and at the start of filter graphs.
 
 Usage: python3 tests/sources.py /absolute/path/to/bmpeg
-Both programs write FFV1 in MKV, and times and pixels must be equal.
+Both programs write FFV1 in MKV, and times and pixels must be equal. On processors other than x86 the
+cases that scale or start in RGB may be 1 away: see SCALED in graphs.py.
 """
 import sys
 from pathlib import Path
@@ -10,6 +11,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import graphs
 from graphs import base, i, table
+
+# Made in RGB or scaled: see SCALED in graphs.py.
+ROUNDED = ("test", "test_small", "test_wide", "test_digits", "test_tall", "ends", "skip", "format", "chain")
+# The chroma of a crossfade is scaled up and down, and on processors other than x86 both can add up.
+FADED = {} if graphs.SAME_ROUNDING else {"chroma": 1}
 
 SOURCES = [
     ("color", "color=d=1"), ("color_red", "color=c=red:s=64x48:r=10:d=1"), ("color_code", "color=0x336699:64x48:30:0.5"),
@@ -26,7 +32,10 @@ def both(label, args, extra=()):
     ref, out = f"ref_{label}.mkv", f"out_{label}.mkv"
     base.ffmpeg(*args, *extra, "-c:v", "ffv1", "-pix_fmt", "yuv420p", ref)
     base.convert(*args, *extra, out)
-    base.same_video(label, out, ref)
+    if label in ROUNDED and not graphs.SAME_ROUNDING:
+        graphs.near_chroma(label, out, ref, 0)
+    else:
+        base.same_video(label, out, ref)
     assert len(base.times(ref)) > 0, (label, "FFmpeg wrote no frames")
 
 
@@ -60,14 +69,14 @@ def inputs():
 def graph():
     films = i("a.mp4")
     table("graphs with sources", [
-        ("alone", [], "testsrc2=s=160x96:d=1"), ("named", [], "testsrc=s=160x96:d=1[v]", {"extra": ("-map", "[v]")}),
+        ("alone", [], "testsrc2=s=160x96:d=1"), ("named", [], "testsrc=s=160x96:d=1[v]", {"extra": ("-map", "[v]"), **graphs.SCALED}),
         ("under", films, "color=c=blue:s=200x120:r=25:d=1.6[bg];[bg][0:v]overlay=20:12"),
         ("veil", films, "color=c=red@0.5:s=80x48:r=25:d=1.6,format=yuva420p[top];[0:v][top]overlay=20:12"),
         ("join", films, "testsrc2=s=160x96:d=1,setsar=1[b];[0:v]setsar=1[a];[a][b]concat=n=2:v=1:a=0"),
-        ("stack", lavfi("testsrc=s=160x96:d=1,format=yuv420p", "testsrc2=s=160x96:d=1,format=yuv420p"), "[0:v][1:v]hstack"),
-        ("pair", [], "testsrc=s=160x96:d=1,format=yuv420p[a];smptebars=s=160x96:d=1,format=yuv420p[b];[a][b]vstack"),
+        ("stack", lavfi("testsrc=s=160x96:d=1,format=yuv420p", "testsrc2=s=160x96:d=1,format=yuv420p"), "[0:v][1:v]hstack", graphs.SCALED),
+        ("pair", [], "testsrc=s=160x96:d=1,format=yuv420p[a];smptebars=s=160x96:d=1,format=yuv420p[b];[a][b]vstack", graphs.SCALED),
         ("blend", [], "testsrc2=s=160x96:d=1,format=yuv420p[a];smptebars=s=160x96:d=1,format=yuv420p[b];[a][b]blend=all_mode=multiply"),
-        ("fade", [], "testsrc2=s=160x96:d=1,format=yuv420p[a];color=s=160x96:d=1,format=yuv420p[b];[a][b]xfade=duration=0.4:offset=0.4"),
+        ("fade", [], "testsrc2=s=160x96:d=1,format=yuv420p[a];color=s=160x96:d=1,format=yuv420p[b];[a][b]xfade=duration=0.4:offset=0.4", FADED),
         ("drawn", [], "nullsrc=s=64x48:d=0.4,geq=lum=X+Y:cb=128:cr=128+N"),
         ("trimmed", [], "testsrc2=s=160x96,trim=duration=0.5"),
     ])
