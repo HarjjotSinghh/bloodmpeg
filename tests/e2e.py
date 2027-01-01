@@ -632,6 +632,9 @@ def xfade():
 
 def more_filters():
     suite("more_filters.py")
+    suite("pixel_filters.py")
+    suite("show_info.py")
+    suite("sources.py")
 
 
 def rate_filters():
