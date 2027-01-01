@@ -1,0 +1,334 @@
+namespace av1dec
+
+// The coefficients of a transform block: reading, scaling, and which transform undoes them.
+
+const DCT_DCT: u64 = 0
+const IDTX: u64 = 9
+const V_DCT: u64 = 10
+
+/// What the symbols of the transform type sets stand for.
+const TYPES_INTRA5: [u8; 5] = [9, 0, 3, 1, 2]
+const TYPES_INTRA7: [u8; 7] = [9, 0, 10, 11, 3, 1, 2]
+const TYPES_INTER12: [u8; 12] = [9, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8]
+const TYPES_INTER16: [u8; 16] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8]
+/// The transform type that goes with every intra mode, and the mode that stands for a filter.
+const MODE_TYPE: [u8; 14] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0]
+const FILTER_MODE: [u64; 5] = [0, 1, 2, 6, 0]
+
+/// Context offsets by row and column up to 4: square, wide and tall blocks.
+const LEVEL_OFFSET: [[u8; 25]; 3] = [
+    [0, 1, 6, 6, 21, 1, 6, 6, 21, 21, 6, 6, 21, 21, 21, 6, 21, 21, 21, 21, 21, 21, 21, 21, 21],
+    [0, 16, 6, 6, 21, 16, 16, 6, 21, 21, 16, 16, 21, 21, 21, 16, 16, 21, 21, 21, 16, 16, 21, 21, 21],
+    [0, 11, 11, 11, 11, 11, 11, 11, 11, 11, 6, 6, 21, 21, 21, 6, 21, 21, 21, 21, 21, 21, 21, 21, 21],
+]
+const LINE_OFFSET: [u64; 5] = [26, 31, 36, 36, 36]
+/// Levels from one column to the next: 32 rows and the four that contexts look ahead.
+const LEVEL_STRIDE: u64 = 36
+const EOB_CDF: [u64; 7] = [CC_EOB16, CC_EOB32, CC_EOB64, CC_EOB128, CC_EOB256, CC_EOB512, CC_EOB1024]
+
+/// What the coefficients of a transform block came to: how many were coded, the type of their
+/// transform, and the last row and column that hold one.
+@derive(Copy)
+struct Coded {
+    eob: u64 = 0
+    kind: u64 = 0
+    rows: u64 = 0
+    cols: u64 = 0
+}
+
+/// Forgets the coefficient contexts that a block without coefficients covers.
+fn Tile.clear_coef_contexts(mut t: Tile) {
+    let b = t.b
+    for p in 0..(if b.chroma { 3u64 } else { 1u64 }) {
+        let s = if p == 0 { 0u64 } else { 1u64 }
+        std.slice.fill(mut t.coef_up[p].slice_mut(b.c >> s, ((b.c + b.w4 - 1) >> s) + 1), 0)
+        let y = (b.r & 31) >> s
+        std.slice.fill(mut t.coef_left[p].slice_mut(y, (((b.r & 31) + b.h4 - 1) >> s) + 1), 0)
+    }
+}
+
+/// Reads the coefficients of the transform block whose corner is at unit `y4`, `x4` of plane `p`,
+/// scaled and ready for the transform, into `coef`.
+@overflow(wrap)
+fn Tile.coefficients(mut t: Tile, f: Frame, p: u64, x4: u64, y4: u64, tx: u64) -> Coded {
+    let s = if p == 0 { 0u64 } else { 1u64 }
+    let left_at = y4 & (31 >> s)
+    let wide = std.num.min(1u64 << (TXW[tx] - 2), ((t.cols + s) >> s) - x4)
+    let high = std.num.min(1u64 << (TXH[tx] - 2), ((t.rows + s) >> s) - y4)
+    let near = near_coefs(t.coef_up[p][x4..x4 + wide], t.coef_left[p][left_at..left_at + high])
+    let most = std.num.max(TXW[tx], TXH[tx]) - 2
+    let least = std.num.min(TXW[tx], TXH[tx]) - 2
+    let size = (most + least + 1) >> 1
+    let zero = t.sy.flag(CC_SKIP + (size * 13 + t.zero_context(p, tx, near)) * 2)
+    if zero {
+        if p == 0 { t.set_type(x4, y4, tx, DCT_DCT) }
+        std.slice.fill(mut t.coef_up[p].slice_mut(x4, x4 + wide), 0)
+        std.slice.fill(mut t.coef_left[p].slice_mut(left_at, left_at + high), 0)
+        return Coded {}
+    }
+    if p == 0 {
+        let kind = t.read_type(f, least, most)
+        t.set_type(x4, y4, tx, kind)
+    }
+    let kind = t.transform_type(p, x4, y4, least, most)
+    let class = if kind < V_DCT { CLASS_2D } else if kind & 1 == 0 { CLASS_V } else { CLASS_H }
+    let eob = t.read_eob(std.num.min(TXW[tx], 5) + std.num.min(TXH[tx], 5) - 4, s, size, class)
+    let scan = f.tools.scans[tx * 3 + class][0..eob]
+    t.read_levels(scan, tx, s, size, class)
+    let scale = t.scale_of(f, p, tx, kind)
+    let out = t.read_signs(f, scan, scale, s, tx, near.sign)
+    let mark = out.mark
+    std.slice.fill(mut t.coef_up[p].slice_mut(x4, x4 + wide), mark)
+    std.slice.fill(mut t.coef_left[p].slice_mut(left_at, left_at + high), mark)
+    Coded { eob, kind, rows: out.rows, cols: out.cols }
+}
+
+/// The contexts above and to the left of a transform block: the largest levels and the sum of the
+/// signs of the first coefficients.
+@derive(Copy)
+struct NearCoefs {
+    up: u8 = 0
+    left: u8 = 0
+    /// Whether there is anything at all.
+    any_up: bool = false
+    any_left: bool = false
+    sign: u64 = 0
+}
+
+@overflow(wrap)
+fn near_coefs(up: [u8], left: [u8]) -> NearCoefs {
+    let n = NearCoefs {}
+    let sum: i32 = 0
+    for v in up {
+        n.up = std.num.max(n.up, v & 63)
+        n.any_up = n.any_up || v != 0
+        sum += (v >> 7).to_i32() - ((v >> 6) & 1).to_i32()
+    }
+    for v in left {
+        n.left = std.num.max(n.left, v & 63)
+        n.any_left = n.any_left || v != 0
+        sum += (v >> 7).to_i32() - ((v >> 6) & 1).to_i32()
+    }
+    n.sign = if sum < 0 { 1 } else if sum > 0 { 2 } else { 0 }
+    n
+}
+
+@overflow(wrap)
+fn Tile.zero_context(t: Tile, p: u64, tx: u64, n: NearCoefs) -> u64 {
+    let w = t.b.w4 * 4
+    let h = t.b.h4 * 4
+    if p > 0 {
+        let area = std.num.max(w / 2, 4) * std.num.max(h / 2, 4)
+        return 7 + count(n.any_up, n.any_left) + (if area > 1u64 << (TXW[tx] + TXH[tx]) { 3 } else { 0 })
+    }
+    if w == 1u64 << TXW[tx] && h == 1u64 << TXH[tx] { return 0 }
+    let most = std.num.max(n.up, n.left)
+    if most == 0 { 1 }
+    else if n.up == 0 || n.left == 0 { if most > 3 { 3 } else { 2 } }
+    else if most <= 3 { 4 }
+    else if std.num.min(n.up, n.left) <= 3 { 5 }
+    else { 6 }
+}
+
+// ---- transform types ----
+
+// Remembers the type of a luma transform for the chroma of the same block.
+@overflow(wrap)
+fn Tile.set_type(mut t: Tile, x4: u64, y4: u64, tx: u64, kind: u64) {
+    if !t.b.inter { return }
+    let w = 1u64 << (TXW[tx] - 2)
+    let x = x4 & 31
+    for y in y4 & 31..(y4 & 31) + (1u64 << (TXH[tx] - 2)) {
+        std.slice.fill(mut t.tx_types.slice_mut(y * 32 + x, y * 32 + x + w), kind.to_u8())
+    }
+    t.b.kind = kind
+}
+
+/// Reads the type of a luma transform whose sides are `4 << least` and `4 << most` samples.
+fn Tile.read_type(mut t: Tile, f: Frame, least: u64, most: u64) -> u64 {
+    t.b.kind = DCT_DCT
+    if t.b.lossless || most > 3 || f.h.q_index(f.h.base_q, t.b.seg) == 0 { return DCT_DCT }
+    if t.b.inter {
+        if f.h.reduced_tx || most == 3 { return if t.sy.flag(CD_XTX2 + least * 2) { DCT_DCT } else { IDTX } }
+        if least == 2 { return TYPES_INTER12[t.sy.symbol(CD_XTX12 + least * 12, 12)].to_u64() }
+        return TYPES_INTER16[t.sy.symbol(CD_XTX16 + least * 16, 16)].to_u64()
+    }
+    if most == 3 { return DCT_DCT }
+    let mode = if t.b.filter_intra is .Some(m) { FILTER_MODE[m] } else { t.b.mode }
+    let kind = if f.h.reduced_tx || least == 2 { TYPES_INTRA5[t.sy.symbol(CD_ITX5 + (least * 13 + mode) * 5, 5)] }
+        else { TYPES_INTRA7[t.sy.symbol(CD_ITX7 + (least * 13 + mode) * 7, 7)] }
+    t.b.kind = kind.to_u64()
+    kind.to_u64()
+}
+
+/// The type of a transform. Chroma follows the luma of an inter block or its own intra mode, as far
+/// as its size allows.
+@overflow(wrap)
+fn Tile.transform_type(t: Tile, p: u64, x4: u64, y4: u64, least: u64, most: u64) -> u64 {
+    if t.b.lossless || most > 3 { return DCT_DCT }
+    if p == 0 { return if t.b.inter { t.tx_types[(y4 & 31) * 32 + (x4 & 31)].to_u64() } else { t.b.kind } }
+    if !t.b.inter { return if most == 3 { DCT_DCT } else { MODE_TYPE[t.b.uv].to_u64() } }
+    let x = std.num.max(t.b.c, x4 * 2) & 31
+    let y = std.num.max(t.b.r, y4 * 2) & 31
+    let kind = t.tx_types[y * 32 + x].to_u64()
+    if (t.b.few_types || most == 3) && kind != IDTX { return DCT_DCT }
+    if least == 2 && kind > 11 { DCT_DCT } else { kind }
+}
+
+// ---- levels ----
+
+/// Reads how many coefficients of a block of `16 << area` are coded.
+@overflow(wrap)
+fn Tile.read_eob(mut t: Tile, area: u64, chroma: u64, size: u64, class: u64) -> u64 {
+    let n = area + 5
+    let line = if class == CLASS_2D { 0u64 } else { 1u64 }
+    let v = t.sy.symbol(EOB_CDF[area] + (chroma * 2 + line) * n, n)
+    if v == 0 { return 1 }
+    let eob = (1u64 << (v - 1)) + 1
+    if v == 1 { return eob }
+    let k = v - 2
+    if t.sy.flag(CC_EOB_EXTRA + ((size * 2 + chroma) * 9 + k) * 2) { eob += 1u64 << k }
+    eob + t.sy.bits(k)
+}
+
+/// Reads the levels up to 15 of the coefficients in `scan`, from the last to the first.
+@overflow(wrap)
+fn Tile.read_levels(mut t: Tile, scan: [u16], tx: u64, chroma: u64, size: u64, class: u64) {
+    let hl = std.num.min(TXH[tx], 5)
+    let h = 1u64 << hl
+    let shape = if TXW[tx] == TXH[tx] { 0u64 } else if TXW[tx] > TXH[tx] { 1 } else { 2 }
+    let area = h << std.num.min(TXW[tx], 5)
+    let last = scan.len() - 1
+    let base = CC_BASE + (size * 2 + chroma) * 168
+    let more = CC_BR + (std.num.min(size, 3) * 2 + chroma) * 84
+    let i = scan.len()
+    while i > 0 {
+        i -= 1
+        let rc = scan[i].to_u64()
+        let x = rc >> hl
+        let y = rc & (h - 1)
+        let at = x * LEVEL_STRIDE + y
+        let level: u64 = 0
+        if i == last {
+            let ctx = if i == 0 { 0u64 } else if i <= area / 8 { 1 } else if i <= area / 4 { 2 } else { 3 }
+            level = t.sy.symbol(CC_BASE_EOB + ((size * 2 + chroma) * 4 + ctx) * 3, 3) + 1
+        }
+        else {
+            let ctx = level_context(t.level[at..at + 4 * LEVEL_STRIDE + 1], x, y, shape, class)
+            level = t.sy.symbol_4(base + ctx * 4)
+        }
+        if level > 2 {
+            let ctx = more_context(t.level[at..at + 2 * LEVEL_STRIDE + 1], x, y, class)
+            for _ in 0..4 {
+                let v = t.sy.symbol_4(more + ctx * 4)
+                level += v
+                if v < 3 { break }
+            }
+        }
+        t.level[at] = level.to_u8()
+    }
+}
+
+@inline
+@overflow(wrap)
+fn level_context(v: [u8], x: u64, y: u64, shape: u64, class: u64) -> u64 {
+    let s = LEVEL_STRIDE
+    let sum = std.num.min(v[1], 3) + std.num.min(v[s], 3)
+    if class == CLASS_2D {
+        if x + y == 0 { return 0 }
+        sum += std.num.min(v[s + 1], 3) + std.num.min(v[2], 3) + std.num.min(v[2 * s], 3)
+        return std.num.min((sum + 1) >> 1, 4).to_u64()
+            + LEVEL_OFFSET[shape][std.num.min(y, 4) * 5 + std.num.min(x, 4)].to_u64()
+    }
+    let d = if class == CLASS_H { s } else { 1 }
+    sum += std.num.min(v[2 * d], 3) + std.num.min(v[3 * d], 3) + std.num.min(v[4 * d], 3)
+    std.num.min((sum + 1) >> 1, 4).to_u64() + LINE_OFFSET[std.num.min(if class == CLASS_H { x } else { y }, 4)]
+}
+
+@inline
+@overflow(wrap)
+fn more_context(v: [u8], x: u64, y: u64, class: u64) -> u64 {
+    let s = LEVEL_STRIDE
+    let third = if class == CLASS_2D { v[s + 1] } else if class == CLASS_H { v[2 * s] } else { v[2] }
+    let sum = std.num.min((v[1] + v[s] + third + 1) >> 1, 6).to_u64()
+    if x + y == 0 { return sum }
+    let near = if class == CLASS_2D { x < 2 && y < 2 } else if class == CLASS_H { x == 0 } else { y == 0 }
+    sum + (if near { 7 } else { 14 })
+}
+
+// ---- signs and scaling ----
+
+/// How levels become coefficients: the steps of the first one and the others, a matrix of weights
+/// or none, and how far to shift.
+@derive(Copy)
+struct Scaling {
+    dc: u64 = 0
+    ac: u64 = 0
+    matrix: Option<u64> = .None
+    shift: u64 = 0
+    most: i32 = 0
+}
+
+fn Tile.scale_of(t: Tile, f: Frame, p: u64, tx: u64, kind: u64) -> Scaling {
+    let q = f.h.q_index(t.q, t.b.seg)
+    let dc = std.num.clamp(q + f.h.q_dc[p], 0, 255).to_u64()
+    let ac = std.num.clamp(q + f.h.q_ac[p], 0, 255).to_u64()
+    let area = 1u64 << (TXW[tx] + TXH[tx])
+    let out = Scaling { shift: count(area > 256, area > 1024), most: (1i32 << (7 + f.s.bits.to_i32())) - 1 }
+    out.dc = (if f.s.bits == 8 { DC_Q8[dc] } else { DC_Q10[dc] }).to_u64()
+    out.ac = (if f.s.bits == 8 { AC_Q8[ac] } else { AC_Q10[ac] }).to_u64()
+    let level = f.h.qm[p]
+    if level < 15 && !t.b.lossless && kind < IDTX { out.matrix = .Some((level * 2 + std.num.min(p, 1)) * 19 + tx) }
+    out
+}
+
+@derive(Copy)
+struct SignsRead {
+    /// The context these coefficients leave.
+    mark: u8 = 0
+    rows: u64 = 0
+    cols: u64 = 0
+}
+
+/// Reads the signs and the rest of the large levels, and stores the scaled coefficients. Leaves the
+/// levels at 0.
+@overflow(wrap)
+fn Tile.read_signs(mut t: Tile, f: Frame, scan: [u16], q: Scaling, chroma: u64, tx: u64, sign: u64) -> SignsRead {
+    let hl = std.num.min(TXH[tx], 5)
+    let h = 1u64 << hl
+    let out = SignsRead {}
+    let sum: u64 = 0
+    for i in 0..scan.len() {
+        let rc = scan[i].to_u64()
+        let x = rc >> hl
+        let y = rc & (h - 1)
+        let at = x * LEVEL_STRIDE + y
+        let level = t.level[at].to_u64()
+        if level == 0 { continue }
+        t.level[at] = 0
+        let minus = if i == 0 { t.sy.flag(CC_DC_SIGN + (chroma * 3 + sign) * 2) } else { t.sy.bit() == 1 }
+        if level > 14 { level += t.sy.golomb() }
+        if i == 0 { out.mark = if minus { 64 } else { 128 } }
+        level &= 0xfffff
+        sum += level
+        let step = if i == 0 { q.dc } else { q.ac }
+        if q.matrix is .Some(m) { step = (step * f.tools.matrices[m][rc].to_u64() + 16) >> 5 }
+        let v = (((level * step) & 0xffffff) >> q.shift).to_i32()
+        t.coef[rc] = if minus { std.num.max(-v, -q.most - 1) } else { std.num.min(v, q.most) }
+        out.rows = std.num.max(out.rows, y + 1)
+        out.cols = std.num.max(out.cols, x + 1)
+    }
+    out.mark |= std.num.min(sum, 63).to_u8()
+    out
+}
+
+/// A number whose length is given by the zeros in front of it. Damaged streams get at most 32.
+@overflow(wrap)
+fn Symbols.golomb(mut s: Symbols) -> u64 {
+    let n: u64 = 0
+    while n < 32 && s.bit() == 0 { n += 1 }
+    if n == 32 { return 0 }
+    let v: u64 = 1
+    for _ in 0..n { v = v << 1 | s.bit() }
+    v - 1
+}

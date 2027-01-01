@@ -1,0 +1,171 @@
+namespace hevcwrite
+
+/// A 4:2:0 picture of a moving scene; `scene` changes everything.
+fn test_picture(w: u64, h: u64, scene: u64, step: u64) -> Vec<u8> {
+    let out = test_plane(w, h, 5 + scene * 1000, step + scene * 31)
+    out.push_bytes(test_plane(w / 2, h / 2, 9 + scene * 1000, step))
+    out.push_bytes(test_plane(w / 2, h / 2, 11 + scene * 1000, step))
+    if scene == 1 { for i in 0..out.len() { out[i] = 255 - out[i] } }
+    out
+}
+
+/// Encodes `count` pictures with a new scene at `cut`, and says what is wrong with the stream. Also
+/// returns the number of key pictures and of bytes.
+fn test_run(move s: Settings, count: u64, cut: u64) -> (str, u64, u64) needs { std.tasks.Tasks } {
+    let (w, h) = (s.width, s.height)
+    s.proof = true
+    let packets: Vec<Packet> = []
+    try {
+        let e = Encoder.new(move s)?
+        for i in 0..count {
+            let scene: u64 = if i >= cut { 1 } else { 0 }
+            for p in move e.push(test_picture(w, h, scene, i), i.to_i64() * 40)? { packets.push(move p) }
+        }
+        for p in move e.finish() { packets.push(move p) }
+    } catch { Error { reason } => { return (reason, 0, 0) } }
+    let data: Vec<u8> = []
+    let want: Vec<Vec<u8>> = []
+    for _ in 0..count { want.push([]) }
+    let keys: u64 = 0
+    if packets.len() != count { return ("${packets.len()} packets", 0, 0) }
+    for p in packets {
+        push_all(mut data, p.data)
+        if p.key { keys += 1 }
+        want[p.time.to_u64() / 40] = p.shown.clone()
+    }
+    let told = test_decode(data, want)
+    (told, keys, data.len())
+}
+
+test "the encoder makes streams that decode to its pictures" {
+    provide { std.tasks.PoolTasks } {
+        let (told, keys, _) = test_run(Settings { width: 98, height: 66 }, 30, 13)
+        assert told == ""
+        assert keys == 2
+        let (told, keys, _) = test_run(Settings { width: 64, height: 64, quality: .Fixed(30), gop: 5, preset: "ultrafast" }, 12, 100)
+        assert told == ""
+        assert keys == 3
+        let (told, _, _) = test_run(Settings { width: 64, height: 48, bframes: .Some(0), preset: "slow" }, 3, 100)
+        assert told == ""
+        let (told, _, _) = test_run(Settings { width: 16, height: 16 }, 1, 100)
+        assert told == ""
+    }
+}
+
+test "a bit rate is met" {
+    provide { std.tasks.PoolTasks } {
+        let (told, _, bytes) = test_run(Settings { width: 176, height: 144, quality: .Average(200000), preset: "veryfast" }, 100, 1000)
+        assert told == ""
+        // Four seconds at 25 kB/s.
+        assert bytes > 75000
+        assert bytes < 125000
+    }
+}
+
+/// The sizes in bits of the packets of `count` pictures with a scene change at `cut`, then the log.
+fn test_sizes(move s: Settings, count: u64, cut: u64) -> (Vec<f64>, str) needs { std.tasks.Tasks } fails { Error } {
+    let (w, h) = (s.width, s.height)
+    let e = Encoder.new(move s)?
+    let out: Vec<f64> = []
+    for i in 0..count {
+        for p in e.push(test_picture(w, h, if i >= cut { 1 } else { 0 }, i), i.to_i64())? { out.push((p.data.len() * 8).to_f64()) }
+    }
+    for p in e.finish() { out.push((p.data.len() * 8).to_f64()) }
+    (out, e.pass_log())
+}
+
+test "no picture takes more than the buffer of the decoder has" {
+    provide { std.tasks.PoolTasks } {
+        for (quality, row) in [(Quality.Factor(12.0), 4u64), (.Factor(20.0), 0), (.Average(300000), 4)] {
+            let s = Settings { width: 176, height: 144, quality, bframes: .Some(row), peak: 300000, buffer: 150000, preset: "veryfast" }
+            let (sizes, _) = test_sizes(move s, 60, 33)?
+            let t = Tank.make(150000, 300000, 25.0)
+            let (least, _) = t.after(sizes)
+            assert least >= 0.0
+            // The rate is used, not only kept.
+            let sum = 0.0
+            for b in sizes { sum += b }
+            assert sum > 300000.0
+        }
+    }
+}
+
+test "a picture that does not fit is coded again and still decodes" {
+    provide { std.tasks.PoolTasks } {
+        let s = Settings { width: 176, height: 144, quality: .Factor(8.0), peak: 200000, buffer: 60000, preset: "fast" }
+        let (told, keys, _) = test_run(move s, 24, 11)
+        assert told == ""
+        assert keys == 2
+    }
+}
+
+/// Settings for 200 kilobits a second that follow the log `plan`, or start afresh without one.
+fn test_ask(plan: str) -> Settings {
+    Settings { width: 176, height: 144, quality: .Average(200000), preset: "veryfast", plan: plan.clone() }
+}
+
+test "a second pass spreads the bits over the whole stream" {
+    provide { std.tasks.PoolTasks } {
+        let (_, log) = test_sizes(test_ask(""), 100, 50)?
+        let (sizes, _) = test_sizes(test_ask(log), 100, 50)?
+        let sum = 0.0
+        for b in sizes { sum += b }
+        // Four seconds.
+        assert sum > 760000.0
+        assert sum < 840000.0
+        let more = match try test_sizes(test_ask(log), 101, 50) { .Ok(_) => "", .Err(Error { reason }) => reason }
+        assert more == "there are more pictures than in the first pass"
+        for bad in ["x", "bmpeg-hevc-pass 1 176x144", "bmpeg-hevc-pass 1 176x144\nx\n", "bmpeg-hevc-pass 1 64x64\n5\n",
+            "bmpeg-hevc-pass 1 176x144\n99999999999999999\n", "bmpeg-hevc-pass 1 176x144\n-1\n"] {
+            let taken = match try Encoder.new(test_ask(bad)) { .Ok(_) => true, .Err(_) => false }
+            assert !taken
+        }
+    }
+}
+
+test "tuned for no latency, every picture comes out at once" {
+    provide { std.tasks.PoolTasks } {
+        let e = Encoder.new(Settings { width: 64, height: 64, tune: "zerolatency" })?
+        for i in 0..5u64 {
+            let made = e.push(test_picture(64, 64, 0, i), i.to_i64())?
+            assert made.len() == 1
+            assert made[0].time == i.to_i64()
+        }
+        assert e.finish().is_empty()
+        let (told, _, _) = test_run(Settings { width: 98, height: 66, tune: "zerolatency" }, 8, 4)
+        assert told == ""
+        let (told, _, _) = test_run(Settings { width: 98, height: 66, tune: "psnr" }, 8, 4)
+        assert told == ""
+    }
+}
+
+test "a level is written if the video fits" {
+    // 640x360 at 25 pictures a second needs level 2.1.
+    let s = test_shape(640, 360)
+    assert level_for(s, 0)? == 63
+    assert level_for(s, 153)? == 153
+    for bad in [60u64, 64, 200] {
+        let taken = match try level_for(s, bad) { .Ok(_) => true, .Err(_) => false }
+        assert !taken
+    }
+}
+
+test "settings that cannot be coded are refused" {
+    let wrong = [
+        Settings { width: 15, height: 64 }, Settings { width: 65, height: 64 }, Settings { width: 9000, height: 64 },
+        Settings { width: 64, height: 64, rate_num: 0 }, Settings { width: 64, height: 64, preset: "fastest" },
+        Settings { width: 64, height: 64, quality: .Fixed(52) }, Settings { width: 64, height: 64, quality: .Factor(-1.0) },
+        Settings { width: 64, height: 64, quality: .Average(5) }, Settings { width: 64, height: 64, gop: 0 },
+        Settings { width: 64, height: 64, bframes: .Some(17) }, Settings { width: 64, height: 64, tune: "grain" },
+        Settings { width: 64, height: 64, peak: 100000 }, Settings { width: 64, height: 64, buffer: 100000 },
+        Settings { width: 64, height: 64, peak: 100000, buffer: 100000, quality: .Fixed(30) },
+        Settings { width: 64, height: 64, peak: 100000, buffer: 3000 },
+        Settings { width: 64, height: 64, peak: 100000, buffer: 100000, quality: .Average(200000) },
+        Settings { width: 64, height: 64, level: 31 }, Settings { width: 1920, height: 1080, level: 93 },
+        Settings { width: 64, height: 64, plan: "bmpeg-hevc-pass 1 64x64\n5\n" }
+    ]
+    for s in move wrong {
+        let taken = match try Encoder.new(move s) { .Ok(_) => true, .Err(_) => false }
+        assert !taken
+    }
+}

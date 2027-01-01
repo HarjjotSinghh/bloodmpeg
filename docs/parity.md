@@ -19,42 +19,53 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out. 5.1 Opus files are not read |
 | MPEG-TS output | done | `e2e.py` streaming | |
 | MPEG-TS input | done | `ts_input.py`, `large_ts.py` | Files of any size and stdin. Time stamps that go back are refused |
-| HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 do not go to MP4 |
+| HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 also go to MP4 |
 | WebM with VP9, AV1 and Opus | partial | `new_video.py`, `webm_audio.py` | Opt-in, needs codec libraries |
-| AVI input and output | partial | `avi.py` | Up to 256 MiB. Output needs a constant frame rate and takes H.264 or MJPEG without B-frames, with PCM or MP3 |
-| FLV, Ogg video | missing | | |
-| PNG, JPEG, BMP and PPM, single and numbered | partial | `images.py` | Even sizes from 16 to 4096, BT.601. JPEG is within 0.75 dB of FFmpeg |
-| GIF | partial | `images.py` | Output only |
+| AVI input and output | partial | `avi.py` | Files of any size as input. Output holds H.264 or MJPEG, with B-frames, and PCM, MP3, AC-3 or AAC. H.264 output is limited to 256 MiB |
+| FLV input and output | partial | `flv.py` | H.264, HEVC, AAC and MP3, copied or converted, also through pipes. Output always holds video. No live output over the network |
+| Ogg video input | partial | `ogv.py` | Theora in `.ogv` files, 4:2:0 with even sizes, with Vorbis sound. Up to 256 MiB. No copy and no output |
+| PNG, JPEG, BMP, PPM, PGM and PAM, single and numbered | partial | `images.py` | Any size, 16 bits and transparency between lossless pictures. Video and JPEG need even sizes from 16 to 4096. JPEG is within 0.75 dB of FFmpeg |
+| TIFF and WebP input | partial | `images.py` | TIFF raw, PackBits, LZW and Deflate. WebP lossless only, no animation |
+| GIF input and output | partial | `gif_input.py`, `images.py` | `-ss` and `-t` apply before `fps` filters |
 
 ## Streaming
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| HLS output | done | `e2e.py` streaming, `hls_fmp4.py` | EVENT, VOD and sliding playlists. No master playlist with several variants |
+| HLS output | done | `e2e.py` streaming, `hls_fmp4.py` | EVENT, VOD and sliding playlists, AES-128, one file, append and sound alone. No encrypted fragmented MP4 |
 | HLS input, finished and live | done | `workflows.py`, `live_hls.py` | |
-| HLS master playlists | partial | `hls_master.py`, `hls_fmp4.py` | One separate audio rendition is read, none is written |
+| HLS master playlists | done | `hls_master.py`, `hls_fmp4.py` | Several variants and groups of sound, read and written |
 | HLS discontinuities, AES-128, byte ranges | done | `hls_master.py` | The joined timeline is continuous and differs from FFmpeg's |
-| HLS with fragmented MP4 segments | partial | `hls_fmp4.py` | Input up to 256 MiB, with one initialization segment |
-| DASH, RTMP, RTSP, SRT, UDP | missing | | |
+| HLS with fragmented MP4 segments | done | `hls_fmp4.py`, `large_ts.py` | A new initialization section has to describe the same tracks |
+| DASH output | partial | `dash.py` | Static manifests. H.264 and HEVC video. No Opus, VP9 or AV1 |
+| DASH input | partial | `dash.py` | One static period with MP4 segments and one stream of video, without encryption |
+| MPEG-TS over UDP, RTP and TCP | partial | `net_streams.py` | An output is made in full before it is sent. No RTCP |
+| RTMP, RTSP, SRT | missing | | |
 
 ## Video codecs
 
 | Feature | State | Test | Limit or note |
 |---|---|---|---|
-| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping, scaling matrices, long-term references, order count types 0 to 2, frame number gaps and lossless 4:2:0 work. No PAFF, MBAFF, 10-bit, 4:2:2 or 4:4:4. About as fast as one-thread FFmpeg when using 4 threads. 2.5 to 3.3 times slower than FFmpeg on all threads at 720p and above |
-| H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | Smaller files than x264 at equal PSNR for the same preset name: 4% at medium, 11% at veryfast, on seven clips. 4 to 5 times slower than x264 at 720p. 8-bit 4:2:0 progressive only |
+| H.264 decoding, 8-bit progressive | partial | `h264_streams.py`, `e2e.py` advanced | Slices, cropping, scaling matrices, long-term references, order count types 0 to 2, frame number gaps and lossless 4:2:0 work. Damaged pictures are refused. About as fast as one-thread FFmpeg when using 4 threads. 2.5 to 3.3 times slower than FFmpeg on all threads at 720p and above |
+| H.264 decoding, interlaced (PAFF and MBAFF) | done | `h264_interlaced.py` | Field pairs, single fields and frames that mix both, also with 10 bits |
+| H.264 decoding, High 10, 4:2:2 and 4:4:4 | partial | `h264_interlaced.py` | Exact in Y4M output. Other outputs convert to 8-bit 4:2:0, which is close to swscale but not equal. No depth above 10 bits and no unequal luma and chroma depth |
+| H.264 encoding with CRF, presets, B-frames and CABAC | partial | `h264_encode.py`, `e2e.py` rate_control | File size is about level with x264 at equal PSNR for the same preset name: 13% smaller to 7% larger on three 720p clips. The same CRF number does not give the same quality as x264. 2 to 10 times slower than x264 at 720p, and slower still on noisy video with ultrafast. 8-bit 4:2:0 progressive only |
 | `-maxrate` and `-bufsize` | done | `h264_encode.py` | Native H.264 with CABAC |
 | Two passes with `-pass` and `-passlogfile` | done | `h264_encode.py` | Native H.264 with CABAC. The log is not x264's |
 | HEVC decoding, 8-bit 4:2:0 | done | `hevc_decode.py`, `hevc_inter.py` | Intra, P and B pictures |
 | HEVC Main 10 decoding | done | `hevc_main10.py` | 4:2:0. Stays 10-bit in Y4M, becomes 8-bit for filters and encoders |
-| HEVC encoding | partial | `encode_next.py` | macOS only, not verified on Linux |
-| VP9 and AV1 | partial | `new_video.py`, `encode_next.py` | Opt-in, through C libraries |
+| HEVC encoding | partial | `hevc_encode.py` | Main profile, 8-bit 4:2:0, with CRF, QP, average bitrate, rate limits, two passes, levels and ten presets. No 10-bit or HRD parameters. About 2 to 4 times slower than x265 at 720p |
+| AV1 decoding | partial | `av1_decode.py` | 8 and 10-bit 4:2:0 with film grain, from IVF, WebM, MKV, MP4 and MOV, every picture equal to dav1d's. No 12-bit, monochrome, 4:2:2, 4:4:4 or spatial layers, and no `-c:v copy` from MP4. Slower than FFmpeg |
+| AV1 encoding | partial | `encode_next.py` | Opt-in, through SVT-AV1 |
+| VP9 decoding | partial | `vp9_decode.py` | Profiles 0 to 3 from IVF, WebM and MKV, every picture equal to FFmpeg's. 4:2:2, 4:4:0 and 4:4:4 only to Y4M, no picture size that changes, and not from MP4 |
+| VP9 encoding | partial | `new_video.py`, `encode_next.py` | Opt-in, through libvpx |
 | FFV1 | done | `e2e.py` video | |
-| MJPEG decoding and encoding | partial | `mjpeg.py` | In AVI and MOV. Always limited range. 4:2:2 and 4:4:4 chroma is averaged to 4:2:0. Slower than FFmpeg |
-| MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0, in elementary and program streams. No D pictures or scalable streams |
-| MPEG-4 Part 2 decoding | partial | `mpeg4.py` | Xvid and DivX in AVI and MP4. No global motion compensation |
-| ProRes 422 decoding | partial | `prores.py` | All 422 profiles, 8-bit 4:2:0 for encoders or 10-bit Y4M. No 4444 |
-| MPEG-2, MPEG-4 Part 2 and ProRes encoding | missing | | |
+| MJPEG decoding and encoding | partial | `mjpeg.py` | In AVI, MOV and MKV, with progressive pictures. Always limited range. 4:2:2 and 4:4:4 chroma stays in Y4M and is averaged to 4:2:0 for encoders |
+| MPEG-1 and MPEG-2 decoding | partial | `mpeg2.py` | 4:2:0 and 4:2:2 with D pictures, in elementary, program and transport streams and MKV. No scalable streams. AC-3 in program streams is refused. Slower than FFmpeg |
+| MPEG-4 Part 2 decoding | partial | `mpeg4.py` | Xvid and DivX in AVI, MP4 and MKV, with global motion, data partitions and short headers. Slower than FFmpeg |
+| ProRes decoding | partial | `prores.py` | All 422 profiles and 4444 with alpha, 8-bit 4:2:0 for encoders or full depth in Y4M |
+| MPEG-1, MPEG-2 and MPEG-4 Part 2 encoding | partial | `mpeg2_encode.py`, `mpeg4_encode.py` | 8-bit 4:2:0 with B pictures, `-q:v`, `-b:v` and `-maxrate`. Progressive only, no quarter samples. Smaller files than FFmpeg at equal PSNR, but about 3 times slower |
+| ProRes encoding | partial | `prores_encode.py` | 422 Proxy, LT, Standard and HQ in MOV. No 4444. 10-bit only from ProRes or HEVC Main 10 without filters |
 
 ## Audio codecs
 
@@ -66,10 +77,12 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MP3 and Opus | done | `audio_expansion.py` | Through C libraries |
 | 24-bit, 32-bit and float WAV, 24-bit FLAC, 5.1 | done | `audio_formats.py` | 32-bit samples become 24-bit in FLAC |
 | HE-AAC v1 and v2 decoding | partial | `he_aac.py` | Tested with generated streams only. Not in MKV. No copy to MP4 or M4A |
-| AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 without 7.1 extension streams, spectral extension or adaptive hybrid transform |
-| Vorbis decoding | partial | `vorbis.py` | Ogg up to 256 MiB, one stream per file. No floor type 0 |
+| AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 with spectral extension, without 7.1 extension streams, enhanced coupling or adaptive hybrid transform |
+| Vorbis decoding | done | `vorbis.py` | Ogg up to 256 MiB, with chained streams and both floor types |
+| MP1 and MP2 files as input | done | `mp2.py` | Same samples as FFmpeg |
 | ALAC decoding and encoding | done | `alac.py` | Bit exact, in M4A up to 256 MiB |
-| AC-3 and Vorbis encoding | missing | | |
+| AC-3 and MP2 encoding | done | `ac3_encode.py`, `mp2.py` | To raw files, MP4, MOV, MKV and MPEG-TS. Not to MPEG program streams |
+| Vorbis encoding | partial | `vorbis_encode.py` | To Ogg, MKV and WebM. 5.1 at low quality has more noise than libvorbis |
 
 ## Filters
 
@@ -84,13 +97,15 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | amix | done | `mixing.py`, `graphs.py` | Also next to pictures in one graph |
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |
 | fps, setpts, fade, trim | partial | `timing_filters.py`, `graphs.py` | In `-vf` and in graphs. Fades to black, or in alpha |
-| xfade and acrossfade | partial | `xfade.py` | 12 of the transitions. Chroma within 2 levels |
+| xfade and acrossfade | done | `xfade.py` | Every transition and `custom` expressions. Pictures equal FFmpeg |
 | reverse, loop, tpad, select, tile, zoompan | done | `xfade.py` | A graph holds up to 1 GiB of pictures |
 | curves, colorchannelmixer, vignette, hqdn3d | done | `more_filters.py`, `xfade.py` | Within a few levels, as they work on RGB in FFmpeg |
 | rotate | partial | `more_filters.py`, `graphs.py` | No transparent `fillcolor` |
-| yadif | partial | `more_filters.py` | Progressive pictures pass through. Interlaced pictures are not supported |
+| yadif, bwdif, interlace, tinterlace, setfield, fieldorder | done | `interlace.py` | Exact on yuv420p |
+| framerate, thumbnail | done | `rate_filters.py` | Exact on yuv420p |
+| minterpolate | partial | `rate_filters.py` | `mi_mode=dup` and `blend`. No motion search |
 | hue, gblur, unsharp, lutyuv | done | `timing_filters.py` | Exact on yuv420p |
-| drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Not in `-filter_complex`. Clips, blur, rotation, karaoke and drawings in ASS are left out with a warning |
+| drawtext, subtitles, ass | partial | `draw_text.py`, `ass_subtitles.py`, `graph_text.py` | TrueType fonts, without hinting, ligatures or right-to-left text. Clips, blur, rotation, karaoke and drawings in ASS are left out with a warning |
 | adelay, atrim, pan, equalizer, bass, treble, silencedetect | done | `audio_filters.py` | |
 | loudnorm, atempo, acompressor, dynaudnorm, agate, alimiter | done | `audio_dynamics.py` | Within 1 step of FFmpeg. loudnorm away from 192 kHz is within 0.1 LU |
 | silenceremove, aecho, channelmap, volumedetect, ebur128 | done | `audio_dynamics.py` | |

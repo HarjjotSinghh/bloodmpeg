@@ -1,0 +1,223 @@
+namespace avc
+
+// Scans, scaling and inverse transforms of the general decoder (8.5). Blocks are in raster order.
+// Broken streams can hold huge levels, so the arithmetic wraps.
+
+/// The raster position of each level of a 4x4 block, zigzag for frames and the other for fields.
+const BROAD_FRAME4: [u8; 16] = [
+    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15
+]
+const BROAD_FIELD4: [u8; 16] = [
+    0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15
+]
+/// The same for 8x8 blocks.
+const BROAD_FRAME8: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+const BROAD_FIELD8: [u8; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3,
+    18, 41, 49, 57, 26, 11, 4, 19, 34, 42, 50, 58, 27, 12, 5, 20,
+    35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37,
+    45, 53, 61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63
+]
+
+/// The factors of the 4x4 lists and of the 8x8 lists: by list, QP % 6 and raster position.
+/// `weights` holds the scaling lists in zigzag order, or nothing when they are all flat.
+fn broad_factors(weights: [i64]) -> (Vec<i32>, Vec<i32>) {
+    let four = Vec.filled<i32>(6 * 96, 0)
+    let eight = Vec.filled<i32>(6 * 384, 0)
+    for list in 0..6u64 { for m in 0..6u64 {
+        for k in 0..16u64 {
+            let place = BROAD_FRAME4[k].to_u64()
+            let weight = if weights.is_empty() { 16i32 } else { weights[list * 16 + k].to_i32() }
+            four[list * 96 + m * 16 + place] = weight * FACTORS[m * 3 + place % 4 % 2 + place / 4 % 2]
+        }
+        for k in 0..64u64 {
+            let place = BROAD_FRAME8[k].to_u64()
+            let from = 96 + list * 64 + k
+            // Without 4:4:4 chroma only the first two lists exist.
+            let weight = if from < weights.len() { weights[from].to_i32() } else { 16i32 }
+            eight[list * 384 + m * 64 + place] = weight * FACTORS8[m * 6 + KIND8[place / 8 % 4 * 4 + place % 4]]
+        }
+    } }
+    (four, eight)
+}
+
+/// One level of a 4x4 block scaled by its factor, at QP `qp` with the offset of deep samples.
+@overflow(wrap)
+@inline
+fn broad_scale4(level: i32, factor: i32, qp: i64) -> i32 { (((level * factor) << (qp / 6).to_i32()) + 8) >> 4 }
+
+@overflow(wrap)
+@inline
+fn broad_scale8(level: i32, factor: i32, qp: i64) -> i32 { (((level * factor) << (qp / 6).to_i32()) + 32) >> 6 }
+
+/// The 4x4 DC levels of an Intra_16x16 component, in raster order, to scaled DC coefficients.
+@overflow(wrap)
+fn broad_luma_dc(mut c: [i32; 16], factor: i32, qp: i64) {
+    for pass in 0..2u64 {
+        let (along, over) = if pass == 0 { (1u64, 4u64) } else { (4u64, 1u64) }
+        for i in 0..4u64 {
+            let at = i * over
+            let a = c[at] + c[at + along]
+            let b = c[at] - c[at + along]
+            let d = c[at + 2 * along] + c[at + 3 * along]
+            let e = c[at + 2 * along] - c[at + 3 * along]
+            c[at] = a + d
+            c[at + along] = a - d
+            c[at + 2 * along] = b - e
+            c[at + 3 * along] = b + e
+        }
+    }
+    for i in 0..16u64 { c[i] = (((c[i] * factor) << (qp / 6).to_i32()) + 32) >> 6 }
+}
+
+/// The four DC levels of a 4:2:0 chroma component.
+@overflow(wrap)
+fn broad_chroma_dc(mut c: [i32; 16], factor: i32, qp: i64) {
+    let (a, b, d, e) = (c[0] + c[1], c[0] - c[1], c[2] + c[3], c[2] - c[3])
+    let sums = [a + d, b + e, a - d, b - e]
+    for i in 0..4u64 { c[i] = ((sums[i] * factor) << (qp / 6).to_i32()) >> 5 }
+}
+
+/// The eight DC levels of a 4:2:2 chroma component, as two columns and four rows. `qp` has the 3
+/// that this transform adds.
+@overflow(wrap)
+fn broad_chroma_dc8(mut c: [i32; 16], factor: i32, qp: i64) {
+    for x in 0..2u64 {
+        let (a, b, d, e) = (c[x], c[x + 2], c[x + 4], c[x + 6])
+        c[x] = a + b + d + e
+        c[x + 2] = a + b - d - e
+        c[x + 4] = a - b - d + e
+        c[x + 6] = a - b + d - e
+    }
+    for y in 0..4u64 {
+        let (a, b) = (c[y * 2], c[y * 2 + 1])
+        c[y * 2] = (((a + b) * factor << (qp / 6).to_i32()) + 32) >> 6
+        c[y * 2 + 1] = (((a - b) * factor << (qp / 6).to_i32()) + 32) >> 6
+    }
+}
+
+/// Adds the inverse transform of the 4x4 block `c` to the samples at `at` and clears the block.
+@overflow(wrap)
+fn broad_add4(mut plane: [u16], at: u64, stride: u64, mut c: [i32], max: i32) {
+    if broad_empty(c, 16) { return }
+    for i in 0..4u64 {
+        let k = i * 4
+        let (a, b) = (c[k] + c[k + 2], c[k] - c[k + 2])
+        let (d, e) = ((c[k + 1] >> 1) - c[k + 3], c[k + 1] + (c[k + 3] >> 1))
+        c[k] = a + e
+        c[k + 1] = b + d
+        c[k + 2] = b - d
+        c[k + 3] = a - e
+    }
+    for k in 0..4u64 {
+        let (a, b) = (c[k] + c[k + 8], c[k] - c[k + 8])
+        let (d, e) = ((c[k + 4] >> 1) - c[k + 12], c[k + 4] + (c[k + 12] >> 1))
+        c[k] = a + e
+        c[k + 4] = b + d
+        c[k + 8] = b - d
+        c[k + 12] = a - e
+    }
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let to = at + y * stride + x
+            plane[to] = std.num.clamp(plane[to].to_i32() + ((c[y * 4 + x] + 32) >> 6), 0, max).to_u16()
+            c[y * 4 + x] = 0
+        }
+    }
+}
+
+/// The same for an 8x8 block.
+@overflow(wrap)
+fn broad_add8(mut plane: [u16], at: u64, stride: u64, mut c: [i32], max: i32) {
+    if broad_empty(c, 64) { return }
+    for i in 0..8u64 { broad_line8(mut c, i * 8, 1) }
+    for i in 0..8u64 { broad_line8(mut c, i, 8) }
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let to = at + y * stride + x
+            plane[to] = std.num.clamp(plane[to].to_i32() + ((c[y * 8 + x] + 32) >> 6), 0, max).to_u16()
+            c[y * 8 + x] = 0
+        }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn broad_line8(mut c: [i32], k: u64, s: u64) {
+    let (c0, c1, c2, c3) = (c[k], c[k + s], c[k + 2 * s], c[k + 3 * s])
+    let (c4, c5, c6, c7) = (c[k + 4 * s], c[k + 5 * s], c[k + 6 * s], c[k + 7 * s])
+    let a0 = c0 + c4
+    let a2 = c0 - c4
+    let a4 = (c2 >> 1) - c6
+    let a6 = (c6 >> 1) + c2
+    let b0 = a0 + a6
+    let b2 = a2 + a4
+    let b4 = a2 - a4
+    let b6 = a0 - a6
+    let a1 = c5 - c3 - c7 - (c7 >> 1)
+    let a3 = c1 + c7 - c3 - (c3 >> 1)
+    let a5 = c7 - c1 + c5 + (c5 >> 1)
+    let a7 = c3 + c5 + c1 + (c1 >> 1)
+    let b1 = (a7 >> 2) + a1
+    let b3 = a3 + (a5 >> 2)
+    let b5 = (a3 >> 2) - a5
+    let b7 = a7 - (a1 >> 2)
+    c[k] = b0 + b7
+    c[k + s] = b2 + b5
+    c[k + 2 * s] = b4 + b3
+    c[k + 3 * s] = b6 + b1
+    c[k + 4 * s] = b6 - b1
+    c[k + 5 * s] = b4 - b3
+    c[k + 6 * s] = b2 - b5
+    c[k + 7 * s] = b0 - b7
+}
+
+@inline
+priv fn broad_empty(c: [i32], count: u64) -> bool {
+    let any: i32 = 0
+    for i in 0..count { any |= c[i] }
+    any == 0
+}
+
+/// Adds a lossless block of `size` by `size` differences and clears it. `along` is 1 when each
+/// difference is to the sample to the left (horizontal prediction), 2 when it is to the sample
+/// above, and 0 when it is to the predicted sample.
+@overflow(wrap)
+fn broad_add_plain(mut plane: [u16], at: u64, stride: u64, mut c: [i32], size: u64, along: u64, max: i32) {
+    for y in 0..size { for x in 0..size {
+        if along == 1 && x > 0 { c[y * size + x] += c[y * size + x - 1] }
+        if along == 2 && y > 0 { c[y * size + x] += c[y * size + x - size] }
+    } }
+    for y in 0..size { for x in 0..size {
+        let to = at + y * stride + x
+        plane[to] = ((plane[to].to_i32() + c[y * size + x]) & max).to_u16()
+        c[y * size + x] = 0
+    } }
+}
+
+/// Chains the differences of a lossless macroblock over its whole width or height, before
+/// `broad_add_plain` adds them. Its 4x4 blocks are `across` to a row and `down` to a column.
+/// `spot` gives the place of each block in `c`.
+@overflow(wrap)
+fn broad_chain(mut c: [i32], spot: [u8], across: u64, down: u64, along: u64) {
+    for i in 0..across * down {
+        let to = spot[i].to_u64() * 16
+        if along == 1 && i % across > 0 {
+            let from = spot[i - 1].to_u64() * 16
+            for y in 0..4u64 { c[to + y * 4] += c[from + y * 4 + 3] }
+        }
+        if along == 2 && i >= across {
+            let from = spot[i - across].to_u64() * 16
+            for x in 0..4u64 { c[to + x] += c[from + 12 + x] }
+        }
+        for k in 0..16u64 {
+            if along == 1 && k % 4 > 0 { c[to + k] += c[to + k - 1] }
+            if along == 2 && k >= 4 { c[to + k] += c[to + k - 4] }
+        }
+    }
+}

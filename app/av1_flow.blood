@@ -1,0 +1,245 @@
+namespace app
+
+// AV1 from IVF, WebM, Matroska and MP4 through the filters and encoders, one picture at a time. Each road
+// in becomes an `Av1Flow`: temporal units, each with the time its picture shows. The decoder in Blood
+// runs a few pictures ahead of the shared `Sink`, so only the coded input, the encoded output, those
+// pictures and the decoder's own are in memory.
+//
+// 10-bit video is converted to 8 bits for the filters and encoders. Only Y4M output without filters
+// keeps 10 bits.
+//
+// Limits: main profile 4:2:0 with 8 or 10 bits, one picture size, 256 MiB of coded input, 4000000
+// frames.
+
+const AV1_FLOW_FRAMES: u64 = 4000000
+/// The codec name of AV1 in Matroska.
+const AV1_MKV: str = "V_AV1"
+
+/// Coded AV1 with the time of each picture.
+struct Av1Flow {
+    /// Sequence headers that stand outside the units.
+    config: Vec<u8> = []
+    data: Vec<u8> = []
+    /// Where each temporal unit starts and ends in `data`.
+    units: Vec<[u64; 2]> = []
+    /// When each unit shows, in nanoseconds. Empty for `rate_num / rate_den` frames per second. One more
+    /// time than there are units says when the video ends.
+    times: Vec<u64> = []
+    rate_num: u64 = 25
+    rate_den: u64 = 1
+    /// The usual duration of a frame.
+    frame_ns: u64 = 40000000
+    /// So many units at the start are decoded for the ones after them and do not show.
+    hidden: u64 = 0
+    /// The display matrix that turns the pictures, or empty.
+    matrix: Vec<u8> = []
+}
+
+/// When unit `i` shows. One past the last unit is the end of the video.
+priv fn Av1Flow.time(f: Av1Flow, i: u64) -> u64 {
+    if i < f.times.len() { return f.times[i] }
+    if !f.times.is_empty() { return f.times[f.times.len() - 1] + f.frame_ns }
+    let ticks = i * f.rate_den
+    ticks / f.rate_num * 1000000000 + (ticks % f.rate_num * 1000000000 + f.rate_num / 2) / f.rate_num
+}
+
+/// Whether an IVF file holds AV1.
+fn av1_is_ivf(data: [u8]) -> bool { data.len() >= 32 && std.bytes.eq(data[8..12], "AV01") }
+
+/// Converts an AV1 IVF file, which must run at one frame rate, with the audio in `extra`.
+fn av1_flow_ivf(move data: Vec<u8>, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, mp4write.Error, std.sys.IoError } {
+    let flow = Av1Flow {}
+    try {
+        let ivf = av1dec.read_ivf(data)?
+        let rate = av1dec.frame_rate(ivf)?
+        flow.rate_num = rate.num
+        flow.rate_den = rate.den
+        flow.units = [[p.from, p.to] for p in ivf.packets]
+    } catch { av1dec.Error { reason } => fail Problem { message: "AV1: $reason" } }
+    flow.data = move data
+    flow.frame_ns = flow.time(1)
+    av1_flow_run(flow, o, select_audio(o, .None, move extra)?)?
+}
+
+/// Converts the AV1 track `v` of a Matroska file with the audio that `o` picks, or `extra`.
+fn av1_flow_mkv(m: mkvread.Mkv, v: u64, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, mp4write.Error, std.sys.IoError } {
+    let t = m.tracks[v]
+    if t.frames.is_empty() { fail Problem { message: "no video frames" } }
+    if !t.projection.is_empty() { fail Problem { message: "rotated or transformed video" } }
+    if t.private.len() < 4 || t.private[0] != 0x81 { fail Problem { message: "AV1 track without a decoder configuration" } }
+    if mkv_bytes(m, v) > LIMIT { fail Problem { message: "Matroska packets exceed 256 MiB" } }
+    let a: Option<u64> = if o.no_audio || extra.is_some() { .None } else { mkv_pick_one(m, o)? }
+    let source: Option<mp4read.Audio> = .None
+    if a is .Some(i) { source = .Some(mkv_audio(m, i)?) }
+    let audio = select_audio(o, source.take(), move extra)?
+    let times = [mkv_ms(f.time_ns) for f in t.frames]
+    let flow = Av1Flow { config: t.private[4..].to_vec(), frame_ns: mkv_frame_ns(t, times) }
+    let packets = try { m.packets(v)? } catch {
+        mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    for i in 0..packets.len() {
+        if i > 0 && times[i] <= times[i - 1] { fail Problem { message: "AV1 timestamps must increase" } }
+        flow.times.push(times[i] * 1000000)
+        let start = flow.data.len()
+        flow.data.push_bytes(packets[i])
+        flow.units.push([start, flow.data.len()])
+        packets[i] = []
+    }
+    av1_flow_run(flow, o, move audio)?
+}
+
+/// The units of an `Av1Flow` on their way through the decoder.
+struct Av1Pump {
+    decoder: av1dec.Decoder
+    /// The next unit to decode.
+    next: u64
+}
+
+/// The picture of the next unit, or `.None` after the last one.
+priv fn Av1Pump.picture(mut p: Av1Pump, flow: Av1Flow) -> Option<av1dec.Picture> needs { std.tasks.Tasks } fails { Problem } {
+    if p.next >= flow.units.len() { return .None }
+    let i = p.next
+    p.next += 1
+    let unit = flow.units[i]
+    try { p.decoder.unit(flow.data[unit[0]..unit[1]], i)? }
+    catch { av1dec.Error { reason } => fail Problem { message: "AV1: $reason" } }
+    let .Some(shown) = p.decoder.take() else { fail Problem { message: "AV1: unit $i shows no picture" } }
+    if p.decoder.take() is .Some(_) { fail Problem { message: "AV1: unit $i shows more than one picture" } }
+    .Some(move shown)
+}
+
+/// The unit to start at so that every picture from `start` on is decoded: the last one that shows no
+/// later and needs nothing before it.
+priv fn av1_flow_first(flow: Av1Flow, start: u64) -> u64 {
+    let best: u64 = 0
+    for i in 0..flow.units.len() {
+        if flow.time(i) > start { break }
+        if av1dec.starts(flow.data[flow.units[i][0]..flow.units[i][1]]) { best = i }
+    }
+    best
+}
+
+/// Decodes `flow`, filters and encodes the pictures and gives the finished file.
+fn av1_flow_run(flow: Av1Flow, o: Options, move audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    if flow.units.len() > AV1_FLOW_FRAMES { fail Problem { message: "AV1: more than 4000000 frames" } }
+    let pump = Av1Pump { decoder: av1dec.Decoder.new(), next: av1_flow_first(flow, o.start_ns) }
+    try { pump.decoder.unit(flow.config, 0)? } catch { av1dec.Error { reason } => fail Problem { message: "AV1: $reason" } }
+    let .Some(first) = pump.picture(flow)? else { fail Problem { message: "AV1: no pictures" } }
+    let src = geometry(first.width, first.height)?
+    let turn = turn_plan(flow.matrix, src)?
+    if first.bits > 8 && o.format == "y4m" && o.spec.is_empty() && o.graph.is_empty() && turn.filters.is_empty() {
+        return av1_flow_deep(flow, mut pump, move first, o)?
+    }
+    let output = sink(o, turn.dst, flow.frame_ns, move audio)?
+    defer Sink.close(move output)
+    av1_flow_push(flow, move pump, move first, turn, o, mut output)?
+    output.finish()?
+}
+
+/// How many decoded pictures may wait for the filters and the encoder.
+const AV1_FLOW_AHEAD: u64 = 3
+
+/// Filters and encodes the pictures, starting with `first`, while a second thread decodes at most
+/// `AV1_FLOW_AHEAD` pictures ahead. Used pictures go back for their memory.
+priv fn av1_flow_push(flow: Av1Flow, move pump: Av1Pump, move first: av1dec.Picture, turn: Plan, o: Options, mut output: Sink)
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, std.sys.IoError } {
+    let src = geometry(first.width, first.height)?
+    let bits = first.bits
+    let shown = std.sync.Channel.new<av1dec.Picture>(AV1_FLOW_AHEAD)
+    defer std.sync.Channel.release(move shown)
+    let used = std.sync.Channel.new<av1dec.Picture>(AV1_FLOW_AHEAD + 2)
+    defer std.sync.Channel.release(move used)
+    // The decoder with its state moves to the other thread through a channel of its own.
+    let pumps = std.sync.Channel.new<Av1Pump>(1)
+    defer std.sync.Channel.release(move pumps)
+    let _ = pumps.try_send(move pump)
+    let failed = std.sync.Channel.new<Problem>(1)
+    defer std.sync.Channel.release(move failed)
+    scope {
+        let decoding = fork {
+            // The failure must be there before the end of the pictures is.
+            try { av1_flow_decode(flow, pumps, shown, used)? } catch { e => { let _ = failed.try_send(move e) } }
+            std.sync.Channel.close(shown)
+        }
+        defer std.tasks.Task.join_ok(move decoding)
+        // Whatever happens below, the decoder must not wait for room that never comes.
+        defer std.sync.Channel.close(shown)
+        let ended = false
+        let next = Option.Some(move first)
+        while next.take() is .Some(p) {
+            let time = flow.time(p.tag)
+            if output.stop != 0 && time >= output.stop {
+                ended = true
+                break
+            }
+            av1_flow_same(p, src, bits)?
+            if p.tag >= flow.hidden {
+                let pixels = p.take_8bit()
+                if !turn.filters.is_empty() { pixels = apply(move pixels, src, turn)? }
+                output.push(move pixels, time, flow.time(p.tag + 1) - time)?
+            }
+            let _ = used.try_send(move p)
+            next = try { Option.Some(shown.recv()?) } catch { std.sync.ChannelClosed => Option.None }
+        }
+        // Damage behind the last wanted picture is no failure. Whether the decoder got that far is chance.
+        if ended { return }
+        if failed.try_recv() is .Ok(e) { fail move e }
+    }
+}
+
+/// Decodes the rest of `flow` into `shown` until the last picture or until the channel is closed.
+priv fn av1_flow_decode(flow: Av1Flow, pumps: std.sync.Channel<Av1Pump>, shown: std.sync.Channel<av1dec.Picture>, used: std.sync.Channel<av1dec.Picture>)
+    needs { std.tasks.Tasks } fails { Problem } {
+    let .Ok(pump) = pumps.try_recv() else { return }
+    while pump.picture(flow)? is .Some(picture) {
+        match shown.send(move picture) {
+            .Ok(_) => {},
+            .Err(_) => { return }
+        }
+        while used.try_recv() is .Ok(old) { pump.decoder.reuse(move old) }
+    }
+}
+
+/// Every picture has to look like the first one.
+priv fn av1_flow_same(p: av1dec.Picture, src: Geometry, bits: u64) fails { Problem } {
+    if p.width != src.w || p.height != src.h || p.bits != bits {
+        fail Problem { message: "AV1: the picture format changes inside the video" }
+    }
+}
+
+/// Writes 10-bit pictures to Y4M as they are, with the header FFmpeg gives it.
+priv fn av1_flow_deep(flow: Av1Flow, mut pump: Av1Pump, move first: av1dec.Picture, o: Options) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Problem } {
+    let out: Vec<u8> = []
+    let rate = if flow.times.is_empty() { ProbeRatio { num: flow.rate_num, den: flow.rate_den } } else { probe_rate(flow.frame_ns) }
+    out.push_str(first.y4m_header(rate.num, rate.den))
+    let head = out.len()
+    let src = geometry(first.width, first.height)?
+    let bits = first.bits
+    let stop = o.start_ns + o.duration_ns
+    let kept: u64 = 0
+    let next = Option.Some(move first)
+    while next.take() is .Some(p) {
+        let time = flow.time(p.tag)
+        if (o.duration_ns != 0 && time >= stop) || (o.img.frames != 0 && kept == o.img.frames) { break }
+        av1_flow_same(p, src, bits)?
+        if time >= o.start_ns && p.tag >= flow.hidden {
+            if out.len() + Y4M_MARK.len() + p.size() > LIMIT { fail Problem { message: "raw output exceeds 256 MiB" } }
+            out.push_bytes(std.bytes.of_str(Y4M_MARK))
+            p.write(mut out)
+            kept += 1
+        }
+        pump.decoder.reuse(move p)
+        next = pump.picture(flow)?
+    }
+    if out.len() == head { fail Problem { message: "no video frames in range" } }
+    out
+}

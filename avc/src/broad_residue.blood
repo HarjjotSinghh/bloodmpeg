@@ -1,0 +1,211 @@
+namespace avc
+
+// Reads the levels of a macroblock (7.3.5.3) and scales them. A luma block at column x and row y of
+// the macroblock lies in `coef` at BROAD_ORDER[y * 4 + x] * 16, an 8x8 block at its number * 64.
+
+/// The number in coding order of the 4x4 block at each raster position.
+const BROAD_ORDER: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+/// Raster position of each chroma DC level of 4:2:2, two to a row.
+const BROAD_DC422: [u8; 8] = [0, 2, 1, 4, 6, 3, 5, 7]
+/// Chroma blocks lie in raster order.
+const BROAD_PLAIN: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+
+/// The counts of the blocks to the left of and above block (x, y) of component `p`, or 255 for a
+/// missing macroblock. A block row of chroma stands beside a different luma row in 4:2:0.
+priv fn broad_beside(w: BroadWork, p: u64, x: u64, y: u64, chroma: bool) -> (u8, u8) {
+    let own = p * 16 + y * 4 + x
+    let last: u64 = if chroma { 1 } else { 3 }
+    let low = if chroma { w.chroma_h / 4 - 1 } else { 3u64 }
+    let short = chroma && w.chroma_h == 8
+    let left = if x > 0 { w.mbs[w.at].counts[own - 1] } else if !w.near.left { 255u8 } else {
+        let k = if short { y * 2 } else { y }
+        let line = if short { w.near.ay[k] / 2 } else { w.near.ay[k] }
+        w.mbs[w.near.a[k]].counts[p * 16 + line * 4 + last]
+    }
+    let top = if y > 0 { w.mbs[w.at].counts[own - 4] } else if !w.near.above { 255u8 }
+        else { w.mbs[w.near.b].counts[p * 16 + low * 4 + x] }
+    (left, top)
+}
+
+/// How the neighbours were coded, for the contexts of coded_block_flag.
+priv fn broad_flags(w: BroadWork, left: u8, top: u8) -> cabac.Neighbors {
+    let missing = w.mbs[w.at].kind != INTER
+    cabac.Neighbors {
+        left: if left == 255 { missing } else { left != 0 }
+        top: if top == 255 { missing } else { top != 0 }
+    }
+}
+
+priv fn broad_dc_flags(w: BroadWork, p: u64) -> cabac.Neighbors {
+    let left = if !w.near.left { 255u8 } else { ((w.mbs[w.near.a[0]].dc >> p) & 1).to_u8() }
+    let top = if !w.near.above { 255u8 } else { ((w.mbs[w.near.b].dc >> p) & 1).to_u8() }
+    broad_flags(w, left, top)
+}
+
+/// Reads one CAVLC block into `w.levels`.
+priv fn broad_cavlc(mut w: BroadWork, data: [u8], nc: u64, max: u64) -> u64 fails { Error, cavlc.Error } {
+    let levels: [i32; 16] = [0; 16]
+    let places: [u8; 16] = [0; 16]
+    let count = cavlc.wide(data, mut w.pos, nc, max, mut levels, mut places)?
+    for i in 0..count {
+        w.levels[i] = levels[i]
+        w.places[i] = places[i]
+    }
+    count
+}
+
+/// Reads the block at (x, y) of component `p` into `w.levels`, and notes how many levels it has.
+/// `cat` is ctxBlockCat, `max` the number of levels it can have.
+priv fn broad_block(mut w: BroadWork, data: [u8], p: u64, x: u64, y: u64, cat: u64, max: u64) -> u64
+    fails { Error, cabac.Error, cavlc.Error } {
+    let (left, top) = broad_beside(w, p, x, y, cat == 4)
+    let count = if w.c.cabac {
+        let kind = cabac.Kind { cat, plane: if cat == 4 { 0 } else { p }, field: broad_is_field(w), eight: false, flagged: false }
+        cabac.wide_residual(mut w.wide, data, kind, broad_flags(w, left, top), mut w.levels, mut w.places)?
+    } else {
+        let nc = if left == 255 && top == 255 { 0u64 } else if left == 255 { top.to_u64() }
+            else if top == 255 { left.to_u64() } else { (left.to_u64() + top.to_u64() + 1) / 2 }
+        broad_cavlc(mut w, data, nc, max)?
+    }
+    w.mbs[w.at].counts[p * 16 + y * 4 + x] = count.to_u8()
+    count
+}
+
+/// Whether the current macroblock is a field one, in a frame or in a field picture.
+fn broad_is_field(w: BroadWork) -> bool { w.field || w.parity != 3 }
+
+/// Reads all levels of the macroblock. `w.qps` and `w.lossless` are set.
+fn broad_residue(mut w: BroadWork, data: [u8]) fails { Error, cabac.Error, cavlc.Error } {
+    let me = w.mbs[w.at]
+    for p in 0..(if w.c.chroma == 3 { 3u64 } else { 1 }) {
+        if me.kind == INTRA16 { broad_read_dc(mut w, data, p)? }
+        for k in 0..4u64 {
+            if (me.cbp >> k) & 1 == 0 { continue }
+            if me.eight { broad_read8(mut w, data, p, k)? } else {
+                for i in k * 4..k * 4 + 4 { broad_read4(mut w, data, p, i, me.kind == INTRA16)? }
+            }
+        }
+    }
+    if w.c.chroma != 3 && me.cbp >= 16 { broad_read_chroma(mut w, data, me.cbp >= 32)? }
+}
+
+/// The DC block of an Intra_16x16 component. Its levels end up in the blocks they belong to.
+priv fn broad_read_dc(mut w: BroadWork, data: [u8], p: u64) fails { Error, cabac.Error, cavlc.Error } {
+    let field = broad_is_field(w)
+    let count = if w.c.cabac {
+        let kind = cabac.Kind { cat: 0, plane: p, field, eight: false, flagged: false }
+        cabac.wide_residual(mut w.wide, data, kind, broad_dc_flags(w, p), mut w.levels, mut w.places)?
+    } else {
+        // The DC block looks at the same neighbours as the first AC block.
+        let (left, top) = broad_beside(w, p, 0, 0, false)
+        let nc = if left == 255 && top == 255 { 0u64 } else if left == 255 { top.to_u64() }
+            else if top == 255 { left.to_u64() } else { (left.to_u64() + top.to_u64() + 1) / 2 }
+        broad_cavlc(mut w, data, nc, 16)?
+    }
+    if count == 0 { return }
+    w.mbs[w.at].dc |= 1u64 << p
+    let dc: [i32; 16] = [0; 16]
+    for i in 0..count {
+        let k = (w.places[i] & 15).to_u64()
+        dc[(if field { BROAD_FIELD4[k] } else { BROAD_FRAME4[k] }).to_u64()] = w.levels[i]
+    }
+    if !w.lossless { broad_luma_dc(mut dc, w.four[p * 96 + (w.qps[p] % 6).to_u64() * 16], w.qps[p]) }
+    for i in 0..16u64 { w.coef[p * 256 + BROAD_ORDER[i].to_u64() * 16] = dc[i] }
+}
+
+/// The 4x4 luma block `i` in coding order.
+priv fn broad_read4(mut w: BroadWork, data: [u8], p: u64, i: u64, large: bool)
+    fails { Error, cabac.Error, cavlc.Error } {
+    let x = i % 2 + i / 4 % 2 * 2
+    let y = i / 2 % 2 + i / 8 * 2
+    let count = if large { broad_block(mut w, data, p, x, y, 1, 15)? } else { broad_block(mut w, data, p, x, y, 2, 16)? }
+    let list = if w.mbs[w.at].kind == INTER { p + 3 } else { p }
+    broad_place4(mut w, count, p * 256 + i * 16, list, p, if large { 1 } else { 0 })
+}
+
+/// Scales the levels just read into the 4x4 block at `to`. The first `skip` positions are not coded.
+priv fn broad_place4(mut w: BroadWork, count: u64, to: u64, list: u64, p: u64, skip: u64) {
+    let field = broad_is_field(w)
+    let qp = w.qps[p]
+    let from = list * 96 + (qp % 6).to_u64() * 16
+    for i in 0..count {
+        let k = (w.places[i].to_u64() + skip) & 15
+        let place = (if field { BROAD_FIELD4[k] } else { BROAD_FRAME4[k] }).to_u64()
+        w.coef[to + place] = if w.lossless { w.levels[i] } else { broad_scale4(w.levels[i], w.four[from + place], qp) }
+    }
+}
+
+/// The 8x8 luma block `k`. CAVLC codes it as four blocks that take turns.
+priv fn broad_read8(mut w: BroadWork, data: [u8], p: u64, k: u64) fails { Error, cabac.Error, cavlc.Error } {
+    let (x, y) = (k % 2 * 2, k / 2 * 2)
+    let to = p * 256 + k * 64
+    if w.c.cabac {
+        let flagged = w.c.chroma == 3
+        let flags = if flagged { broad_flags8(w, p, x, y) } else { cabac.Neighbors { left: false, top: false } }
+        let kind = cabac.Kind { cat: 5, plane: p, field: broad_is_field(w), eight: false, flagged }
+        let count = cabac.wide_residual(mut w.wide, data, kind, flags, mut w.levels, mut w.places)?
+        for i in 0..4u64 { w.mbs[w.at].counts[p * 16 + (y + i / 2) * 4 + x + i % 2] = std.num.min(count, 16).to_u8() }
+        broad_place8(mut w, count, to, p, 1, 0)
+        return
+    }
+    for i in 0..4u64 {
+        let count = broad_block(mut w, data, p, x + i % 2, y + i / 2, 2, 16)?
+        broad_place8(mut w, count, to, p, 4, i)
+    }
+}
+
+/// The flags of an 8x8 block of 4:4:4 video: only neighbours with an 8x8 transform count.
+priv fn broad_flags8(w: BroadWork, p: u64, x: u64, y: u64) -> cabac.Neighbors {
+    let (left, top) = broad_beside(w, p, x, y, false)
+    let a = left
+    let b = top
+    if x == 0 && w.near.left {
+        let m = w.mbs[w.near.a[y]]
+        if !m.eight && m.kind != PCM { a = 0 }
+    }
+    if y == 0 && w.near.above {
+        let m = w.mbs[w.near.b]
+        if !m.eight && m.kind != PCM { b = 0 }
+    }
+    broad_flags(w, a, b)
+}
+
+priv fn broad_place8(mut w: BroadWork, count: u64, to: u64, p: u64, step: u64, first: u64) {
+    let field = broad_is_field(w)
+    let qp = w.qps[p]
+    let inter: u64 = if w.mbs[w.at].kind == INTER { 1 } else { 0 }
+    let from = (p * 2 + inter) * 384 + (qp % 6).to_u64() * 64
+    for i in 0..count {
+        let k = (w.places[i].to_u64() * step + first) & 63
+        let place = (if field { BROAD_FIELD8[k] } else { BROAD_FRAME8[k] }).to_u64()
+        w.coef[to + place] = if w.lossless { w.levels[i] } else { broad_scale8(w.levels[i], w.eight[from + place], qp) }
+    }
+}
+
+/// The chroma levels of 4:2:0 and 4:2:2: DC blocks first, then the AC blocks if there are any.
+priv fn broad_read_chroma(mut w: BroadWork, data: [u8], more: bool) fails { Error, cabac.Error, cavlc.Error } {
+    let tall = w.chroma_h == 16
+    let list: u64 = if w.mbs[w.at].kind == INTER { 3 } else { 0 }
+    for p in 1..3u64 {
+        let count = if w.c.cabac {
+            let kind = cabac.Kind { cat: 3, plane: 0, field: broad_is_field(w), eight: tall, flagged: false }
+            cabac.wide_residual(mut w.wide, data, kind, broad_dc_flags(w, p), mut w.levels, mut w.places)?
+        } else if tall { broad_cavlc(mut w, data, cavlc.DC_422, 8)? } else { broad_cavlc(mut w, data, cavlc.DC, 4)? }
+        if count == 0 { continue }
+        w.mbs[w.at].dc |= 1u64 << p
+        let dc: [i32; 16] = [0; 16]
+        for i in 0..count {
+            let k = (w.places[i] & 7).to_u64()
+            dc[if tall { BROAD_DC422[k].to_u64() } else { k }] = w.levels[i]
+        }
+        let qp = if tall { w.qps[p] + 3 } else { w.qps[p] }
+        let factor = w.four[(list + p) * 96 + (qp % 6).to_u64() * 16]
+        if w.lossless { } else if tall { broad_chroma_dc8(mut dc, factor, qp) } else { broad_chroma_dc(mut dc, factor, qp) }
+        for i in 0..w.chroma_h / 2 { w.coef[p * 256 + i * 16] = dc[i] }
+    }
+    if !more { return }
+    for p in 1..3u64 { for i in 0..w.chroma_h / 2 {
+        let count = broad_block(mut w, data, p, i % 2, i / 2, 4, 15)?
+        broad_place4(mut w, count, p * 256 + i * 16, list + p, p, 1)
+    } }
+}

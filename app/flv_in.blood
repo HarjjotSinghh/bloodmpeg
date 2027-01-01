@@ -1,0 +1,195 @@
+namespace app
+
+// Files that the copy engine reads for FLV: an FLV file itself, and an MP4 or MOV file that goes into
+// one. Both stay on disk, so their length does not matter. Memory holds the tables only.
+
+/// Where the packets of an FLV job come from.
+enum FlvSource {
+    /// Track 0 is the video and track 1 is the sound.
+    File(flv.File)
+    /// The tracks keep their numbers.
+    Tracks(mp4read.TrackFile)
+}
+
+priv fn flv_bad(reason: str) -> Problem { Problem { message: "FLV: $reason" } }
+
+fn flv_source_read(s: FlvSource, track: u64, slot: u64) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    match s {
+        .File(f) => {
+            let t = if track == 0 { f.video } else { f.sound }
+            let .Some(found) = t else { fail flv_bad("no such track") }
+            flv_packet(f, found.packets[slot])?
+        }
+        .Tracks(f) => try { f.sample(track, slot)? } catch {
+            mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" }
+            _ => ?
+        }
+    }
+}
+
+priv fn flv_packet(f: flv.File, p: flv.Packet) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    try { f.packet(p)? } catch { flv.Error { reason } => fail flv_bad(reason), _ => ? }
+}
+
+/// Lists the packets of an FLV file. `video` and `sound` say which tracks are wanted, so that one of an
+/// unknown codec only matters when it is.
+priv fn flv_input(path: str, video: bool, sound: bool) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let f = try { flv.open(path)? } catch { flv.Error { reason } => fail flv_bad(reason), _ => ? }
+    let tracks: Vec<CarryTrack> = []
+    if video && f.video is .Some(t) { tracks.push(flv_video(f, t)?) }
+    if sound && f.sound is .Some(t) { if flv_sound(f, t)? is .Some(made) { tracks.push(made) } }
+    if tracks.is_empty() { fail flv_bad("the file has no packets of a track that is wanted") }
+    CarryInput { from: .Flv(.File(move f)), tracks }
+}
+
+/// Units of a track in 90 kHz. Decode times that stand still, which a clock of milliseconds gives at
+/// high rates, move on by one tick each.
+priv fn flv_units(t: flv.Track) -> Vec<CarryUnit> {
+    let units: Vec<CarryUnit> = Vec.with_capacity(t.packets.len())
+    let next: i64 = 0
+    for i in 0..t.packets.len() {
+        let p = t.packets[i]
+        let at = p.ms.to_i64() * 90
+        let dts = if at < next && next - at < 90 { next } else { at }
+        next = dts + 1
+        units.push(CarryUnit { pts: std.num.max(at + p.shift * 90, dts), dts, dur: 0, len: p.size, key: p.key, slot: i })
+    }
+    units
+}
+
+priv fn flv_video(f: flv.File, t: flv.Track) -> CarryTrack needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let .Some(codec) = t.codec else { fail flv_bad("${t.name} video is not supported") }
+    if t.packets.is_empty() { fail flv_bad("the video track holds no packets") }
+    let hevc = codec == .Hevc
+    let (width, height) = flv_size(hevc, t.config)?
+    // A few writers mark every picture as a key frame, and then the picture itself has to tell.
+    let units = flv_units(t)
+    let every = units.len() > 1
+    for u in units { if !u.key { every = false; break } }
+    if every && !hevc {
+        for i in 0..units.len() {
+            units[i] = CarryUnit { key: mkv_key(t.config, flv_packet(f, t.packets[i])?)?, ..units[i] }
+        }
+    }
+    CarryTrack { kind: if hevc { .Hevc } else { .Avc }, sort: 1, codec: t.name.clone(), source: 0, config: t.config.clone(),
+        width, height, main: true, timed: true, units }
+}
+
+/// The size of the pictures, from the first sequence header in an `avcC` or `hvcC` record.
+priv fn flv_size(hevc: bool, config: [u8]) -> (u64, u64) fails { Problem } {
+    if hevc {
+        let .Some(sps) = ffp_hvcc_nal(config, 33) else { fail flv_bad("damaged HEVC settings") }
+        let s = ffp_stream("video", "hevc")
+        let _ = ffp_hevc_sps(mut s, sps)?
+        return (s.width, s.height)
+    }
+    ts_in_need(config.len() > 8 && config[0] == 1 && config[5] & 31 > 0, "FLV: damaged H.264 settings")?
+    let size = config[6].to_u64() << 8 | config[7].to_u64()
+    ts_in_need(8 + size <= config.len(), "FLV: damaged H.264 settings")?
+    let s = ts_in_sps(config[8..8 + size])?
+    (s.width, s.height)
+}
+
+/// The sound of an FLV file, or none if it has settings and no packets.
+priv fn flv_sound(f: flv.File, t: flv.Track) -> Option<CarryTrack> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let .Some(codec) = t.codec else { fail flv_bad("${t.name} sound is not supported") }
+    if t.packets.is_empty() { return .None }
+    let units = flv_units(t)
+    if codec == .Aac {
+        let (rate, channels) = flv_aac(t.config)?
+        carry_smooth(mut units, 1024, rate)
+        return .Some(CarryTrack { kind: .Aac, sort: 2, codec: "Aac", source: 1, config: t.config.clone(), rate, channels, main: true, units })
+    }
+    .Some(flv_mp3_track(flv_packet(f, t.packets[0])?, 1, move units)?)
+}
+
+/// A track of MP3 whose first packet is `first`.
+priv fn flv_mp3_track(first: [u8], source: u64, move units: Vec<CarryUnit>) -> CarryTrack fails { Problem } {
+    let .Some(m) = raw_mp3_frame(first, 0) else { fail Problem { message: "MP3: the first packet has no Layer III header" } }
+    carry_smooth(mut units, m.samples, m.rate)
+    CarryTrack { kind: .Mpeg, sort: 2, codec: "Mp3", source, rate: m.rate, channels: m.channels, layer: 3, main: true, units }
+}
+
+/// The sampling rate and the channels in an AudioSpecificConfig. The rate is the one of the core, which
+/// counts 1024 samples per packet.
+priv fn flv_aac(config: [u8]) -> (u64, u64) fails { Problem } {
+    let r = TsInBits { data: std.slice.to_vec(config[0..std.num.min(config.len(), 16)]), pos: 0 }
+    ts_in_need(config.len() >= 2, "AAC: truncated settings")?
+    let kind = r.take(5)?
+    ts_in_need(kind != 31 && kind != 0, "AAC: unsupported kind of sound")?
+    let index = r.take(4)?
+    let rate = if index == 15 { r.take(24)? } else {
+        ts_in_need(index < TS_IX_AAC_RATES.len(), "AAC: bad sampling rate")?
+        TS_IX_AAC_RATES[index]
+    }
+    let layout = r.take(4)?
+    ts_in_need(rate >= 1000 && rate <= 96000, "AAC: bad sampling rate")?
+    ts_in_need(layout >= 1 && layout <= 7, "AAC: unsupported channel layout")?
+    (rate, if layout == 7 { 8 } else { layout })
+}
+
+/// Lists the packets of an MP4 or MOV file of any length for the way into FLV.
+fn flv_from_tracks(path: str) -> CarryInput needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let f = try { mp4read.open_tracks(path)? } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" }
+        _ => ?
+    }
+    let tracks: Vec<CarryTrack> = []
+    for i in 0..f.tracks.len() {
+        if f.tracks[i].spans.is_empty() { continue }
+        tracks.push(if f.tracks[i].sound { flv_mp4_sound(f, i)? } else { flv_mp4_video(f.tracks[i], i)? })
+    }
+    CarryInput { from: .Flv(.Tracks(move f)), tracks }
+}
+
+/// Units with the exact times of a track. Decoding of the first one starts before 0 if its edit list
+/// cuts something off.
+priv fn flv_mp4_units(t: mp4read.TrackInfo) -> Vec<CarryUnit> fails { Problem } {
+    let units: Vec<CarryUnit> = Vec.with_capacity(t.spans.len())
+    let now = t.wait.to_i64() - t.start.to_i64()
+    for i in 0..t.spans.len() {
+        let shift: i64 = if t.shifts.is_empty() { 0 } else { t.shifts[i] }
+        let dts = carry_scale(now, t.scale)?
+        units.push(CarryUnit { pts: carry_scale(now + shift, t.scale)?, dts, dur: 0, len: t.spans[i].size, key: t.is_key(i), slot: i })
+        now += t.deltas[i].to_i64()
+    }
+    units
+}
+
+priv fn flv_mp4_video(t: mp4read.TrackInfo, i: u64) -> CarryTrack fails { Problem } {
+    let hevc = std.bytes.eq(t.setup_kind, std.bytes.of_str("hvcC"))
+    if !hevc && !std.bytes.eq(t.setup_kind, std.bytes.of_str("avcC")) {
+        return CarryTrack { kind: .Private, sort: 1, codec: std.text.from_utf8(t.kind.clone()) ?? "of the video", source: i, units: flv_mp4_units(t)? }
+    }
+    let (width, height) = flv_size(hevc, t.setup)?
+    CarryTrack { kind: if hevc { .Hevc } else { .Avc }, sort: 1, codec: if hevc { "Hevc" } else { "Avc" }, source: i, config: t.setup.clone(),
+        width, height, timed: true, projection: mkv_projection(t.matrix)?, units: flv_mp4_units(t)? }
+}
+
+priv fn flv_mp4_sound(f: mp4read.TrackFile, i: u64) -> CarryTrack needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = f.tracks[i]
+    let codec = sound_codec(t)
+    let units = flv_mp4_units(t)?
+    // Samples before the start of the edit are played by nobody, and do not move the other tracks.
+    let lead = carry_scale(t.start.to_i64(), t.scale)?
+    if codec == "mp3" {
+        let first = try { f.sample(i, 0)? } catch {
+            mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" }
+            _ => ?
+        }
+        return CarryTrack { lead, ..flv_mp3_track(first, i, move units)? }
+    }
+    let kind: TsIxKind = if codec == "aac" { .Aac } else { .Private }
+    let config: Vec<u8> = []
+    let rate = t.rate
+    let channels = t.channels
+    if codec == "aac" {
+        let .Some((_, found)) = old_esds(t.setup, OldBox { from: 0, to: t.setup.len() }) else { fail Problem { message: "MP4: damaged AAC settings" } }
+        let (core, count) = flv_aac(found)?
+        rate = core
+        channels = count
+        config = found
+        for k in 0..units.len() { units[k] = CarryUnit { dur: 1024 * 90000 / core, ..units[k] } }
+    }
+    CarryTrack { kind, sort: 2, codec: if codec.is_empty() { "of the sound" } else { codec }, source: i, config, rate, channels, lead, units }
+}
