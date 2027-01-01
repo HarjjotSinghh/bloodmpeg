@@ -95,10 +95,11 @@ def moved():
 
 
 def turned():
+    # With `none` FFmpeg leaves what its reused buffers held outside the picture, so a moving one names a colour.
     over("rotate with transparent corners", [
         ("turn_none", "format=yuva420p,rotate=0.3:c=none"), ("turn_half", "format=yuva420p,rotate=0.3:c=red@0.5"),
         ("turn_plain", "format=yuva420p,rotate=0.3:c=red"), ("turn_opaque", "rotate=0.3:c=none"),
-        ("turn_moving", "format=yuva420p,rotate=t*2:c=none:ow=180:oh=ow"),
+        ("turn_moving", "format=yuva420p,rotate=t*2:c=red@0:ow=180:oh=ow"),
         ("turn_faint", "format=yuva420p,lutyuv=a=153,rotate=0.3:c=none")])
 
 
@@ -114,14 +115,25 @@ def steadied():
         ("shake_blank", "deshake=edge=blank:rx=32:ry=32:contrast=60"),
         ("shake_original", "deshake=edge=original:contrast=40:blocksize=16"),
         ("shake_clamp", "deshake=edge=clamp:contrast=40"), ("shake_less", "deshake=edge=clamp:contrast=40:search=less"),
-        ("shake_part", "deshake=x=20:y=8:w=120:h=96:edge=clamp:contrast=40:rx=8:ry=8"),
+        ("shake_part", "deshake=x=20:y=8:w=120:h=96:edge=clamp:contrast=40:rx=16:ry=16"),
         ("shake_flip", "hflip,deshake=contrast=40,vflip")]])
 
 
 def ranges():
-    single("scale from one range to another", [
-        ("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
-        ("narrow", "scale=320:192:in_range=pc:out_range=tv:flags=bilinear")])
+    """Compared with the samples that FFmpeg writes without a container: it marks an FFV1 file as full
+    range, which bmpeg does not do, and turns the samples of a marked file back to limited range."""
+    cases = [("wide", "scale=96:64:in_range=tv:out_range=pc"), ("wide_same", "scale=in_range=limited:out_range=full"),
+             ("narrow", "scale=320:192:in_range=pc:out_range=tv:flags=bilinear")]
+    bad = []
+    for name, spec in cases:
+        want = base.ffmpeg("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", "-fps_mode", "passthrough",
+                           "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+        base.convert("-i", "a.mp4", "-filter_complex", f"[0:v]{spec}[v]", "-map", "[v]", f"out_{name}.mkv")
+        base.differ_times(name, base.times(f"out_{name}.mkv"), base.times("a.mp4"))
+        if base.pixels(f"out_{name}.mkv") != want:
+            bad.append(name)
+    assert not bad, f"{bad} differ from FFmpeg"
+    print(f"PASS {len(cases)} graphs: scale from one range to another", flush=True)
 
 
 def refusals():
