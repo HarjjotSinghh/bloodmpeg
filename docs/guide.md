@@ -64,6 +64,8 @@ bmpeg -v quiet -show_streams -show_format -of json clip.mp4
 
 Time options before `-i` cut that input, and after the inputs they cut the output, as in FFmpeg. An existing output file is an error unless you give `-y`. Options between two outputs belong to the second one. The filters run again for each output. When packets are copied, `-frames:v` and `-shortest` work only from MP4 or MOV to MP4 without a cut. WebM output takes them only with `-an`.
 
+Options that ask for what bmpeg does anyway, such as `-strict experimental`, `-avoid_negative_ts auto`, `-map_metadata 0` or `-tune film`, are accepted and change nothing. `-x264-params` and `-x265-params` take the settings that have an option here, such as `keyint`, `bframes`, `crf` and `vbv-maxrate`. Anything else is refused by name, so no setting is ignored in silence.
+
 `-show_streams`, `-show_format` and `-show_packets` print what ffprobe prints, as `json`, `csv` or `default`. `-select_streams` and `-show_entries` narrow the output. Cover art and HLS input are left out.
 
 ### Use MOV, MKV and MPEG-TS
