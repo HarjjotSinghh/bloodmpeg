@@ -1,0 +1,218 @@
+/// Codebooks that are made to measure: the codewords come from how often each entry was used.
+namespace vorbisenc
+
+/// Collects bits, the lowest one of each byte first.
+struct Pack {
+    data: Vec<u8>
+    priv hold: u64
+    priv held: u64
+}
+
+fn Pack.new() -> Pack { Pack { data: [], hold: 0, held: 0 } }
+
+/// Adds the low `count` bits of `value`, at most 32. The rest of `value` must be 0.
+@inline
+fn Pack.put(mut p: Pack, value: u64, count: u64) {
+    p.hold |= value << p.held
+    p.held += count
+    while p.held >= 8 {
+        p.data.push((p.hold & 255).to_u8())
+        p.hold = p.hold >> 8
+        p.held -= 8
+    }
+}
+
+/// The bytes so far, the last one filled up with zeros.
+fn Pack.done(mut p: Pack) -> Vec<u8> {
+    if p.held > 0 { p.put(0, 8 - p.held) }
+    std.mem.replace(mut p.data, [])
+}
+
+/// No codeword is longer.
+const LONGEST: u64 = 20
+
+/// A codebook whose entries stand for numbers or for groups of `dims` values.
+///
+/// Limits: at most 2^20 entries, and at least two that may be used.
+struct Book {
+    dims: u64
+    /// Each value is one of `2 * most + 1` steps around 0. 0 in a book of numbers.
+    most: i64
+    step: i64
+    /// How likely an entry is before anything is known. 0 for entries that never occur.
+    prior: Vec<f64>
+    counts: Vec<u64>
+    lengths: Vec<u8>
+    /// The codewords, the first bit lowest.
+    codes: Vec<u32>
+}
+
+/// A book of numbers, and how likely each one is.
+fn book_of_numbers(dims: u64, move prior: Vec<f64>) -> Book {
+    let n = prior.len()
+    Book { dims, most: 0, step: 0, prior, counts: Vec.filled(n, 0), lengths: Vec.filled(n, 0), codes: Vec.filled(n, 0) }
+}
+
+/// Which groups of values a book has.
+@derive(Copy, Eq)
+enum Kind {
+    All
+    /// At most two values that are not 0.
+    Sparse
+    /// Every second value is 0, as where both channels are the same.
+    Even
+}
+
+/// A book of `dims` values each, all from `-most` to `most` times `step`.
+fn book_of_values(dims: u64, most: i64, step: i64, kind: Kind) -> Book {
+    let span = (2 * most + 1).to_u64()
+    let count: u64 = 1
+    for _ in 0..dims { count *= span }
+    let prior: Vec<f64> = Vec.with_capacity(count)
+    // The chance of a value falls to a tenth at the edge.
+    let fall = std.f64.ln(10.0) / most.to_f64()
+    for entry in 0..count {
+        let rest = entry
+        let sum: i64 = 0
+        let used: u64 = 0
+        let odd = false
+        for j in 0..dims {
+            let v = (rest % span).to_i64() - most
+            rest = rest / span
+            if v != 0 { used += 1; if j % 2 == 1 { odd = true } }
+            sum += if v < 0 { -v } else { v }
+        }
+        let fits = match kind { .All => true, .Sparse => used <= 2, .Even => !odd }
+        prior.push(if fits { std.f64.exp(-fall * sum.to_f64()) } else { 0.0 })
+    }
+    let b = book_of_numbers(dims, move prior)
+    b.most = most
+    b.step = step
+    b
+}
+
+/// The entry for the values at `at`, which are already divided by the step.
+@inline
+fn Book.entry(b: Book, values: [i64], at: u64) -> u64 {
+    let span = (2 * b.most + 1).to_u64()
+    let entry: u64 = 0
+    let scale: u64 = 1
+    for j in 0..b.dims {
+        entry += (values[at + j] + b.most).to_u64() * scale
+        scale *= span
+    }
+    entry
+}
+
+/// Makes the codewords from the counts and starts new counts. `faith` is how many uses the guess before
+/// counting is worth.
+fn Book.settle(mut b: Book, faith: f64) fails { Error } {
+    let total = 0.0
+    for p in b.prior { total += p }
+    let weights: Vec<u64> = Vec.with_capacity(b.prior.len())
+    for i in 0..b.prior.len() {
+        if b.prior[i] == 0.0 { weights.push(0); continue }
+        let w = b.counts[i].to_f64() + faith * b.prior[i] / total
+        weights.push(std.num.max((w * 1024.0).to_u64(), 1))
+        b.counts[i] = 0
+    }
+    b.lengths = code_lengths(weights)
+    let sorted = try { vorbis.codewords(b.lengths)? } catch { vorbis.Error { reason } => fail Error { reason } }
+    for key in sorted {
+        let entry = key & 0xFFFFFFFF
+        let length = b.lengths[entry].to_u64()
+        b.codes[entry] = vorbis.turned(key >> (64 - length), length).to_u32()
+    }
+}
+
+/// The lengths of the best codewords for entries with these weights, none longer than `LONGEST`. Entries
+/// with the weight 0 get none.
+fn code_lengths(weights: [u64]) -> Vec<u8> {
+    let now = weights.to_vec()
+    while true {
+        let lengths = tree_depths(now)
+        let most: u8 = 0
+        for l in lengths { most = std.num.max(most, l) }
+        if most.to_u64() <= LONGEST { return lengths }
+        // Flatter weights make a flatter tree.
+        for i in 0..now.len() { if now[i] != 0 { now[i] = now[i] / 4 + 1 } }
+    }
+    []
+}
+
+/// How deep each entry is in the tree of Huffman.
+priv fn tree_depths(weights: [u64]) -> Vec<u8> {
+    let keys: Vec<u64> = Vec.with_capacity(weights.len())
+    for i in 0..weights.len() { if weights[i] != 0 { keys.push(std.num.min(weights[i], 0xFFFFFFFFFF) << 20 | i) } }
+    keys.sort()
+    let leaves = keys.len()
+    let out: Vec<u8> = Vec.filled(weights.len(), 0)
+    if leaves < 2 { return out }
+    // Leaves in order, then the inner nodes, which come out in order as well.
+    let sums: Vec<u64> = [k >> 20 for k in keys]
+    let above: Vec<u64> = Vec.filled(2 * leaves - 1, 0)
+    let leaf: u64 = 0
+    let inner = leaves
+    for node in leaves..2 * leaves - 1 {
+        let sum: u64 = 0
+        for _ in 0u64..2 {
+            let own = leaf < leaves && (inner >= node || sums[leaf] <= sums[inner])
+            let pick = if own { leaf } else { inner }
+            if own { leaf += 1 } else { inner += 1 }
+            above[pick] = node
+            sum += sums[pick]
+        }
+        sums.push(sum)
+    }
+    let depths: Vec<u64> = Vec.filled(2 * leaves - 1, 0)
+    for k in 1..2 * leaves - 1 {
+        let node = 2 * leaves - 2 - k
+        depths[node] = depths[above[node]] + 1
+    }
+    for i in 0..leaves { out[keys[i] & 0xFFFFF] = std.num.min(depths[i], 255).to_u8() }
+    out
+}
+
+/// Writes the codeword of an entry.
+@inline
+fn Book.put(b: Book, mut p: Pack, entry: u64) { p.put(b.codes[entry].to_u64(), b.lengths[entry].to_u64()) }
+
+/// Writes the book the way the setup header has it.
+fn Book.write(b: Book, mut p: Pack) {
+    p.put(0x564342, 24)
+    p.put(b.dims, 16)
+    p.put(b.lengths.len(), 24)
+    p.put(0, 1)
+    let sparse = false
+    for l in b.lengths { if l == 0 { sparse = true } }
+    p.put(if sparse { 1 } else { 0 }, 1)
+    for l in b.lengths {
+        if sparse { p.put(if l == 0 { 0 } else { 1 }, 1) }
+        if l != 0 { p.put(l.to_u64() - 1, 5) }
+    }
+    if b.most == 0 { p.put(0, 4); return }
+    p.put(1, 4)
+    p.put(real_bits(-b.most * b.step), 32)
+    p.put(real_bits(b.step), 32)
+    let count = (2 * b.most + 1).to_u64()
+    let bits = vorbis.width(count - 1)
+    p.put(bits - 1, 4)
+    p.put(0, 1)
+    for i in 0..count { p.put(i, bits) }
+}
+
+/// A whole number of up to 20 bits in the header's own form for real numbers.
+priv fn real_bits(value: i64) -> u64 {
+    let size = (if value < 0 { -value } else { value }).to_u64()
+    (if value < 0 { 0x80000000u64 } else { 0 }) | 788 << 21 | size
+}
+
+/// Writes the smallest book there is in the place of one that is not used.
+fn write_empty_book(mut p: Pack) {
+    p.put(0x564342, 24)
+    p.put(1, 16)
+    p.put(2, 24)
+    p.put(0, 2)
+    p.put(0, 10)
+    p.put(0, 4)
+}

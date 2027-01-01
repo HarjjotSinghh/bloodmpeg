@@ -1,0 +1,303 @@
+namespace hevcwrite
+
+// A look at half size at the pictures to come. It finds scene changes, chooses which pictures are
+// B pictures and measures what each block is worth to the pictures predicted from it.
+
+/// Samples around a small picture, and how far a vector may lead out of it.
+const EDGE: u64 = 40
+const OUTSIDE: i64 = 24
+
+/// A picture at half size in four phases: whole samples, then half a sample right, down and both.
+struct Low {
+    phases: Vec<Vec<u8>>
+    stride: u64
+}
+
+/// A picture that waits, with what the look found for each of its 16x16 blocks.
+struct View {
+    y: Vec<u8>
+    cb: Vec<u8>
+    cr: Vec<u8>
+    time: i64
+    low: Low
+    intra: Vec<i64>
+    /// Quantizer offsets for how busy the blocks are, in 1/256.
+    busy: Vec<i64>
+}
+
+/// How well each block is predicted from one or two pictures.
+struct Guess {
+    /// Numbers of the pictures; the second is the first again for P pictures.
+    from: [u64; 2]
+    cost: Vec<i64>
+    /// Which sides the prediction comes from: 1 for the first, 2 for the second, 0 for neither.
+    sides: Vec<u8>
+    vectors: [Vec<(i16, i16)>; 2]
+}
+
+fn Guess.total(g: Guess) -> i64 {
+    let sum: i64 = 0
+    for c in g.cost { sum += c }
+    sum
+}
+
+/// The number of 16x16 blocks across and down.
+@derive(Copy)
+struct Field {
+    w: u64
+    h: u64
+    cols: u64
+    rows: u64
+}
+
+/// The field of a coded size, which is a multiple of 8.
+fn field(w: u64, h: u64) -> Field { Field { w: w / 2, h: h / 2, cols: (w + 15) / 16, rows: (h + 15) / 16 } }
+
+@overflow(wrap)
+priv fn halve_line(a: [u8], b: [u8], mut to: [u8]) {
+    for x in 0..to.len() {
+        to[x] = ((a[2 * x].to_u32() + a[2 * x + 1].to_u32() + b[2 * x].to_u32() + b[2 * x + 1].to_u32() + 2) >> 2).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn blend_line(a: [u8], b: [u8], mut to: [u8]) {
+    for x in 0..to.len() { to[x] = ((a[x].to_u32() + b[x].to_u32() + 1) >> 1).to_u8() }
+}
+
+/// Makes the small picture. The border is wide enough for blocks that hang over the edge.
+fn lower(y: [u8], f: Field) -> Low {
+    let stride = f.cols * 8 + 2 * EDGE
+    let high = f.rows * 8 + 2 * EDGE
+    let whole: Vec<u8> = Vec.filled(stride * high, 0)
+    let start = EDGE * stride + EDGE
+    for k in 0..f.h {
+        let a = 2 * k * 2 * f.w
+        halve_line(y[a..a + 2 * f.w], y[a + 2 * f.w..a + 4 * f.w], mut whole[start + k * stride..start + k * stride + f.w])
+        let left = whole[start + k * stride]
+        let right = whole[start + k * stride + f.w - 1]
+        std.slice.fill(mut whole[start + k * stride - EDGE..start + k * stride], left)
+        std.slice.fill(mut whole[start + k * stride + f.w..(EDGE + k + 1) * stride], right)
+    }
+    let first = whole[EDGE * stride..(EDGE + 1) * stride].to_vec()
+    let last = whole[(EDGE + f.h - 1) * stride..(EDGE + f.h) * stride].to_vec()
+    for k in 0..EDGE { std.slice.copy_bytes(mut whole[k * stride..(k + 1) * stride], first) }
+    for k in EDGE + f.h..high { std.slice.copy_bytes(mut whole[k * stride..(k + 1) * stride], last) }
+    let size = whole.len()
+    let right = whole.clone()
+    blend_line(whole[..size - 1], whole[1..], mut right[..size - 1])
+    let down = whole.clone()
+    blend_line(whole[..size - stride], whole[stride..], mut down[..size - stride])
+    let both = down.clone()
+    blend_line(right[..size - stride], right[stride..], mut both[..size - stride])
+    Low { phases: [move whole, move right, move down, move both], stride }
+}
+
+/// The error of the best simple prediction of an 8x8 block from its neighbours.
+@overflow(wrap)
+priv fn flat_cost(low: Low, at: u64) -> i64 {
+    let s = low.stride
+    let v: [u8] = low.phases[0]
+    let sum: u32 = 8
+    for i in 0..8 { sum += v[at - s + i].to_u32() + v[at - 1 + i * s].to_u32() }
+    let best: i64 = 1 << 40
+    for mode in 0..4 {
+        let guess: [u8; 64] = [0; 64]
+        for y in 0..8 {
+            let left = v[at + y * s - 1].to_u32()
+            for x in 0..8 {
+                let top = v[at - s + x].to_u32()
+                guess[y * 8 + x] = if mode == 0 { (sum >> 4).to_u8() } else if mode == 1 { left.to_u8() } else if mode == 2 { top.to_u8() }
+                    else { ((left * (8 - x.to_u32()) + top * (8 - y.to_u32()) + (sum >> 4) * (x + y).to_u32() + 8) >> 4).to_u8() }
+            }
+        }
+        best = std.num.min(best, likeness(v, at, s, guess, 0, 8, 8, 8))
+    }
+    best + 5
+}
+
+/// The sum of squared differences from the mean of an 8x8 block.
+@overflow(wrap)
+priv fn spread_of(a: [u8], at: u64, stride: u64) -> u64 {
+    let sum: u32 = 0
+    let squares: u32 = 0
+    for row in 0..8 {
+        let s = a[at + row * stride..at + row * stride + 8]
+        for v in s {
+            sum += v.to_u32()
+            squares += v.to_u32() * v.to_u32()
+        }
+    }
+    squares.to_u64() - sum.to_u64() * sum.to_u64() / 64
+}
+
+/// How far the quantizer of each 16x16 block moves from the picture's: busy blocks hide noise and
+/// flat ones show it. The mean of the picture decides what counts as busy.
+fn busy_offsets(y: [u8], cb: [u8], cr: [u8], f: Field, strength: f64) -> Vec<i64> {
+    let count = f.cols * f.rows
+    let powers: Vec<f64> = Vec.with_capacity(count)
+    let mean = 0.0
+    let square = 0.0
+    let w = 2 * f.w
+    for row in 0..f.rows {
+        for col in 0..f.cols {
+            // Blocks that hang over the edge count from inside it.
+            let x = std.num.min(col * 16, w - std.num.min(w, 16))
+            let v = std.num.min(row * 16, 2 * f.h - std.num.min(2 * f.h, 16))
+            let e: u64 = 1
+            if w >= 16 && f.h >= 8 {
+                for part in 0..4 { e += spread_of(y, (v + part / 2 * 8) * w + x + part % 2 * 8, w) }
+                e += spread_of(cb, v / 2 * f.w + x / 2, f.w) + spread_of(cr, v / 2 * f.w + x / 2, f.w)
+            }
+            let p = std.f64.pow(e.to_f64(), 0.1)
+            powers.push(p)
+            mean += p
+            square += p * p
+        }
+    }
+    let n = count.to_f64()
+    mean /= n
+    square /= n
+    let scale = strength * mean
+    let centre = mean - 0.5 * (square - 11.0) / mean
+    [std.num.clamp(scale * (p - centre) * 256.0, -2560.0, 2560.0).to_i64() for p in powers]
+}
+
+/// First pass over one picture.
+fn view(move y: Vec<u8>, move cb: Vec<u8>, move cr: Vec<u8>, time: i64, f: Field, aq: f64) -> View {
+    let low = lower(y, f)
+    let busy = if aq > 0.0 { busy_offsets(y, cb, cr, f, aq) } else { Vec.filled<i64>(f.cols * f.rows, 0) }
+    let intra: Vec<i64> = Vec.with_capacity(f.cols * f.rows)
+    for row in 0..f.rows {
+        for col in 0..f.cols { intra.push(flat_cost(low, (row * 8 + EDGE) * low.stride + col * 8 + EDGE)) }
+    }
+    View { y, cb, cr, time, low, intra, busy }
+}
+
+/// A search for one 8x8 block. Vectors count half samples of the small picture.
+@derive(Copy)
+struct Peek {
+    x: i64
+    y: i64
+    cost: i64
+}
+
+priv fn Field.inside(f: Field, col: u64, row: u64, x: i64, y: i64) -> bool {
+    let (left, top) = ((col * 16).to_i64() + x, (row * 16).to_i64() + y)
+    left >= -2 * OUTSIDE && top >= -2 * OUTSIDE && left <= (f.cols * 16 - 16).to_i64() + 2 * OUTSIDE && top <= (f.rows * 16 - 16).to_i64() + 2 * OUTSIDE
+}
+
+priv fn phase_of(x: i64, y: i64) -> u64 { ((x & 1) + 2 * (y & 1)).to_u64() }
+
+priv fn moved(at: u64, stride: u64, x: i64, y: i64) -> u64 { (at.to_i64() + (y >> 1) * stride.to_i64() + (x >> 1)).to_u64() }
+
+/// The best vector of a block, starting from those of its neighbours.
+priv fn Field.peek(f: Field, now: Low, past: Low, done: [(i16, i16)], col: u64, row: u64) -> Peek {
+    let s = now.stride
+    let at = (row * 8 + EDGE) * s + col * 8 + EDGE
+    let best = Peek { x: 0, y: 0, cost: differences(now.phases[0], at, s, past.phases[0], at, s, 8, 8) }
+    let k = row * f.cols + col
+    let starts: [(i16, i16); 3] = [(0, 0); 3]
+    if col > 0 { starts[0] = done[k - 1] }
+    if row > 0 { starts[1] = done[k - f.cols] }
+    if row > 0 && col + 1 < f.cols { starts[2] = done[k - f.cols + 1] }
+    for v in starts {
+        let (x, y) = (v.0.to_i64() & -2, v.1.to_i64() & -2)
+        if (x == best.x && y == best.y) || !f.inside(col, row, x, y) { continue }
+        let c = differences(now.phases[0], at, s, past.phases[0], moved(at, s, x, y), s, 8, 8) + 4
+        if c < best.cost { best = Peek { x, y, cost: c } }
+    }
+    // Diamonds that shrink from four samples to one.
+    let reach: i64 = if best.cost > 128 { 8 } else { 2 }
+    let turns: u64 = 0
+    while reach >= 2 && best.cost > 32 {
+        let from = best
+        for (dx, dy) in [(reach, 0i64), (-reach, 0i64), (0i64, reach), (0i64, -reach)] {
+            let (x, y) = (from.x + dx, from.y + dy)
+            if !f.inside(col, row, x, y) { continue }
+            let c = differences(now.phases[0], at, s, past.phases[0], moved(at, s, x, y), s, 8, 8) + 4
+            if c < best.cost { best = Peek { x, y, cost: c } }
+        }
+        turns += 1
+        if from.cost == best.cost || turns > 12 { reach /= 2 }
+    }
+    let from = best
+    best.cost = likeness(now.phases[0], at, s, past.phases[0], moved(at, s, best.x, best.y), s, 8, 8)
+    if best.cost > 24 {
+        for (dx, dy) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+            let (x, y) = (from.x + dx, from.y + dy)
+            if !f.inside(col, row, x, y) { continue }
+            let c = likeness(now.phases[0], at, s, past.phases[phase_of(x, y)], moved(at, s, x, y), s, 8, 8)
+            if c < best.cost { best = Peek { x, y, cost: c } }
+        }
+    }
+    best.cost += if best.x == 0 && best.y == 0 { 1 } else { 4 }
+    best
+}
+
+/// The error of the mean of two predictions.
+@overflow(wrap)
+priv fn both_cost(now: Low, a: Low, b: Low, at: u64, u: Peek, v: Peek) -> i64 {
+    let s = now.stride
+    let mix: [u8; 64] = [0; 64]
+    let p = moved(at, s, u.x, u.y)
+    let q = moved(at, s, v.x, v.y)
+    for y in 0..8 {
+        blend_line(a.phases[phase_of(u.x, u.y)][p + y * s..p + y * s + 8], b.phases[phase_of(v.x, v.y)][q + y * s..q + y * s + 8], mut mix[y * 8..y * 8 + 8])
+    }
+    likeness(now.phases[0], at, s, mix, 0, 8, 8, 8) + 6
+}
+
+/// Predicts picture `k` from picture `a`, and from `b` too when that is another one.
+fn Field.compare(f: Field, views: [View], a: u64, k: u64, b: u64) -> Guess {
+    let count = f.cols * f.rows
+    let out = Guess { from: [a, b], cost: Vec.with_capacity(count), sides: Vec.with_capacity(count), vectors: [[], []] }
+    for row in 0..f.rows {
+        for col in 0..f.cols {
+            let i = row * f.cols + col
+            let u = f.peek(views[k].low, views[a].low, out.vectors[0], col, row)
+            out.vectors[0].push((u.x.to_i16(), u.y.to_i16()))
+            let best = u.cost
+            let side: u8 = 1
+            if a != b {
+                let v = f.peek(views[k].low, views[b].low, out.vectors[1], col, row)
+                out.vectors[1].push((v.x.to_i16(), v.y.to_i16()))
+                if v.cost < best { best = v.cost; side = 2 }
+                if best > 16 {
+                    let at = (row * 8 + EDGE) * views[k].low.stride + col * 8 + EDGE
+                    let c = both_cost(views[k].low, views[a].low, views[b].low, at, u, v)
+                    if c < best { best = c; side = 3 }
+                }
+            }
+            if best >= views[k].intra[i] { best = views[k].intra[i]; side = 0 }
+            out.cost.push(best)
+            out.sides.push(side)
+        }
+    }
+    out
+}
+
+/// Adds worth to the blocks that a prediction covers.
+@overflow(wrap)
+priv fn Field.credit(f: Field, mut to: Vec<i64>, i: u64, v: (i16, i16), amount: i64) {
+    let x = std.num.clamp((i % f.cols * 16).to_i64() + v.0.to_i64(), 0, (16 * (f.cols - 1)).to_i64())
+    let y = std.num.clamp((i / f.cols * 16).to_i64() + v.1.to_i64(), 0, (16 * (f.rows - 1)).to_i64())
+    let (fx, fy) = (x % 16, y % 16)
+    let at = (y / 16).to_u64() * f.cols + (x / 16).to_u64()
+    to[at] += amount * (16 - fx) * (16 - fy) >> 8
+    if fx > 0 { to[at + 1] += amount * fx * (16 - fy) >> 8 }
+    if fy > 0 { to[at + f.cols] += amount * (16 - fx) * fy >> 8 }
+    if fx > 0 && fy > 0 { to[at + f.cols + 1] += amount * fx * fy >> 8 }
+}
+
+/// Passes what a picture is worth on to the pictures it is predicted from.
+fn Field.pass(f: Field, intra: [i64], g: Guess, worth: [i64], mut a: Vec<i64>, mut b: Vec<i64>) {
+    for i in 0..g.cost.len() {
+        let side = g.sides[i]
+        if side == 0 { continue }
+        let amount = (intra[i] + worth[i]) * (intra[i] - g.cost[i]) / intra[i]
+        let each = if side == 3 { amount / 2 } else { amount }
+        if side & 1 != 0 { f.credit(mut a, i, g.vectors[0][i], each) }
+        if side & 2 != 0 { f.credit(mut b, i, g.vectors[1][i], each) }
+    }
+}
