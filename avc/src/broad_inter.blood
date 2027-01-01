@@ -1,0 +1,292 @@
+namespace avc
+
+// Inter prediction of the general decoder (8.4.2) and the addition of the residual.
+
+/// The distance between the lines of the scratch blocks that hold reference samples.
+const BROAD_PATCH: u64 = 21
+
+/// Where a reference block lies.
+struct BroadView {
+    /// Lines from the first one of the view to the next, in samples.
+    stride: u64
+    /// First sample of the view.
+    base: u64
+    wide: i64
+    high: i64
+}
+
+/// Predicts the macroblock from other pictures and adds its residual.
+fn broad_predict(mut w: BroadWork, s: avchead.Slice) fails { Error } {
+    let from = w.at * 16
+    let whole = broad_same(w, 0, 16)
+    if whole { broad_compensate(mut w, s, 0, 0, 16) } else {
+        for q in 0..4u64 {
+            let x = q % 2 * 2
+            let y = q / 2 * 2
+            let one = w.frames[w.slot].mv[from + y * 4 + x]
+            let same = true
+            for i in [y * 4 + x + 1, y * 4 + x + 4, y * 4 + x + 5] {
+                if w.frames[w.slot].mv[from + i] != one { same = false }
+            }
+            if same { broad_compensate(mut w, s, x * 4, y * 4, 8) } else {
+                for i in 0..4u64 { broad_compensate(mut w, s, x * 4 + i % 2 * 4, y * 4 + i / 2 * 4, 4) }
+            }
+        }
+    }
+}
+
+priv fn broad_same(w: BroadWork, first: u64, count: u64) -> bool {
+    let f = w.at * 16 + first
+    let frame = w.frames[w.slot]
+    for i in f + 1..f + count { if frame.mv[i] != frame.mv[f] { return false } }
+    for q in w.at * 4 + 1..w.at * 4 + 4 { if frame.refs[q] != frame.refs[w.at * 4] { return false } }
+    true
+}
+
+fn broad_predict_inter(mut w: BroadWork, s: avchead.Slice) fails { Error } {
+    broad_predict(mut w, s)?
+    if w.mbs[w.at].cbp & 15 != 0 { broad_add_luma(mut w, 0) }
+    broad_add_chroma(mut w, 0)
+}
+
+/// Predicts the square of `size` luma samples at (x, y) of the macroblock.
+priv fn broad_compensate(mut w: BroadWork, s: avchead.Slice, x: u64, y: u64, size: u64) {
+    let refs = w.frames[w.slot].refs[w.at * 4 + y / 8 * 2 + x / 8]
+    let v = w.frames[w.slot].mv[w.at * 16 + y / 4 * 4 + x / 4]
+    let field = broad_is_field(w)
+    let max = (1i32 << w.c.depth_luma.to_i32()) - 1
+    for p in 0..3u64 {
+        // Sizes in samples of this plane.
+        let wide = if p == 0 { size } else { size * w.chroma_w / 16 }
+        let high = if p == 0 { size } else { size * w.chroma_h / 16 }
+        let px = if p == 0 { x } else { x * w.chroma_w / 16 }
+        let py = if p == 0 { y } else { y * w.chroma_h / 16 }
+        for list in 0..2u64 {
+            if refs[list] < 0 { continue }
+            let r = broad_ref(w, list, refs[list].to_u64())
+            let h = v[list * 2].to_i64()
+            let down = v[list * 2 + 1].to_i64()
+            broad_reference(mut w, r, p, px, py, wide, high, h, down, max, list == 1)
+        }
+        broad_weigh(mut w, s, p, refs, wide * high, wide, max)
+        let (base, stride) = broad_base(w, w.row, w.col, field, p)
+        let slot = w.slot
+        let second = refs[0] < 0
+        for k in 0..high { for i in 0..wide {
+            let sample = if second { w.pred1[k * 16 + i] } else { w.pred0[k * 16 + i] }
+            w.frames[slot].planes[p][base + (py + k) * stride + px + i] = sample.to_u16()
+        } }
+    }
+}
+
+/// Reads one block of a reference picture, between the samples if the vector says so.
+priv fn broad_reference(mut w: BroadWork, r: BroadRef, p: u64, x: u64, y: u64, wide: u64, high: u64, h: i64, down: i64,
+    max: i32, second: bool) {
+    let mw = if p == 0 { 16u64 } else { w.chroma_w }
+    let mh = if p == 0 { 16u64 } else { w.chroma_h }
+    let line = w.cols * mw
+    let field = r.parity != 3
+    let view = BroadView {
+        stride: if field { 2 * line } else { line }, base: if r.parity == 2 { line } else { 0 }
+        wide: line.to_i64(), high: (w.rows * mh / (if field { 2 } else { 1 })).to_i64()
+    }
+    let left = (w.col * mw + x).to_i64()
+    let top = ((if field { w.row / 2 } else { w.row }) * mh + y).to_i64()
+    if p == 0 || w.c.chroma == 3 {
+        broad_gather(w.frames[r.slot].planes[p], view, left + (h >> 2) - 2, top + (down >> 2) - 2, wide + 5, high + 5, mut w.patch)
+        let dx = (h & 3).to_u64()
+        let dy = (down & 3).to_u64()
+        if second { broad_quarter(w.patch, mut w.mid, mut w.pred1, wide, high, dx, dy, max) }
+        else { broad_quarter(w.patch, mut w.mid, mut w.pred0, wide, high, dx, dy, max) }
+        return
+    }
+    let v = down
+    if w.c.chroma == 1 {
+        // The chroma lines of the two fields lie a quarter of a line off.
+        let own = broad_parity(w)
+        if own == 2 && r.parity == 1 { v += 2 }
+        if own == 1 && r.parity == 2 { v -= 2 }
+    } else { v *= 2 }
+    broad_gather(w.frames[r.slot].planes[p], view, left + (h >> 3), top + (v >> 3), wide + 1, high + 1, mut w.patch)
+    let dx = (h & 7).to_i32()
+    let dy = (v & 7).to_i32()
+    if second { broad_eighth(w.patch, mut w.pred1, wide, high, dx, dy) } else { broad_eighth(w.patch, mut w.pred0, wide, high, dx, dy) }
+}
+
+/// Copies a block of a view, repeating its edges.
+priv fn broad_gather(plane: [u16], view: BroadView, x: i64, y: i64, wide: u64, high: u64, mut out: [i32]) {
+    let inside = x >= 0 && x + wide.to_i64() <= view.wide
+    for k in 0..high {
+        let line = view.base + std.num.clamp(y + k.to_i64(), 0, view.high - 1).to_u64() * view.stride
+        let to = k * BROAD_PATCH
+        if inside {
+            let from = line + x.to_u64()
+            for i in 0..wide { out[to + i] = plane[from + i].to_i32() }
+            continue
+        }
+        for i in 0..wide { out[to + i] = plane[line + std.num.clamp(x + i.to_i64(), 0, view.wide - 1).to_u64()].to_i32() }
+    }
+}
+
+@inline
+priv fn broad_six(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 { a + f - 5 * (b + e) + 20 * (c + d) }
+
+/// Filters along the lines (`step` 1) or down the columns. `at` is the sample before the half position.
+priv fn broad_half(patch: [i32], mut out: [i32], wide: u64, high: u64, at: u64, step: u64, max: i32) {
+    for y in 0..high { for x in 0..wide {
+        let p = at + y * BROAD_PATCH + x
+        let v = broad_six(patch[p - 2 * step], patch[p - step], patch[p], patch[p + step], patch[p + 2 * step], patch[p + 3 * step])
+        out[y * 16 + x] = std.num.clamp((v + 16) >> 5, 0, max)
+    } }
+}
+
+/// The position in the middle of four samples.
+priv fn broad_centre(patch: [i32], mut mid: [i32], mut out: [i32], wide: u64, high: u64, max: i32) {
+    for y in 0..high + 5 { for x in 0..wide {
+        let p = y * BROAD_PATCH + x
+        mid[y * 16 + x] = broad_six(patch[p], patch[p + 1], patch[p + 2], patch[p + 3], patch[p + 4], patch[p + 5])
+    } }
+    for y in 0..high { for x in 0..wide {
+        let p = y * 16 + x
+        let v = broad_six(mid[p], mid[p + 16], mid[p + 32], mid[p + 48], mid[p + 64], mid[p + 80])
+        out[p] = std.num.clamp((v + 512) >> 10, 0, max)
+    } }
+}
+
+/// Luma interpolation (8.4.2.2.1). The patch starts two samples up and left of the block.
+priv fn broad_quarter(patch: [i32], mut mid: [i32], mut out: [i32], wide: u64, high: u64, dx: u64, dy: u64, max: i32) {
+    let whole = 2 * BROAD_PATCH + 2
+    let below = whole + (if dy == 3 { BROAD_PATCH } else { 0u64 })
+    let beside = whole + (if dx == 3 { 1u64 } else { 0u64 })
+    if dx == 0 && dy == 0 {
+        for y in 0..high { for x in 0..wide { out[y * 16 + x] = patch[whole + y * BROAD_PATCH + x] } }
+        return
+    }
+    if dx == 2 && dy == 2 {
+        broad_centre(patch, mut mid, mut out, wide, high, max)
+        return
+    }
+    if dy == 0 || dx == 0 {
+        broad_half(patch, mut out, wide, high, whole, if dy == 0 { 1 } else { BROAD_PATCH }, max)
+        if dx + dy == 2 { return }
+        let at = if dy == 0 { beside } else { below }
+        for y in 0..high { for x in 0..wide {
+            out[y * 16 + x] = (out[y * 16 + x] + patch[at + y * BROAD_PATCH + x] + 1) >> 1
+        } }
+        return
+    }
+    if dx == 2 || dy == 2 { broad_centre(patch, mut mid, mut out, wide, high, max) }
+    else { broad_half(patch, mut out, wide, high, below, 1, max) }
+    if dx == 2 { broad_half(patch, mut mid, wide, high, below, 1, max) }
+    else { broad_half(patch, mut mid, wide, high, beside, BROAD_PATCH, max) }
+    for y in 0..high { for x in 0..wide { out[y * 16 + x] = (out[y * 16 + x] + mid[y * 16 + x] + 1) >> 1 } }
+}
+
+priv fn broad_eighth(patch: [i32], mut out: [i32], wide: u64, high: u64, dx: i32, dy: i32) {
+    for y in 0..high { for x in 0..wide {
+        let p = y * BROAD_PATCH + x
+        let top = (8 - dx) * patch[p] + dx * patch[p + 1]
+        let low = (8 - dx) * patch[p + BROAD_PATCH] + dx * patch[p + BROAD_PATCH + 1]
+        out[y * 16 + x] = ((8 - dy) * top + dy * low + 32) >> 6
+    } }
+}
+
+/// Weighted prediction (8.4.2.3). The result is in `pred0` unless only list 1 is used.
+priv fn broad_weigh(mut w: BroadWork, s: avchead.Slice, p: u64, refs: [i8; 2], count: u64, wide: u64, max: i32) {
+    let both = refs[0] >= 0 && refs[1] >= 0
+    let high = count / wide
+    let explicit = (s.is_p && !s.weights0.is_empty()) || (s.is_b && w.c.weighted_bipred == 1)
+    if explicit {
+        let shift: i8 = if w.field { 1 } else { 0 }
+        let at0 = (std.num.max(refs[0], 0) >> shift).to_u64()
+        let at1 = (std.num.max(refs[1], 0) >> shift).to_u64()
+        let deep = (w.c.depth_luma - 8).to_i64()
+        if both {
+            let a = s.weights0[at0]
+            let b = s.weights1[at1]
+            let offset = ((a.offset[p] << deep) + (b.offset[p] << deep) + 1) >> 1
+            broad_blend(mut w, wide, high, a.scale[p].to_i32(), b.scale[p].to_i32(), a.denom[p].to_i32(), offset.to_i32(), max)
+            return
+        }
+        let one = if refs[0] >= 0 { s.weights0[at0] } else { s.weights1[at1] }
+        let scale = one.scale[p].to_i32()
+        let offset = (one.offset[p] << deep).to_i32()
+        let d = one.denom[p].to_i32()
+        let half = if d > 0 { 1i32 << (d - 1) } else { 0 }
+        for y in 0..high { for x in 0..wide {
+            let i = y * 16 + x
+            if refs[0] >= 0 { w.pred0[i] = std.num.clamp(((w.pred0[i] * scale + half) >> d) + offset, 0, max) }
+            else { w.pred1[i] = std.num.clamp(((w.pred1[i] * scale + half) >> d) + offset, 0, max) }
+        } }
+        return
+    }
+    if !both { return }
+    let second: i64 = 32
+    if w.c.weighted_bipred == 2 {
+        let own = broad_parity(w)
+        let now = if own == 3 { std.num.min(w.pocs[0], w.pocs[1]) } else { w.pocs[(own - 1).to_u64()] }
+        let a = broad_ref(w, 0, refs[0].to_u64())
+        let b = broad_ref(w, 1, refs[1].to_u64())
+        if !b.long && broad_distance(now, a, b) is .Some(scale) {
+            if scale >> 2 >= -64 && scale >> 2 <= 128 { second = scale >> 2 }
+        }
+    }
+    broad_blend(mut w, wide, high, (64 - second).to_i32(), second.to_i32(), 5, 0, max)
+}
+
+priv fn broad_blend(mut w: BroadWork, wide: u64, high: u64, a: i32, b: i32, d: i32, offset: i32, max: i32) {
+    for y in 0..high { for x in 0..wide {
+        let i = y * 16 + x
+        w.pred0[i] = std.num.clamp(((w.pred0[i] * a + w.pred1[i] * b + (1i32 << d)) >> (d + 1)) + offset, 0, max)
+    } }
+}
+
+/// Adds the residual of a luma plane to the prediction, or of all three planes in 4:4:4 video.
+fn broad_add_luma(mut w: BroadWork, along: u64) {
+    let m = w.mbs[w.at]
+    if w.lossless && along != 0 {
+        for p in 0..(if w.c.chroma == 3 { 3u64 } else { 1u64 }) {
+            broad_chain(mut w.coef[p * 256..p * 256 + 256], BROAD_ORDER, 4, 4, along)
+        }
+    }
+    for p in 0..(if w.c.chroma == 3 { 3u64 } else { 1u64 }) {
+        for i in 0..(if m.eight { 4u64 } else { 16u64 }) { broad_add_one(mut w, p, i, m.eight, 0) }
+    }
+}
+
+/// Adds block `i` in coding order of a luma-like plane. `along` is the direction of a lossless
+/// block whose differences add up: 1 across, 2 down.
+fn broad_add_one(mut w: BroadWork, p: u64, i: u64, eight: bool, along: u64) {
+    let (base, stride) = broad_base(w, w.row, w.col, broad_is_field(w), p)
+    let max = (1i32 << w.c.depth_luma.to_i32()) - 1
+    let slot = w.slot
+    let size: u64 = if eight { 8 } else { 4 }
+    let (x, y) = if eight { (i % 2 * 8, i / 2 * 8) } else { (i % 2 * 4 + i / 4 % 2 * 8, i / 2 % 2 * 4 + i / 8 * 8) }
+    let at = base + y * stride + x
+    let from = p * 256 + i * size * size
+    if w.lossless {
+        broad_add_plain(mut w.frames[slot].planes[p], at, stride, mut w.coef[from..from + size * size], size, along, max)
+    } else if eight { broad_add8(mut w.frames[slot].planes[p], at, stride, mut w.coef[from..from + 64], max) }
+    else { broad_add4(mut w.frames[slot].planes[p], at, stride, mut w.coef[from..from + 16], max) }
+}
+
+/// Adds the chroma residual of 4:2:0 and 4:2:2 video.
+fn broad_add_chroma(mut w: BroadWork, along: u64) {
+    if w.c.chroma == 3 || w.mbs[w.at].cbp >> 4 == 0 { return }
+    let max = (1i32 << w.c.depth_chroma.to_i32()) - 1
+    let slot = w.slot
+    let blocks = w.chroma_h / 2
+    for p in 1..3u64 {
+        let (base, stride) = broad_base(w, w.row, w.col, broad_is_field(w), p)
+        let from = p * 256
+        if w.lossless && along != 0 {
+            broad_chain(mut w.coef[from..from + blocks * 16], BROAD_PLAIN, 2, blocks / 2, along)
+        }
+        for i in 0..blocks {
+            let at = base + i / 2 * 4 * stride + i % 2 * 4
+            let part = from + i * 16
+            if w.lossless { broad_add_plain(mut w.frames[slot].planes[p], at, stride, mut w.coef[part..part + 16], 4, 0, max) }
+            else { broad_add4(mut w.frames[slot].planes[p], at, stride, mut w.coef[part..part + 16], max) }
+        }
+    }
+}

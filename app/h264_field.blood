@@ -1,0 +1,214 @@
+namespace app
+
+// H.264 field pictures. FFmpeg's demuxers give each field of a pair as a sample of its own, and
+// files made from them keep it that way. A frame needs both.
+
+/// Samples with the two fields of each frame in one sample.
+struct H264Fields {
+    pts: Vec<u64>
+    packets: Vec<Vec<u8>>
+    frame_ns: u64
+}
+
+/// What `setup` says about the stream.
+fn h264_field_config(setup: [u8]) -> avchead.Config fails { Problem } {
+    try { avchead.parse(setup)? } catch { avchead.Error { reason } => fail Problem { message: "H.264: $reason" } }
+}
+
+/// Whether sample `i` holds one field without its other half. `c` follows the parameter sets.
+fn h264_field_alone(mut c: avchead.Config, i: u64, packet: [u8]) -> bool fails { Problem } {
+    let next = try { avchead.follow(c, packet)? } catch { avchead.Error { reason } => fail Problem { message: "H.264 frame $i: $reason" } }
+    if next is .Some(changed) { c = changed.clone() }
+    let fields = avchead.fields(c, packet)
+    fields == 1 || fields == 2
+}
+
+/// Joins samples that hold the two fields of one frame. `.None` when there are none, which costs
+/// nothing for a stream that has only frame pictures, and one look at each sample for others.
+///
+/// FFmpeg decodes a field without its other half but does not show it, unless `lost` gets past 1. Such
+/// a field goes in front of the next sample here.
+fn h264_field_join(config: [u8], frame_ns: u64, pts: [u64], packets: [Vec<u8>], index: Option<mp4read.Index>)
+    -> Option<H264Fields> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let c = h264_field_config(config)?
+    if c.frame_only { return .None }
+    let look = c.clone()
+    let alone = false
+    for i in 0..pts.len() {
+        alone = if index.is_some() { h264_field_alone(mut look, i, indexed_packet(index, i)?)? } else { h264_field_alone(mut look, i, packets[i])? }
+        if alone { break }
+    }
+    if !alone { return .None }
+    let out = H264Fields { pts: [], packets: [], frame_ns }
+    let size: u64 = 0
+    let joined = false
+    // The parity of the field that waits for its other half at the end of the last sample, or zero.
+    let open: u8 = 0
+    // Where it starts, and whether it is shown in any case.
+    let start: u64 = 0
+    let shown = false
+    let lost: u64 = 0
+    for i in 0..pts.len() {
+        let packet = if index.is_some() { indexed_packet(index, i)? } else { packets[i].clone() }
+        size += packet.len()
+        if size > LIMIT { fail Problem { message: "H.264 field pictures exceed 256 MiB" } }
+        let next = try { avchead.follow(c, packet)? } catch { avchead.Error { reason } => fail Problem { message: "H.264 frame $i: $reason" } }
+        if next is .Some(changed) { c = changed.clone() }
+        let last = out.packets.len()
+        if open != 0 && avchead.completes(c, out.packets[last - 1][start..], packet) {
+            out.packets[last - 1].push_bytes(packet)
+            out.pts[last - 1] = std.num.min(out.pts[last - 1], pts[i])
+            open = 0
+            lost = 0
+            joined = true
+            continue
+        }
+        let fields = avchead.fields(c, packet)
+        let before: Vec<u8> = []
+        if open != 0 {
+            lost = if fields == 0 || fields == open { lost + 1 } else { 0 }
+            if !shown {
+                before = h264_field_drop(mut out)
+                joined = true
+            }
+        }
+        if fields == 3 { lost = 0 }
+        open = if fields == 3 { 0 } else { fields }
+        shown = lost > 1
+        start = before.len()
+        before.push_bytes(packet)
+        out.pts.push(pts[i])
+        out.packets.push(move before)
+    }
+    if open != 0 && !shown && out.pts.len() > 1 {
+        let _ = h264_field_drop(mut out)
+        joined = true
+    }
+    if !joined { return .None }
+    out.frame_ns = h264_field_step(out.pts, frame_ns)
+    .Some(out)
+}
+
+/// Takes the last sample away.
+priv fn h264_field_drop(mut out: H264Fields) -> Vec<u8> {
+    let last = out.pts.len() - 1
+    out.pts.truncate(last)
+    let taken = std.mem.take(mut out.packets[last])
+    out.packets.truncate(last)
+    taken
+}
+
+/// How long one of the joined pictures lasts: a whole number of the steps that the samples had. The
+/// times are in milliseconds.
+fn h264_field_step(pts: [u64], frame_ns: u64) -> u64 {
+    // A picture that is never shown has no time.
+    let times: Vec<u64> = [t for t in pts if t != GRAPH_HIDDEN]
+    if times.len() < 2 || frame_ns == 0 { return frame_ns * 2 }
+    times.sort_u64()
+    let mean = (times[times.len() - 1] - times[0]) * 1000000 / (times.len() - 1)
+    // A track that counts frames gives both fields of a pair times half a frame apart. One that
+    // counts samples may give the mean of both, so look at which multiple is nearest.
+    std.num.max((mean + frame_ns / 2) / frame_ns, 1) * frame_ns
+}
+
+/// The same for the samples from `first` on of a track that is read one sample at a time, with the
+/// ticks at which they are shown. No packets come back when nothing has to be joined.
+fn h264_field_track(source: mp4read.TrackFile, n: u64, first: u64, move keys: Vec<u64>, frame_ns: u64)
+    -> H264Fields needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = source.tracks[n]
+    let look = h264_field_config(t.setup)?
+    let alone = false
+    if !look.frame_only {
+        for i in 0..keys.len() {
+            alone = h264_field_alone(mut look, i, reader_sample(source, n, first + i)?)?
+            if alone { break }
+        }
+    }
+    if !alone { return H264Fields { pts: keys, packets: [], frame_ns } }
+    let packets: Vec<Vec<u8>> = []
+    let size: u64 = 0
+    for i in 0..keys.len() {
+        packets.push(reader_sample(source, n, first + i)?)
+        size += packets[i].len()
+        if size > LIMIT { fail Problem { message: "H.264 field pictures exceed 256 MiB" } }
+    }
+    let out = H264Fields { pts: keys.clone(), packets: [], frame_ns }
+    if h264_field_join(t.setup, 0, keys, packets, .None)? is .Some(j) {
+        out.pts = j.pts.clone()
+        out.packets = j.packets.clone()
+    } else { out.packets = packets }
+    let low = std.u64.MAX
+    for key in keys { low = std.num.min(low, key) }
+    let times: Vec<u64> = []
+    for key in out.pts { times.push(copy_time(key - low, t.scale) / 1000000) }
+    out.frame_ns = h264_field_step(times, frame_ns)
+    out
+}
+
+/// The `field_order` that ffprobe shows for a stream whose first sample is `sample`. Empty when the
+/// sample is damaged.
+fn h264_field_order(config: [u8], sample: [u8]) -> str {
+    let order: Option<str> = try { .Some(h264_field_name(config, sample)?) } catch { avchead.Error { .. } => .None }
+    order ?? ""
+}
+
+priv fn h264_field_name(config: [u8], sample: [u8]) -> str fails { avchead.Error } {
+    let c = avchead.parse(config)?
+    if avchead.follow(c, sample)? is .Some(changed) { c = changed.clone() }
+    match avchead.field_order(c, sample)? { .Top => "tt", .Bottom => "bb", .Progressive => "progressive" }
+}
+
+/// The same for the first two samples of a file. FFmpeg's parser names an order for fields when the
+/// second one comes in a sample of its own, and none when one sample holds both.
+priv fn h264_field_pair(config: [u8], first: [u8], next: [u8]) -> str {
+    let kind = try { avchead.fields(avchead.parse(config)?, first) } catch { avchead.Error { .. } => 0 }
+    if kind == 0 { return h264_field_order(config, first) }
+    let whole = try { avchead.completes(avchead.parse(config)?, first, next) } catch { avchead.Error { .. } => false }
+    if !whole { "" } else if kind == 1 { "tt" } else { "bb" }
+}
+
+/// Reads a sample of at most `LIMIT` bytes. A larger one comes back empty.
+priv fn h264_field_read(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size == 0 || size > LIMIT { return [] }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let _ = std.sys.Fs.read_at(fd, at, size, mut out)?
+    out.into_vec()
+}
+
+/// Fills in the `field_order` of an MP4 or Matroska stream that may hold fields. `places` has the
+/// offset and size of its first samples, of which two are read. Damage is left for the decoder to
+/// report.
+fn h264_field_probe(mut s: FfpStream, config: [u8], fd: std.os.Fd, places: [(u64, u64)])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.codec != "h264" || !s.order.is_empty() || places.is_empty() { return }
+    let first = h264_field_read(fd, places[0].0, places[0].1)?
+    if first.is_empty() { return }
+    let next = if places.len() > 1 { h264_field_read(fd, places[1].0, places[1].1)? } else { [] }
+    s.order = h264_field_pair(config, first, next)
+}
+
+/// The same for an access unit with start codes that has its own parameter sets.
+fn h264_field_annexb(mut s: FfpStream, d: [u8]) {
+    if s.codec != "h264" || !s.order.is_empty() { return }
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    let packet: Vec<u8> = []
+    let marks = ts_in_nals(d)
+    for k in 0..marks.len() / 2 {
+        let nal = d[marks[k * 2]..marks[k * 2 + 1]]
+        let kind = nal[0] & 31
+        if nal.len() > 65535 && (kind == 7 || kind == 8) { return }
+        if kind == 7 && sps.is_empty() { sps = nal.to_vec() }
+        if kind == 8 && pps.is_empty() { pps = nal.to_vec() }
+        packet.push_u32_be(nal.len().to_u32())
+        packet.push_bytes(nal)
+    }
+    if sps.len() < 4 || pps.is_empty() { return }
+    let config: Vec<u8> = [1, sps[1], sps[2], sps[3], 0xFF, 0xE1]
+    config.push_u16_be(sps.len().to_u16())
+    config.push_bytes(sps)
+    config.push(1)
+    config.push_u16_be(pps.len().to_u16())
+    config.push_bytes(pps)
+    s.order = h264_field_order(config, packet)
+}
