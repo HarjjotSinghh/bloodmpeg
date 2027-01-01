@@ -14,7 +14,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | Fragmented MP4 input | done | `fragmented_input.py`, `mp4_tracks.py`, `workflows.py` | Files of any size. From a URL up to 256 MiB |
 | MKV with FFV1 and AAC, copy and cuts | done | `large_mkv.py`, `large_cuts.py` | |
 | MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | partial | `mkv_codecs.py` | Attachments are lost |
-| MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only |
+| MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only. `-ss` after an MKV input with B-frames keeps the keyframe at that very time, where FFmpeg starts with the next one (`-i f.mkv -ss 1 -c copy`: 50 pictures against 25) |
 | MOV input and output | partial | `mov.py`, `mov_output.py`, `mp4_tracks.py`, `mjpeg.py`, `prores.py` | Files of any size, with tags, covers, chapters and rotation. H.264 or MJPEG output. The comment tag is not written |
 | MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out. 5.1 Opus files are not read |
 | MPEG-TS output | done | `e2e.py` streaming | |
