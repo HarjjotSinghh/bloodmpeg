@@ -131,6 +131,25 @@ def test_fragments_of_other_sound(tmp):
          "-i none.mp4 -c copy -movflags frag_keyframe+empty_moov out.mp4")
 
 
+def test_fragments_of_a_coarse_clock(tmp):
+    """The sound starts before zero, which must not move the pictures by a whole frame."""
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2", "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "libx264",
+           "-g", "5", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-video_track_timescale", "10", tmp / "src.mp4")
+    both(tmp, "-i src.mp4 -c copy -movflags frag_keyframe+empty_moov out.mp4",
+         "-i src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof out.mov")
+
+
+def test_fragments_of_encoded_prores(tmp):
+    film(tmp)
+    words = ("-i", tmp / "src.mp4", "-c:v", "prores")
+    bmpeg(*words, tmp / "plain.mov")
+    bmpeg(*words, "-movflags", "frag_keyframe+empty_moov", tmp / "parts.mov")
+    ffmpeg(*words, "-movflags", "frag_keyframe+empty_moov", tmp / "ff.mov")
+    plain, parts, theirs = (probe(tmp / f"{n}.mov") for n in ("plain", "parts", "ff"))
+    assert [p[3:] for p in parts[3][0]] == [p[3:] for p in plain[3][0]]
+    assert [p[:3] for p in parts[3][0]] == [p[:3] for p in theirs[3][0]], (parts[3][0][:3], theirs[3][0][:3])
+
+
 def test_fragments_without_empty_header(tmp):
     """FFmpeg puts the first fragment into the header here. The packets must be the same all the same."""
     film(tmp)
