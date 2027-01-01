@@ -1,11 +1,11 @@
-// The mpg123 and LAME half of the mp3 package. Both libraries are optional: they are opened on
-// first use from fixed system directories, never through a search path or the environment. Blood
-// parses the MP3 and WAV files; this file only passes buffers to the two libraries.
+// The LAME half of the mp3 package. The library is optional: it is opened on first use from fixed
+// system directories, never through a search path or the environment. Blood decodes MP3 and parses
+// the files; this file only passes buffers to LAME.
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 
-// Result codes shared with src/mp3.blood. Byte counts and mpg123 messages use the other values.
+// Result codes shared with src/mp3.blood. Byte counts use the other values.
 enum { MP3_OK = 0, MP3_MISSING = 1, MP3_REFUSED = 2 };
 
 #if defined(__APPLE__) || defined(__linux__)
@@ -16,11 +16,9 @@ enum { MP3_OK = 0, MP3_MISSING = 1, MP3_REFUSED = 2 };
 #include <stdio.h>
 
 #if defined(__APPLE__)
-#define MPG123_FILE "libmpg123.0.dylib"
 #define LAME_FILE "libmp3lame.0.dylib"
 static const char *const DIRS[] = { "/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib" };
 #else
-#define MPG123_FILE "libmpg123.so.0"
 #define LAME_FILE "libmp3lame.so.0"
 static const char *const DIRS[] = {
 #if defined(__x86_64__)
@@ -47,90 +45,6 @@ static int load(const char *file, const Symbol *symbols, size_t count) {
         dlclose(library);
     }
     return 0;
-}
-
-// From mpg123.h and fmt123.h.
-enum {
-    MPG_ADD_FLAGS = 2, MPG_REMOVE_FLAGS = 13,
-    MPG_QUIET = 0x20, MPG_GAPLESS = 0x40, MPG_IGNORE_INFOFRAME = 0x4000, MPG_NO_READAHEAD = 0x400000,
-    MPG_SIGNED_16 = 0xD0
-};
-
-static struct {
-    int (*init)(void);
-    void *(*create)(const char *, int *);
-    void (*destroy)(void *);
-    int (*param)(void *, int, long, double);
-    int (*format_none)(void *);
-    int (*format)(void *, long, int, int);
-    int (*getformat)(void *, long *, int *, int *);
-    int (*open_feed)(void *);
-    int (*feed)(void *, const unsigned char *, size_t);
-    int (*read)(void *, void *, size_t, size_t *);
-} mpg;
-static int mpg_ready;
-static pthread_once_t mpg_once = PTHREAD_ONCE_INIT;
-
-static void mpg_load(void) {
-    const Symbol symbols[] = {
-        { "mpg123_init", (void **)&mpg.init },
-        { "mpg123_new", (void **)&mpg.create },
-        { "mpg123_delete", (void **)&mpg.destroy },
-        { "mpg123_param", (void **)&mpg.param },
-        { "mpg123_format_none", (void **)&mpg.format_none },
-        { "mpg123_format", (void **)&mpg.format },
-        { "mpg123_getformat", (void **)&mpg.getformat },
-        { "mpg123_open_feed", (void **)&mpg.open_feed },
-        { "mpg123_feed", (void **)&mpg.feed },
-        { "mpg123_read", (void **)&mpg.read },
-    };
-    // Versions before 1.26 need the init call.
-    mpg_ready = load(MPG123_FILE, symbols, sizeof symbols / sizeof *symbols) && mpg.init() == 0;
-}
-
-int32_t bmpeg_mp3_decoder_open(uint32_t rate, uint32_t channels, uint64_t *handle) {
-    *handle = 0;
-    pthread_once(&mpg_once, mpg_load);
-    if (!mpg_ready) return MP3_MISSING;
-    void *decoder = mpg.create(NULL, NULL);
-    if (!decoder) return MP3_REFUSED;
-    // Blood removes the info frame and trims the padding, and gives only whole frames.
-    if (mpg.param(decoder, MPG_ADD_FLAGS, MPG_QUIET | MPG_IGNORE_INFOFRAME | MPG_NO_READAHEAD, 0) != 0
-        || mpg.param(decoder, MPG_REMOVE_FLAGS, MPG_GAPLESS, 0) != 0
-        || mpg.format_none(decoder) != 0
-        || mpg.format(decoder, (long)rate, (int)channels, MPG_SIGNED_16) != 0
-        || mpg.open_feed(decoder) != 0) {
-        mpg.destroy(decoder);
-        return MP3_REFUSED;
-    }
-    *handle = (uint64_t)(uintptr_t)decoder;
-    return MP3_OK;
-}
-
-int32_t bmpeg_mp3_decoder_feed(uint64_t handle, const uint8_t *data, size_t size) {
-    return mpg.feed((void *)(uintptr_t)handle, data, size) == 0 ? MP3_OK : MP3_REFUSED;
-}
-
-// Returns mpg123's own message code.
-int32_t bmpeg_mp3_decoder_read(uint64_t handle, uint8_t *out, size_t size, uint64_t *done) {
-    size_t written = 0;
-    int code = mpg.read((void *)(uintptr_t)handle, out, size, &written);
-    *done = written;
-    return code;
-}
-
-int32_t bmpeg_mp3_decoder_format(uint64_t handle, uint32_t *rate, uint32_t *channels) {
-    long hz = 0;
-    int count = 0, encoding = 0;
-    if (mpg.getformat((void *)(uintptr_t)handle, &hz, &count, &encoding) != 0
-        || encoding != MPG_SIGNED_16 || hz <= 0 || count <= 0) return MP3_REFUSED;
-    *rate = (uint32_t)hz;
-    *channels = (uint32_t)count;
-    return MP3_OK;
-}
-
-void bmpeg_mp3_decoder_close(uint64_t handle) {
-    if (handle) mpg.destroy((void *)(uintptr_t)handle);
 }
 
 typedef void (*Report)(const char *, va_list);
@@ -242,25 +156,6 @@ void bmpeg_mp3_encoder_close(uint64_t handle) {
 
 #else
 
-int32_t bmpeg_mp3_decoder_open(uint32_t rate, uint32_t channels, uint64_t *handle) {
-    (void)rate; (void)channels;
-    *handle = 0;
-    return MP3_MISSING;
-}
-int32_t bmpeg_mp3_decoder_feed(uint64_t handle, const uint8_t *data, size_t size) {
-    (void)handle; (void)data; (void)size;
-    return MP3_REFUSED;
-}
-int32_t bmpeg_mp3_decoder_read(uint64_t handle, uint8_t *out, size_t size, uint64_t *done) {
-    (void)handle; (void)out; (void)size;
-    *done = 0;
-    return -1;
-}
-int32_t bmpeg_mp3_decoder_format(uint64_t handle, uint32_t *rate, uint32_t *channels) {
-    (void)handle; (void)rate; (void)channels;
-    return MP3_REFUSED;
-}
-void bmpeg_mp3_decoder_close(uint64_t handle) { (void)handle; }
 int32_t bmpeg_mp3_encoder_open(uint32_t rate, uint32_t channels, uint32_t kbps, uint64_t *handle) {
     (void)rate; (void)channels; (void)kbps;
     *handle = 0;
