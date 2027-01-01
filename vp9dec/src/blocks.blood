@@ -1,0 +1,128 @@
+namespace vp9dec
+
+// Block sizes are numbered 4x4, 4x8, 8x4, 8x8, 8x16 and so on up to 64x64 (12). Intra modes are
+// numbered DC, V, H, D45, D135, D117, D153, D207, D63 and TM; the inter modes follow them.
+
+const NEAREST: u8 = 10
+const NEAR: u8 = 11
+const ZERO: u8 = 12
+const NEW: u8 = 13
+
+const SIZE_8: u64 = 3
+const SIZE_64: u64 = 12
+
+/// Width and height of each block size in blocks of 8x8, at least 1.
+const WIDE: [u8; 13] = [1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8]
+const HIGH: [u8; 13] = [1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8]
+/// The largest transform of each block size, 0 for 4x4 to 3 for 32x32.
+const LARGEST: [u8; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]
+/// The mark a block leaves for the partition contexts below it and to its right.
+const MARK_ABOVE: [u8; 13] = [15, 15, 14, 14, 14, 12, 12, 12, 8, 8, 8, 0, 0]
+const MARK_LEFT: [u8; 13] = [15, 14, 15, 14, 12, 14, 12, 8, 12, 8, 0, 8, 0]
+
+/// A motion vector in eighths of a luma sample.
+@derive(Copy, Eq)
+struct Mv { row: i16 = 0, col: i16 = 0 }
+
+/// A decoded block without its samples.
+@derive(Copy)
+struct Block {
+    /// Position in blocks of 8x8.
+    row: u16 = 0
+    col: u16 = 0
+    size: u8 = 0
+    transform: u8 = 0
+    transform_uv: u8 = 0
+    segment: u8 = 0
+    /// No coefficients: it was coded so, or it is an inter block of at least 8x8 without any.
+    skip: bool = false
+    predicted: bool = false
+    filter: u8 = 3
+    uv: u8 = 0
+    /// The mode of each quarter; all the same from 8x8 up.
+    modes: [u8; 4] = [0, 0, 0, 0]
+    /// Reference frames: 0 is intra, 1 to 3 are last, golden and altref. The second is 0 or below
+    /// when there is none.
+    ref0: i8 = 0
+    ref1: i8 = -1
+    /// Vectors of the quarters for the first reference, then for the second one.
+    mv: [Mv; 8] = [Mv {}, Mv {}, Mv {}, Mv {}, Mv {}, Mv {}, Mv {}, Mv {}]
+    /// Where the transform blocks and their coefficients start in the lists of the tile.
+    ends: u32 = 0
+    words: u32 = 0
+}
+
+@inline
+fn Block.inter(b: Block) -> bool { b.ref0 > 0 }
+@inline
+fn Block.pair(b: Block) -> bool { b.ref1 > 0 }
+/// Whether either reference is `r`.
+@inline
+fn Block.uses(b: Block, r: i8) -> bool { b.ref0 == r || b.ref1 == r }
+
+/// The motion a block leaves for the next frame.
+@derive(Copy)
+struct Motion { ref0: i8 = 0, ref1: i8 = -1, mv0: Mv = Mv {}, mv1: Mv = Mv {} }
+
+/// The chroma transform of a block: as large as luma's where it fits.
+fn uv_transform(size: u64, transform: u64, f: Format) -> u64 {
+    if size < SIZE_8 { return 0 }
+    let side = std.num.min(WIDE[size].to_u64() * 8 >> f.sx, HIGH[size].to_u64() * 8 >> f.sy)
+    let fits: u64 = if side >= 32 { 3 } else if side >= 16 { 2 } else if side >= 8 { 1 } else { 0 }
+    std.num.min(transform, fits)
+}
+
+/// Whether intra mode `m` transforms columns or rows with the sine transform: bit 0 for columns
+/// (a vertical slope), bit 1 for rows.
+const SINE: [u8; 14] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 0, 0, 0, 0]
+
+/// Everything the tiles of a frame read and do not change.
+struct Shared {
+    h: Header
+    s: Standing
+    c: Choices
+    probs: Vec<u8>
+    cols: u64
+    rows: u64
+    /// The motion of the last frame by block of 8x8, empty when it cannot be used.
+    before: Vec<Motion>
+    /// The segment of every block of 8x8 in the last map.
+    map: Vec<u8>
+    /// For each segment the DC and AC steps of luma, then of chroma.
+    steps: [i32; 32]
+    /// The reference that both kinds of compound prediction share, and the two others.
+    fixed: i8 = 0
+    either: [i8; 2] = [0, 0]
+}
+
+/// The quantizer steps of all segments, section 8.6.1.
+fn all_steps(h: Header, s: Standing) -> [i32; 32] {
+    let out: [i32; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..8 {
+        let q = s.segments.adjust(i, SEG_Q, h.q, 255)
+        out[i * 4] = step_of(s.format.bits, true, q + h.q_dc)
+        out[i * 4 + 1] = step_of(s.format.bits, false, q)
+        out[i * 4 + 2] = step_of(s.format.bits, true, q + h.q_uv_dc)
+        out[i * 4 + 3] = step_of(s.format.bits, false, q + h.q_uv_ac)
+    }
+    out
+}
+
+priv fn step_of(bits: u64, dc: bool, q: i64) -> i32 {
+    let i = std.num.clamp(q, 0, 255).to_u64()
+    let v = if bits == 8 {
+        if dc { STEP_DC_8[i] } else { STEP_AC_8[i] }
+    } else if bits == 10 {
+        if dc { STEP_DC_10[i] } else { STEP_AC_10[i] }
+    } else {
+        if dc { STEP_DC_12[i] } else { STEP_AC_12[i] }
+    }
+    v.to_i32()
+}
+
+/// Which references compound prediction pairs, from their sign biases.
+fn Shared.pair_up(mut f: Shared) {
+    let b = f.h.bias
+    f.fixed = if b[1] == b[2] { 3 } else if b[1] == b[3] { 2 } else { 1 }
+    f.either = if b[1] == b[2] { [1, 2] } else if b[1] == b[3] { [1, 3] } else { [2, 3] }
+}

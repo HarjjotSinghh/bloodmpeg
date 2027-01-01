@@ -1,0 +1,255 @@
+namespace hevcwrite
+
+// Coding units and their syntax, 7.3.8.5 to 7.3.8.14.
+
+/// Vectors in quarter samples and the pictures they point into, -1 for a list that is not used.
+@derive(Copy, Eq)
+struct Motion {
+    x: [i16; 2]
+    y: [i16; 2]
+    r: [i8; 2]
+}
+
+const STILL: Motion = Motion { x: [0, 0], y: [0, 0], r: [-1, -1] }
+
+const INTRA: u8 = 0
+const INTER: u8 = 1
+const MERGE: u8 = 2
+const SKIP: u8 = 3
+
+/// One coding unit. A transform tree is one square or four. Bits 0 to 3 of `cbf` tell which luma
+/// squares have levels, bits 4 to 7 and 8 to 11 the same for Cb and Cr.
+@derive(Copy)
+struct Cu {
+    x: u64
+    y: u64
+    log2: u64
+    kind: u8
+    /// Four squares, by the syntax, by size (64) or because `nxn` is set.
+    four: bool
+    nxn: bool
+    cbf: u32
+    /// Luma modes and how each is written: 0 to 2 for a likely mode, 3 and up for the others.
+    modes: [u8; 4]
+    codes: [u8; 4]
+    /// intra_chroma_pred_mode and the mode it stands for.
+    chroma: u8
+    chroma_mode: u8
+    merge: u8
+    motion: Motion
+    mvd: [(i16, i16); 2]
+    mvp: [u8; 2]
+    qp: i8
+}
+
+fn Cu.at(x: u64, y: u64, log2: u64, kind: u8, qp: i64) -> Cu {
+    Cu {
+        x, y, log2, kind, four: log2 == 6, nxn: false, cbf: 0, modes: [1, 1, 1, 1], codes: [0, 0, 0, 0], chroma: 4,
+        chroma_mode: 1, merge: 0, motion: STILL, mvd: [(0, 0), (0, 0)], mvp: [0, 0], qp: qp.to_i8()
+    }
+}
+
+/// What the syntax of a picture depends on.
+@derive(Copy)
+struct Rules {
+    /// 0 for B, 1 for P and 2 for I.
+    kind: u64
+    count: [u64; 2]
+    merges: u64
+    deep_tu: bool
+    hide: bool
+}
+
+/// The quantizer as the decoder follows it.
+@derive(Copy)
+struct QpState {
+    /// The prediction for the group, and whether the group's own has been written.
+    guess: i64
+    told: bool
+    now: i64
+}
+
+/// How a luma mode is written given the three likely ones.
+fn mode_code(mode: u64, likely: [u64; 3]) -> u8 {
+    let less: u64 = 0
+    for i in 0..3 {
+        if likely[i] == mode { return i.to_u8() }
+        if likely[i] < mode { less += 1 }
+    }
+    (3 + mode - less).to_u8()
+}
+
+/// The chroma mode that intra_chroma_pred_mode `code` stands for beside a luma mode.
+fn chroma_mode(code: u64, luma: u64) -> u64 {
+    if code == 4 { return luma }
+    let m: u64 = if code == 0 { 0 } else if code == 1 { 26 } else if code == 2 { 10 } else { 1 }
+    if m == luma { 34 } else { m }
+}
+
+priv fn Coder.vector(mut c: Coder, d: (i16, i16)) {
+    let (dx, dy) = d
+    let ax = std.i64.abs(dx.to_i64()).to_u64()
+    let ay = std.i64.abs(dy.to_i64()).to_u64()
+    c.bin(C_MVD_GT0, if ax > 0 { 1 } else { 0 })
+    c.bin(C_MVD_GT0, if ay > 0 { 1 } else { 0 })
+    if ax > 0 { c.bin(C_MVD_GT1, if ax > 1 { 1 } else { 0 }) }
+    if ay > 0 { c.bin(C_MVD_GT1, if ay > 1 { 1 } else { 0 }) }
+    if ax > 0 {
+        if ax > 1 { c.golomb(ax - 2, 1) }
+        c.raw(if dx < 0 { 1 } else { 0 }, 1)
+    }
+    if ay > 0 {
+        if ay > 1 { c.golomb(ay - 2, 1) }
+        c.raw(if dy < 0 { 1 } else { 0 }, 1)
+    }
+}
+
+/// Exp-Golomb bins of order `k`, 9.3.3.5.
+priv fn Coder.golomb(mut c: Coder, value: u64, k: u64) {
+    let v = value
+    let k = k
+    while v >= (1u64 << k) {
+        c.raw(1, 1)
+        v -= 1 << k
+        k += 1
+    }
+    c.raw(0, 1)
+    if k > 0 { c.raw(v, k) }
+}
+
+priv fn Coder.reference(mut c: Coder, r: u64, count: u64) {
+    if count < 2 { return }
+    for i in 0..count - 1 {
+        let more: u64 = if r > i { 1 } else { 0 }
+        if i < 2 { c.bin(C_REF_IDX + i, more) } else { c.raw(more, 1) }
+        if more == 0 { return }
+    }
+}
+
+priv fn Coder.merge_index(mut c: Coder, idx: u64, count: u64) {
+    if count < 2 { return }
+    c.bin(C_MERGE_IDX, if idx > 0 { 1 } else { 0 })
+    let i: u64 = 1
+    while i <= idx && i < count - 1 {
+        c.raw(if idx > i { 1 } else { 0 }, 1)
+        i += 1
+    }
+}
+
+/// The unit's syntax before its transform tree. `skips` is how many of the units left and above
+/// are skipped.
+fn Coder.head(mut c: Coder, u: Cu, r: Rules, skips: u64) {
+    if r.kind != 2 {
+        c.bin(C_SKIP + skips, if u.kind == SKIP { 1 } else { 0 })
+        if u.kind == SKIP {
+            c.merge_index(u.merge.to_u64(), r.merges)
+            return
+        }
+        c.bin(C_PRED_MODE, if u.kind == INTRA { 1 } else { 0 })
+    }
+    if u.kind == INTRA {
+        if u.log2 == 3 { c.bin(C_PART_MODE, if u.nxn { 0 } else { 1 }) }
+        let n: u64 = if u.nxn { 4 } else { 1 }
+        for i in 0..n { c.bin(C_PREV_INTRA, if u.codes[i] < 3 { 1 } else { 0 }) }
+        for i in 0..n {
+            let v = u.codes[i].to_u64()
+            if v == 0 { c.raw(0, 1) } else if v < 3 { c.raw(1 + v, 2) } else { c.raw(v - 3, 5) }
+        }
+        c.bin(C_CHROMA_MODE, if u.chroma == 4 { 0 } else { 1 })
+        if u.chroma != 4 { c.raw(u.chroma.to_u64(), 2) }
+        return
+    }
+    c.bin(C_PART_MODE, 1)
+    c.bin(C_MERGE_FLAG, if u.kind == MERGE { 1 } else { 0 })
+    if u.kind == MERGE {
+        c.merge_index(u.merge.to_u64(), r.merges)
+        return
+    }
+    c.motion(u, r)
+    c.bin(C_RQT_ROOT, if u.cbf != 0 { 1 } else { 0 })
+}
+
+/// Direction, references, vector differences and predictor choices.
+fn Coder.motion(mut c: Coder, u: Cu, r: Rules) {
+    if r.kind == 0 {
+        let both = u.motion.r[0] >= 0 && u.motion.r[1] >= 0
+        c.bin(C_INTER_DIR + 6 - u.log2, if both { 1 } else { 0 })
+        if !both { c.bin(C_INTER_DIR + 4, if u.motion.r[1] >= 0 { 1 } else { 0 }) }
+    }
+    for l in 0..2 {
+        if u.motion.r[l] < 0 { continue }
+        c.reference(u.motion.r[l].to_u64(), r.count[l])
+        c.vector(u.mvd[l])
+        c.bin(C_MVP, u.mvp[l].to_u64())
+    }
+}
+
+/// The transform tree. Its levels, and the quantizer when it is due, are written only when `full`
+/// is set.
+fn Coder.tree(mut c: Coder, t: Tables, lev: Vec<i16>, u: Cu, r: Rules, mut q: QpState, full: bool) {
+    if u.kind == SKIP || (u.kind != INTRA && u.cbf == 0) { return }
+    if r.deep_tu && u.log2 < 6 && !u.nxn { c.bin(C_SPLIT_TU + 5 - u.log2, if u.four { 1 } else { 0 }) }
+    let cb = (u.cbf >> 4) & 15
+    let cr = (u.cbf >> 8) & 15
+    c.bin(C_CBF_CHROMA, if cb != 0 { 1 } else { 0 })
+    c.bin(C_CBF_CHROMA, if cr != 0 { 1 } else { 0 })
+    if !u.four {
+        let y = u.cbf & 1
+        if u.kind == INTRA || cb != 0 || cr != 0 { c.bin(C_CBF_LUMA + 1, y.to_u64()) }
+        if !full || u.cbf == 0 { return }
+        c.delta(u, mut q)
+        c.squares_of(t, lev, u, r, u.x, u.y, u.log2, 0, cb == 0 && cr == 0)
+        return
+    }
+    let side = u.log2 - 1
+    for i in 0..4 {
+        if side > 2 {
+            if cb != 0 { c.bin(C_CBF_CHROMA + 1, ((cb >> i.to_u32()) & 1).to_u64()) }
+            if cr != 0 { c.bin(C_CBF_CHROMA + 1, ((cr >> i.to_u32()) & 1).to_u64()) }
+        }
+        let y = (u.cbf >> i.to_u32()) & 1
+        c.bin(C_CBF_LUMA, y.to_u64())
+        if !full { continue }
+        let mine = if side > 2 { ((u.cbf >> i.to_u32()) & 0x111) != 0 } else { y != 0 || cb != 0 || cr != 0 }
+        if !mine { continue }
+        c.delta(u, mut q)
+        c.squares_of(t, lev, u, r, u.x + ((i & 1) << side), u.y + ((i >> 1) << side), side, i, cb == 0 && cr == 0)
+    }
+}
+
+/// cu_qp_delta, once in a quantization group.
+priv fn Coder.delta(mut c: Coder, u: Cu, mut q: QpState) {
+    if q.told { return }
+    q.told = true
+    q.now = u.qp.to_i64()
+    let d = q.now - q.guess
+    let size = std.i64.abs(d).to_u64()
+    for i in 0..std.num.min(size + 1, 5) {
+        c.bin(C_QP_DELTA + (if i == 0 { 0 } else { 1 }), if size > i { 1 } else { 0 })
+    }
+    if size >= 5 { c.golomb(size - 5, 0) }
+    if size > 0 { c.raw(if d < 0 { 1 } else { 0 }, 1) }
+}
+
+/// The levels of square `i` of a tree, at (x, y).
+priv fn Coder.squares_of(mut c: Coder, t: Tables, lev: Vec<i16>, u: Cu, r: Rules, x: u64, y: u64, log2: u64, i: u64, grey: bool) {
+    let z = t.order[(x >> 2) + (y >> 2) * 16].to_u64()
+    let bit = i.to_u32()
+    if ((u.cbf >> bit) & 1) != 0 {
+        let scan = if u.kind == INTRA { scan_for(0, log2, u.modes[if u.nxn { i } else { 0 }].to_u64()) } else { 0 }
+        c.levels(t, lev, z * 16, log2, 0, scan, r.hide)
+    }
+    if grey { return }
+    let at = z * 4
+    let size = log2 - 1
+    let bit = bit
+    if log2 == 2 {
+        if i != 3 { return }
+        at = t.order[(u.x >> 2) + (u.y >> 2) * 16].to_u64() * 4
+        size = 2
+        bit = 0
+    }
+    let scan = if u.kind == INTRA { scan_for(1, size, u.chroma_mode.to_u64()) } else { 0 }
+    if ((u.cbf >> (4 + bit)) & 1) != 0 { c.levels(t, lev, 4096 + at, size, 1, scan, r.hide) }
+    if ((u.cbf >> (8 + bit)) & 1) != 0 { c.levels(t, lev, 5120 + at, size, 1, scan, r.hide) }
+}

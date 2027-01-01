@@ -488,7 +488,8 @@ def measured(*args):
         child.returncode = os.waitstatus_to_exitcode(status)
         errors.seek(0)
         assert child.returncode == 0, (args, child.returncode, errors.read())
-    return usage.ru_maxrss * 1024
+    # macOS counts bytes, Linux counts kibibytes.
+    return usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
 
 
 def check_large(work, codec, label, ext, *form):

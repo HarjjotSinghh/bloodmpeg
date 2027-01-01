@@ -1,0 +1,315 @@
+namespace mpeg4enc
+
+// What becomes of every macroblock of a picture. Rows are decided side by side; the codes are written
+// after that, because they depend on the macroblocks above.
+
+/// What holds for a whole picture.
+@derive(Copy)
+struct Plan {
+    kind: mpeg2enc.Kind
+    q: u64
+    /// Range codes of the vectors to the picture before and the one after.
+    ahead: u64
+    back: u64
+    /// Squared error that is worth one bit.
+    lambda: f32
+    /// Whether predictions between samples are rounded down.
+    down: bool
+    /// Pictures from the one before to this one and to the one after.
+    by: i64
+    span: i64
+}
+
+/// How a macroblock is coded.
+@derive(Copy, Eq)
+enum Way { Intra, Ahead, Back, Both, Direct, Skip }
+
+struct Made {
+    way: Way
+    ahead: mpeg2enc.Vector
+    back: mpeg2enc.Vector
+    levels: mpeg2enc.Trial
+}
+
+/// What does not change from picture to picture.
+struct Tables {
+    inter: Words
+    intra: Words
+    /// Steps by quantizer code. The first entry stands in for code 1.
+    inter_steps: Vec<mpeg2enc.Steps>
+    intra_steps: Vec<mpeg2enc.Steps>
+}
+
+fn tables() -> Tables {
+    let t = Tables { inter: words(LEVELS_INTER), intra: words(LEVELS_INTRA), inter_steps: [], intra_steps: [] }
+    for code in 0u64..32 {
+        let q = std.num.max(code, 1).to_f32()
+        for intra in [false, true] {
+            let s = mpeg2enc.steps([16.0; 64], q * 2.0, intra, 2047)
+            // Even quantizers rebuild every value one closer to zero.
+            s.offset = if code & 1 == 0 && code > 0 { 0.5 - 0.5 / q } else { 0.5 }
+            if intra { t.intra_steps.push(s) } else { t.inter_steps.push(s) }
+        }
+    }
+    t
+}
+
+/// The decoded pictures around the one that is coded, and what the one after was coded with.
+struct Around {
+    before: mpeg2enc.Picture
+    after: mpeg2enc.Picture
+    vectors: Vec<mpeg2enc.Vector>
+    skipped: Vec<bool>
+}
+
+struct Row {
+    made: Vec<Made>
+    /// 16 lines of luma and then 8 of each chroma plane.
+    strip: Vec<u8>
+}
+
+fn step_of(q: u64, luma: bool) -> i32 { if luma { LUMA_STEPS[q] } else { CHROMA_STEPS[q] } }
+
+/// A chroma vector from a luma vector: a half, where all quarters become halves.
+@inline
+fn halved(v: i64) -> i64 { (v >> 1) | (v & 1) }
+
+/// Reads the prediction of the macroblock at (mx, my).
+fn fetch(mut p: mpeg2enc.Macro, from: mpeg2enc.Picture, v: mpeg2enc.Vector, mx: u64, my: u64, down: bool) {
+    let x = (mx * 16).to_i64()
+    let y = (my * 16).to_i64()
+    let small = mpeg2.Shape { down, ..mpeg2enc.CHROMA }
+    mpeg2.gather(mut p.y, from.data, from.luma(), x * 2 + v.x, y * 2 + v.y, mpeg2.Shape { down, ..mpeg2enc.LUMA })
+    mpeg2.gather(mut p.cb, from.data, from.chroma(false), x + halved(v.x), y + halved(v.y), small)
+    mpeg2.gather(mut p.cr, from.data, from.chroma(true), x + halved(v.x), y + halved(v.y), small)
+}
+
+fn predict(mut p: mpeg2enc.Macro, around: Around, way: Way, ahead: mpeg2enc.Vector, back: mpeg2enc.Vector, mx: u64, my: u64, down: bool) {
+    if way == .Back { fetch(mut p, around.after, back, mx, my, down); return }
+    fetch(mut p, around.before, ahead, mx, my, down)
+    if way == .Both || way == .Direct {
+        let q = mpeg2enc.Macro {}
+        fetch(mut q, around.after, back, mx, my, down)
+        p.average(q)
+    }
+}
+
+/// The nearest multiple of `step`, for values from 0 up.
+@inline
+fn dc_level(v: f32, step: i32) -> i32 { std.num.clamp((v / step.to_f32() + 0.5).to_i32(), 0, 2047 / step) }
+
+fn try_intra(mb: mpeg2enc.Macro, plan: Plan, t: Tables) -> mpeg2enc.Trial {
+    let none = mpeg2enc.Macro {}
+    let out = mpeg2enc.trial(plan.q)
+    let bits: u64 = if plan.kind == .I { 4 } else { 8 }
+    let last: i32 = 0
+    for n in 0u64..6 {
+        let c = mpeg2enc.scanned(mb, none, n)
+        let step = step_of(plan.q, n < 4)
+        let level = dc_level(c[0], step)
+        let miss = c[0] - (level * step).to_f32()
+        // Neighbours are not known yet. The first block stands in for them.
+        bits += if n == 0 { 6 } else if n < 4 { dc_price(level - last, true) } else { 5 }
+        if n < 4 { last = level }
+        c[0] = 0.0
+        out.cost += miss * miss + mpeg2enc.energy(c)
+        let (count, gain) = mpeg2enc.choose(mut out.levels[n], c, t.intra_steps[plan.q], t.intra.costs, plan.lambda)
+        out.levels[n][0] = level
+        out.counts[n] = std.num.max(count, 1)
+        out.cost += gain
+        if count > 0 { out.pattern |= 32 >> n }
+    }
+    out.cost += plan.lambda * bits.to_f32()
+    out
+}
+
+/// Bits of the type and the pattern of a macroblock.
+fn cover_price(kind: mpeg2enc.Kind, pattern: u64) -> u64 {
+    if kind == .B { return if pattern == 0 { 0 } else { 6 } }
+    let (_, length, _) = COVER[(pattern >> 2) ^ 15]
+    length + (match pattern & 3 { 0 => 1, 3 => 6, _ => 4 })
+}
+
+/// Codes what a prediction leaves over. `bits` is the price of everything but the levels and pattern.
+fn try_inter(mb: mpeg2enc.Macro, p: mpeg2enc.Macro, plan: Plan, t: Tables, bits: u64) -> mpeg2enc.Trial {
+    let out = mpeg2enc.trial(plan.q)
+    let saved: f32 = 0.0
+    for n in 0u64..6 {
+        let c = mpeg2enc.scanned(mb, p, n)
+        out.cost += mpeg2enc.energy(c)
+        let (count, gain) = mpeg2enc.choose(mut out.levels[n], c, t.inter_steps[plan.q], t.inter.costs, plan.lambda)
+        out.counts[n] = count
+        if count > 0 { out.pattern |= 32 >> n; saved += gain }
+    }
+    let empty = plan.lambda * cover_price(plan.kind, 0).to_f32()
+    saved += plan.lambda * cover_price(plan.kind, out.pattern).to_f32()
+    if saved >= empty { out.pattern = 0; saved = empty }
+    out.cost += saved + plan.lambda * bits.to_f32()
+    out
+}
+
+/// Turns the levels of a block back into coefficients, exactly as decoders do.
+fn rebuild(levels: [i32; 64], count: u64, q: u64, intra: bool, dc: i32, mut b: [i32; 64]) {
+    let add = ((q - 1) | 1).to_i32()
+    let twice = (q * 2).to_i32()
+    let first: u64 = 0
+    if intra { b[0] = levels[0] * dc; first = 1 }
+    for k in first..count {
+        let l = levels[k]
+        if l == 0 { continue }
+        b[mpeg2.ZIGZAG[k]] = if l < 0 { l * twice - add } else { l * twice + add }
+    }
+}
+
+/// Writes the decoded macroblock to the strip of its row.
+fn draw(mut strip: [u8], width: u64, mx: u64, p: mpeg2enc.Macro, m: mpeg2enc.Trial, intra: bool) {
+    let blue = width * 16 + mx * 8
+    let red = blue + width * 4
+    if !intra {
+        mpeg2.store(mut strip, mx * 16, width, p.y, mpeg2enc.LUMA)
+        mpeg2.store(mut strip, blue, width / 2, p.cb, mpeg2enc.CHROMA)
+        mpeg2.store(mut strip, red, width / 2, p.cr, mpeg2enc.CHROMA)
+    }
+    let b = [0i32; 64]
+    for n in 0u64..6 {
+        if !intra && m.pattern & (32 >> n) == 0 { continue }
+        let (at, stride) = if n < 4 { ((n >> 1) * 8 * width + mx * 16 + (n & 1) * 8, width) } else if n == 4 { (blue, width / 2) } else { (red, width / 2) }
+        rebuild(m.levels[n], m.counts[n], m.q, intra, step_of(m.q, n < 4), mut b)
+        if intra { jpeg.simple_put(mut strip, at, stride, mut b) } else { jpeg.simple_add(mut strip, at, stride, mut b) }
+    }
+}
+
+@inline
+fn middle(a: i64, b: i64, c: i64) -> i64 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+/// The vector that the one at (mx, my) is coded against, from those to the left, above, and above to
+/// the right.
+fn expected(left: mpeg2enc.Vector, above: [mpeg2enc.Vector], mx: u64, my: u64, across: u64) -> mpeg2enc.Vector {
+    let a = if mx > 0 { left } else { mpeg2enc.STILL }
+    if my == 0 { return a }
+    let b = above[mx]
+    let c = if mx + 1 < across { above[mx + 1] } else { mpeg2enc.STILL }
+    mpeg2enc.Vector { x: middle(a.x, b.x, c.x), y: middle(a.y, b.y, c.y) }
+}
+
+fn apart(a: mpeg2enc.Vector, b: mpeg2enc.Vector, f: u64) -> u64 { motion_price(a.x - b.x, f) + motion_price(a.y - b.y, f) }
+
+/// Whether a prediction stays so close to the picture that all decoders treat it alike.
+fn lands(p: mpeg2enc.Picture, v: mpeg2enc.Vector, mx: u64, my: u64) -> bool {
+    let x = (mx * 32).to_i64() + v.x
+    let y = (my * 32).to_i64() + v.y
+    x >= -32 && y >= -32 && x <= (p.across * 32).to_i64() && y <= (p.down * 32).to_i64()
+}
+
+/// Decides row `my` of a P picture. `moves` holds the motion that the search found.
+fn code_forward(now: mpeg2enc.Picture, around: Around, moves: [mpeg2enc.Motion], my: u64, plan: Plan, t: Tables) -> Row {
+    let width = now.across * 16
+    let row = Row { made: Vec.with_capacity(now.across), strip: Vec.filled<u8>(width * 24, 0) }
+    let mb = mpeg2enc.Macro {}
+    let p = mpeg2enc.Macro {}
+    let left = mpeg2enc.STILL
+    let above: Vec<mpeg2enc.Vector> = if my > 0 { [m.ahead.vector for m in moves[(my - 1) * now.across..my * now.across]] } else { [] }
+    for mx in 0..now.across {
+        now.load(mut mb, mx, my)
+        let found = moves[my * now.across + mx].ahead
+        let v = found.vector
+        predict(mut p, around, .Ahead, v, mpeg2enc.STILL, mx, my, plan.down)
+        let m = try_inter(mb, p, plan, t, 1 + apart(v, expected(left, above, mx, my, now.across), plan.ahead))
+        let still = mpeg2enc.Macro {}
+        predict(mut still, around, .Ahead, mpeg2enc.STILL, mpeg2enc.STILL, mx, my, plan.down)
+        let made = if mb.distance(still).to_f32() + plan.lambda <= m.cost {
+            Made { way: .Skip, ahead: mpeg2enc.STILL, back: mpeg2enc.STILL, levels: mpeg2enc.trial(plan.q) }
+        } else { Made { way: .Ahead, ahead: v, back: mpeg2enc.STILL, levels: m } }
+        if made.way != .Skip && found.sum * 4 > mpeg2enc.unrest(mb.y) * 3 {
+            let i = try_intra(mb, plan, t)
+            if i.cost < made.levels.cost { made = Made { way: .Intra, ahead: mpeg2enc.STILL, back: mpeg2enc.STILL, levels: i } }
+        }
+        draw(mut row.strip, width, mx, if made.way == .Skip { still } else { p }, made.levels, made.way == .Intra)
+        left = made.ahead
+        row.made.push(made)
+    }
+    row
+}
+
+fn code_intra(now: mpeg2enc.Picture, my: u64, plan: Plan, t: Tables) -> Row {
+    let width = now.across * 16
+    let row = Row { made: Vec.with_capacity(now.across), strip: Vec.filled<u8>(width * 24, 0) }
+    let mb = mpeg2enc.Macro {}
+    for mx in 0..now.across {
+        now.load(mut mb, mx, my)
+        let m = try_intra(mb, plan, t)
+        draw(mut row.strip, width, mx, mb, m, true)
+        row.made.push(Made { way: .Intra, ahead: mpeg2enc.STILL, back: mpeg2enc.STILL, levels: m })
+    }
+    row
+}
+
+/// The vectors of a macroblock that follows the one at the same place in the picture after.
+fn direct(v: mpeg2enc.Vector, plan: Plan) -> (mpeg2enc.Vector, mpeg2enc.Vector) {
+    let rest = plan.by - plan.span
+    (mpeg2enc.Vector { x: v.x * plan.by / plan.span, y: v.y * plan.by / plan.span },
+        mpeg2enc.Vector { x: v.x * rest / plan.span, y: v.y * rest / plan.span })
+}
+
+/// Decides row `my` of a B picture.
+fn code_between(now: mpeg2enc.Picture, around: Around, moves: [mpeg2enc.Motion], my: u64, plan: Plan, t: Tables) -> Row {
+    let width = now.across * 16
+    let row = Row { made: Vec.with_capacity(now.across), strip: Vec.filled<u8>(width * 24, 0) }
+    let mb = mpeg2enc.Macro {}
+    let ahead = mpeg2enc.STILL
+    let back = mpeg2enc.STILL
+    for mx in 0..now.across {
+        let at = my * now.across + mx
+        let p = mpeg2enc.Macro {}
+        if around.skipped[at] {
+            // Nothing is coded where the picture after repeats the one before.
+            predict(mut p, around, .Ahead, mpeg2enc.STILL, mpeg2enc.STILL, mx, my, false)
+            let m = mpeg2enc.trial(plan.q)
+            draw(mut row.strip, width, mx, p, m, false)
+            row.made.push(Made { way: .Skip, ahead: mpeg2enc.STILL, back: mpeg2enc.STILL, levels: m })
+            continue
+        }
+        now.load(mut mb, mx, my)
+        let found = moves[at]
+        // Differences count in bits times the quantizer, as in the search.
+        let fee_ahead = apart(found.ahead.vector, ahead, plan.ahead)
+        let fee_back = apart(found.back.vector, back, plan.back)
+        let best = Made { way: .Ahead, ahead: found.ahead.vector, back: mpeg2enc.STILL, levels: mpeg2enc.trial(plan.q) }
+        let cost = found.ahead.sum + plan.q * (fee_ahead + 4)
+        let bits = fee_ahead + 7
+        if found.back.sum + plan.q * (fee_back + 3) < cost {
+            best = Made { way: .Back, ahead: mpeg2enc.STILL, back: found.back.vector, levels: mpeg2enc.trial(plan.q) }
+            cost = found.back.sum + plan.q * (fee_back + 3)
+            bits = fee_back + 6
+        }
+        predict(mut p, around, .Both, found.ahead.vector, found.back.vector, mx, my, false)
+        let both = mpeg2enc.difference(mb.y, p.y, 0, 16, 1 << 40) + plan.q * (fee_ahead + fee_back + 2)
+        if both < cost {
+            best = Made { way: .Both, ahead: found.ahead.vector, back: found.back.vector, levels: mpeg2enc.trial(plan.q) }
+            cost = both
+            bits = fee_ahead + fee_back + 5
+        }
+        let (one, two) = direct(around.vectors[at], plan)
+        let bare: Option<f32> = .None
+        let near = mpeg2enc.Macro {}
+        if lands(now, one, mx, my) && lands(now, two, mx, my) {
+            predict(mut near, around, .Direct, one, two, mx, my, false)
+            bare = .Some(mb.distance(near).to_f32() + plan.lambda)
+            if mpeg2enc.difference(mb.y, near.y, 0, 16, 1 << 40) + plan.q * 3 <= cost {
+                best = Made { way: .Direct, ahead: one, back: two, levels: mpeg2enc.trial(plan.q) }
+                bits = 5
+            }
+        }
+        predict(mut p, around, best.way, best.ahead, best.back, mx, my, false)
+        best.levels = try_inter(mb, p, plan, t, bits)
+        if bare is .Some(c) && c <= best.levels.cost {
+            best = Made { way: .Direct, ahead: one, back: two, levels: mpeg2enc.trial(plan.q) }
+            p = near
+        }
+        draw(mut row.strip, width, mx, p, best.levels, false)
+        if best.way == .Ahead || best.way == .Both { ahead = best.ahead }
+        if best.way == .Back || best.way == .Both { back = best.back }
+        row.made.push(best)
+    }
+    row
+}

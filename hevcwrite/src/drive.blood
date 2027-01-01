@@ -1,0 +1,144 @@
+namespace hevcwrite
+
+// Codes pictures in decoding order and keeps those that later pictures refer to.
+
+/// A picture ready to be coded, with its padded samples and its place in the stream.
+struct Job {
+    y: Vec<u8>
+    cb: Vec<u8>
+    cr: Vec<u8>
+    /// 0 for B, 1 for P and 2 for I.
+    kind: u64
+    /// Whether decoding can start here; the order count is then 0.
+    fresh: bool
+    poc: i64
+    /// Whether later pictures refer to this one.
+    used: bool
+    /// Order counts of the kept pictures that stay kept.
+    keep: Vec<i64>
+    /// Quantizers of the 32x32 blocks and of the slice.
+    qps: Vec<i8>
+    qp: i64
+}
+
+struct Engine {
+    shape: Shape
+    tables: Tables
+    prices: Vec<Price>
+    effort: Effort
+    /// Pictures at most in each list.
+    refs: [u64; 2]
+    sao: bool
+    held: Vec<Held>
+}
+
+fn Engine.make(shape: Shape, effort: Effort, refs: [u64; 2], sao: bool) -> Engine {
+    Engine { shape, tables: Tables.make(), prices: price_list(), effort, refs, sao, held: [] }
+}
+
+/// What a coded picture is made of.
+struct Done {
+    data: Vec<u8>
+    /// The picture as a decoder shows it, still with its border.
+    frame: Frame
+}
+
+/// The motion of a picture as later ones see it.
+priv fn past_of(plan: Plan, rows: Vec<RowOut>) -> Vec<Past> {
+    let wide = plan.w / 8
+    let out: Vec<Past> = Vec.with_capacity((plan.w + 15) / 16 * ((plan.h + 15) / 16))
+    for r in rows {
+        let high = r.spots.len() / wide
+        let y: u64 = 0
+        while y < high {
+            let x: u64 = 0
+            while x < wide {
+                let s = r.spots[y * wide + x]
+                out.push(if s.intra { NO_PAST } else { Past { m: s.motion, poc: [plan.target(s.motion, 0), plan.target(s.motion, 1)] } })
+                x += 2
+            }
+            y += 2
+        }
+    }
+    out
+}
+
+/// The kept pictures before (or after) `poc`, nearest first.
+priv fn nearest(held: Vec<Held>, poc: i64, after: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..held.len() {
+        if (held[i].poc > poc) != after { continue }
+        out.push(i)
+        let k = out.len() - 1
+        while k > 0 && std.i64.abs(held[out[k - 1]].poc - poc) > std.i64.abs(held[i].poc - poc) {
+            out[k] = out[k - 1]
+            k -= 1
+        }
+        out[k] = i
+    }
+    out
+}
+
+/// Fills list `l` of the plan with at most `most` of the pictures `from`.
+priv fn Plan.fill_list(mut p: Plan, l: u64, from: Vec<u64>, most: u64) {
+    let n = std.num.min(from.len(), most)
+    for i in 0..n {
+        p.lists[l][i] = from[i].to_u8()
+        p.pocs[l][i] = p.refs[from[i]].poc
+    }
+    p.rules.count[l] = n
+}
+
+/// Codes one picture and returns its NAL unit, with the parameter sets when decoding can start here.
+fn Engine.code(mut e: Engine, move job: Job) -> Done needs { std.tasks.Tasks } {
+    let kept: Vec<Held> = []
+    for h in move std.mem.take(mut e.held) {
+        let stays = false
+        for k in job.keep { if k == h.poc { stays = true } }
+        if stays && !job.fresh { kept.push(move h) }
+    }
+    let w = coded_size(e.shape.width)
+    let h = coded_size(e.shape.height)
+    let Job { y, cb, cr, kind, fresh, poc, used, qps, qp, .. } = move job
+    let before = nearest(kept, poc, false)
+    let after = nearest(kept, poc, true)
+    let plan = Plan {
+        y, cb, cr, w, h, rules: Rules { kind, count: [0, 0], merges: 3, deep_tu: e.shape.deep_tu, hide: e.shape.hide },
+        effort: e.effort, qps, across: (w + 63) / 64 * 2, slice_qp: qp, prices: std.mem.take(mut e.prices), poc, refs: kept,
+        lists: [[0u8; 16]; 2], pocs: [[0i64; 16]; 2], lists_used: 0, temporal_on: false, motion_from: 0, motion_list: 0, no_later: true
+    }
+    if kind != 2 {
+        plan.fill_list(0, before, e.refs[0])
+        plan.lists_used = 1
+        plan.temporal_on = true
+        if kind == 0 {
+            plan.fill_list(1, after, e.refs[1])
+            plan.lists_used = 2
+            plan.motion_list = 1
+            plan.no_later = false
+        }
+        plan.motion_from = plan.lists[plan.motion_list.to_u64()][0]
+    }
+    let rows = code_rows(e.tables, plan)
+    let f = Frame.make(w, h)
+    f.join(rows)
+    let all: Vec<Offsets> = if e.sao { choose_offsets(plan, f) } else { [] }
+    let has = if e.sao { has_offsets(all) } else { [false, false] }
+    if has[0] || has[1] { f = f.offset(plan, all) }
+    let info = SliceInfo {
+        kind, nal: if fresh { NAL_IDR } else if used { NAL_TRAIL_R } else { NAL_TRAIL_N }, poc, before: [], after: [],
+        count: plan.rules.count, qp, merges: 3, motion_from_1: plan.motion_list == 1, temporal: plan.temporal_on, sao: has
+    }
+    for i in 0..before.len() { info.before.push((plan.refs[before[i]].poc, i < plan.rules.count[0])) }
+    for i in 0..after.len() { info.after.push((plan.refs[after[i]].poc, i < plan.rules.count[1])) }
+    let data: Vec<u8> = if fresh { parameter_sets(e.shape) } else { [] }
+    push_all(mut data, finish_picture(info, pack(plan, rows, offset_rows(plan, rows, all, has))))
+    let past: Vec<Past> = if used { past_of(plan, rows) } else { [] }
+    e.held = std.mem.take(mut plan.refs)
+    e.prices = std.mem.take(mut plan.prices)
+    if used {
+        f.border()
+        e.held.push(hold(f, poc, move past))
+    }
+    Done { data, frame: f }
+}

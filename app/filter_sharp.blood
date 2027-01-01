@@ -120,21 +120,62 @@ fn parse_unsharp(text: str, src: Geometry) -> Step fails { Problem } {
 // in 32-bit floats and its compiler fuses each multiply with the add that follows, so the sum
 // buf + nu * buf is rounded to single precision once. A build without fused multiply-add can differ
 // by one level on rare pixels.
-priv fn gblur_line(mut buf: Vec<f64>, start: u64, step: u64, len: u64, nu: f64, bscale: f64, steps: u64) {
-    let last = start + (len - 1) * step
+// The filter runs down the columns of a buffer `stride` wide, on `n` columns from `left` at a time:
+// neighbouring columns do not touch each other, so a row of them goes through together. `carry` is
+// the row before, already filtered.
+priv fn gblur_down(mut buf: Vec<f32>, stride: u64, left: u64, n: u64, rows: u64, nu: f64, bscale: f64, steps: u64) {
+    let carry = Vec.filled<f32>(n, 0.0)
     for _ in 0..steps {
-        buf[start] = f32_round(buf[start] * bscale)
-        for i in 1..len {
-            let at = start + i * step
-            buf[at] = f32_round(buf[at] + nu * buf[at - step])
+        for x in 0..n { carry[x] = 0.0 }
+        for y in 0..rows {
+            let at = y * stride + left
+            if y == 0 { gblur_boost(mut buf[at..at + n], mut carry, bscale) } else { gblur_step(mut buf[at..at + n], mut carry, nu) }
         }
-        buf[last] = f32_round(buf[last] * bscale)
-        let i = len - 1
-        while i > 0 {
-            let at = start + i * step
-            buf[at - step] = f32_round(buf[at - step] + nu * buf[at])
-            i -= 1
+        let y = rows - 1
+        gblur_boost(mut buf[y * stride + left..y * stride + left + n], mut carry, bscale)
+        while y > 0 {
+            y -= 1
+            gblur_step(mut buf[y * stride + left..y * stride + left + n], mut carry, nu)
         }
+    }
+}
+
+priv fn gblur_boost(mut row: [f32], mut carry: [f32], bscale: f64) {
+    for x in 0..std.num.min(row.len(), carry.len()) {
+        let v = (row[x].to_f64() * bscale).to_f32()
+        row[x] = v
+        carry[x] = v
+    }
+}
+
+priv fn gblur_step(mut row: [f32], mut carry: [f32], nu: f64) {
+    for x in 0..std.num.min(row.len(), carry.len()) {
+        let v = (row[x].to_f64() + nu * carry[x].to_f64()).to_f32()
+        row[x] = v
+        carry[x] = v
+    }
+}
+
+// Columns that are filtered together: few enough that all rows of them stay in the cache.
+priv const GBLUR_COLUMNS: u64 = 64
+// Rows that are turned into columns together.
+priv const GBLUR_ROWS: u64 = 16
+
+/// Filters the rows of a plane, `GBLUR_ROWS` at a time, each turned into a column.
+priv fn gblur_across(mut buf: Vec<f32>, w: u64, h: u64, nu: f64, bscale: f64, steps: u64) {
+    let strip = Vec.filled<f32>(w * GBLUR_ROWS, 0.0)
+    let top: u64 = 0
+    while top < h {
+        let n = std.num.min(GBLUR_ROWS, h - top)
+        for k in 0..n {
+            let row = buf[(top + k) * w..(top + k) * w + w]
+            for x in 0..w { strip[x * GBLUR_ROWS + k] = row[x] }
+        }
+        gblur_down(mut strip, GBLUR_ROWS, 0, n, w, nu, bscale, steps)
+        for k in 0..n {
+            for x in 0..w { buf[(top + k) * w + x] = strip[x * GBLUR_ROWS + k] }
+        }
+        top += n
     }
 }
 
@@ -146,16 +187,40 @@ priv fn gblur_params(sigma: f64, steps: u64) -> (f64, f64, f64) {
     (f32_round(dnu), f32_round(1.0 / (1.0 - dnu)), f32_round(std.f64.pow(dnu / lambda, steps.to_f64())))
 }
 
-priv fn gblur_plane(plane: [u8], w: u64, h: u64, sigma: f64, steps: u64, sigma_v: f64) -> Vec<u8> {
-    let buf = Vec.from_fn<f64>(plane.len(), { i => plane[i].to_f64() })
+// Adding this to a small float leaves its value, rounded to a whole number with halves to even, in
+// the low bits.
+priv const GBLUR_WHOLE: f32 = 12582912.0
+
+/// Multiplies by `post`, rounds and clips to 0..255.
+priv fn gblur_bytes(row: [f32], post: f32, mut to: [u8]) {
+    for x in 0..std.num.min(row.len(), to.len()) {
+        let v = row[x] * post
+        let low = if v > 0.0 { v } else { 0.0 }
+        let held = if low < 255.0 { low } else { 255.0 }
+        to[x] = ((held + GBLUR_WHOLE).to_bits() & 255).to_u8()
+    }
+}
+
+priv fn gblur_plane(plane: [u8], w: u64, h: u64, sigma: f64, steps: u64, sigma_v: f64, mut out: Vec<u8>) {
+    let buf = Vec.filled<f32>(plane.len(), 0.0)
+    for i in 0..plane.len() { buf[i] = plane[i].to_f32() }
     let ph = gblur_params(sigma, steps)
     let pv = gblur_params(sigma_v, steps)
-    if sigma > 0.0 { for y in 0..h { gblur_line(mut buf, y * w, 1, w, ph.0, ph.1, steps) } }
-    if sigma_v > 0.0 { for x in 0..w { gblur_line(mut buf, x, w, h, pv.0, pv.1, steps) } }
-    let post = f32_round((if sigma > 0.0 { ph.2 } else { 1.0 }) * (if sigma_v > 0.0 { pv.2 } else { 1.0 }))
-    let out = Vec.with_capacity<u8>(plane.len())
-    for i in 0..plane.len() { out.push(clip8(hue_rint(f32_round(buf[i] * post)))) }
-    out
+    if sigma > 0.0 { gblur_across(mut buf, w, h, ph.0, ph.1, steps) }
+    if sigma_v > 0.0 {
+        let left: u64 = 0
+        while left < w {
+            let n = std.num.min(GBLUR_COLUMNS, w - left)
+            gblur_down(mut buf, w, left, n, h, pv.0, pv.1, steps)
+            left += n
+        }
+    }
+    let post = ((if sigma > 0.0 { ph.2 } else { 1.0 }) * (if sigma_v > 0.0 { pv.2 } else { 1.0 })).to_f32()
+    let line = Vec.filled<u8>(w, 0)
+    for y in 0..h {
+        gblur_bytes(buf[y * w..y * w + w], post, mut line)
+        out.push_bytes(line)
+    }
 }
 
 fn gblur_frame(src: [u8], g: Geometry, sigma: f64, steps: u64, planes: u64, sigma_v: f64) -> Vec<u8> {
@@ -164,12 +229,11 @@ fn gblur_frame(src: [u8], g: Geometry, sigma: f64, steps: u64, planes: u64, sigm
     let out = Vec.with_capacity<u8>(src.len())
     for plane in 0..3 {
         let start = if plane == 0 { 0 } else { ysize + (plane - 1) * csize }
-        let size = if plane == 0 { ysize } else { csize }
-        let data = sharp_copy(src, start, size)
+        let data = src[start..start + (if plane == 0 { ysize } else { csize })]
         let on = (planes >> plane) % 2 == 1
-        let done = if !on { data } else if plane == 0 { gblur_plane(data, g.w, g.h, sigma, steps, sigma_v) }
-            else { gblur_plane(data, g.w / 2, g.h / 2, sigma, steps, sigma_v) }
-        for i in 0..size { out.push(done[i]) }
+        if !on { out.push_bytes(data) }
+        else if plane == 0 { gblur_plane(data, g.w, g.h, sigma, steps, sigma_v, mut out) }
+        else { gblur_plane(data, g.w / 2, g.h / 2, sigma, steps, sigma_v, mut out) }
     }
     out
 }

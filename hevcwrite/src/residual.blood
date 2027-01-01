@@ -1,0 +1,171 @@
+namespace hevcwrite
+
+// The syntax of transform levels, 7.3.8.11.
+
+/// Scans and context increments, computed once for an encoder.
+struct Tables {
+    scans: Vec<u8>
+    sig: Vec<u8>
+    turns: Turns
+    /// Decoding order of the 4x4 blocks of a coding tree unit: x + 16 * y.
+    order: Vec<u8>
+}
+
+/// The place of the 4x4 block (x, y) of a coding tree unit in decoding order.
+fn order_of(x: u64, y: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..4 { out = out | (((x >> i) & 1) << (2 * i)) | (((y >> i) & 1) << (2 * i + 1)) }
+    out
+}
+
+fn Tables.make() -> Tables {
+    let scans = all_scans()
+    let sig = sig_table(scans)
+    let order: Vec<u8> = []
+    for y in 0..16 {
+        for x in 0..16 { order.push(order_of(x, y).to_u8()) }
+    }
+    Tables { scans, sig, turns: Turns.make(), order }
+}
+
+const LAST_GROUP: [u8; 32] = [
+    0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+]
+const GROUP_START: [u8; 10] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24]
+
+priv fn Coder.last_part(mut c: Coder, base: u64, group: u64, log2: u64, chroma: u64) {
+    let offset = if chroma == 1 { 15 } else { 3 * (log2 - 2) + ((log2 - 1) >> 2) }
+    let shift = if chroma == 1 { log2 - 2 } else { (log2 + 1) >> 2 }
+    for i in 0..group { c.bin(base + offset + (i >> shift), 1) }
+    if group < 2 * log2 - 1 { c.bin(base + offset + (group >> shift), 0) }
+}
+
+/// The place of the last level that is not zero.
+priv fn Coder.last(mut c: Coder, x: u64, y: u64, log2: u64, chroma: u64, scan: u64) {
+    let a = if scan == 2 { y } else { x }
+    let b = if scan == 2 { x } else { y }
+    let ga = LAST_GROUP[a].to_u64()
+    let gb = LAST_GROUP[b].to_u64()
+    c.last_part(C_LAST_X, ga, log2, chroma)
+    c.last_part(C_LAST_Y, gb, log2, chroma)
+    if ga > 3 { c.raw(a - GROUP_START[ga].to_u64(), (ga >> 1) - 1) }
+    if gb > 3 { c.raw(b - GROUP_START[gb].to_u64(), (gb >> 1) - 1) }
+}
+
+/// coeff_abs_level_remaining.
+@overflow(wrap)
+priv fn Coder.remaining(mut c: Coder, value: u64, rice: u64) {
+    if value < (3u64 << rice) {
+        let ones = value >> rice
+        c.raw((1 << (ones + 1)) - 2, ones + 1)
+        c.raw(value & ((1 << rice) - 1), rice)
+        return
+    }
+    let v = value - (3 << rice)
+    let len = rice
+    while v >= (1u64 << len) {
+        v -= 1 << len
+        len += 1
+    }
+    let ones = 3 + len - rice
+    c.raw((1 << (ones + 1)) - 2, ones + 1)
+    c.raw(v, len)
+}
+
+/// The levels of the block at `at`, row by row. At least one is not zero.
+@overflow(wrap)
+fn Coder.levels(mut c: Coder, t: Tables, lev: [i16], at: u64, log2: u64, chroma: u64, scan: u64, hide: bool) {
+    let block = lev[at..at + (1u64 << (2 * log2))]
+    let count = 1u64 << (2 * (log2 - 2))
+    let sb_base = ((log2 - 2) * 3 + scan) * 64
+    let in_base = (2 * 3 + scan) * 64
+    let started = false
+    let big = false
+    let coded: u64 = 0
+    for back in 0..count {
+        let i = count - 1 - back
+        let sv = t.scans[sb_base + i].to_u64()
+        let sx = sv & 15
+        let sy = sv >> 4
+        let base = ((sy << log2) + sx) << 2
+        let mag = [0u64; 16]
+        let mask: u64 = 0
+        let neg: u64 = 0
+        for p in 0..16 {
+            let pos = t.scans[in_base + p].to_u64()
+            let v = block[base + ((pos >> 4) << log2) + (pos & 15)].to_i64()
+            if v != 0 {
+                mask = mask | (1 << p)
+                mag[p] = std.i64.abs(v).to_u64()
+                if v < 0 { neg = neg | (1 << p) }
+            }
+        }
+        let top: u64 = 16
+        let infer = i > 0
+        if !started {
+            if mask == 0 { continue }
+            started = true
+            infer = false
+            top = 63 - std.u64.leading_zeros(mask)
+            let pos = t.scans[in_base + top].to_u64()
+            c.last(sx * 4 + (pos & 15), sy * 4 + (pos >> 4), log2, chroma, scan)
+        }
+        let right: u64 = if sx < 7 { (coded >> (sy * 8 + sx + 1)) & 1 } else { 0 }
+        let below: u64 = if sy < 7 { (coded >> (sy * 8 + sx + 8)) & 1 } else { 0 }
+        if infer {
+            c.bin(C_CSBF + (right | below) + 2 * chroma, if mask != 0 { 1 } else { 0 })
+            if mask == 0 { continue }
+        }
+        coded = coded | 1u64 << (sy * 8 + sx)
+        let table = sig_table_at(chroma, log2, scan, if i > 0 { 1 } else { 0 }, right | below << 1)
+        for p in 0..top {
+            let p = top - 1 - p
+            if p == 0 && infer && mask == 1 { break }
+            c.bin(t.sig[table + p].to_u64(), (mask >> p) & 1)
+        }
+        if mask == 0 { continue }
+        let set: u64 = (if i == 0 || chroma > 0 { 0 } else { 2 }) + (if big { 1 } else { 0 })
+        big = c.sizes(mag, mask, neg, set, chroma, hide)
+    }
+}
+
+/// The sizes and signs of one sub-block. Returns whether a flag said "greater than one".
+@overflow(wrap)
+priv fn Coder.sizes(mut c: Coder, mag: [u64; 16], mask: u64, neg: u64, set: u64, chroma: u64, hide: bool) -> bool {
+    let sizes = [0u64; 16]
+    let n: u64 = 0
+    let signs: u64 = 0
+    let left = mask
+    while left != 0 {
+        let p = 63 - std.u64.leading_zeros(left)
+        left = left & ((1 << p) - 1)
+        sizes[n] = mag[p]
+        signs = (signs << 1) | ((neg >> p) & 1)
+        n += 1
+    }
+    let one: u64 = 1
+    let second: u64 = 16
+    let base = C_GREATER1 + set * 4 + chroma * 16
+    for k in 0..std.num.min(n, 8) {
+        let more = sizes[k] > 1
+        c.bin(base + one, if more { 1 } else { 0 })
+        if more {
+            one = 0
+            if second == 16 { second = k }
+        } else if one > 0 && one < 3 {
+            one += 1
+        }
+    }
+    if second < 16 { c.bin(C_GREATER2 + set + chroma * 4, if sizes[second] > 2 { 1 } else { 0 }) }
+    let spread = 63 - std.u64.leading_zeros(mask) - std.u64.trailing_zeros(mask)
+    if hide && spread > 3 { c.raw(signs >> 1, n - 1) } else { c.raw(signs, n) }
+    let rice: u64 = 0
+    for k in 0..n {
+        let start: u64 = if k >= 8 { 1 } else if k <= second { if second < 16 && k == second { 3 } else { 2 } } else { 2 }
+        if sizes[k] >= start {
+            c.remaining(sizes[k] - start, rice)
+            if sizes[k] > (3u64 << rice) { rice = std.num.min(rice + 1, 4) }
+        }
+    }
+    one == 0
+}
