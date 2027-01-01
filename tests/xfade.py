@@ -131,7 +131,7 @@ def plain_chains():
                        ("vf_enable", "negate=enable='gt(t,0.3)'"), ("vf_null", "null"), ("vf_loop", "loop=1:4:0,hflip")]:
         ref, out = f"ref_{name}.mkv", f"out_{name}.mkv"
         base.ffmpeg("-i", "small.mp4", "-vf", spec, "-c:v", "ffv1", ref)
-        base.convert("-i", "small.mp4", "-vf", spec, out)
+        base.convert("-i", "small.mp4", "-vf", spec, "-c:v", "ffv1", out)
         base.same_video(name, out, ref)
     print("PASS the filters work in -vf", flush=True)
 

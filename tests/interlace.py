@@ -93,7 +93,7 @@ def plain():
     """The same filters in -vf, and one picture alone."""
     for n, spec in enumerate(["yadif", "yadif=1,hflip", "bwdif=0,scale=160:90:flags=neighbor", "interlace,yadif"]):
         base.ffmpeg("-i", "n.mp4", "-vf", spec, "-an", "-c:v", "ffv1", f"ref_v{n}.mkv")
-        base.convert("-i", "n.mp4", "-vf", spec, "-an", f"out_v{n}.mkv")
+        base.convert("-i", "n.mp4", "-vf", spec, "-an", "-c:v", "ffv1", f"out_v{n}.mkv")
         base.same_video(spec, f"out_v{n}.mkv", f"ref_v{n}.mkv")
     every((f"one{n}", "one.mp4", spec) for n, spec in enumerate(["yadif", "bwdif=0", "bwdif", "yadif=1"]))
     print("PASS deinterlacing in -vf and of a single picture")

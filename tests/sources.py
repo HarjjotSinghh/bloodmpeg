@@ -31,7 +31,7 @@ def both(label, args, extra=()):
     """The same command through both programs."""
     ref, out = f"ref_{label}.mkv", f"out_{label}.mkv"
     base.ffmpeg(*args, *extra, "-c:v", "ffv1", "-pix_fmt", "yuv420p", ref)
-    base.convert(*args, *extra, out)
+    base.convert(*args, *extra, "-c:v", "ffv1", out)
     if label in ROUNDED and not graphs.SAME_ROUNDING:
         graphs.near_chroma(label, out, ref, 0)
     else:
