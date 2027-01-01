@@ -68,7 +68,8 @@ def joined():
 
 def edited():
     graphs.table("films with edits, turns and several tracks", [
-        ("cut", base.inputs("cut.mp4"), SPLIT, {"extra": BOTH, "sound": True}),
+        # With several decoder threads FFmpeg loses ALAC packets here in some runs.
+        ("cut", base.inputs("cut.mp4"), SPLIT, {"extra": BOTH, "sound": True, "reference": ("-threads", "1")}),
         ("cutaac", base.inputs("cutaac.mp4"), SPLIT, {"extra": BOTH, "sound": True}),
         ("turned", base.inputs("turned.mov"), SPLIT, {"extra": BOTH, "sound": True}),
         ("turned_pair", base.inputs("turned.mov", "turned.mov"), "[0:v][1:v]hstack", {}),

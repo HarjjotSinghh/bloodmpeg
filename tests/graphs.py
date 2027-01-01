@@ -60,10 +60,11 @@ def near_chroma(label, out, ref, most, noise=False):
             assert away <= limit, (label, name, "is", away, "away in frame", at // frame)
 
 
-def case(label, args, graph, extra=(), floor=None, chroma=None, sound=False, noise=False):
-    """One graph through both programs. `args` are the inputs with their options."""
+def case(label, args, graph, extra=(), floor=None, chroma=None, sound=False, noise=False, reference=()):
+    """One graph through both programs. `args` are the inputs with their options, and `reference` holds
+    options of the first input for FFmpeg alone."""
     ref, out = f"ref_{label}.mkv", f"out_{label}.mkv"
-    base.ffmpeg(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)),
+    base.ffmpeg(*reference, *args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)),
                 "-c:v", "ffv1", "-pix_fmt", "yuv420p", *(("-c:a", "aac", "-b:a", "128k") if sound else ()), ref)
     base.convert(*args, "-filter_complex", graph, *extra, *(() if sound else ("-an",)), out)
     if chroma is not None:
