@@ -1,0 +1,117 @@
+namespace app
+
+// The way out of the copy engine into an FLV file, or a pipe. The tags are written in the order of their
+// decode times, and what the header says about the whole file is known before the first of them.
+
+/// The milliseconds of a time in a plan, counted from the first packet. FFmpeg rounds the time and the
+/// start each on its own, half away from zero.
+priv fn flv_ms(p: CarryPlan, ticks: i64) -> u64 {
+    let early = carry_ms(p.early.to_i64())
+    if ticks >= 0 { return early + carry_ms(ticks) }
+    early - std.num.min(early, carry_ms(-ticks))
+}
+
+/// How much later a picture is shown than decoded, in milliseconds.
+priv fn flv_shift(p: CarryPlan, u: CarryUnit) -> i64 { flv_ms(p, u.pts).to_i64() - flv_ms(p, u.dts).to_i64() }
+
+priv fn flv_codec(t: CarryTrack) -> flv.Codec fails { Problem } {
+    if t.kind == .Avc { return .Avc }
+    if t.kind == .Hevc { return .Hevc }
+    if t.kind == .Aac { return .Aac }
+    if t.kind == .Mpeg && t.layer == 3 { return .Mp3 }
+    fail Problem { message: "codec ${t.codec} cannot be copied to FLV" }
+}
+
+/// What `onMetaData` says about the tracks of a plan.
+priv fn flv_meta(p: CarryPlan) -> flv.Meta fails { Problem } {
+    ts_in_need(p.tracks.len() <= 2, "FLV holds one track of sound")?
+    let bytes = [0u64, 0]
+    let level: u64 = 0
+    let last: u64 = 0
+    for i in 0..p.tracks.len() {
+        for u in p.tracks[i].units {
+            bytes[i] += u.len
+            if i == 0 && flv_shift(p, u) == 0 { level += 1 }
+        }
+        last = std.num.max(last, flv_ms(p, carry_end(p.tracks[i].units)))
+    }
+    let v = p.tracks[0]
+    let video = flv.Video {
+        codec: flv_codec(v)?, width: v.width, height: v.height, rate: 90000.0 / std.num.max(carry_step(v.units), 1).to_f64(),
+        bytes: bytes[0], packets: v.units.len(), level, config: v.config.len()
+    }
+    let sound: Option<flv.Sound> = .None
+    if p.tracks.len() == 2 {
+        let t = p.tracks[1]
+        sound = .Some(flv.Sound { codec: flv_codec(t)?, rate: t.rate, channels: t.channels, bytes: bytes[1], packets: t.units.len(), config: t.config.len() })
+    }
+    flv.Meta { video: .Some(video), sound, ms: last }
+}
+
+/// The tag of one packet.
+priv fn flv_tag(p: CarryPlan, i: u64, u: CarryUnit, data: [u8]) -> Vec<u8> fails { Problem, flv.Error } {
+    let t = p.tracks[i]
+    let ms = flv_ms(p, u.dts)
+    if i == 0 { return flv.picture_tag(flv_codec(t)?, u.key, ms, flv_shift(p, u), data)? }
+    flv.sound_packet_tag(flv_codec(t)?, t.rate, t.channels, ms, data)?
+}
+
+/// Everything before the first packet.
+priv fn flv_opening(p: CarryPlan) -> Vec<u8> fails { Problem, flv.Error } {
+    let out = flv.head(flv_meta(p)?)?
+    for t in p.tracks { out.push_bytes(flv.config_tag(flv_codec(t)?, t.config)?) }
+    out
+}
+
+/// Copies the packets of a plan into an FLV file, or to standard output. Memory holds one packet and
+/// `CARRY_WRITE` bytes of output.
+fn carry_to_flv(p: CarryPlan, from: CarryFrom, path: str, stdout: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    carry_upright(p)?
+    let head = try { flv_opening(p)? } catch { flv.Error { reason } => fail flv_bad(reason), _ => ? }
+    let r = CarryReader.new(from)?
+    let s = CarrySink.open(path, stdout)?
+    errdefer { if !stdout { carry_remove(path) } }
+    defer CarrySink.close(move s)
+    s.push(head)?
+    let next = [0u64 for _ in p.tracks]
+    while carry_next(p, next) is .Some(i) {
+        let u = p.tracks[i].units[next[i]]
+        next[i] += 1
+        let data = r.read(from, p.tracks[i], u)?
+        s.push(try { flv_tag(p, i, u, data)? } catch { flv.Error { reason } => fail flv_bad(reason), _ => ? })?
+    }
+    let units = p.tracks[0].units
+    let end = flv_ms(p, units[units.len() - 1].dts)
+    s.push(try { flv.end_tag(flv_codec(p.tracks[0])?, end)? } catch { flv.Error { reason } => fail flv_bad(reason), _ => ? })?
+    s.flush()?
+}
+
+/// Copies a plan with MP3 sound into an MP4 file, which `carry_to_mp4` does not do. The video goes
+/// through a file next to the output, and the sound through memory, up to 256 MiB.
+fn flv_mp3_to_mp4(move p: CarryPlan, from: CarryFrom, o: Options) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let t = p.tracks.pop() ?? fail flv_bad("no sound to copy")
+    let r = CarryReader.new(from)?
+    let info = raw_info(".mp3", t.rate, t.channels)
+    let data: Vec<u8> = []
+    let lasts = if t.rate >= 32000 { 1152u64 } else { 576 }
+    for u in t.units {
+        let packet = r.read(from, t, u)?
+        ts_in_need(data.len() + packet.len() <= LIMIT, "MP3 sound exceeds 256 MiB")?
+        raw_push(mut info, data.len(), packet.len(), lasts)?
+        data.push_bytes(packet)
+    }
+    info.wait = std.num.max(t.units[0].pts, 0).to_u64() * t.rate / 90000
+    let video = carry_temp(o, "mp4")?
+    defer carry_remove(video)
+    carry_to_mp4(p, from, video, false)?
+    try {
+        let files = [mp4read.open_tracks(video)?, raw_held(move info, move data)?]
+        let picks = [mp4write.copy_pick(files, 0, 0)?, mp4write.copy_pick(files, 1, 0)?]
+        let _ = mp4write.copy_tracks(files, picks, mp4write.CopyForm { quicktime: false, sound_only: false, extra: [] }, o.output)?
+    } catch {
+        mp4read.Error { at, reason } => fail Problem { message: "MP4 byte $at: $reason" }
+        mp4write.Error { reason } => fail Problem { message: "MP4: $reason" }
+        _ => ?
+    }
+}

@@ -23,6 +23,9 @@ fn by(i: u64) -> u64 { (i / 8) * 2 + (i / 2) % 2 }
 struct Picture {
     cols: u64
     rows: u64
+    /// Macroblock rows above these and rows of the whole picture, for a strip of a picture.
+    top: u64
+    tall: u64
     qp: i64
     /// The QP of the slice, and the QP that mb_qp_delta counts from: the last macroblock's.
     base: i64
@@ -66,6 +69,8 @@ struct Picture {
     luma_dc: [i64; 16]
     chroma_dc: [i64; 8]
     chroma: [i64; 120]
+    /// The quantizers in use, by `TABLE_INTER` and the names after it.
+    tables: [StripTable; 4]
     /// A level was too large for its code.
     clipped: bool
     /// What each macroblock of the picture is, for the contexts of CABAC: its kind (CK_*), coded
@@ -86,10 +91,10 @@ fn Picture.new(cols: u64, rows: u64, qp: i64) -> Picture {
     let blocks = cols * rows * 16
     let size = cols * rows * 384
     let p = Picture {
-        cols, rows, qp, base: qp, prev: qp, offsets: Vec.filled(cols * rows, 0), lambda: 1, lambda2: 1, effort: 1
+        cols, rows, top: 0, tall: rows, qp, base: qp, prev: qp, offsets: Vec.filled(cols * rows, 0), lambda: 1, lambda2: 1, effort: 1
         cur: Vec.filled(size, 0), reference: Vec.filled(size, 0), older: Vec.filled(size, 0), scratch: Vec.filled(size, 0)
-        search: Planes { whole: [], right: [], down: [], both: [], stride: 0 }
-        later: Planes { whole: [], right: [], down: [], both: [], stride: 0 }, later_valid: false
+        search: planes_empty()
+        later: planes_empty(), later_valid: false
         counts: [Vec.filled(blocks, 0), Vec.filled(blocks / 4, 0), Vec.filled(blocks / 4, 0)]
         modes: Vec.filled(blocks, 2)
         motion: Vec.filled(cols * rows, Motion { inter: false, x: 0, y: 0 })
@@ -97,6 +102,7 @@ fn Picture.new(cols: u64, rows: u64, qp: i64) -> Picture {
         grid: Vec.filled(blocks, unused_pair()), column: Vec.filled(blocks, unused_pair()), poc: 0, poc0: 0, poc1: 0
         skipped: 0
         luma: [0; 256], luma_dc: [0; 16], chroma_dc: [0; 8], chroma: [0; 120], clipped: false
+        tables: [StripTable.empty(11), StripTable.empty(21), StripTable.empty(11), StripTable.empty(21)]
         kinds: Vec.filled(cols * rows, CK_SKIP), cbps: Vec.filled(cols * rows, 0), cmodes: Vec.filled(cols * rows, 0)
         dcs: Vec.filled(cols * rows, 0), mvds: Vec.filled(cols * rows * 4, 0), delta_nz: false
     }
@@ -124,29 +130,40 @@ fn Picture.prepare(mut p: Picture, key: bool) {
     if p.later_valid { std.mem.swap(mut p.search, mut p.later) }
     else { p.search = planes(p.reference[0..w * h], w, h) }
     p.later_valid = false
+    p.search.color = p.reference[w * h..w * h * 3 / 2].to_vec()
 }
 
-/// Writes the macroblocks of one picture. Gives up after the row in which `b` passes `limit` bits.
-/// Returns the number of rows written. The reference picture is left alone, so the picture can be
-/// coded again.
-fn Picture.code(mut p: Picture, mut b: Bits, source: [u8], key: bool, qp: i64, limit: u64) -> u64 fails { Error } {
+/// Writes the macroblocks of one picture, predicted from `r`. Gives up after the row in which `b`
+/// passes `limit` bits. Returns the number of rows written. The reference picture is left alone,
+/// so the picture can be coded again.
+fn Picture.code(mut p: Picture, mut b: Bits, source: [u8], r: Planes, key: bool, qp: i64, limit: u64) -> u64 fails { Error } {
     p.set_qp(qp)
     p.base = qp
     p.prev = qp
     p.skipped = 0
     p.delta_nz = false
     for my in 0..p.rows {
-        for mx in 0..p.cols { p.macroblock(mut b, source, mx, my, key)? }
+        for mx in 0..p.cols { p.macroblock(mut b, source, r, mx, my, key)? }
         if b.pos > limit && my + 1 < p.rows { return my + 1 }
     }
     if !b.cabac && p.skipped > 0 { b.ue(p.skipped) }
     p.rows
 }
 
-/// Deblocks the coded picture and makes it the next reference.
-fn Picture.complete(mut p: Picture) fails { Error } {
+/// Deblocks the coded picture, whose edges stay as they are.
+fn Picture.smooth(mut p: Picture) fails { Error } {
     try { deblock.filter(mut p.cur, p.cols * 16, p.rows * 16, p.info, 0, 0, 0)? }
     catch { deblock.Error { reason } => fail Error { reason } }
+}
+
+/// Deblocks the coded picture and makes it the next reference.
+fn Picture.complete(mut p: Picture) fails { Error } {
+    p.smooth()?
+    p.follow()
+}
+
+/// Makes the finished picture the next reference.
+fn Picture.follow(mut p: Picture) {
     std.mem.swap(mut p.cur, mut p.reference)
     // The reference before is kept for the B pictures that may follow.
     std.mem.swap(mut p.cur, mut p.older)
@@ -157,7 +174,7 @@ fn Picture.complete(mut p: Picture) fails { Error } {
 @derive(Copy, Eq)
 enum Kind { Small, Large, Inter }
 
-fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u64, key: bool) fails { Error } {
+fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], r: Planes, mx: u64, my: u64, key: bool) fails { Error } {
     let x = mx * 16
     let y = my * 16
     let index = my * p.cols + mx
@@ -178,8 +195,8 @@ fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u6
         pred = a
         still = c
         // Most macroblocks of a quiet picture need nothing but the skip vector.
-        p.compensate(x, y, still)?
-        if p.inter_residual(source, x, y)? == 0 {
+        p.compensate(r, x, y, still)
+        if p.inter_residual(source, x, y, true) == 0 {
             p.motion[index] = still
             p.skipped += 1
             // Without a residual the macroblock keeps the QP before it.
@@ -189,7 +206,7 @@ fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u6
             return
         }
         kind = .Inter
-        let (found, cost) = p.find(source, mx, my, pred, still)
+        let (found, cost) = p.find(source, r, mx, my, pred, still)
         vector = found
         limit = cost
     }
@@ -212,8 +229,8 @@ fn Picture.macroblock(mut p: Picture, mut b: Bits, source: [u8], mx: u64, my: u6
     let chroma_mode: u64 = 0
     if kind == .Inter {
         motion = vector
-        p.compensate(x, y, vector)?
-        pattern = p.inter_residual(source, x, y)?
+        p.compensate(r, x, y, vector)
+        pattern = p.inter_residual(source, x, y)
         if pattern == 0 && vector.x == still.x && vector.y == still.y {
             p.motion[index] = still
             p.skipped += 1
@@ -279,7 +296,7 @@ fn Picture.try_intra(mut p: Picture, source: [u8], mx: u64, my: u64, kind: Kind,
     let y = my * 16
     let chosen = kind
     let bound = limit
-    let (mode, cost) = p.best_large(source, x, y)?
+    let (mode, cost) = p.best_large(source, x, y)
     cost += p.lambda * (extra + 4)
     if cost < bound {
         bound = cost
@@ -297,12 +314,11 @@ fn Picture.intra_residual(mut p: Picture, source: [u8], mx: u64, my: u64, kind: 
     let x = mx * 16
     let y = my * 16
     if kind == .Large {
-        p.predict(0, x, y, 16, large)?
+        p.predict_large(x, y, large)
         p.large_residual(source, x, y)
     }
-    let chroma_mode = p.best_chroma(source, x / 2, y / 2)?
-    let quant = Quant { qp: chroma_qp(p.qp), round: 21 }
-    let pattern = p.luma_pattern(kind == .Large) + 16 * p.chroma_residual(source, x / 2, y / 2, quant, false)?
+    let chroma_mode = p.best_chroma(source, x / 2, y / 2)
+    let pattern = p.luma_pattern(kind == .Large) + 16 * p.chroma_residual(source, x / 2, y / 2, false)
     (pattern, chroma_mode)
 }
 
@@ -407,23 +423,18 @@ fn Picture.predict(mut p: Picture, c: u64, x: u64, y: u64, size: u64, mode: u64)
     catch { intrapred.Error { reason } => fail Error { reason } }
 }
 
-fn Picture.compensate(mut p: Picture, x: u64, y: u64, m: Motion) fails { Error } {
-    let v = interpred.Vector { idx: 0, x: m.x, y: m.y }
-    for i in 0..16 {
-        try { interpred.compensate(mut p.cur, p.reference, p.cols * 16, p.rows * 16, x + i % 4 * 4, y + i / 4 * 4, v)? }
-        catch { interpred.Error { reason } => fail Error { reason } }
-    }
-}
-
 /// The search of one macroblock: its source samples, the limits on its vector and the cost of bits.
 fn Picture.searcher(p: Picture, source: [u8], mx: u64, my: u64, pred: Motion) -> Search {
     let w = p.cols * 16
     let block: [u8; 256] = [0; 256]
-    for i in 0..256 { block[i] = source[(my * 16 + i / 16) * w + mx * 16 + i % 16] }
+    for row in 0..16 {
+        let from = (my * 16 + row) * w + mx * 16
+        std.slice.copy_bytes(mut block[row * 16..row * 16 + 16], source[from..from + 16])
+    }
     let x = (mx * 64).to_i64()
-    let y = (my * 64).to_i64()
+    let y = ((p.top + my) * 64).to_i64()
     let right = ((p.cols - 1) * 64).to_i64() - x
-    let bottom = ((p.rows - 1) * 64).to_i64() - y
+    let bottom = ((p.tall - 1) * 64).to_i64() - y
     // Every level that `level_for` picks allows 256 rows and 2048 columns.
     Search {
         block, x, y, pred, lambda: p.lambda, effort: p.effort
@@ -432,13 +443,18 @@ fn Picture.searcher(p: Picture, source: [u8], mx: u64, my: u64, pred: Motion) ->
     }
 }
 
-fn Picture.find(p: Picture, source: [u8], mx: u64, my: u64, pred: Motion, still: Motion) -> (Motion, i64) {
+fn Picture.find(p: Picture, source: [u8], r: Planes, mx: u64, my: u64, pred: Motion, still: Motion) -> (Motion, i64) {
     let s = p.searcher(source, mx, my, pred)
-    let starts: Vec<Motion> = [pred, still]
+    let none = Motion { inter: false, x: 0, y: 0 }
     let at = my * p.cols + mx
-    if mx > 0 { starts.push(p.motion[at - 1]) }
-    if my > 0 { starts.push(p.motion[at - p.cols]) }
-    if my > 0 && mx + 1 < p.cols { starts.push(p.motion[at - p.cols + 1]) }
-    let (m, cost) = s.run(p.search, starts)
+    let starts = [
+        pred, still
+        if mx > 0 { p.motion[at - 1] } else { none }
+        if my > 0 { p.motion[at - p.cols] } else { none }
+        if my > 0 && mx + 1 < p.cols { p.motion[at - p.cols + 1] } else { none }
+        // What the picture before this one left for the same macroblock.
+        if p.effort == 0 { p.motion[at] } else { none }
+    ]
+    let (m, cost) = s.run(r, starts)
     (m, cost + p.lambda)
 }

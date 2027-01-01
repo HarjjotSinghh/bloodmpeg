@@ -1,0 +1,246 @@
+namespace app
+
+// VP9 from IVF, WebM and Matroska through the filters and encoders, one picture at a time. The decoder
+// in Blood runs on a thread of its own, a few pictures ahead of the filters and the encoder, so only the
+// coded input, the encoded output and those pictures are in memory.
+//
+// 10-bit video is converted to 8 bits for the filters and encoders. Y4M output without filters keeps
+// the samples as they are, at any size and with any chroma.
+//
+// Limits: one picture size for the whole file, one picture per packet, 256 MiB of coded input.
+
+/// The Matroska name of the codec.
+const VP9_MKV: str = "V_VP9"
+
+/// How many decoded pictures may wait for the filters and the encoder.
+const VP9_AHEAD: u64 = 3
+
+/// A coded packet: where it lies, and when its picture shows, in nanoseconds. A packet without a
+/// picture has no times.
+@derive(Copy)
+struct Vp9Packet { start: u64, end: u64, shown: bool, time: u64, until: u64 }
+
+/// Coded VP9 with the time of each picture and the usual rate.
+struct Vp9Flow {
+    data: Vec<u8>
+    packets: Vec<Vp9Packet>
+    num: u64
+    den: u64
+    frame_ns: u64
+}
+
+/// A decoded picture and the number of its packet.
+struct Vp9Shown { at: u64, image: vp9dec.Image }
+
+/// The decoder and the packet it takes next.
+struct Vp9Pump { decoder: vp9dec.Decoder, next: u64 }
+
+/// Whether an IVF file holds VP9.
+fn vp9_is_ivf(data: [u8]) -> bool { data.len() >= 32 && std.bytes.eq(data[8..12], "VP90") }
+
+/// Picture `i` of a stream with a constant rate starts at this time.
+priv fn vp9_count_ns(i: u64, num: u64, den: u64) -> u64 {
+    let ticks = i * den
+    ticks / num * 1000000000 + (ticks % num * 1000000000 + num / 2) / num
+}
+
+/// Converts an IVF file with VP9.
+fn vp9_from_ivf(move data: Vec<u8>, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let film = try { vp9dec.open(data)? } catch { vp9dec.Error { reason } => fail Problem { message: "VP9: $reason" } }
+    let packets: Vec<Vp9Packet> = Vec.with_capacity<Vp9Packet>(film.packets.len())
+    let shown: u64 = 0
+    for p in film.packets {
+        let time = vp9_count_ns(shown, film.num, film.den)
+        if p.shown { shown += 1 }
+        packets.push(Vp9Packet { start: p.start, end: p.end, shown: p.shown, time, until: vp9_count_ns(shown, film.num, film.den) })
+    }
+    let audio = select_audio(o, .None, move extra)?
+    let frame_ns = vp9_count_ns(1, film.num, film.den)
+    vp9_run(Vp9Flow { data: move data, packets: move packets, num: film.num, den: film.den, frame_ns }, o, move audio)?
+}
+
+/// Converts the VP9 track `v` of a Matroska file on its own times, with its AAC audio unless `-an` says
+/// no or `extra` holds the audio.
+fn vp9_from_mkv(m: mkvread.Mkv, v: u64, o: Options, move extra: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    if o.video == "copy" { fail Problem { message: "VP9 from Matroska can only be decoded, not copied" } }
+    let t = m.tracks[v]
+    if !t.projection.is_empty() { fail Problem { message: "rotated or transformed video" } }
+    if mkv_bytes(m, v) > LIMIT { fail Problem { message: "Matroska packets exceed 256 MiB" } }
+    let a: Option<u64> = if o.no_audio || extra.is_some() { .None } else { mkv_pick_one(m, o)? }
+    let source: Option<mp4read.Audio> = .None
+    if a is .Some(i) { source = .Some(mkv_audio(m, i)?) }
+    let audio = select_audio(o, source.take(), move extra)?
+    let coded = try { m.packets(v)? } catch {
+        mkvread.Error { at, reason } => fail Problem { message: "Matroska byte $at: $reason" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    let times: Vec<u64> = [mkv_ms(f.time_ns) for f in t.frames]
+    let frame_ns = std.num.max(1, mkv_frame_ns(t, times))
+    let flow = Vp9Flow { data: [], packets: [], num: 0, den: 1, frame_ns }
+    let rate = probe_rate(frame_ns)
+    flow.num = rate.num
+    flow.den = rate.den
+    for i in 0..coded.len() {
+        let start = flow.data.len()
+        flow.data.push_bytes(coded[i])
+        let shown = try { vp9dec.shows(coded[i])? } catch { vp9dec.Error { reason } => fail Problem { message: "VP9: $reason" } }
+        flow.packets.push(Vp9Packet { start, end: flow.data.len(), shown, time: t.frames[i].time_ns, until: 0 })
+    }
+    flow.set_ends()?
+    vp9_run(move flow, o, move audio)?
+}
+
+/// Lets every picture play until the next one shows, and the last one for the usual time.
+fn Vp9Flow.set_ends(mut f: Vp9Flow) fails { Problem } {
+    let next: Option<u64> = .None
+    let i = f.packets.len()
+    while i > 0 {
+        i -= 1
+        let p = f.packets[i]
+        if !p.shown { continue }
+        p.until = next ?? (p.time + f.frame_ns)
+        if p.until <= p.time { fail Problem { message: "VP9 frame times do not increase" } }
+        next = .Some(p.time)
+        f.packets[i] = p
+    }
+}
+
+/// The packet to start at so that every picture from `start` on is decoded: the last key frame that
+/// shows no later.
+priv fn Vp9Flow.first(f: Vp9Flow, start: u64) -> u64 fails { Problem } {
+    let best: u64 = 0
+    for i in 0..f.packets.len() {
+        let p = f.packets[i]
+        if !p.shown { continue }
+        if p.time > start { break }
+        let key = try { vp9dec.starts(f.data[p.start..p.end])? } catch { vp9dec.Error { reason } => fail Problem { message: "VP9: $reason" } }
+        if key { best = i }
+    }
+    best
+}
+
+/// The next picture, or `.None` after the last one.
+priv fn Vp9Pump.picture(mut p: Vp9Pump, flow: Vp9Flow) -> Option<Vp9Shown> needs { std.tasks.Tasks } fails { Problem } {
+    while p.next < flow.packets.len() {
+        let at = p.next
+        let packet = flow.packets[at]
+        p.next += 1
+        let images = try { p.decoder.packet(flow.data[packet.start..packet.end])? }
+            catch { vp9dec.Error { reason } => fail Problem { message: "VP9: $reason" } }
+        let last: Option<vp9dec.Image> = .None
+        for image in move images { last = .Some(move image) }
+        if last.take() is .Some(image) { return .Some(Vp9Shown { at, image: move image }) }
+    }
+    .None
+}
+
+/// Decodes `flow`, filters and encodes the pictures and gives the finished file.
+fn vp9_run(move flow: Vp9Flow, o: Options, move audio: Option<mp4read.Audio>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, mp4write.Error, vtenc.Error, std.sys.IoError } {
+    let pump = Vp9Pump { decoder: vp9dec.Decoder.new(), next: flow.first(o.start_ns)? }
+    let .Some(first) = pump.picture(flow)? else { fail Problem { message: "VP9: stream has no visible pictures" } }
+    let i = first.image
+    let odd = i.width % 2 != 0 || i.height % 2 != 0 || i.width < 16 || i.height < 16 || i.width > 4096 || i.height > 4096
+    if (odd || !i.common()) && o.format == "y4m" && o.spec.is_empty() && o.graph.is_empty() {
+        return vp9_direct(flow, mut pump, move first, o)?
+    }
+    if i.format.sx + i.format.sy != 2 { fail Problem { message: "VP9 with 4:2:2, 4:4:0 or 4:4:4 can only be written as Y4M" } }
+    let src = geometry(i.width, i.height)?
+    let output = sink(o, src, flow.frame_ns, move audio)?
+    defer Sink.close(move output)
+    vp9_push(flow, move pump, move first, src, mut output)?
+    output.finish()?
+}
+
+/// Refuses a picture of another size than the first one. FFmpeg would scale it to the first size.
+priv fn vp9_same(image: vp9dec.Image, width: u64, height: u64) fails { Problem } {
+    if image.width != width || image.height != height {
+        fail Problem { message: "VP9 that changes its picture size is not supported" }
+    }
+}
+
+/// Filters and encodes the pictures, starting with `first`, while a second thread decodes at most
+/// `VP9_AHEAD` pictures ahead.
+priv fn vp9_push(flow: Vp9Flow, move pump: Vp9Pump, move first: Vp9Shown, src: Geometry, mut output: Sink)
+    needs { std.sys.Fs, std.sys.Stdio, vtenc.Native, std.tasks.Tasks }
+    fails { Problem, ffv1.Error, avcenc.Error, avcquant.Error, vtenc.Error, std.sys.IoError } {
+    let shown = std.sync.Channel.new<Vp9Shown>(VP9_AHEAD)
+    defer std.sync.Channel.release(move shown)
+    // The decoder with its state moves to the other thread through a channel of its own.
+    let pumps = std.sync.Channel.new<Vp9Pump>(1)
+    defer std.sync.Channel.release(move pumps)
+    let _ = pumps.try_send(move pump)
+    let failed = std.sync.Channel.new<Problem>(1)
+    defer std.sync.Channel.release(move failed)
+    scope {
+        let decoding = fork {
+            // The failure must be there before the end of the pictures is.
+            try { vp9_decode_ahead(flow, pumps, shown)? } catch { e => { let _ = failed.try_send(move e) } }
+            std.sync.Channel.close(shown)
+        }
+        defer std.tasks.Task.join_ok(move decoding)
+        // Whatever happens below, the decoder must not wait for room that never comes.
+        defer std.sync.Channel.close(shown)
+        let ended = false
+        let next = Option.Some(move first)
+        while next.take() is .Some(p) {
+            let packet = flow.packets[p.at]
+            if output.stop != 0 && packet.time >= output.stop {
+                ended = true
+                break
+            }
+            vp9_same(p.image, src.w, src.h)?
+            try { p.image.to_8bit()? } catch { vp9dec.Error { reason } => fail Problem { message: reason } }
+            output.push(std.mem.replace(mut p.image.data, []), packet.time, packet.until - packet.time)?
+            next = try { Option.Some(shown.recv()?) } catch { std.sync.ChannelClosed => Option.None }
+        }
+        // Damage behind the last wanted picture is no failure. Whether the decoder got that far is chance.
+        if ended { return }
+        if failed.try_recv() is .Ok(e) { fail move e }
+    }
+}
+
+/// Decodes the rest of `flow` into `shown` until the last picture or until the channel is closed.
+priv fn vp9_decode_ahead(flow: Vp9Flow, pumps: std.sync.Channel<Vp9Pump>, shown: std.sync.Channel<Vp9Shown>)
+    needs { std.tasks.Tasks } fails { Problem } {
+    let .Ok(pump) = pumps.try_recv() else { return }
+    while pump.picture(flow)? is .Some(picture) {
+        match shown.send(move picture) {
+            .Ok(_) => {},
+            .Err(_) => { return }
+        }
+    }
+}
+
+/// Writes the pictures to Y4M as they are.
+priv fn vp9_direct(flow: Vp9Flow, mut pump: Vp9Pump, move first: Vp9Shown, o: Options) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { Problem } {
+    let width = first.image.width
+    let height = first.image.height
+    if first.image.format.matrix == 7 { fail Problem { message: "VP9 with RGB samples is not supported" } }
+    let out: Vec<u8> = []
+    out.push_str(first.image.y4m_header(flow.num, flow.den))
+    let head = out.len()
+    let stop = o.start_ns + o.duration_ns
+    let kept: u64 = 0
+    let next = Option.Some(move first)
+    while next.take() is .Some(p) {
+        let time = flow.packets[p.at].time
+        if (o.duration_ns != 0 && time >= stop) || (o.img.frames != 0 && kept == o.img.frames) { break }
+        vp9_same(p.image, width, height)?
+        if time >= o.start_ns {
+            if out.len() + Y4M_MARK.len() + p.image.data.len() > LIMIT { fail Problem { message: "raw output exceeds 256 MiB" } }
+            out.push_bytes(std.bytes.of_str(Y4M_MARK))
+            out.push_bytes(p.image.data)
+            kept += 1
+        }
+        next = pump.picture(flow)?
+    }
+    if out.len() == head { fail Problem { message: "no video frames in range" } }
+    out
+}

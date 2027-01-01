@@ -1,0 +1,270 @@
+namespace av1dec
+
+// Film grain: noise that the encoder describes with a few numbers and every decoder makes the same
+// way. It is added to the picture that is shown, never to the one that later frames refer to.
+
+/// Rows and columns of the luma pattern, and of the chroma pattern of 4:2:0.
+const GRAIN_ROWS: u64 = 73
+const GRAIN_COLS: u64 = 82
+const GRAIN_ROWS_UV: u64 = 38
+const GRAIN_COLS_UV: u64 = 44
+/// Luma rows and columns that take their noise from one random place of the pattern.
+const GRAIN_BLOCK: u64 = 32
+
+/// The noise patterns of a frame and how strongly each sample value takes them.
+struct GrainPlan {
+    g: Grain
+    bits: u64
+    patterns: Vec<Vec<i32>> = []
+    /// Scaling by sample value; one more entry than values so that a reader may look ahead.
+    scaling: Vec<Vec<i32>> = []
+    min: i32 = 0
+    max: [i32; 2] = [0; 2]
+}
+
+// The random numbers of the format: a shift register of 16 bits.
+struct GrainRandom { r: u64 }
+
+fn GrainRandom.next(mut n: GrainRandom, bits: u64) -> u64 {
+    let r = n.r
+    let bit = (r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 1
+    n.r = (r >> 1) | (bit << 15)
+    (n.r >> (16 - bits)) & ((1 << bits) - 1)
+}
+
+fn new_grain_plan(g: Grain, bits: u64, identity: bool) -> GrainPlan {
+    let k = GrainPlan { g, bits }
+    let up = (bits - 8).to_i32()
+    let top = (256i32 << up) - 1
+    k.min = if g.clip { 16i32 << up } else { 0 }
+    k.max = if !g.clip { [top, top] } else { [235i32 << up, if identity { 235i32 << up } else { 240i32 << up }] }
+    k.patterns.push(k.luma_pattern())
+    k.scaling.push(grain_curve(g.y_points[0..g.y_count]))
+    for p in 0..2 {
+        k.patterns.push(k.chroma_pattern(p))
+        k.scaling.push(if g.cfl { k.scaling[0].clone() } else { grain_curve(g.uv_points[p][0..g.uv_count[p]]) })
+    }
+    k
+}
+
+/// Whether plane `p` gets any noise.
+fn GrainPlan.has(k: GrainPlan, p: u64) -> bool {
+    if p == 0 { k.g.y_count > 0 } else { k.g.cfl || k.g.uv_count[p - 1] > 0 }
+}
+
+// Normally distributed noise, all 0 when the plane has no scaling points.
+fn GrainPlan.white(k: GrainPlan, seed: u64, n: u64, on: bool) -> Vec<i32> {
+    let v = Vec.with_capacity<i32>(n)
+    let shift = (12 - k.bits + k.g.scale_shift).to_i32()
+    let half = (1i32 << shift) >> 1
+    let random = GrainRandom { r: seed }
+    for _ in 0..n { v.push(if on { (GAUSS[random.next(11)] + half) >> shift } else { 0 }) }
+    v
+}
+
+fn GrainPlan.limit(k: GrainPlan, v: i32) -> i32 {
+    let half = 128i32 << (k.bits - 8).to_i32()
+    std.num.clamp(v, -half, half - 1)
+}
+
+fn GrainPlan.luma_pattern(k: GrainPlan) -> Vec<i32> {
+    let v = k.white(k.g.seed, GRAIN_ROWS * GRAIN_COLS, k.has(0))
+    if !k.has(0) { return v }
+    let shift = k.g.ar_shift.to_i32()
+    let half = (1i32 << shift) >> 1
+    let lag = k.g.lag
+    for y in 3..GRAIN_ROWS {
+        for x in 3..GRAIN_COLS - 3 {
+            let sum = grain_neighbours(v, GRAIN_COLS, y, x, lag, k.g.y_ar)
+            let at = y * GRAIN_COLS + x
+            v[at] = k.limit(v[at] + ((sum + half) >> shift))
+        }
+    }
+    v
+}
+
+// The weighted sum of the noise above and to the left, as far as `lag`.
+fn grain_neighbours(v: [i32], stride: u64, y: u64, x: u64, lag: u64, taps: [i32]) -> i32 {
+    let sum: i32 = 0
+    let n: u64 = 0
+    for up in 0..lag {
+        let at = (y - lag + up) * stride + x - lag
+        for i in 0..2 * lag + 1 {
+            sum += v[at + i] * taps[n]
+            n += 1
+        }
+    }
+    let at = y * stride + x - lag
+    for i in 0..lag {
+        sum += v[at + i] * taps[n]
+        n += 1
+    }
+    sum
+}
+
+fn GrainPlan.chroma_pattern(k: GrainPlan, p: u64) -> Vec<i32> {
+    let on = k.has(p + 1)
+    let v = k.white(k.g.seed ^ (if p == 0 { 0xb524u64 } else { 0x49d8u64 }), GRAIN_ROWS_UV * GRAIN_COLS_UV, on)
+    let shift = k.g.ar_shift.to_i32()
+    let half = (1i32 << shift) >> 1
+    let lag = k.g.lag
+    let last = 2 * lag * (lag + 1)
+    let luma = k.patterns[0]
+    for y in 3..GRAIN_ROWS_UV {
+        for x in 3..GRAIN_COLS_UV - 3 {
+            let sum = grain_neighbours(v, GRAIN_COLS_UV, y, x, lag, k.g.uv_ar[p])
+            if k.has(0) {
+                let l = (2 * y - 3) * GRAIN_COLS + 2 * x - 3
+                let four = luma[l] + luma[l + 1] + luma[l + GRAIN_COLS] + luma[l + GRAIN_COLS + 1]
+                sum += ((four + 2) >> 2) * k.g.uv_ar[p][last]
+            }
+            let at = y * GRAIN_COLS_UV + x
+            v[at] = k.limit(v[at] + ((sum + half) >> shift))
+        }
+    }
+    v
+}
+
+// The scaling of each value from 0 to 255, on lines between the points, and the last one again.
+fn grain_curve(points: [[i32; 2]]) -> Vec<i32> {
+    let v = Vec.filled<i32>(257, 0)
+    if points.is_empty() { return v }
+    let first = points[0]
+    for i in 0..first[0].to_u64() { v[i] = first[1] }
+    for i in 0..points.len() - 1 {
+        let a = points[i]
+        let b = points[i + 1]
+        let dx = b[0] - a[0]
+        let step = (b[1] - a[1]) * ((65536 + (dx >> 1)) / dx)
+        for x in 0..dx { v[(a[0] + x).to_u64()] = a[1] + ((x * step + 32768) >> 16) }
+    }
+    let end = points[points.len() - 1]
+    for i in end[0].to_u64()..257 { v[i] = end[1] }
+    v
+}
+
+/// The planes of a frame of `w` by `h` luma samples with grain added.
+fn add_grain(g: Grain, planes: [Plane], bits: u64, identity: bool, w: u64, h: u64) -> Vec<Plane> needs { std.tasks.Tasks } {
+    let k = new_grain_plan(g, bits, identity)
+    let out: Vec<Plane> = []
+    for p in 0..3 {
+        let from = planes[p]
+        let s = if p == 0 { 0u64 } else { 1u64 }
+        let side = [(w + s) >> s, (h + s) >> s]
+        let stride = from.stride
+        let data = std.slice.to_vec(from.data[0..side[1] * stride])
+        if k.has(p) {
+            let luma = planes[0]
+            std.tasks.par_for_chunks_mut(mut data, (GRAIN_BLOCK >> s) * stride, |i, mut c| {
+                grain_band(k, p, i, mut c, stride, side[0], luma, h)
+            })
+        }
+        out.push(Plane { data, stride, w: side[0], h: side[1] })
+    }
+    out
+}
+
+// The random places in the pattern for the blocks of one band.
+fn grain_places(seed: u64, band: u64, n: u64) -> Vec<u64> {
+    let random = GrainRandom { r: seed ^ (((band * 37 + 178) & 255) << 8) ^ ((band * 173 + 105) & 255) }
+    let v = Vec.with_capacity<u64>(n)
+    for _ in 0..n { v.push(random.next(8)) }
+    v
+}
+
+// Adds grain to one band of a plane: 32 rows of luma or 16 of chroma.
+fn grain_band(k: GrainPlan, p: u64, band: u64, mut to: [u16], stride: u64, w: u64, luma: Plane, h: u64) {
+    let s = if p == 0 { 0u64 } else { 1u64 }
+    let size = GRAIN_BLOCK >> s
+    let blocks = (w + size - 1) / size
+    let here = grain_places(k.g.seed, band, blocks)
+    let above = if band > 0 && k.g.overlap { grain_places(k.g.seed, band - 1, blocks) } else { [] }
+    let noise = Vec.filled<i32>(blocks * size + 2, 0)
+    let old = Vec.filled<i32>(blocks * size + 2, 0)
+    for y in 0..to.len() / stride {
+        k.noise_row(mut noise, here, p, y)
+        if y < (2 >> s) && !above.is_empty() {
+            k.noise_row(mut old, above, p, y + size)
+            let share = grain_share(s, y)
+            for x in 0..w { noise[x] = k.limit((old[x] * share[0] + noise[x] * share[1] + 16) >> 5) }
+        }
+        let row = y * stride
+        if p == 0 {
+            k.grain_luma(mut to[row..row + w], noise)
+        } else {
+            let at = std.num.min(2 * (band * size + y), h - 1) * luma.stride
+            k.grain_chroma(p, mut to[row..row + w], noise, luma.data[at..at + luma.w])
+        }
+    }
+}
+
+// Weights of the older and the newer block where two overlap.
+fn grain_share(s: u64, i: u64) -> [i32; 2] {
+    if s == 1 { [23, 22] } else if i == 0 { [27, 17] } else { [17, 27] }
+}
+
+// One row of noise from the places of its blocks, blended where blocks overlap sideways.
+fn GrainPlan.noise_row(k: GrainPlan, mut to: Vec<i32>, places: [u64], p: u64, y: u64) {
+    let s = if p == 0 { 0u64 } else { 1u64 }
+    let size = GRAIN_BLOCK >> s
+    let lap = 2 >> s
+    let cols = if p == 0 { GRAIN_COLS } else { GRAIN_COLS_UV }
+    let corner = if p == 0 { 9u64 } else { 6u64 }
+    for i in 0..places.len() {
+        let x0 = i * size
+        let at = (corner + ((places[i] & 15) << (1 - s)) + y) * cols + corner + ((places[i] >> 4) << (1 - s))
+        let from = k.patterns[p][at..at + size + lap]
+        let start: u64 = 0
+        if i > 0 && k.g.overlap {
+            for j in 0..lap {
+                let share = grain_share(s, j)
+                to[x0 + j] = k.limit((to[x0 + j] * share[0] + from[j] * share[1] + 16) >> 5)
+            }
+            start = lap
+        }
+        let _ = std.slice.copy_from(mut to.slice_mut(x0 + start, x0 + size + lap), from[start..size + lap])
+    }
+}
+
+// How strongly the value `v` takes noise; between the steps of 10-bit values it interpolates.
+@inline
+fn grain_strength(curve: [i32], v: u64, up: u64) -> i32 {
+    let x = v >> up
+    let rest = (v - (x << up)).to_i32()
+    if rest == 0 { return curve[x] }
+    curve[x] + (((curve[x + 1] - curve[x]) * rest + ((1i32 << up.to_i32()) >> 1)) >> up.to_i32())
+}
+
+fn GrainPlan.grain_luma(k: GrainPlan, mut row: [u16], noise: [i32]) {
+    let up = k.bits - 8
+    let shift = k.g.shift.to_i32()
+    let half = (1i32 << shift) >> 1
+    let curve = k.scaling[0]
+    let add = noise[0..row.len()]
+    for x in 0..row.len() {
+        let v = row[x].to_u64()
+        let n = (grain_strength(curve, v, up) * add[x] + half) >> shift
+        row[x] = std.num.clamp(v.to_i32() + n, k.min, k.max[0]).to_u16()
+    }
+}
+
+fn GrainPlan.grain_chroma(k: GrainPlan, p: u64, mut row: [u16], noise: [i32], luma: [u16]) {
+    let up = k.bits - 8
+    let shift = k.g.shift.to_i32()
+    let half = (1i32 << shift) >> 1
+    let deep = up.to_i32()
+    let top = (256i32 << deep) - 1
+    let curve = k.scaling[p]
+    let add = noise[0..row.len()]
+    for x in 0..row.len() {
+        let v = row[x].to_i32()
+        let next = std.num.min(2 * x + 1, luma.len() - 1)
+        let l = (luma[2 * x].to_i32() + luma[next].to_i32() + 1) >> 1
+        let index = if k.g.cfl { l } else {
+            let mix = l * k.g.luma_mult[p - 1] + v * k.g.mult[p - 1]
+            std.num.clamp((mix >> 6) + (k.g.offset[p - 1] << deep), 0, top)
+        }
+        let n = (grain_strength(curve, index.to_u64(), up) * add[x] + half) >> shift
+        row[x] = std.num.clamp(v + n, k.min, k.max[1]).to_u16()
+    }
+}

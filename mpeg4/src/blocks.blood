@@ -7,17 +7,30 @@ namespace mpeg4
 /// which the first two kinds of escape add to.
 struct Levels {
     codes: mpeg2.Codes
+    /// The codes with their signs by the next `NEAR` bits. An entry is level * 65536 + (last * 64 +
+    /// run) * 256 + length, or 0 for an escape or no code.
+    near: Vec<i32>
     /// Both are indexed by last * 64 + run, or last * 64 + level.
     top_level: [i32; 128]
     top_run: [u64; 128]
+    /// Escaped codes have their run and level written out as in H.263.
+    short: bool
 }
 
 const ESCAPE: u64 = 8191
+/// The most bits a code has, with its sign.
+const NEAR: u64 = 13
 
 fn levels_of(entries: [(u64, u64, u64)]) -> Levels {
-    let t = Levels { codes: mpeg2.codes_of(entries, 12), top_level: [0; 128], top_run: [0; 128] }
-    for (_, _, value) in entries {
+    let t = Levels { codes: mpeg2.codes_of(entries, 12), near: Vec.filled<i32>(1u64 << NEAR, 0), top_level: [0; 128], top_run: [0; 128], short: false }
+    for (code, length, value) in entries {
         if value != ESCAPE {
+            let low = ((value >> 6) * 256 + length + 1).to_i32()
+            let size = (value & 63).to_i32() * 65536
+            let rest = NEAR - length - 1
+            for i in 0u64..(2u64 << rest) {
+                t.near[(code << (rest + 1)) | i] = if i >> rest == 0 { low + size } else { low - size }
+            }
             let run = value >> 6
             let level = value & 63
             t.top_level[run] = std.num.max(t.top_level[run], level.to_i32())
@@ -37,13 +50,31 @@ struct Tables {
     dc_chroma: mpeg2.Codes
     intra: Levels
     inter: Levels
+    /// The scans, with places column by column: the usual one, the one for blocks predicted from
+    /// above, and the one for blocks predicted from the left.
+    scans: [[u64; 64]; 3]
+}
+
+/// The place of raster position `i` when a block is stored column by column.
+fn turned(i: u64) -> u64 {
+    (i & 7) * 8 + (i >> 3)
+}
+
+fn scans_new() -> [[u64; 64]; 3] {
+    let out: [[u64; 64]; 3] = [[0; 64]; 3]
+    for i in 0u64..64 {
+        out[0][i] = turned(mpeg2.ZIGZAG[i])
+        out[1][i] = turned(ACROSS[i])
+        out[2][i] = turned(mpeg2.ALTERNATE[i])
+    }
+    out
 }
 
 fn tables_new() -> Tables {
     Tables {
         motion: mpeg2.codes_of(MOTION, 12), kind_i: mpeg2.codes_of(KIND_I, 9), kind_p: mpeg2.codes_of(KIND_P, 13),
         cover: mpeg2.codes_of(COVER, 9), dc_luma: mpeg2.codes_of(DC_LUMA, 11), dc_chroma: mpeg2.codes_of(DC_CHROMA, 12),
-        intra: levels_of(LEVELS_INTRA), inter: levels_of(LEVELS_INTER)
+        intra: levels_of(LEVELS_INTRA), inter: levels_of(LEVELS_INTER), scans: scans_new()
     }
 }
 
@@ -59,6 +90,7 @@ struct Scaling {
 /// Gives last * 64 + run, and the level with its sign.
 fn escaped(mut b: mpeg2.Bits, d: [u8], t: Levels, by: Scaling) -> (u64, i32) fails { mpeg2.Error } {
     b.more(d)
+    if t.short { return escaped_short(mut b, by)? }
     if b.peek(2) == 3 {
         b.skip(2)
         let run = b.get(7)
@@ -84,34 +116,55 @@ fn escaped(mut b: mpeg2.Bits, d: [u8], t: Levels, by: Scaling) -> (u64, i32) fai
     (run, scaled(if b.get(1) == 1 { -level } else { level }, by))
 }
 
-@inline
+/// Reads an escaped code of H.263: whether it is the last, 6 bits of run and 8 of level, where -128
+/// stands for a level of 11 bits.
+fn escaped_short(mut b: mpeg2.Bits, by: Scaling) -> (u64, i32) fails { mpeg2.Error } {
+    let run = b.get(7)
+    let level = b.get(8).to_i32()
+    if level >= 128 { level -= 256 }
+    if level == -128 {
+        let low = b.get(5).to_i32()
+        let high = b.get(6).to_i32()
+        level = low + (if high >= 32 { high - 64 } else { high }) * 32
+    }
+    mpeg2.refuse(level == 0, "a coefficient is damaged")?
+    (run, scaled(level, by))
+}
+
+@inline(always)
+@overflow(wrap)
 fn scaled(level: i32, by: Scaling) -> i32 {
     if level > 0 { level * by.times + by.plus } else if level < 0 { level * by.times - by.plus } else { 0 }
 }
 
-/// Reads the coefficients of a block from place `first` of the scan on.
-fn read_levels(mut b: mpeg2.Bits, d: [u8], t: Levels, scan: [u64; 64], first: u64, by: Scaling, mut block: [i32; 64]) fails { mpeg2.Error } {
+/// Reads the coefficients of a block from position `first` of the scan on into `list`, as `paint`
+/// takes them but without an end, and gives their number.
+@overflow(wrap)
+fn read_levels(mut b: mpeg2.Bits, d: [u8], t: Levels, scan: [u64; 64], first: u64, by: Scaling, mut list: [i32; 64]) -> u64 fails { mpeg2.Error } {
     let at = first
+    let n: u64 = 0
     while true {
         b.more(d)
-        let value = b.code(t.codes)
+        let e = t.near[b.peek(NEAR)]
+        let run = ((e >> 8) & 127).to_u64()
         let level: i32 = 0
-        if value < ESCAPE {
-            level = scaled((value & 63).to_i32(), by)
-            if b.get(1) == 1 { level = -level }
-            value = value >> 6
+        if e & 15 != 0 {
+            b.skip((e & 15).to_u64())
+            level = scaled(e >> 16, by)
         } else {
-            mpeg2.refuse(value != ESCAPE, "a coefficient is damaged")?
-            let (run, far) = escaped(mut b, d, t, by)?
-            value = run
-            level = far
+            mpeg2.refuse(b.code(t.codes) != ESCAPE, "a coefficient is damaged")?
+            let (far, value) = escaped(mut b, d, t, by)?
+            run = far
+            level = value
         }
-        at += value & 63
+        at += run & 63
         mpeg2.refuse(at > 63, "a block has too many coefficients")?
-        block[scan[at]] = level
+        list[n & 63] = coefficient(level, scan[at & 63])
+        n += 1
         at += 1
-        if value & 64 != 0 { return }
+        if run & 64 != 0 { return n }
     }
+    n
 }
 
 /// Reads the difference of a DC coefficient that has a code of its own.
@@ -129,6 +182,8 @@ fn read_dc(mut b: mpeg2.Bits, d: [u8], t: mpeg2.Codes) -> i32 fails { mpeg2.Erro
 /// look up the motion of the picture they are shown before.
 struct Side {
     columns: u64
+    /// The number of the last packet. Numbers do not come back while the memory is in use.
+    used: u32
     /// The packet each macroblock came in, so that nothing is predicted across packets. The same
     /// for intra macroblocks only, 0 for others.
     packet: Vec<u32>
@@ -153,7 +208,7 @@ const SELECT_SHIFT: u8 = 3
 fn side_new(columns: u64, rows: u64) -> Side {
     let n = columns * rows
     Side {
-        columns, packet: Vec.filled<u32>(n, 0), intra: Vec.filled<u32>(n, 0), scale: Vec.filled<u8>(n, 0),
+        columns, used: 0, packet: Vec.filled<u32>(n, 0), intra: Vec.filled<u32>(n, 0), scale: Vec.filled<u8>(n, 0),
         dc: Vec.filled<i16>(n * 6, 0), ac: Vec.filled<i16>(n * 96, 0), vectors: Vec.filled<i16>(n * 8, 0),
         fields: Vec.filled<i16>(n * 4, 0), kinds: Vec.filled<u8>(n, 0)
     }
@@ -209,7 +264,8 @@ fn nearest(a: i32, b: i32) -> i32 {
     if a >= 0 { (a + b / 2) / b } else { (a - b / 2) / b }
 }
 
-/// Adds the first row or column of the block `g` points to, for quantizer `scale`.
+/// Adds the first row or column of the block `g` points to, for quantizer `scale`. `block` stands
+/// column by column.
 fn Side.predict_ac(s: Side, mb: u64, g: Guess, scale: u32, mut block: [i32; 64]) {
     let .Some((at, n)) = g.from else { return }
     let theirs = s.scale[at].to_i32()
@@ -218,46 +274,49 @@ fn Side.predict_ac(s: Side, mb: u64, g: Guess, scale: u32, mut block: [i32; 64])
     for i in 1u64..8 {
         let value = s.ac[base + i + if g.above { 8 } else { 0 }].to_i32()
         if !same { value = nearest(value * theirs, scale.to_i32()) }
-        let place = if g.above { i } else { i * 8 }
+        let place = if g.above { i * 8 } else { i }
         block[place] = wrap16(block[place] + value)
     }
 }
 
-/// Keeps the first row and column of a block for the blocks after it.
+/// Keeps the first row and column of a block, which stands column by column, for the ones after it.
 fn Side.keep_ac(mut s: Side, mb: u64, n: u64, block: [i32; 64]) {
     let base = mb * 96 + n * 16
     for i in 1u64..8 {
-        s.ac[base + i] = block[i * 8].to_i16()
-        s.ac[base + 8 + i] = block[i].to_i16()
+        s.ac[base + i] = wrap16(block[i]).to_i16()
+        s.ac[base + 8 + i] = wrap16(block[i * 8]).to_i16()
     }
 }
 
-/// Scales the AC coefficients of an intra block.
-fn scale_intra(mut block: [i32; 64], scale: u32, matrix: Option<[i32; 64]>) {
-    let q = scale.to_i32()
-    if matrix is .Some(m) {
-        for i in 1u64..64 {
-            if block[i] != 0 {
-                let size = (block[i].abs() * 2 * q * m[i]) >> 4
-                block[i] = wrap16(if block[i] < 0 { -size } else { size })
-            }
-        }
-        return
-    }
-    let by = Scaling { times: 2 * q, plus: (q - 1) | 1 }
-    for i in 1u64..64 { if block[i] != 0 { block[i] = wrap16(scaled(block[i], by)) } }
+/// Scales an AC coefficient of an intra block with the matrix entry `m`.
+@overflow(wrap)
+fn weighted(v: i32, q: i32, m: i32) -> i32 {
+    let size = (v.abs() * 2 * q * m) >> 4
+    wrap16(if v < 0 { -size } else { size })
 }
 
-/// Scales an inter block with a matrix. The last coefficient makes the sum odd.
-fn scale_inter(mut block: [i32; 64], scale: u32, m: [i32; 64]) {
+/// Scales the first `n` coefficients of `list`, an inter block, with a matrix whose entries stand
+/// column by column. The last coefficient makes the sum odd, so there may be one more after it.
+@overflow(wrap)
+fn scale_inter(mut list: [i32; 64], n: u64, scale: u32, m: [i32; 64]) -> u64 {
     let q = scale.to_i32()
     let sum: i32 = -1
-    for i in 0u64..64 {
-        if block[i] != 0 {
-            let size = ((2 * block[i].abs() + 1) * 2 * q * m[i]) >> 5
-            block[i] = wrap16(if block[i] < 0 { -size } else { size })
-            sum += block[i]
+    let place: u64 = 0
+    for i in 0..n {
+        let v = list[i] >> 16
+        place = (list[i] & 63).to_u64()
+        if v != 0 {
+            let size = ((2 * v.abs() + 1) * 2 * q * m[place]) >> 5
+            v = wrap16(if v < 0 { -size } else { size })
+            sum += v
         }
+        list[i] = coefficient(v, place)
     }
-    block[63] = block[63] ^ (sum & 1)
+    if sum & 1 == 0 { return n }
+    if place == 63 {
+        list[n - 1] = list[n - 1] ^ 65536
+        return n
+    }
+    list[n] = coefficient(1, 63)
+    n + 1
 }

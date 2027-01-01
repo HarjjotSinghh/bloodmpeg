@@ -50,7 +50,8 @@ def peak(*args):
     pid = os.posix_spawn(binary, [binary, *map(str, args)], ENV)
     _, status, used = os.wait4(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0, args
-    return used.ru_maxrss * 1024
+    # macOS counts bytes, Linux counts kibibytes.
+    return used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
 
 
 def streams(path):

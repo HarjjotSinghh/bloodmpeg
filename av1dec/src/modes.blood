@@ -1,0 +1,288 @@
+namespace av1dec
+
+// What an inter frame codes for each block before its residual: which frames it is predicted from
+// and how.
+
+/// How the two predictions of a compound block are put together.
+const COMP_AVERAGE: u64 = 0
+const COMP_DISTANCE: u64 = 1
+const COMP_WEDGE: u64 = 2
+const COMP_DIFF: u64 = 3
+
+const MOTION_PLAIN: u64 = 0
+const MOTION_OVERLAP: u64 = 1
+const MOTION_WARP: u64 = 2
+
+/// Contexts of the luma mode, by block size.
+const SIZE_GROUP: [u64; 22] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 0, 0, 1, 1, 2, 2]
+
+fn Tile.inter_frame_modes(mut t: Tile, f: Frame) fails { Error } {
+    if f.h.seg.before_skip { t.segment(f, true) }
+    t.read_skip_mode(f)
+    if t.b.skip_mode { t.b.skip = true } else { t.read_skip(f) }
+    if !f.h.seg.before_skip { t.segment(f, false) }
+    t.once_per_superblock(f)
+    t.b.inter = t.read_is_inter(f)
+    if t.b.inter { return t.inter_modes(f)? }
+    t.b.mode = t.sy.symbol(CD_Y + SIZE_GROUP[t.b.size] * 13, 13)
+    t.intra_modes(f)
+}
+
+fn Tile.read_skip_mode(mut t: Tile, f: Frame) {
+    if !f.h.skip_mode || t.b.w4 < 2 || t.b.h4 < 2 { return }
+    if t.has_feature(f, SEG_SKIP) || t.has_feature(f, SEG_REF) || t.has_feature(f, SEG_GLOBAL) { return }
+    t.b.skip_mode = t.sy.flag(CD_SKIP_MODE + 2 * count(t.a.skip_mode, t.l.skip_mode))
+}
+
+fn Tile.read_is_inter(mut t: Tile, f: Frame) -> bool {
+    if t.b.skip_mode { return true }
+    if t.has_feature(f, SEG_REF) { return f.h.seg.value[t.b.seg][SEG_REF] != 0 }
+    if t.has_feature(f, SEG_GLOBAL) { return true }
+    let above = t.b.up && !t.a.inter
+    let left = t.b.left && !t.l.inter
+    let n = count(above, left)
+    let ctx = if t.b.up && t.b.left { if n == 2 { 3 } else { n } } else { 2 * n }
+    t.sy.flag(CD_IS_INTER + 2 * ctx)
+}
+
+fn Tile.inter_modes(mut t: Tile, f: Frame) fails { Error } {
+    t.b.refs = t.read_refs(f)
+    let pair = t.b.refs[1] > 0
+    t.find_candidates(f, t.b.refs)
+    t.b.mode = t.read_mode(f, pair)
+    let pos = t.read_position()
+    t.assign_vectors(f, pos)?
+    t.read_inter_intra(f, pair)
+    t.read_motion(f, pair)
+    if pair && !t.b.skip_mode { t.read_blend(f) }
+    t.read_filters(f)
+}
+
+// ---- references ----
+
+/// Reads the names of the one or two references of the block.
+fn Tile.read_refs(mut t: Tile, f: Frame) -> [i64; 2] {
+    if t.b.skip_mode { return [f.h.skip_refs[0].to_i64(), f.h.skip_refs[1].to_i64()] }
+    if t.has_feature(f, SEG_REF) { return [std.num.clamp(f.h.seg.value[t.b.seg][SEG_REF], 1, 7).to_i64(), -1] }
+    if t.has_feature(f, SEG_SKIP) || t.has_feature(f, SEG_GLOBAL) { return [1, -1] }
+    let n = t.ref_counts()
+    if f.h.compound && t.b.w4 >= 2 && t.b.h4 >= 2 && t.sy.flag(CD_COMP + 2 * t.pair_context()) {
+        if t.sy.flag(CD_COMP_TYPE + 2 * t.pair_type_context()) { return t.read_both_ways(n) }
+        return t.read_one_way(n)
+    }
+    [t.read_single(n), -1]
+}
+
+// How often the blocks above and to the left use every reference.
+fn Tile.ref_counts(t: Tile) -> [u64; 8] {
+    let n: [u64; 8] = [0; 8]
+    for i in 0..2 {
+        if t.a.refs[i] > 0 { n[t.a.refs[i].to_u64()] += 1 }
+        if t.l.refs[i] > 0 { n[t.l.refs[i].to_u64()] += 1 }
+    }
+    n
+}
+
+fn balance(a: u64, b: u64) -> u64 { if a < b { 0 } else if a == b { 1 } else { 2 } }
+
+// The contexts of the questions about references: past or future, then which one.
+fn past_or_future(n: [u64; 8]) -> u64 { balance(n[1] + n[2] + n[3] + n[4], n[5] + n[6] + n[7]) }
+fn near_or_far(n: [u64; 8]) -> u64 { balance(n[1] + n[2], n[3] + n[4]) }
+fn last_future(n: [u64; 8]) -> u64 { balance(n[5] + n[6], n[7]) }
+
+fn Tile.single_flag(mut t: Tile, ctx: u64, i: u64) -> bool { t.sy.flag(CD_SINGLE + (ctx * 6 + i - 1) * 2) }
+
+fn Tile.read_single(mut t: Tile, n: [u64; 8]) -> i64 {
+    if t.single_flag(past_or_future(n), 1) {
+        if t.single_flag(last_future(n), 2) { return 7 }
+        return if t.single_flag(balance(n[5], n[6]), 6) { 6 } else { 5 }
+    }
+    if t.single_flag(near_or_far(n), 3) { return if t.single_flag(balance(n[3], n[4]), 5) { 4 } else { 3 } }
+    if t.single_flag(balance(n[1], n[2]), 4) { 2 } else { 1 }
+}
+
+fn Tile.read_both_ways(mut t: Tile, n: [u64; 8]) -> [i64; 2] {
+    let first: i64 = if t.sy.flag(CD_COMP_REF + near_or_far(n) * 6) {
+        if t.sy.flag(CD_COMP_REF + (balance(n[3], n[4]) * 3 + 2) * 2) { 4 } else { 3 }
+    }
+    else if t.sy.flag(CD_COMP_REF + (balance(n[1], n[2]) * 3 + 1) * 2) { 2 }
+    else { 1 }
+    let second: i64 = if t.sy.flag(CD_COMP_BWD + last_future(n) * 4) { 7 }
+        else if t.sy.flag(CD_COMP_BWD + (balance(n[5], n[6]) * 2 + 1) * 2) { 6 }
+        else { 5 }
+    [first, second]
+}
+
+fn Tile.read_one_way(mut t: Tile, n: [u64; 8]) -> [i64; 2] {
+    if t.sy.flag(CD_UNI_REF + past_or_future(n) * 6) { return [5, 7] }
+    if !t.sy.flag(CD_UNI_REF + (balance(n[2], n[3] + n[4]) * 3 + 1) * 2) { return [1, 2] }
+    if t.sy.flag(CD_UNI_REF + (balance(n[3], n[4]) * 3 + 2) * 2) { [1, 4] } else { [1, 3] }
+}
+
+fn is_pair(m: Mi) -> bool { m.refs[1] > 0 }
+fn looks_back(m: Mi) -> bool { m.refs[0] >= 5 }
+
+/// Context of whether a block has two references.
+fn Tile.pair_context(t: Tile) -> u64 {
+    let a = t.a
+    let l = t.l
+    if t.b.up && t.b.left {
+        if !is_pair(a) && !is_pair(l) { return if looks_back(a) != looks_back(l) { 1 } else { 0 } }
+        if !is_pair(a) { return if looks_back(a) || !a.inter { 3 } else { 2 } }
+        if !is_pair(l) { return if looks_back(l) || !l.inter { 3 } else { 2 } }
+        return 4
+    }
+    if !t.b.up && !t.b.left { return 1 }
+    let m = if t.b.up { a } else { l }
+    if is_pair(m) { 3 } else if looks_back(m) { 1 } else { 0 }
+}
+
+/// Context of whether the two references of a block lie on both sides of it.
+fn Tile.pair_type_context(t: Tile) -> u64 {
+    let a = t.a
+    let l = t.l
+    let a_way = is_pair(a) && looks_back(a) == (a.refs[1] >= 5)
+    let l_way = is_pair(l) && looks_back(l) == (l.refs[1] >= 5)
+    if t.b.up && t.b.left {
+        if a.inter && l.inter {
+            let same = if looks_back(a) == looks_back(l) { 1u64 } else { 0u64 }
+            if !is_pair(a) && !is_pair(l) { return 1 + 2 * same }
+            if !is_pair(a) { return if l_way { 3 + same } else { 1 } }
+            if !is_pair(l) { return if a_way { 3 + same } else { 1 } }
+            if !a_way && !l_way { return 0 }
+            if !a_way || !l_way { return 2 }
+            return if (a.refs[0] == 5) == (l.refs[0] == 5) { 4 } else { 3 }
+        }
+        if is_pair(a) { return if a_way { 3 } else { 1 } }
+        if is_pair(l) { return if l_way { 3 } else { 1 } }
+        return 2
+    }
+    if t.b.up && is_pair(a) { return if a_way { 4 } else { 0 } }
+    if t.b.left && is_pair(l) { return if l_way { 4 } else { 0 } }
+    2
+}
+
+// ---- modes ----
+
+fn Tile.read_mode(mut t: Tile, f: Frame, pair: bool) -> u64 {
+    if t.b.skip_mode { return NEAREST_NEAREST }
+    if t.has_feature(f, SEG_SKIP) || t.has_feature(f, SEG_GLOBAL) { return GLOBALMV }
+    let s = t.mvs
+    if pair {
+        let ctx = COMPOUND_CONTEXT[s.ref_ctx >> 1][std.num.min(s.new_ctx, 4)]
+        return NEAREST_NEAREST + t.sy.symbol(CD_COMP_MODE + ctx * 8, 8)
+    }
+    if !t.sy.flag(CD_NEWMV + 2 * s.new_ctx) { return NEWMV }
+    if !t.sy.flag(CD_ZEROMV + 2 * s.zero_ctx) { return GLOBALMV }
+    if t.sy.flag(CD_REFMV + 2 * s.ref_ctx) { NEARMV } else { NEARESTMV }
+}
+
+/// Whether a frame's model moves the block, rather than one vector.
+fn Block.follows_frame(b: Block, f: Frame) -> bool {
+    follows_frame(b.mode, b.size, f.h.gm[std.num.max(b.refs[0], 0).to_u64()].kind)
+}
+
+fn Tile.read_inter_intra(mut t: Tile, f: Frame, pair: bool) {
+    let size = t.b.size
+    if t.b.skip_mode || !f.s.interintra || pair || size < 3 || size > 9 { return }
+    let group = SIZE_GROUP[size] - 1
+    if !t.sy.flag(CD_II + 2 * group) { return }
+    t.b.ii = true
+    t.b.refs[1] = 0
+    t.b.ii_mode = t.sy.symbol(CD_II_MODE + 4 * group, 4)
+    t.b.ii_wedge = t.sy.flag(CD_II_WEDGE + 2 * size)
+    if t.b.ii_wedge { t.b.wedge = t.sy.symbol(CD_WEDGE + 16 * size, 16) }
+}
+
+fn Tile.read_motion(mut t: Tile, f: Frame, pair: bool) {
+    let b = t.b
+    if b.skip_mode || !f.h.switchable_motion || pair || b.ii || b.w4 < 2 || b.h4 < 2 { return }
+    if !f.h.integer_mv && b.follows_frame(f) { return }
+    if !t.has_moving_neighbour() { return }
+    let samples = t.warp_samples(f)
+    if f.h.integer_mv || samples.n == 0 || !f.h.warped || f.scales[b.refs[0].to_u64()].on {
+        if t.sy.flag(CD_OBMC + 2 * b.size) { t.b.motion = MOTION_OVERLAP }
+        return
+    }
+    t.b.motion = t.sy.symbol(CD_MOTION + 3 * b.size, 3)
+    if t.b.motion == MOTION_WARP { t.estimate_warp(samples) }
+}
+
+// Whether a block right above or to the left is an inter block.
+fn Tile.has_moving_neighbour(t: Tile) -> bool {
+    let b = t.b
+    if b.up {
+        let x = b.c
+        while x < std.num.min(b.c + b.w4, t.cols) {
+            if t.mi[(b.r - 1) * t.stride + (x | 1)].refs[0] > 0 { return true }
+            x += 2
+        }
+    }
+    if b.left {
+        let y = b.r
+        while y < std.num.min(b.r + b.h4, t.rows) {
+            if t.mi[(y | 1) * t.stride + b.c - 1].refs[0] > 0 { return true }
+            y += 2
+        }
+    }
+    false
+}
+
+/// Reads how the two predictions of the block are put together.
+fn Tile.read_blend(mut t: Tile, f: Frame) {
+    let size = t.b.size
+    if f.s.masked {
+        let ctx = std.num.min(group_part(t.a) + group_part(t.l), 5)
+        t.b.group = if t.sy.flag(CD_GROUP_IDX + 2 * ctx) { 1 } else { 0 }
+    }
+    if t.b.group == 0 {
+        if !f.s.joint_comp { return }
+        let d = f.pair_distances(t.b.refs)
+        let ctx = (if d[0] == d[1] { 3u64 } else { 0u64 }) + even_part(t.a) + even_part(t.l)
+        t.b.even = if t.sy.flag(CD_COMP_IDX + 2 * ctx) { 1 } else { 0 }
+        if t.b.even == 0 { t.b.blend = COMP_DISTANCE }
+        return
+    }
+    if has_wedge(size) && !t.sy.flag(CD_COMPOUND + 2 * size) {
+        t.b.blend = COMP_WEDGE
+        t.b.wedge = t.sy.symbol(CD_WEDGE + 16 * size, 16)
+        t.b.wedge_sign = t.sy.bit()
+        return
+    }
+    t.b.blend = COMP_DIFF
+    t.b.diff_inverse = t.sy.bit() == 1
+}
+
+fn group_part(m: Mi) -> u64 { if is_pair(m) { m.group.to_u64() } else if m.refs[0] == 7 { 3 } else { 0 } }
+fn even_part(m: Mi) -> u64 { if is_pair(m) { m.even.to_u64() } else if m.refs[0] == 7 { 1 } else { 0 } }
+
+/// How many frames away each of two references is.
+fn Frame.pair_distances(f: Frame, refs: [i64; 2]) -> [i32; 2] {
+    [abs(f.s.distance(f.h.hints[refs[0].to_u64()], f.h.hint)), abs(f.s.distance(f.h.hints[refs[1].to_u64()], f.h.hint))]
+}
+
+fn Tile.read_filters(mut t: Tile, f: Frame) {
+    if f.h.filter != FILTER_SWITCHABLE {
+        t.b.filter = [f.h.filter; 2]
+        return
+    }
+    if t.b.skip_mode || t.b.motion == MOTION_WARP || !t.b.uses_filter(f) { return }
+    let v = t.sy.symbol(CD_FILTER + 3 * t.filter_context(0), 3)
+    t.b.filter = [v; 2]
+    if f.s.dual_filter { t.b.filter[1] = t.sy.symbol(CD_FILTER + 3 * t.filter_context(1), 3) }
+}
+
+// A large block that moves with the whole frame has a filter only if that motion is a plain shift.
+fn Block.uses_filter(b: Block, f: Frame) -> bool {
+    if (b.mode != GLOBALMV && b.mode != GLOBAL_GLOBAL) || std.num.min(b.w4, b.h4) < 2 { return true }
+    if f.h.gm[b.refs[0].to_u64()].kind == GM_TRANSLATION { return true }
+    b.refs[1] > 0 && f.h.gm[b.refs[1].to_u64()].kind == GM_TRANSLATION
+}
+
+fn Tile.filter_context(t: Tile, dir: u64) -> u64 {
+    let base = (dir * 2 + (if t.b.refs[1] > 0 { 1u64 } else { 0u64 })) * 4
+    let name = t.b.refs[0].to_i8()
+    let a: u64 = if t.b.up && (t.a.refs[0] == name || t.a.refs[1] == name) { t.a.filter[dir].to_u64() } else { 3 }
+    let l: u64 = if t.b.left && (t.l.refs[0] == name || t.l.refs[1] == name) { t.l.filter[dir].to_u64() } else { 3 }
+    base + (if a == l { a } else if l == 3 { a } else if a == 3 { l } else { 3 })
+}

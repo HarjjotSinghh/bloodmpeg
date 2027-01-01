@@ -12,7 +12,8 @@ const DEEP_CHROMA: u64 = 256
 const DEEP_ROUND_INTRA: i32 = 21
 const DEEP_ROUND_INTER: i32 = 11
 
-/// The quantizer of one QP: multipliers and steps by raster position.
+/// The quantizer of one QP: multipliers and steps by raster position. Those of 8x8 blocks are the
+/// same by columns.
 struct DeepQuant {
     qp: i64
     shift: i32
@@ -20,6 +21,9 @@ struct DeepQuant {
     step4: [i32; 16]
     mf8: [i32; 64]
     step8: [i32; 64]
+    /// Limits for levels that are chosen with care, and for levels of inter blocks that are rounded.
+    careful: DeepSpare = DEEP_SPARE
+    rounded: DeepSpare = DEEP_SPARE
 }
 
 fn DeepQuant.new(qp: i64) -> DeepQuant {
@@ -35,6 +39,8 @@ fn DeepQuant.new(qp: i64) -> DeepQuant {
         q.mf8[i] = DEEP_MF8[row][kind]
         q.step8[i] = DEEP_V8[row][kind] << up
     }
+    q.careful = q.spare(1i32 << (q.shift - 1))
+    q.rounded = q.spare((64 - DEEP_ROUND_INTER) << (q.shift - 6))
     q
 }
 
@@ -42,8 +48,13 @@ fn DeepQuant.new(qp: i64) -> DeepQuant {
 @overflow(wrap)
 fn deep_abs(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
 
+/// A sample held to its range. Loops over it become vector code, which they do not with `clamp`.
 @inline(always)
-fn deep_pixel(v: i32) -> u8 { std.num.clamp(v, 0, 255).to_u8() }
+@overflow(wrap)
+fn deep_pixel(v: i32) -> u8 {
+    let low = if v < 0 { 0 } else { v }
+    (if low > 255 { 255 } else { low }).to_u8()
+}
 
 /// The forward 4x4 transform of the differences between two macroblock buffers at `at`.
 @overflow(wrap)
@@ -104,8 +115,10 @@ fn deep_inverse4(d: [i32; 16], pred: [u8; 384], mut rec: [u8; 384], at: u64) {
         v[12 + x] = s - q + 32
     }
     let from = pred[at..at + 52]
+    let row: [u8; 4] = [0; 4]
     for y in 0..4 {
-        for x in 0..4 { rec[at + y * 16 + x] = deep_pixel(from[y * 16 + x].to_i32() + (v[y * 4 + x] >> 6)) }
+        for x in 0..4 { row[x] = deep_pixel(from[y * 16 + x].to_i32() + (v[y * 4 + x] >> 6)) }
+        std.slice.copy_bytes(mut rec[at + y * 16..at + y * 16 + 4], row[..])
     }
 }
 
@@ -149,7 +162,7 @@ priv fn deep_down8(mut v: [i32; 64]) {
     }
 }
 
-/// The forward 8x8 transform of the differences at `at`.
+/// The forward 8x8 transform of the differences at `at`, by columns.
 @overflow(wrap)
 fn deep_forward8(src: [u8; 384], pred: [u8; 384], at: u64) -> [i32; 64] {
     let v: [i32; 64] = [0; 64]
@@ -161,7 +174,7 @@ fn deep_forward8(src: [u8; 384], pred: [u8; 384], at: u64) -> [i32; 64] {
     deep_down8(mut v)
     let t = deep_turn8(v)
     deep_down8(mut t)
-    deep_turn8(t)
+    t
 }
 
 /// One pass of the inverse 8x8 transform (8.5.13), down the columns.
@@ -199,16 +212,18 @@ priv fn deep_up8(mut v: [i32; 64]) {
     }
 }
 
-/// Adds the inverse transform of scaled 8x8 coefficients to the prediction.
+/// Adds the inverse transform of scaled 8x8 coefficients, held by columns, to the prediction.
 @overflow(wrap)
 fn deep_inverse8(d: [i32; 64], pred: [u8; 384], mut rec: [u8; 384], at: u64) {
-    let t = deep_turn8(d)
+    let t = d
     deep_up8(mut t)
     let v = deep_turn8(t)
     deep_up8(mut v)
     let from = pred[at..at + 120]
+    let row: [u8; 8] = [0; 8]
     for y in 0..8 {
-        for x in 0..8 { rec[at + y * 16 + x] = deep_pixel(from[y * 16 + x].to_i32() + ((v[y * 8 + x] + 32) >> 6)) }
+        for x in 0..8 { row[x] = deep_pixel(from[y * 16 + x].to_i32() + ((v[y * 8 + x] + 32) >> 6)) }
+        std.slice.copy_bytes(mut rec[at + y * 16..at + y * 16 + 8], row[..])
     }
 }
 
@@ -236,35 +251,63 @@ fn deep_ssd(a: [u8; 384], b: [u8; 384], at: u64, w: u64, h: u64) -> i64 {
     sum.to_i64()
 }
 
-/// Quantizes the coefficients at the scan positions from `first` with rounding of `round` / 64.
-/// Returns whether a level is not zero.
+/// Takes 16 values in raster order into scan order, those from `first` on.
+@inline(always)
+fn deep_scan4(from: [i32; 16], first: u64, mut to: [i32]) {
+    let v = [
+        from[0], from[1], from[4], from[8], from[5], from[2], from[3], from[6]
+        from[9], from[12], from[13], from[10], from[7], from[11], from[14], from[15]
+    ]
+    if to.len() + first < 16 { return }
+    if first == 0 { for i in 0..16 { to[i] = v[i] } } else { for i in 0..15 { to[i] = v[i + 1] } }
+}
+
+/// Quantizes the coefficients at the scan positions from `first`, 0 or 1, with rounding of `round`
+/// / 64. Returns whether a level is not zero. The products stay below 2^28, those of 8x8 blocks too.
 @overflow(wrap)
 fn deep_quant4(q: DeepQuant, w: [i32; 16], first: u64, round: i32, mut levels: [i32]) -> bool {
     let add = round << (q.shift - 6)
+    let out: [i32; 16] = [0; 16]
     let any: i32 = 0
-    for i in first..16 {
-        let pos = SCAN[i]
-        let v = w[pos]
-        let level = (deep_abs(v) * q.mf4[pos] + add) >> q.shift
-        any = any | level
-        levels[i - first] = if v < 0 { 0 - level } else { level }
+    for i in 0..16 {
+        let v = w[i]
+        let level = (deep_abs(v) * q.mf4[i] + add) >> q.shift
+        out[i] = if v < 0 { 0 - level } else { level }
     }
+    if first == 1 { out[0] = 0 }
+    for i in 0..16 { any = any | out[i] }
+    if any == 0 { for i in 0..16 - first { levels[i] = 0 } } else { deep_scan4(out, first, mut levels) }
     any != 0
 }
 
 @overflow(wrap)
 fn deep_quant8(q: DeepQuant, w: [i32; 64], round: i32, mut levels: [i32]) -> bool {
-    let shift = (q.shift + 1).to_i64()
-    let add = round.to_i64() << (shift - 6)
+    let shift = q.shift + 1
+    let add = round << (shift - 6)
+    let out: [i32; 64] = [0; 64]
     let any: i32 = 0
     for i in 0..64 {
-        let pos = DEEP_SCAN8[i]
-        let v = w[pos]
-        let level = ((deep_abs(v).to_i64() * q.mf8[pos].to_i64() + add) >> shift).to_i32()
+        let v = w[i]
+        let level = (deep_abs(v) * q.mf8[i] + add) >> shift
         any = any | level
-        levels[i] = if v < 0 { 0 - level } else { level }
+        out[i] = if v < 0 { 0 - level } else { level }
     }
+    if levels.len() < 64 { return false }
+    if any == 0 { for i in 0..64 { levels[i] = 0 } } else { for i in 0..64 { levels[i] = out[DEEP_SCAN8[i]] } }
     any != 0
+}
+
+/// The coefficients times their multipliers, in raster order. Returns the largest size of one.
+@inline(always)
+@overflow(wrap)
+fn deep_weights(w: [i32], mf: [i32], mut out: [i32]) -> i32 {
+    let peak: i32 = 0
+    for i in 0..out.len() {
+        let v = w[i] * mf[i]
+        out[i] = v
+        peak = std.num.max(peak, deep_abs(v))
+    }
+    peak
 }
 
 /// Quantizes the DC values of luma or chroma, which a second transform has scaled up by 2 bits in
@@ -363,8 +406,21 @@ const DEEP_TRELLIS: i64 = 35
 /// are the coefficients in scan order times their multiplier, so that `1 << shift` is one step.
 /// Returns whether a level is not zero. `coded` is the context of the coded_block_flag, or 0 for
 /// blocks without one.
-@overflow(wrap)
 fn deep_trellis(states: [u8; 460], cat: u64, coded: u64, sizes: [i32], shift: i32, weight: i64, mut levels: [i32]) -> bool {
+    if sizes.len() <= 16 {
+        let from: [[u8; 8]; 16] = [[0; 8]; 16]
+        let took: [[i32; 8]; 16] = [[0; 8]; 16]
+        return deep_choose(states, cat, coded, sizes, shift, weight, mut from, mut took, mut levels)
+    }
+    let from: [[u8; 8]; 64] = [[0; 8]; 64]
+    let took: [[i32; 8]; 64] = [[0; 8]; 64]
+    deep_choose(states, cat, coded, sizes, shift, weight, mut from, mut took, mut levels)
+}
+
+/// The search of `deep_trellis`. `from` and `took` are room for where each node came from and with
+/// what level, at least one row for each coefficient.
+@overflow(wrap)
+priv fn deep_choose(states: [u8; 460], cat: u64, coded: u64, sizes: [i32], shift: i32, weight: i64, mut from: [[u8; 8]], mut took: [[i32; 8]], mut levels: [i32]) -> bool {
     let size = sizes.len()
     let last = size
     let half = 1i32 << (shift - 1)
@@ -393,8 +449,6 @@ fn deep_trellis(states: [u8; 460], cat: u64, coded: u64, sizes: [i32], shift: i3
     let far: i64 = 1 << 60
     let cost: [i64; 8] = [far; 8]
     cost[0] = 0
-    let from: [[u8; 8]; 64] = [[0, 1, 2, 3, 4, 5, 6, 7]; 64]
-    let took: [[i32; 8]; 64] = [[0; 8]; 64]
     let top: u64 = 0
     let fine = shift - 8
     let i = last
@@ -420,6 +474,10 @@ fn deep_trellis(states: [u8; 460], cat: u64, coded: u64, sizes: [i32], shift: i3
         for n in 1..8 { next[n] = cost[n] + zero + off }
         if near > 0 {
             let reach = top
+            for n in 0..8 {
+                from[i][n] = n.to_u8()
+                took[i][n] = 0
+            }
             for level in [near, near - 1] {
                 if level == 0 { continue }
                 let miss = ((u - (level << shift)) >> fine).to_i64()
@@ -460,6 +518,8 @@ fn deep_trellis(states: [u8; 460], cat: u64, coded: u64, sizes: [i32], shift: i3
     for k in last..size { levels[k] = 0 }
     let any = best != 0
     for k in 0..last {
+        // Near zero there is no other choice, and the entries are not written.
+        if (deep_abs(sizes[k]) + half) >> shift == 0 { levels[k] = 0; continue }
         let level = took[k][best]
         // Staying in a node with a level of 0 leaves the entry of `took` at 0.
         levels[k] = if sizes[k] < 0 { 0 - level } else { level }
