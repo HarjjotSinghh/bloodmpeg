@@ -5,9 +5,11 @@ call FFmpeg or any other program.
 """
 import json
 import os
+import resource
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 import wave
 from fractions import Fraction
@@ -43,6 +45,27 @@ def bmpeg(*args, reject=None):
         assert result.returncode == 1 and "bmpeg:" in text, (args, result.returncode, text)
         assert reject in text, (args, "expected", reject, "got", text)
     return text
+
+
+def small_memory(limit, *args):
+    """Run the tool and fail when it needs more than `limit` bytes of memory.
+
+    Linux enforces the limit. macOS refuses to set one, so there the peak is measured.
+    """
+    mac = sys.platform == "darwin"
+    with tempfile.TemporaryFile() as errors:
+        child = subprocess.Popen([binary, *map(str, args)], env={"PATH": "/nonexistent"}, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=errors,
+                                 preexec_fn=None if mac else lambda: resource.setrlimit(resource.RLIMIT_DATA, (limit, limit)))
+        limit_time = threading.Timer(600, child.kill)
+        limit_time.start()
+        _, status, usage = os.wait4(child.pid, 0)
+        limit_time.cancel()
+        child.returncode = os.waitstatus_to_exitcode(status)
+        errors.seek(0)
+        assert child.returncode == 0, (args, child.returncode, errors.read()[-300:])
+    # macOS counts bytes.
+    assert not mac or usage.ru_maxrss < limit, (args, usage.ru_maxrss)
 
 
 def survives(path, out, *options):
