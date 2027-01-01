@@ -473,6 +473,9 @@ def test_write_sound_only(tmp):
     sound_same(ours / "out.ts", theirs / "out.ts")
     bmpeg("-i", source(tmp), "-vn", "-c:a", "aac", tmp / "sound.ts")
     assert [s[0] for s in packets(tmp / "sound.ts")] == ["aac"]
+    for codec in ("mp2", "ac3"):
+        bmpeg("-i", source(tmp), "-vn", "-c:a", codec, "-hls_time", "2", tmp / f"{codec}.m3u8")
+        assert [s[0] for s in packets(tmp / f"{codec}.m3u8")] == [codec]
 
 
 def test_write_single_file(tmp):
