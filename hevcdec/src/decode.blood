@@ -7,8 +7,10 @@ const FRAME: str = "FRAME\n"
 
 /// Decodes one stream NAL unit by NAL unit and gives its pictures in display order.
 ///
-/// Feed every unit to `unit`, call `take` until it is empty after each one, then `finish` and `take`
-/// again. The stream must be 4:2:0 with 8 or 10 bits, progressive, one picture size throughout. I,
+/// Feed every unit to `unit` and call `take` until it is empty after each one. Then call `finish` and
+/// `take` until `finish` leaves nothing to take. Pictures that do not refer to each other are decoded
+/// side by side, so a picture may come some units later than its last slice, and an error only after
+/// the pictures before the damage were taken. The stream must be 4:2:0 with 8 or 10 bits, progressive, one picture size throughout. I,
 /// P and B slices are decoded, with references kept in a decoded picture buffer of at most 17
 /// pictures, fewer above 23 megapixels. A picture waits for its turn only as long as the sequence
 /// parameter set says pictures may be reordered, so at most 16 more are held. Timing stored in the
@@ -16,13 +18,19 @@ const FRAME: str = "FRAME\n"
 /// that a new sequence tells the decoder to drop.
 pub struct Decoder {
     ps: Params = Params.new()
-    dec: Dec = Dec.new()
     dpb: Dpb = Dpb {}
     // The last independent slice header of the picture being decoded.
     prev: Slice = Slice {}
     // The open picture: slices were seen and it is not yet decoded or output.
     job: Job = Job {}
     open: bool = false
+    // Complete pictures in decoding order that are not decoded or not in line for output, how many of
+    // them may wait at the moment, and the workers that decode them.
+    pending: Vec<Job> = []
+    ramp: u64 = 1
+    workers: Vec<Worker> = []
+    // What is wrong with the stream after the pictures in `ready`.
+    fault: Option<str> = .None
     started: bool = false
     after_eos: bool = true
     no_rasl: bool = true
@@ -42,12 +50,12 @@ pub fn Decoder.new() -> Decoder { Decoder {} }
 
 /// Decodes a whole Annex B stream to a Y4M file at a constant rate, in display order. 10-bit streams
 /// give 10-bit samples. The file is built in memory; use `Decoder` to work picture by picture.
-pub fn decode(data: [u8], fps: u64) -> Vec<u8> fails { Error } {
+pub fn decode(data: [u8], fps: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     decode_rate(data, fps, 1)?
 }
 
 /// As decode, preserving a fractional track clock such as 30000/1001.
-pub fn decode_rate(data: [u8], num: u64, den: u64) -> Vec<u8> fails { Error } {
+pub fn decode_rate(data: [u8], num: u64, den: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     refuse(den == 0 || den > 4294967295 || num < den || num > den * 1000, "expected a frame rate between 1 and 1000 fps")?
     refuse(data.len() > INPUT_LIMIT, "HEVC stream exceeds 256 MiB")?
     let d = Decoder {}
@@ -56,8 +64,12 @@ pub fn decode_rate(data: [u8], num: u64, den: u64) -> Vec<u8> fails { Error } {
         d.unit(data[n.start..n.end], 0)?
         d.drain(mut out, num, den)?
     }
-    d.finish()?
-    d.drain(mut out, num, den)?
+    while true {
+        let before = out.len()
+        d.finish()?
+        d.drain(mut out, num, den)?
+        if out.len() == before { break }
+    }
     refuse(out.len() == 0, "stream has no visible pictures")?
     out
 }
@@ -75,18 +87,26 @@ fn Decoder.drain(mut d: Decoder, mut out: Vec<u8>, num: u64, den: u64) fails { E
 /// The next picture in display order, if one is due.
 pub fn Decoder.take(mut d: Decoder) -> Option<Picture> { d.ready.pop_front() }
 
+/// Whether `take` would give a picture.
+pub fn Decoder.due(d: Decoder) -> bool { !d.ready.is_empty() }
+
 /// Gives back a picture that is no longer needed, so that its memory serves the next one.
 pub fn Decoder.reuse(mut d: Decoder, move p: Picture) {
-    if d.spare.len() < 2 { d.spare.push(move p) }
+    if d.spare.len() < std.num.max(d.window(), 2) { d.spare.push(move p) }
 }
 
 /// Decodes one NAL unit, given without its start code or length. `tag` comes back with the picture
 /// that starts in this unit.
-pub fn Decoder.unit(mut r: Decoder, data: [u8], tag: u64) fails { Error } {
+pub fn Decoder.unit(mut r: Decoder, data: [u8], tag: u64) needs { std.tasks.Tasks } fails { Error } {
+    r.report()?
+    try { r.read(data, tag)? } catch { Error { reason } => r.damaged(reason)? }
+}
+
+fn Decoder.read(mut r: Decoder, data: [u8], tag: u64) needs { std.tasks.Tasks } fails { Error } {
     let .Some(n) = nal_header(data, 0, data.len())? else { return }
     // These can only stand before the first slice of a picture, so the open one is complete. It must
     // not see parameter sets that change under it.
-    if n.kind >= VPS && n.kind <= EOB { r.close()? }
+    if n.kind >= VPS && n.kind <= EOB { r.queue()? }
     if n.kind == SPS {
         let bits = Bits { data: payload(data, n), at: 0 }
         let s = parse_sps(mut bits)?
@@ -102,10 +122,15 @@ pub fn Decoder.unit(mut r: Decoder, data: [u8], tag: u64) fails { Error } {
     }
 }
 
-/// Ends the stream: every picture still held becomes due.
-pub fn Decoder.finish(mut r: Decoder) fails { Error } {
-    r.close()?
-    r.release(0)?
+/// Ends the stream: every picture still held becomes due. Call it again after `take` gave these
+/// pictures, as it then reports damage behind them.
+pub fn Decoder.finish(mut r: Decoder) needs { std.tasks.Tasks } fails { Error } {
+    r.report()?
+    try {
+        r.queue()?
+        r.catch_up()?
+        r.release(0)?
+    } catch { Error { reason } => r.damaged(reason)? }
 }
 
 /// Whether a slice starts a picture: the first bit after the unit header.
@@ -113,12 +138,12 @@ pub fn first_in_picture(data: [u8], n: Nal) -> bool {
     n.kind < 32 && n.end > n.start + 2 && (data[n.start + 2] & 0x80) != 0
 }
 
-fn Decoder.slice(mut r: Decoder, data: [u8], n: Nal, tag: u64) fails { Error } {
+fn Decoder.slice(mut r: Decoder, data: [u8], n: Nal, tag: u64) needs { std.tasks.Tasks } fails { Error } {
     let first = first_in_picture(data, n)
     let irap = is_irap(n.kind)
     if !r.started && !irap { return }
     if first {
-        r.close()?
+        r.queue()?
         if irap { r.no_rasl = r.after_eos || n.kind <= 20 }
     }
     // Leading pictures of a random access point cannot be decoded without earlier pictures.
@@ -137,7 +162,7 @@ fn Decoder.slice(mut r: Decoder, data: [u8], n: Nal, tag: u64) fails { Error } {
 }
 
 // Starts a picture: its order count, output flag and the pictures it refers to.
-fn Decoder.begin(mut r: Decoder, n: Nal, sl: Slice, tag: u64) fails { Error } {
+fn Decoder.begin(mut r: Decoder, n: Nal, sl: Slice, tag: u64) needs { std.tasks.Tasks } fails { Error } {
     let pps = r.ps.pps[sl.pps_id].clone()
     let sps = r.ps.sps[pps.sps_id].clone()
     let irap = is_irap(n.kind)
@@ -164,8 +189,11 @@ fn Decoder.begin(mut r: Decoder, n: Nal, sl: Slice, tag: u64) fails { Error } {
     r.prev = sl.clone()
     let deep = sps.bits > 8
     if r.dpb.w != sps.width || r.dpb.h != sps.height || r.dpb.deep != deep {
+        r.catch_up()?
         r.dpb = Dpb { w: sps.width, h: sps.height, deep }
     }
+    // Room for made up references and for the picture itself.
+    if r.dpb.room() < sl.rps.delta0.len() + sl.rps.delta1.len() + sl.lt_lsb.len() + 1 { r.catch_up()? }
     let refs = r.dpb.rps(sl, poc, max, restart)?
     // The stream may drop what still waits. A clean random access picture restarts only behind an
     // end of sequence, which has the same effect.
