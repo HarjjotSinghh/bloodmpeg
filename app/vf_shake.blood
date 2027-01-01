@@ -1,0 +1,343 @@
+namespace app
+
+// `deshake`: finds how the camera moved between two pictures by comparing blocks, and moves the
+// picture back so that it follows a smooth path. FFmpeg's method, bit for bit; the search looks at
+// luma only. `filename` and `opencl` are not offered.
+
+enum ShakeEdge { Blank, Original, Clamp, Mirror }
+
+/// `rx` and `ry` are the longest move that is looked for, `step` half the height of a block,
+/// `contrast` what a block needs to count. The part `x`, `y`, `w`, `h` is searched, all of the
+/// picture when `w` is 0. `quick` tries every other place first.
+struct ShakeJob { x: u64, y: u64, w: u64, h: u64, rx: i64, ry: i64, step: u64, contrast: u8, quick: bool, edge: ShakeEdge }
+
+/// A move in pixels and a turn in radians.
+@derive(Copy)
+priv struct Shake { x: f64, y: f64, turn: f64 }
+
+/// Matches blocks of 16 by 16.
+priv const SHAKE_BLOCK: u64 = 16
+
+/// A block whose best match differs more than this in sum does not count.
+priv const SHAKE_LOST: u64 = 512
+
+fn shake_parse(text: str, size: Geometry) -> ShakeJob fails { Problem } {
+    let args = parse_args("deshake", text, ["x", "y", "w", "h", "rx", "ry", "edge", "blocksize", "contrast", "search"])?
+    let edge = match args.text("edge", "mirror") {
+        "blank" => ShakeEdge.Blank, "0" => ShakeEdge.Blank, "original" => ShakeEdge.Original, "1" => ShakeEdge.Original,
+        "clamp" => ShakeEdge.Clamp, "2" => ShakeEdge.Clamp, "mirror" => ShakeEdge.Mirror, "3" => ShakeEdge.Mirror,
+        _ => fail Problem { message: "deshake edge must be blank, original, clamp or mirror" },
+    }
+    let quick = match args.text("search", "exhaustive") {
+        "exhaustive" => false, "0" => false, "less" => true, "1" => true,
+        _ => fail Problem { message: "deshake search must be exhaustive or less" },
+    }
+    let rx = shake_whole(args, "rx", "16", 0.0, 64.0)?
+    let ry = shake_whole(args, "ry", "16", 0.0, 64.0)?
+    if quick && (rx == 0 || ry == 0) { fail Problem { message: "deshake search=less needs rx and ry of at least 1" } }
+    let at: Vec<i64> = []
+    for name in ["x", "y", "w", "h"] { at.push(shake_whole(args, name, "-1", -1.0, 65536.0)?) }
+    let step = std.num.max(shake_whole(args, "blocksize", "8", 4.0, 128.0)? / 2, 4).to_u64()
+    let contrast = shake_whole(args, "contrast", "125", 1.0, 255.0)?.to_u8()
+    let job = ShakeJob { x: 0, y: 0, w: 0, h: 0, rx, ry, step, contrast, quick, edge }
+    if at[0] < 0 || at[1] < 0 || at[2] < 0 || at[3] < 0 { return job }
+    // The part starts at a multiple of 16 and is a multiple of 16 wide.
+    let slack = at[0] % 16
+    job.x = std.num.min((at[0] - slack).to_u64(), size.w)
+    job.y = std.num.min(at[1].to_u64(), size.h)
+    job.w = std.num.min((at[2] + slack).to_u64(), size.w - job.x) / 16 * 16
+    job.h = std.num.min(at[3].to_u64(), size.h - job.y)
+    if job.w == 0 || job.h == 0 { fail Problem { message: "deshake: the part to search is empty" } }
+    job
+}
+
+priv fn shake_whole(args: Args, name: str, fallback: str, low: f64, high: f64) -> i64 fails { Problem } {
+    std.f64.trunc(pixel_number(args, name, fallback, low, high)?).to_i64()
+}
+
+/// Plans `deshake`: every picture needs the one before it, as it came in and as it was made.
+fn shake_reel(mut board: Board, given: str, r: Reel) -> Reel fails { Problem } {
+    let size = video_geometry("deshake", r)?
+    let op = board.op(.Steady { job: shake_parse(given, size)? })
+    let made = reel_clone(r)
+    // FFmpeg has no format with alpha for this filter.
+    made.alpha = false
+    let before = REEL_NONE
+    for i in 0..r.shots.len() {
+        let first = board.links.len()
+        board.links.push(r.shots[i].pic)
+        board.links.push(if i > 0 { r.shots[i - 1].pic } else { REEL_NONE })
+        board.links.push(before)
+        before = board.pic(board_plain(op, first))?
+        made.shots[i].pic = before
+    }
+    made
+}
+
+/// Moves picture `c`. `before` is the picture that came in before it and the state of its result.
+fn shake_cel(job: ShakeJob, move c: Cel, before: Option<(Cel, Cel)>) -> Cel {
+    let (mean, last) = (Shake { x: 0.0, y: 0.0, turn: 0.0 }, Shake { x: 0.0, y: 0.0, turn: 0.0 })
+    let found = if before is .Some(b) {
+        mean = shake_load(b.1.state, 0)
+        last = shake_load(b.1.state, 12)
+        shake_find(job, shake_luma(job, b.0), shake_luma(job, c))
+    } else {
+        let luma = shake_luma(job, c)
+        shake_find(job, luma, luma)
+    }
+    let share: f64 = 0.1f32.to_f64()
+    mean = Shake { x: shake_blend(found.x, mean.x, share), y: shake_blend(found.y, mean.y, share), turn: shake_blend(found.turn, mean.turn, share) }
+    last = Shake { x: (last.x - (found.x - mean.x)) * 0.9, y: (last.y - (found.y - mean.y)) * 0.9, turn: (last.turn - (found.turn - mean.turn)) * 0.9 }
+    let state: Vec<u16> = []
+    for v in [mean.x, mean.y, mean.turn, last.x, last.y, last.turn] {
+        for k in 0u64..4 { state.push(((v.to_bits() >> (k * 16)) & 65535).to_u16()) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(c.pix.len())
+    let planes = pixel_planes(c.w, c.h)
+    for k in 0u64..3 {
+        let half = if k == 0 { 1.0 } else { 0.5 }
+        shake_plane(job.edge, c.pix, planes[k], Shake { x: last.x * half, y: last.y * half, turn: last.turn }, mut out)
+    }
+    Cel { w: c.w, h: c.h, pix: out, alpha: [], state, site: c.site, wide: [] }
+}
+
+priv fn shake_blend(now: f64, before: f64, share: f64) -> f64 { share * now + (1.0 - share) * before }
+
+priv fn shake_load(state: [u16], at: u64) -> Shake {
+    let v: Vec<f64> = []
+    for i in 0u64..3 {
+        let bits: u64 = 0
+        for k in 0u64..4 { bits |= state[at + i * 4 + k].to_u64() << (k * 16) }
+        v.push(std.f64.from_bits(bits))
+    }
+    Shake { x: v[0], y: v[1], turn: v[2] }
+}
+
+/// The luma that is searched. The last row is repeated, because the lowest blocks may reach up to
+/// 7 rows past it. FFmpeg reads whatever its memory holds there.
+priv struct ShakeLuma { w: u64, h: u64, pix: Vec<u8> }
+
+priv fn shake_luma(job: ShakeJob, c: Cel) -> ShakeLuma {
+    let w = if job.w == 0 { c.w } else { job.w }
+    let h = if job.w == 0 { c.h } else { job.h }
+    let pix: Vec<u8> = Vec.with_capacity(w * (h + SHAKE_BLOCK))
+    for y in 0..h + SHAKE_BLOCK {
+        let at = (job.y + std.num.min(y, h - 1)) * c.w + job.x
+        pix.push_bytes(c.pix[at..at + w])
+    }
+    ShakeLuma { w, h, pix }
+}
+
+// The move from picture `old` to `now` that most blocks agree on.
+priv fn shake_find(job: ShakeJob, old: ShakeLuma, now: ShakeLuma) -> Shake {
+    let wide = (job.rx * 2 + 1).to_u64()
+    let counts = Vec.filled<u32>(wide * (job.ry * 2 + 1).to_u64(), 0)
+    let turns: Vec<f64> = []
+    let (cx, cy): (i64, i64) = (0, 0)
+    let (rx, ry) = (job.rx.to_u64(), job.ry.to_u64())
+    let y = ry
+    while y + ry + job.step * 2 < now.h {
+        let x = rx
+        while x + rx + SHAKE_BLOCK < now.w {
+            if shake_contrast(now, x, y, job.step * 2) > job.contrast {
+                let (mx, my) = shake_match(job, old, now, x, y)
+                // FFmpeg marks a lost block with -1, so real moves by -1 do not count either.
+                if mx != -1 && my != -1 {
+                    counts[(my + job.ry).to_u64() * wide + (mx + job.rx).to_u64()] += 1
+                    if x > rx && y > ry { turns.push(shake_angle(x.to_i64(), y.to_i64(), mx, my)) }
+                    cx += mx
+                    cy += my
+                }
+            }
+            x += SHAKE_BLOCK
+        }
+        y += job.step * 2
+    }
+    let turn = shake_turn(mut turns)
+    if !turns.is_empty() {
+        cx = std.f64.trunc(cx.to_f64() / turns.len().to_f64()).to_i64()
+        cy = std.f64.trunc(cy.to_f64() / turns.len().to_f64()).to_i64()
+    }
+    let (best, vx, vy): (u32, f64, f64) = (0, 0.0, 0.0)
+    for up in 0..(job.ry * 2 + 1).to_u64() {
+        let row = (job.ry * 2).to_u64() - up
+        for column in 0..wide {
+            if counts[row * wide + column] > best {
+                best = counts[row * wide + column]
+                vx = (column.to_i64() - job.rx).to_f64()
+                vy = (row.to_i64() - job.ry).to_f64()
+            }
+        }
+    }
+    // The turn is about the centre of the picture, not its corner.
+    let px = cx.to_f64() - now.w.to_f64() / 2.0
+    let py = cy.to_f64() - now.h.to_f64() / 2.0
+    let (cos, sin) = (std.f64.cos(turn), std.f64.sin(turn))
+    vx += (cos - 1.0) * px - sin * py
+    vy += sin * px + (cos - 1.0) * py
+    Shake { x: shake_clip(vx, (job.rx * 2).to_f64()), y: shake_clip(vy, (job.ry * 2).to_f64()), turn: shake_clip(turn, 0.1f32.to_f64()) }
+}
+
+priv fn shake_clip(v: f64, most: f64) -> f64 { std.num.clamp(v.to_f32().to_f64(), 0.0 - most, most) }
+
+// Highest minus lowest value of a block and the row below it. The first value that sets the lowest
+// does not set the highest, as in FFmpeg.
+priv fn shake_contrast(p: ShakeLuma, x: u64, y: u64, rows: u64) -> u8 {
+    let (low, high): (u8, u8) = (255, 0)
+    for j in y..y + rows + 1 {
+        for v in p.pix[j * p.w + x..j * p.w + x + SHAKE_BLOCK] {
+            if v < low { low = v } else if v > high { high = v }
+        }
+    }
+    if high > low { high - low } else { 0 }
+}
+
+// Where the block at `x`, `y` went, or -1, -1 when nothing matches.
+priv fn shake_match(job: ShakeJob, old: ShakeLuma, now: ShakeLuma, x: u64, y: u64) -> (i64, i64) {
+    let best: u64 = 1 << 30
+    let (mx, my): (i64, i64) = (0, 0)
+    let (inner, stride): (i64, i64) = if job.quick { (1, 2) } else { (0, 1) }
+    let dy = inner - job.ry
+    while dy <= job.ry - inner {
+        let dx = inner - job.rx
+        while dx <= job.rx - inner {
+            let d = shake_differ(old, now, x, y, dx, dy, best)
+            if d < best { best = d; mx = dx; my = dy }
+            dx += stride
+        }
+        dy += stride
+    }
+    if job.quick {
+        let (bx, by) = (mx, my)
+        for dy in by - 1..by + 2 {
+            for dx in bx - 1..bx + 2 {
+                if dx == bx && dy == by { continue }
+                let d = shake_differ(old, now, x, y, dx, dy, best)
+                if d < best { best = d; mx = dx; my = dy }
+            }
+        }
+    }
+    if best > SHAKE_LOST { (-1, -1) } else { (mx, my) }
+}
+
+// Sum of the differences of two blocks. Stops early once it cannot be below `best` any more.
+priv fn shake_differ(old: ShakeLuma, now: ShakeLuma, x: u64, y: u64, dx: i64, dy: i64, best: u64) -> u64 {
+    let from = y * old.w + x
+    let to = (y.to_i64() - dy).to_u64() * now.w + (x.to_i64() - dx).to_u64()
+    let one = std.simd.u8x16.splat(1)
+    let total: u64 = 0
+    for part in 0u64..4 {
+        let sum = std.simd.u32x4.splat(0)
+        for j in part * 4..part * 4 + 4 {
+            let a = std.simd.u8x16.load_slice(old.pix, from + j * old.w)
+            let b = std.simd.u8x16.load_slice(now.pix, to + j * now.w)
+            let d = std.simd.u8x16.wrapping_add(std.simd.u8x16.sat_sub(a, b), std.simd.u8x16.sat_sub(b, a))
+            sum = std.simd.u8x16.udot(sum, d, one)
+        }
+        total += std.simd.u32x4.reduce_add(sum).to_u64()
+        if total >= best { return total }
+    }
+    total
+}
+
+// The angle between a block and where it went, as seen from the corner of the picture.
+priv fn shake_angle(x: i64, y: i64, dx: i64, dy: i64) -> f64 {
+    let d = std.f64.atan2((y + dy).to_f64(), (x + dx).to_f64()) - std.f64.atan2(y.to_f64(), x.to_f64())
+    if d > std.f64.PI { d - 2.0 * std.f64.PI } else if d < 0.0 - std.f64.PI { d + 2.0 * std.f64.PI } else { d }
+}
+
+// The mean without the lowest and the highest fifth. Turns to the left count as none, as in FFmpeg.
+priv fn shake_turn(mut turns: Vec<f64>) -> f64 {
+    if turns.is_empty() { return 0.0 }
+    std.slice.sort_by(mut turns, |a, b| -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let cut = turns.len() / 5
+    let sum = 0.0
+    for v in turns[cut..turns.len() - cut] { sum += v }
+    let mean = sum / (turns.len() - cut * 2).to_f64()
+    if mean < 0.001 { 0.0 } else { mean }
+}
+
+priv fn shake_mirror(v: i64, most: i64) -> i64 {
+    let x = v
+    while x < 0 || x > most {
+        x = 0 - x
+        if x < 0 { x += 2 * most }
+    }
+    x
+}
+
+// Draws one plane moved and turned, with FFmpeg's 32-bit arithmetic.
+priv fn shake_plane(edge: ShakeEdge, src: [u8], at: ExprPlane, m: Shake, mut out: Vec<u8>) {
+    let cos = std.f64.cos(m.turn.to_f32().to_f64()).to_f32()
+    let sin = (0.0 - std.f64.sin(m.turn.to_f32().to_f64())).to_f32()
+    let (mx, my) = (m.x.to_f32(), m.y.to_f32())
+    let (w, h) = (at.w.to_i64(), at.h.to_i64())
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    for j in 0..h {
+        let fy = j.to_f32()
+        for i in 0..w {
+            let fx = i.to_f32()
+            let x = fx * cos + fy * sin + mx
+            let y = fx * (0.0f32 - sin) + fy * cos + my
+            let blank: u8 = 0
+            match edge {
+                .Blank => {},
+                .Original => { blank = src[at.base + (j * w + i).to_u64()] },
+                .Clamp => {
+                    x = std.num.clamp(x, 0.0f32, fw - 1.0f32)
+                    y = std.num.clamp(y, 0.0f32, fh - 1.0f32)
+                    blank = src[at.base + (y.to_i64() * w + x.to_i64()).to_u64()]
+                },
+                .Mirror => {
+                    // Mirroring drops the fraction, so this mode always takes whole pixels.
+                    out.push(src[at.base + (shake_mirror(y.to_i64(), h - 1) * w + shake_mirror(x.to_i64(), w - 1)).to_u64()])
+                    continue
+                },
+            }
+            if x < -1.0f32 || x > fw || y < -1.0f32 || y > fh { out.push(blank); continue }
+            // Left of the first pixel this is the first pixel too, with a weight above one.
+            let (cx, cy) = (x.to_i64(), y.to_i64())
+            let (right, down) = (x - cx.to_f32(), y - cy.to_f32())
+            let (left, up) = ((cx + 1).to_f32() - x, (cy + 1).to_f32() - y)
+            let v = shake_at(src, at, cx + 1, cy + 1, blank) * right * down + shake_at(src, at, cx + 1, cy, blank) * (right * up)
+                + shake_at(src, at, cx, cy + 1, blank) * left * down + shake_at(src, at, cx, cy, blank) * (left * up)
+            out.push((v.to_i64() & 255).to_u8())
+        }
+    }
+}
+
+priv fn shake_at(src: [u8], at: ExprPlane, x: i64, y: i64, blank: u8) -> f32 {
+    if x < 0 || y < 0 || x >= at.w.to_i64() || y >= at.h.to_i64() { return blank.to_f32() }
+    src[at.base + y.to_u64() * at.w + x.to_u64()].to_f32()
+}
+
+test "deshake finds a move and undoes it" {
+    let size = Geometry { w: 96, h: 96 }
+    let still = cel_blank(96, 96, Yuv { y: 0, u: 128, v: 128 })
+    let moved = still.duplicate()
+    let seed: u32 = 1
+    for y in 0u64..96 {
+        for x in 0u64..96 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+            still.pix[y * 96 + x] = ((seed >> 16) & 255).to_u8()
+        }
+    }
+    // Everything goes 3 to the left and 2 down.
+    for y in 2u64..96 { for x in 0u64..93 { moved.pix[y * 96 + x] = still.pix[(y - 2) * 96 + x + 3] } }
+    let job = shake_parse("", size)?
+    let found = shake_find(job, shake_luma(job, still), shake_luma(job, moved))
+    assert found.x == 3.0 && found.y == -2.0 && found.turn == 0.0
+    // The way back is a small turn to the right for FFmpeg, which measures angles from the corner.
+    let back = shake_find(job, shake_luma(job, moved), shake_luma(job, still))
+    assert back.turn > 0.0 && back.turn < 0.1
+    let first = shake_cel(job, still.duplicate(), .None)
+    assert first.pix == still.pix
+    assert first.state.len() == 24
+}
+
+test "deshake refuses wrong options" {
+    let size = Geometry { w: 64, h: 64 }
+    for bad in ["edge=none", "search=most", "rx=65", "ry=-1", "blocksize=2", "contrast=0", "search=less:rx=0", "x=64:y=0:w=16:h=16", "filename=a"] {
+        assert (try shake_parse(bad, size)).is_err()
+    }
+}

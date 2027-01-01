@@ -1,0 +1,543 @@
+namespace app
+
+// Pictures that no file holds: FFmpeg's sources color, nullsrc, smptebars, testsrc and testsrc2.
+// They are inputs (`-f lavfi -i testsrc2=s=640x360:d=2`) or stand at the start of a graph. Every
+// picture depends only on its number, so any of them can be drawn alone. Sizes are even and between
+// 16 and 4096. The sample aspect ratio stays 1.
+
+enum SourceKind { Null, Flat, Bars, Test, Motion }
+
+struct Source {
+    kind: SourceKind
+    w: u64
+    h: u64
+    rate: TimingRate
+    /// How many pictures there are, or nothing for a source without an end.
+    count: Option<u64>
+    /// Digits after the point of the seconds that testsrc shows.
+    decimals: u64
+    tint: Yuv
+    alpha: u8
+    /// The part of testsrc that stays the same, as RGB.
+    base: Vec<u8>
+}
+
+priv const SOURCE_NAMES: [str; 5] = ["color", "nullsrc", "smptebars", "testsrc", "testsrc2"]
+
+/// True for the name of a source of pictures.
+fn source_is(name: str) -> bool { graph_among(SOURCE_NAMES, name) }
+
+priv fn source_level(v: f64) -> u8 { std.f64.round_ties_even(v).to_u64().to_u8() }
+
+/// The colour as FFmpeg's drawing code turns it into limited-range BT.601.
+priv fn source_tint(rgb: u64) -> Yuv {
+    let r = ((rgb >> 16) & 255).to_f64() / 255.0
+    let g = ((rgb >> 8) & 255).to_f64() / 255.0
+    let b = (rgb & 255).to_f64() / 255.0
+    let y = 0.299 * r + 0.587 * g + 0.114 * b
+    Yuv {
+        y: source_level(16.0 + 219.0 * y), u: source_level(128.0 + 224.0 * ((b - y) / 1.772)),
+        v: source_level(128.0 + 224.0 * ((r - y) / 1.402))
+    }
+}
+
+// The pictures before `text`, a duration. A negative duration means no end.
+priv fn source_count(name: str, text: str, rate: TimingRate) -> Option<u64> fails { Problem } {
+    if text.starts_with("-") { return .None }
+    let us = time_ns(text)? / 1000
+    if us == 0 { fail Problem { message: "$name needs a duration above 0" } }
+    if us > 1000000000000 { fail Problem { message: "$name: the duration is too long" } }
+    let n = us * rate.num / (rate.den * 1000000)
+    if n > REEL_FRAMES { fail Problem { message: "$name makes at most $REEL_FRAMES pictures" } }
+    if n > 0 { n -= 1 }
+    while (n * rate.den * 2000000 + rate.num) / (rate.num * 2) < us { n += 1 }
+    .Some(std.num.min(n, REEL_FRAMES))
+}
+
+/// Reads a source such as `testsrc2=s=320x240:r=30:d=2`.
+fn source_parse(item: str) -> Source fails { Problem } {
+    let (name, text) = build_item(item)
+    let kind: SourceKind = match name {
+        "color" => .Flat,
+        "nullsrc" => .Null,
+        "smptebars" => .Bars,
+        "testsrc" => .Test,
+        "testsrc2" => .Motion,
+        _ => fail Problem { message: "unknown source '$name', expected one of color, nullsrc, smptebars, testsrc and testsrc2" }
+    }
+    let keys: Vec<str> = ["size|s", "rate|r", "duration|d", "sar"]
+    if name == "color" { keys = ["color|c", "size|s", "rate|r", "duration|d", "sar"] }
+    if name == "testsrc" { keys.push("decimals|n") }
+    if name == "testsrc2" { keys.push("alpha") }
+    let args = parse_args(name, text, keys)?
+    let (w, h) = cli_size(args.text("size", "320x240"))?
+    if w < 16 || h < 16 || w > 4096 || h > 4096 || w % 2 != 0 || h % 2 != 0 {
+        fail Problem { message: "$name needs even sizes from 16x16 to 4096x4096, got ${w}x$h" }
+    }
+    if !graph_among(["1", "1/1", "1:1"], args.text("sar", "1")) { fail Problem { message: "$name supports only sar=1" } }
+    let rate = timing_rate(args.text("rate", "25"))?
+    let count = source_count(name, args.text("duration", "-1"), rate)?
+    let decimals = number(args.text("decimals", "0"))?
+    if decimals > 17 { fail Problem { message: "testsrc shows at most 17 decimals" } }
+    let ink = color_parts(args.text("color", "black"))?
+    let veil = if name == "testsrc2" { number(args.text("alpha", "255"))? } else { ink.a.to_u64() }
+    if name == "testsrc2" && veil != 255 { fail Problem { message: "testsrc2 supports only alpha=255" } }
+    let tint = source_tint(ink.r.to_u64() << 16 | ink.g.to_u64() << 8 | ink.b.to_u64())
+    let base: Vec<u8> = if name == "testsrc" { source_rings(w, h) } else { [] }
+    Source { kind, w, h, rate, count, decimals, tint, alpha: veil.to_u8(), base }
+}
+
+/// True when all pictures are the same.
+fn Source.still(s: Source) -> bool { match s.kind { .Null | .Flat | .Bars => true, .Test | .Motion => false } }
+
+/// The times of the pictures. The numbers of a source that stands still are all 0.
+fn Source.reel(s: Source) -> Reel {
+    let n = s.count ?? REEL_FRAMES
+    let still = s.still()
+    let shots = [Shot { t: i.to_i64(), dur: 1, pic: if still { 0 } else { i } } for i in 0..n]
+    Reel {
+        shots, tb: TimingRate { num: s.rate.den, den: s.rate.num }, rate: s.rate, end: n.to_i64(),
+        endless: s.count.is_none(), w: s.w, h: s.h, alpha: s.alpha != 255
+    }
+}
+
+/// Moves the sources at the starts of the chains of `spec` to the end of `asks` and returns the graph
+/// that reads them as inputs.
+fn source_lift(spec: str, mut asks: Vec<GraphAsk>) -> str fails { Problem } {
+    if !source_used(spec) { return spec.clone() }
+    let chains: Vec<str> = []
+    for chain in split_top(spec, 59)? {
+        let items = split_top(chain, 44)?
+        let first = items[0].trim().clone()
+        let end = graph_label_start(first, 0)
+        if source_starts(first) {
+            if asks.len() >= AMIX_MAX { fail Problem { message: "too many inputs" } }
+            let ask = graph_ask()
+            ask.path = first[0..end].trim().clone()
+            ask.lavfi = true
+            items[0] = "[${asks.len()}:v]null${first[end..first.len()]}"
+            asks.push(move ask)
+        }
+        chains.push(std.text.join(items, ","))
+    }
+    std.text.join(chains, ";")
+}
+
+// True for a filter that is a source, with or without output labels.
+priv fn source_starts(item: str) -> bool {
+    let (name, _) = build_item(item[0..graph_label_start(item, 0)])
+    source_is(name)
+}
+
+/// True when a chain of the graph starts with a source. Broken text has none.
+fn source_used(spec: str) -> bool {
+    try {
+        for chain in split_top(spec, 59)? {
+            for item in split_top(chain, 44)? {
+                if source_starts(item.trim()) { return true }
+                break
+            }
+        }
+    } catch { Problem { .. } => { return false } }
+    false
+}
+
+/// Opens a source as an input. Pictures that differ are drawn when their turn comes.
+fn source_open(mut input: GraphInput, ask: GraphAsk) -> Reel fails { Problem } {
+    if ask.looped { fail Problem { message: "-loop works on pictures only, not on -f lavfi" } }
+    if ask.rate.num != 0 { fail Problem { message: "-framerate works on pictures only, use the rate option of the source" } }
+    let items = split_top(ask.path, 44)?
+    for item in items[1..items.len()] {
+        if item.trim() != "format=yuv420p" && item.trim() != "format=pix_fmts=yuv420p" {
+            fail Problem { message: "-f lavfi takes one source, put '${item.trim()}' into -vf or -filter_complex" }
+        }
+    }
+    let s = source_parse(items[0].trim())?
+    let reel = s.reel()
+    if s.still() { input.still = .Some(s.draw(0, SITE_CENTRE)) } else { input.maker = .Some(s) }
+    reel
+}
+
+/// Draws picture `n`. `site` is where the chroma samples of an RGB source go.
+fn Source.draw(s: Source, n: u64, site: i64) -> Cel {
+    match s.kind {
+        .Null => cel_new(s.w, s.h, Vec.filled<u8>(cel_size(s.w, s.h), 0), SITE_CENTRE),
+        .Flat => {
+            let c = cel_blank(s.w, s.h, s.tint)
+            if s.alpha != 255 { c.alpha = Vec.filled<u8>(s.w * s.h, s.alpha) }
+            move c
+        },
+        .Bars => cel_new(s.w, s.h, source_bars(s.w, s.h), SITE_CENTRE),
+        .Test => cel_from_rgb(source_test(s, n), [], s.w, s.h, site),
+        .Motion => cel_new(s.w, s.h, source_motion(s, n), SITE_CENTRE)
+    }
+}
+
+// `a * b / c` to the nearest whole number, halves away from zero.
+priv fn source_near(a: i64, b: i64, c: i64) -> i64 {
+    let v = a * b
+    if v < 0 { 0 - (2 * (0 - v) + c) / (2 * c) } else { (2 * v + c) / (2 * c) }
+}
+
+// The bars of smptebars
+
+// Fills a rectangle whose corner is moved into the picture first.
+priv fn source_bar(mut pix: Vec<u8>, w: u64, h: u64, tint: Yuv, left: u64, top: u64, bw: u64, bh: u64) {
+    let x = std.num.min(left, w - 1).to_i64()
+    let y = std.num.min(top, h - 1).to_i64()
+    source_box(mut pix, w, h, tint, x, y, std.num.min(bw.to_i64(), w.to_i64() - x), std.num.min(bh.to_i64(), h.to_i64() - y))
+}
+
+// Fills a rectangle. Every chroma sample that it touches gets the colour.
+priv fn source_box(mut pix: Vec<u8>, w: u64, h: u64, tint: Yuv, left: i64, top: i64, bw: i64, bh: i64) {
+    let x0 = std.num.clamp(left, 0, w.to_i64()).to_u64()
+    let x1 = std.num.clamp(left + bw, 0, w.to_i64()).to_u64()
+    let y0 = std.num.clamp(top, 0, h.to_i64()).to_u64()
+    let y1 = std.num.clamp(top + bh, 0, h.to_i64()).to_u64()
+    if x0 >= x1 || y0 >= y1 { return }
+    for y in y0..y1 { std.slice.fill(mut pix.slice_mut(y * w + x0, y * w + x1), tint.y) }
+    let blue = w * h
+    let red = blue + blue / 4
+    for y in y0 / 2..(y1 + 1) / 2 {
+        let row = y * (w / 2)
+        std.slice.fill(mut pix.slice_mut(blue + row + x0 / 2, blue + row + (x1 + 1) / 2), tint.u)
+        std.slice.fill(mut pix.slice_mut(red + row + x0 / 2, red + row + (x1 + 1) / 2), tint.v)
+    }
+}
+
+priv const SOURCE_RAINBOW: [Yuv; 7] = [
+    Yuv { y: 180, u: 128, v: 128 }, Yuv { y: 162, u: 44, v: 142 }, Yuv { y: 131, u: 156, v: 44 }, Yuv { y: 112, u: 72, v: 58 },
+    Yuv { y: 84, u: 184, v: 198 }, Yuv { y: 65, u: 100, v: 212 }, Yuv { y: 35, u: 212, v: 114 }
+]
+
+priv fn source_gray(y: u8) -> Yuv { Yuv { y, u: 128, v: 128 } }
+
+priv fn source_even(v: u64) -> u64 { (v + 1) / 2 * 2 }
+
+priv fn source_bars(w: u64, h: u64) -> Vec<u8> {
+    let pix = Vec.filled<u8>(cel_size(w, h), 0)
+    let bar = source_even((w + 6) / 7)
+    let tall = source_even(h * 2 / 3)
+    let thin = source_even(h * 3 / 4 - std.num.min(tall, h * 3 / 4))
+    let wide = source_even(bar * 5 / 4)
+    let low = h - std.num.min(h, tall + thin)
+    for i in 0..7 {
+        source_bar(mut pix, w, h, SOURCE_RAINBOW[i], i * bar, 0, bar, tall)
+        let under = if i % 2 == 1 { source_gray(19) } else { SOURCE_RAINBOW[6 - i] }
+        source_bar(mut pix, w, h, under, i * bar, tall, bar, thin)
+    }
+    let y = tall + thin
+    let x: u64 = 0
+    for tint in [Yuv { y: 57, u: 156, v: 97 }, source_gray(235), Yuv { y: 44, u: 171, v: 147 }] {
+        source_bar(mut pix, w, h, tint, x, y, wide, low)
+        x += wide
+    }
+    let black = source_even(5 * bar - x)
+    source_bar(mut pix, w, h, source_gray(16), x, y, black, low)
+    x += black
+    let third = source_even(bar / 3)
+    for level in [7u8, 16, 24] {
+        source_bar(mut pix, w, h, source_gray(level), x, y, third, low)
+        x += third
+    }
+    if x < w { source_bar(mut pix, w, h, source_gray(16), x, y, w - x, low) }
+    pix
+}
+
+// testsrc
+
+// Eight columns of colour, inverted inside a circle.
+priv fn source_rings(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 3)
+    let reach = ((w + h) / 4).to_i64()
+    let start = (w * w / 4 + h * h / 4).to_i64() - reach * reach
+    let down = 1 - h.to_i64()
+    for _ in 0..h {
+        let color: u64 = 0
+        let rest: u64 = 0
+        let q = start
+        let right = 1 - w.to_i64()
+        for _ in 0..w {
+            let bits = if q < 0 { color ^ 7 } else { color }
+            q += right
+            right += 2
+            out.push(if bits & 1 != 0 { 255 } else { 0 })
+            out.push(if bits & 2 != 0 { 255 } else { 0 })
+            out.push(if bits & 4 != 0 { 255 } else { 0 })
+            rest += 8
+            if rest >= w { rest -= w; color += 1 }
+        }
+        start += down
+        down += 2
+    }
+    out
+}
+
+priv const SOURCE_TURN: u64 = 1536
+
+// One of the 1536 colours of the band that moves through testsrc.
+priv fn source_hue(g: u64) -> (u8, u8, u8) {
+    let r: u64 = if g < 256 || g >= 1280 { 255 } else if g < 512 { 511 - g } else if g < 1024 { 0 } else { g - 1024 }
+    let green: u64 = if g < 256 { g } else if g < 768 { 255 } else if g < 1024 { 1023 - g } else { 0 }
+    let b: u64 = if g < 512 { 0 } else if g < 768 { g - 512 } else if g < 1280 { 255 } else { 1535 - g }
+    (r.to_u8(), green.to_u8(), b.to_u8())
+}
+
+priv fn source_test(s: Source, n: u64) -> Vec<u8> {
+    let pix = s.base.clone()
+    let line = s.w * 3
+    let g = 256 * n * s.rate.den / s.rate.num % SOURCE_TURN
+    let rest: u64 = 0
+    let row: Vec<u8> = Vec.with_capacity(line)
+    for _ in 0..s.w {
+        let (r, green, b) = source_hue(g)
+        row.push(r)
+        row.push(green)
+        row.push(b)
+        g += SOURCE_TURN / s.w
+        rest += SOURCE_TURN % s.w
+        if rest >= SOURCE_TURN { rest -= SOURCE_TURN; g += 1 }
+        if g >= SOURCE_TURN { g -= SOURCE_TURN }
+    }
+    let from = s.h * 3 / 4
+    for y in from..from + s.h / 8 + 1 { let _ = std.slice.copy_from(mut pix.slice_mut(y * line, y * line + line), row[..]) }
+    source_clock(mut pix, s, n)
+    pix
+}
+
+// Fills a rectangle of an RGB picture with one grey.
+priv fn source_patch(mut pix: Vec<u8>, w: u64, x: u64, y: u64, bw: u64, bh: u64, v: u8) {
+    for row in y..y + bh { std.slice.fill(mut pix.slice_mut((row * w + x) * 3, (row * w + x + bw) * 3), v) }
+}
+
+// The segments of a digit: left, top, width and height in units, lit by the bits of SOURCE_LIT.
+priv const SOURCE_SEGMENTS: [(u64, u64, u64, u64); 7] = [
+    (1, 0, 5, 1), (1, 6, 5, 1), (1, 12, 5, 1), (0, 1, 1, 5), (0, 7, 1, 5), (6, 1, 1, 5), (6, 7, 1, 5)
+]
+priv const SOURCE_LIT: [u64; 10] = [125, 96, 55, 103, 106, 79, 95, 97, 127, 111]
+
+// Writes the seconds in the middle, from the last digit to the first.
+priv fn source_clock(mut pix: Vec<u8>, s: Source, n: u64) {
+    let k = s.w / 80
+    if k < 1 || s.h < 13 * k { return }
+    let whole = n * s.rate.den / s.rate.num
+    let rest = n * s.rate.den % s.rate.num
+    // Long division gives the decimals without a large power of ten. Only 8 digits are shown.
+    let value = whole % 100000000
+    let more = whole >= 100000000
+    for _ in 0..s.decimals {
+        rest *= 10
+        if value >= 10000000 { more = true }
+        value = (value * 10 + rest / s.rate.num) % 100000000
+        rest %= s.rate.num
+    }
+    let x = s.w - (s.w - k * 64) / 2
+    let y = (s.h - k * 13) / 2
+    for _ in 0..8 {
+        x -= 8 * k
+        source_patch(mut pix, s.w, x, y, 8 * k, 13 * k, 0)
+        for i in 0..7 {
+            let (left, top, wide, tall) = SOURCE_SEGMENTS[i]
+            if (SOURCE_LIT[value % 10] >> i) & 1 != 0 {
+                source_patch(mut pix, s.w, x + left * k, y + top * k, wide * k, tall * k, 255)
+            }
+        }
+        value /= 10
+        if value == 0 && !more { break }
+    }
+}
+
+// testsrc2
+
+priv fn source_ink(rgb: u64, alpha: u64) -> TextInk {
+    let c = source_tint(rgb)
+    TextInk { y: c.y.to_u64(), u: c.u.to_u64(), v: c.v.to_u64(), alpha }
+}
+
+// One of the 1536 colours of the wave.
+priv fn source_wave(i: u64) -> u64 {
+    let s = i & 255
+    let d = 255 - s
+    match i >> 8 {
+        0 => 0xFF0000 + (s << 8),
+        1 => 0x00FF00 + (d << 16),
+        2 => 0x00FF00 + s,
+        3 => 0x0000FF + (d << 8),
+        4 => 0x0000FF + (s << 16),
+        _ => 0xFF0000 + d
+    }
+}
+
+// The number of steps of `un`/`ud` seconds until picture `n`.
+priv fn source_steps(s: Source, n: u64, un: i64, ud: i64) -> i64 {
+    source_near(n.to_i64(), s.rate.den.to_i64() * ud, s.rate.num.to_i64() * un)
+}
+
+priv fn source_floor(v: i64) -> i64 { v >> 1 << 1 }
+
+priv fn source_ceil(v: i64) -> i64 { (v + 1) >> 1 << 1 }
+
+priv fn source_motion(s: Source, n: u64) -> Vec<u8> {
+    let w = s.w.to_i64()
+    let h = s.h.to_i64()
+    let pix = Vec.filled<u8>(cel_size(s.w, s.h), 0)
+    let x: i64 = 0
+    for i in 1..7 {
+        let next = source_ceil(source_near(i.to_i64(), w, 6))
+        let rgb = (if i & 1 != 0 { 0xFF0000 } else { 0 }) + (if i & 2 != 0 { 0xFF00 } else { 0 }) + (if i & 4 != 0 { 0xFF } else { 0 })
+        source_box(mut pix, s.w, s.h, source_tint(rgb), x, 0, next - x, h)
+        x = next
+    }
+    if h >= 64 { source_ribbon(mut pix, s, n) }
+    if w >= 64 && h >= 64 { source_chase(mut pix, s, n); source_cross(mut pix, s, n) }
+    source_sand(mut pix, s, n)
+    source_bounce(mut pix, s, n)
+    source_label(mut pix, s, n)
+    pix
+}
+
+// A wave of small boxes across the picture that changes its colours.
+priv fn source_ribbon(mut pix: Vec<u8>, s: Source, n: u64) {
+    let w = s.w.to_i64()
+    let room = s.h.to_i64() - 16
+    let low = source_steps(s, n, 2, room)
+    let hue = source_steps(s, n, 1, 128)
+    for i in 0..s.w / 2 {
+        let x = i.to_i64() * 2
+        let y = (low + source_near(x, s.h.to_i64() / 2, w)) % (2 * room)
+        if y > room { y = 2 * room - y }
+        let tint = source_tint(source_wave(((source_near(x, 1536, w) + hue) % 1536).to_u64()))
+        source_box(mut pix, s.w, s.h, tint, x, source_ceil(y), 2, 16)
+    }
+}
+
+// Three trails of boxes around a square in the upper right.
+priv fn source_chase(mut pix: Vec<u8>, s: Source, n: u64) {
+    let w = s.w.to_i64()
+    let h = s.h.to_i64()
+    let side = (std.num.min(w, h) - 32) >> 1
+    let steps = std.num.max(4, side >> 5)
+    let cx = (w >> 2) + (w >> 1)
+    let cy = h >> 2
+    let round = side << 2
+    let speed: i64 = 64
+    for c in 0..3 {
+        let p = source_steps(s, n, speed, round) % round
+        speed /= 4
+        let dx = if p < side { p } else if p < 2 * side { side } else if p < 3 * side { 3 * side - p } else { 0 }
+        let dy = if p < side { 0 } else if p < 2 * side { p - side } else if p < 3 * side { side } else { round - p }
+        dx -= side >> 1
+        dy -= side >> 1
+        let shade: u64 = match c { 0 => 0xBBBB44, 1 => 0xBB44BB, _ => 0x44BBBB }
+        let tint = source_tint(shade)
+        for i in 1..steps + 1 {
+            source_box(mut pix, s.w, s.h, tint, source_floor(source_near(dx, i, steps) + cx), source_floor(source_near(dy, i, steps) + cy), 8, 8)
+        }
+    }
+}
+
+// A grey cross in the lower left that grows and shrinks.
+priv fn source_cross(mut pix: Vec<u8>, s: Source, n: u64) {
+    let w = s.w.to_i64()
+    let h = s.h.to_i64()
+    let side = (std.num.min(w, h) - 16) >> 2
+    let round = side << 3
+    let cx = w >> 2
+    let cy = (h >> 2) + (h >> 1)
+    let p = source_steps(s, n, 4, round)
+    let step = p / side
+    let grow = p % side
+    if step & 1 != 0 { grow = side - grow }
+    let phase = (step >> 1) & 3
+    let tint = source_tint(0x808080)
+    let l0 = source_floor(cx - 8)
+    let r0 = source_ceil(cx + 8)
+    let t0 = source_floor(cy - 8)
+    let b0 = source_ceil(cy + 8)
+    let l1 = source_floor(cx - 4 - grow)
+    let r1 = source_ceil(cx + 4 + grow)
+    let t1 = source_floor(cy - 4 - grow)
+    let b1 = source_ceil(cy + 4 + grow)
+    if phase == 0 || phase == 2 { source_box(mut pix, s.w, s.h, tint, l1, t0, r1 - l1, b0 - t0) }
+    if phase == 1 || phase == 2 { source_box(mut pix, s.w, s.h, tint, l0, t1, r0 - l0, b1 - t1) }
+    if phase == 3 { source_box(mut pix, s.w, s.h, tint, l1, t1, r1 - l1, b1 - t1) }
+}
+
+// A checkerboard of random green.
+priv fn source_sand(mut pix: Vec<u8>, s: Source, n: u64) {
+    let size = Geometry { w: s.w, h: s.h }
+    let ink = source_ink(0x00FF80, 255)
+    let seed = n.to_u32()
+    let mask = glyph.Mask { left: 0, top: 0, width: 16, height: 16, data: Vec.filled<u8>(256, 0) }
+    let x0 = (5 * s.w + 4) / 8
+    let x1 = (7 * s.w + 4) / 8
+    let y0 = (5 * s.h + 4) / 8
+    let y1 = (7 * s.h + 4) / 8
+    let y = y0
+    while y + 15 < y1 {
+        let x = x0
+        while x + 15 < x1 {
+            if (x ^ y) & 16 == 0 {
+                for i in 0..256 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+                    mask.data[i] = (seed >> 24).to_u8()
+                }
+                text_blend_mask(mut pix, size, ink, mask, x.to_i64(), y.to_i64(), text_frame(size))
+            }
+            x += 16
+        }
+        y += 16
+    }
+}
+
+// A box that bounces off the edges.
+priv fn source_bounce(mut pix: Vec<u8>, s: Source, n: u64) {
+    let a = s.w.to_i64() - 8
+    let b = s.h.to_i64() - 8
+    let x = source_steps(s, n, 233, 55 * a) % (a << 1)
+    let y = source_steps(s, n, 233, 89 * b) % (b << 1)
+    if x > a { x = 2 * a - x }
+    if y > b { y = 2 * b - y }
+    source_box(mut pix, s.w, s.h, source_tint(0x8000FF), source_floor(x), source_floor(y), 8, 8)
+}
+
+// The time and the number of the picture in a dark box. The digits are those of the VGA font.
+priv fn source_label(mut pix: Vec<u8>, s: Source, n: u64) {
+    let size = Geometry { w: s.w, h: s.h }
+    let shade = glyph.Mask { left: 2, top: 2, width: 100, height: 36, data: Vec.filled<u8>(3600, 255) }
+    text_blend_mask(mut pix, size, source_ink(0, 192), shade, 0, 0, text_frame(size))
+    let ms = (n * s.rate.den * 2000 + s.rate.num) / (s.rate.num * 2)
+    let clock = "${source_digits(ms / 3600000, 2)}:${source_digits(ms / 60000 % 60, 2)}:${source_digits(ms / 1000 % 60, 2)}.${source_digits(ms % 1000, 3)}"
+    source_line(mut pix, size, clock, 4)
+    let shown = "$n"
+    source_line(mut pix, size, "${" ".repeat(12 - std.num.min(12, shown.len()))}$shown", 20)
+}
+
+priv fn source_digits(v: u64, wide: u64) -> str {
+    let text = "$v"
+    "${"0".repeat(wide - std.num.min(wide, text.len()))}$text"
+}
+
+// The rows of the characters `0` to `9` and `:`, and at the end those of the full stop.
+priv const SOURCE_FONT: [[u8; 10]; 12] = [
+    [60, 102, 195, 195, 219, 219, 195, 195, 102, 60], [24, 56, 120, 24, 24, 24, 24, 24, 24, 126],
+    [124, 198, 6, 12, 24, 48, 96, 192, 198, 254], [124, 198, 6, 6, 60, 6, 6, 6, 198, 124],
+    [12, 28, 60, 108, 204, 254, 12, 12, 12, 30], [254, 192, 192, 192, 252, 6, 6, 6, 198, 124],
+    [56, 96, 192, 192, 252, 198, 198, 198, 198, 124], [254, 198, 6, 6, 12, 24, 48, 48, 48, 48],
+    [124, 198, 198, 198, 124, 198, 198, 198, 198, 124], [124, 198, 198, 198, 126, 6, 6, 6, 12, 120],
+    [0, 0, 24, 24, 0, 0, 0, 24, 24, 0], [0, 0, 0, 0, 0, 0, 0, 0, 24, 24]
+]
+
+priv fn source_line(mut pix: Vec<u8>, size: Geometry, text: str, top: i64) {
+    let ink = source_ink(0xFF8000, 255)
+    let mask = glyph.Mask { left: 0, top: 2, width: 8, height: 10, data: Vec.filled<u8>(80, 0) }
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u64()
+        let at: u64 = if c >= 48 && c <= 58 { c - 48 } else if c == 46 { 11 } else { continue }
+        for y in 0..10 {
+            let bits = SOURCE_FONT[at][y].to_u64()
+            for x in 0..8 { mask.data[y * 8 + x] = if (bits >> (7 - x)) & 1 != 0 { 255 } else { 0 } }
+        }
+        text_blend_mask(mut pix, size, ink, mask, 4 + i.to_i64() * 8, top, text_frame(size))
+    }
+}
