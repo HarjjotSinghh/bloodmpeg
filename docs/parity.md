@@ -126,6 +126,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | `-threads`, `-filter_threads`, `-thread_queue_size`, `-max_muxing_queue_size` | partial | `cli_options.py` | Accepted and checked. bmpeg chooses its own threads and queues |
 | `-strict`, `-tune`, `-x264-params`, `-x265-params`, `-fps_mode`, `-vsync`, `-level`, `-refs`, `-bsf`, `-map_metadata 0`, `-copyts` | partial | `cli_options.py` | Accepted when they ask for what bmpeg does anyway or match another option, and refused by name otherwise. The level written is the lowest that fits, and the native encoders place no key frames at scene cuts |
 | `-f tee` | partial | `cli_options.py` | Each output is made in turn. Only `f=` works in brackets |
+| `-f null -` | done | `null_output.py` | Pictures and sound are read one after the other, so their reports are not interleaved. Subtitles are not decoded |
 | Several outputs from one command | done | `cli_options.py` | A `-filter_complex` graph runs again for each output |
 | ffprobe style output | done | `ffprobe_output.py` | Streams, format and packets as JSON, CSV or default text. HLS input is refused |
 | SRT and WebVTT | done | `workflows.py` | |
