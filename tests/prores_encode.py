@@ -197,7 +197,7 @@ def refusals(folder):
             (["-profile:v", "high"], "does not take the options of H.264"), (["-crf", "20"], "does not take the options of H.264"),
             (["-b:v", "5M"], "takes only -profile:v"), (["-g", "12"], "takes only -profile:v"), (["-bf", "2"], "takes only -profile:v"),
             (["-pix_fmt", "yuv420p"], "yuv422p10le"), (["-c:a", "mp3"], "takes -c:a"), (["-vendor", "abc"], "four letters"),
-            (["-movflags", "frag_keyframe+empty_moov"], "-movflags"), (["-c:a", "pcm_s16le", "-an"], "video-only"),
+            (["-movflags", "rtphint"], "-movflags"), (["-c:a", "pcm_s16le", "-an"], "video-only"),
             (["-profile:v", "2", "-profile:v", "3"], "repeated"), (["-c:v", "prores_ks"], "-c:v")):
         bmpeg(*base, *more, out, reject=text)
         assert not out.exists()
