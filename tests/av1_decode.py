@@ -93,10 +93,11 @@ def y4m_pictures(data):
     return size, "yuv420p10le" if deep else "yuv420p", out
 
 
-def same(name, path, container=None, options=(), extra=(), keep=slice(None)):
+def same(name, path, container=None, options=(), extra=(), keep=slice(None), whole=False):
     """Decodes one stream with the converter, and compares every picture with FFmpeg's.
 
-    `options` go to the converter and `extra` to FFmpeg; `keep` cuts the pictures of FFmpeg."""
+    `options` go to the converter and `extra` to FFmpeg; `keep` cuts the pictures of FFmpeg. With
+    `whole` FFmpeg reads the container too, not the bare stream."""
     source = path
     if container:
         source = work / f"{name}.{container}"
@@ -107,13 +108,62 @@ def same(name, path, container=None, options=(), extra=(), keep=slice(None)):
     if result.returncode:
         return verdict(name, f"exit {result.returncode}: {result.stderr[-300:]!r}")
     size, pixels, got = y4m_pictures(target.read_bytes())
-    raw = reference(path, pixels, extra)
+    raw = reference(source if whole else path, pixels, extra)
     want = [raw[i:i + size] for i in range(0, len(raw), size)][keep]
     target.unlink()
     if len(got) != len(want):
         return verdict(name, f"{len(got)} pictures, FFmpeg has {len(want)}")
     wrong = [i for i in range(len(got)) if got[i] != want[i]]
     verdict(name, f"picture {wrong[0]} differs, {len(wrong)} of {len(got)} in all" if wrong else None)
+
+
+def remade(name, source, before=(), after=("-c", "copy")):
+    """A copy of `source` that FFmpeg makes with options before and after the input."""
+    path = work / f"{name}.mp4"
+    result = ffmpeg(*before, "-i", str(source), *after, str(path))
+    assert result.returncode == 0, result.stderr[-500:]
+    return path
+
+
+def packets(path, stream, field):
+    result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries", field, "-of", "csv=p=0",
+                             str(path)], capture_output=True, timeout=600)
+    return [line.strip(",") for line in result.stdout.decode().split() if line.strip(",")]
+
+
+def mp4_cases():
+    stream = aom("mp4", frames=40, extra=("-g", "12"))
+    if wanted("in_mp4"):
+        same("in_mp4", stream, "mp4", whole=True)
+        # FFmpeg does not write AV1 to MOV, but reads an MP4 with that name.
+        same("in_mov", remade("in_mov", svt("in_mov", 8)).rename(work / "in_mov.mov"), whole=True)
+        same("in_mp4_10bit", svt("in_mp4_10bit", 8, pixels="yuv420p10le"), "mp4", whole=True)
+        same("in_mp4_fragments", remade("fragments", stream, after=("-c", "copy", "-movflags", "frag_keyframe+empty_moov")), whole=True)
+    plain = remade("plain", stream)
+    if wanted("trim_mp4"):
+        same("trim_mp4", stream, "mp4", options=("-ss", "1", "-t", "0.4"), keep=slice(25, 35))
+    if wanted("mp4_edit"):
+        # The copy starts at a key frame, and its edit list hides the pictures up to the asked time.
+        cut = remade("cut", plain, before=("-ss", "0.6"))
+        shown = len(reference(cut, "yuv420p")) // (176 * 144 * 3 // 2)
+        if shown >= len(packets(cut, "v", "packet=pts")):
+            verdict("mp4_edit", "the edit list hides nothing")
+        else:
+            same("mp4_edit", cut, whole=True)
+    if wanted("mp4_turned"):
+        for angle in (90, 180):
+            same(f"mp4_turned_{angle}", remade(f"turned{angle}", plain, before=("-display_rotation", str(angle))), whole=True)
+    if wanted("mp4_sound"):
+        sound = remade("sound", plain, before=("-f", "lavfi", "-i", "sine=440:d=1.6"), after=("-c:v", "copy", "-c:a", "aac"))
+        same("mp4_sound", sound, whole=True)
+        target = work / "mp4_sound_out.mp4"
+        result = convert(sound, target)
+        if result.returncode:
+            return verdict("mp4_sound_out", f"exit {result.returncode}: {result.stderr[-300:]!r}")
+        got = sorted(float(t) for t in packets(target, "v", "packet=pts_time"))
+        late = [i for i, t in enumerate(got) if abs(t - got[0] - i / 25) > 0.001]
+        bad = len(got) != 40 or late or not packets(target, "a", "packet=pts")
+        verdict("mp4_sound_out", f"{len(got)} pictures, wrong times at {late[:3]}" if bad else None)
 
 
 def refused(name, source, word):
@@ -245,6 +295,8 @@ def main():
         cut = aom("trim", frames=40, extra=("-g", "12"))
         same("trim", cut, options=("-ss", "1", "-t", "0.4"), keep=slice(25, 35))
         same("trim_mkv", cut, "mkv", options=("-ss", "1", "-t", "0.4"), keep=slice(25, 35))
+    if any(wanted(n) for n in ("in_mp4", "in_mov", "trim_mp4", "mp4_edit", "mp4_turned", "mp4_sound")):
+        mp4_cases()
     if wanted("to_8bit"):
         deep = svt("to_8bit", 8, pixels="yuv420p10le", frames=6)
         same("to_8bit", deep, options=("-vf", "hflip"), extra=("-vf", "format=yuv420p,hflip"))
