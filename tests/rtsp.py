@@ -14,11 +14,18 @@ from flv import packets, same_packets
 from hls_fmp4 import units
 
 
-def fixture(folder, hevc=False, bframes=0):
-    video = (["-c:v", "libx265", "-x265-params", "pools=1:log-level=error:info=0", "-tag:v", "hvc1"]
-             if hevc else ["-c:v", "libx264"])
-    if bframes:
-        video += ["-threads", "1", "-x264-params", "b-adapt=0"]
+def fixture(folder, hevc=False, *, bframes=0, flat=False):
+    if hevc:
+        params = "pools=1:log-level=error:info=0"
+        if bframes:
+            params += ":frame-threads=1:b-adapt=0"
+        if flat:
+            params += ":b-pyramid=0"
+        video = ["-c:v", "libx265", "-x265-params", params, "-tag:v", "hvc1"]
+    else:
+        video = ["-c:v", "libx264"]
+        if bframes:
+            video += ["-threads", "1", "-x264-params", "b-adapt=0"]
     path = folder / "source.mp4"
     run([*FF, "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=2",
          "-f", "lavfi", "-i", "sine=frequency=334:sample_rate=48000:duration=2",
@@ -197,7 +204,7 @@ def serve(sock, url, body, mux, mode):
             video = [p for _, c, p in mux if c == 4]
             sock.sendall(framed(4, video[0]) + framed(4, video[2]))
         elif mode == "missing_depth":
-            # This SPS explicitly advertises zero reorder depth. Put the third
+            # This stream advertises zero reorder depth. Put the third
             # picture between the first two on the presentation clock.
             wire = bytearray()
             for stamp, channel, packet in mux:
@@ -275,7 +282,7 @@ def exchange(folder, sdp, mux, mode, error="", ext="mp4", duration="1"):
     return out
 
 
-def compare_copy(got, ref, codec="h264"):
+def compare_copy(got, ref, codec="h264", tolerance=.01):
     for kind in ["v", "a"]:
         actual, expected = packets(got, kind), packets(ref, kind)
         assert expected and actual, kind
@@ -287,7 +294,7 @@ def compare_copy(got, ref, codec="h264"):
             assert len(pictures) == len(expected) and settings
             assert units(got, codec) == [pictures, settings], codec
         else:
-            same_packets(actual, expected, kind, tolerance=.01)
+            same_packets(actual, expected, kind, tolerance=tolerance)
         assert decode(got, kind == "v") == decode(ref, kind == "v"), kind
 
 
@@ -312,6 +319,7 @@ def copies(folder, codec):
         yield f"UDP {codec} + AAC to {ext}", check_udp
 
     if codec == "hevc":
+        yield "HEVC missing reorder depth", lambda: exchange(folder, sdp, mux, "missing_depth", "VPS reorder depth")
         for mode, reason in [("fu_missing", "FU order"), ("fu_both", "FU order"),
                              ("fu_marker", "unfinished"), ("fu_changed", "FU header")]:
             yield mode, lambda mode=mode, reason=reason: exchange(folder, sdp, mux, mode, reason)
@@ -349,39 +357,57 @@ def presentation(path):
     return [(frame["pts_time"], frame["pict_type"]) for frame in json.loads(data)["frames"]]
 
 
-def b_copies(folder, count):
+def b_copies(folder, codec, count, *, flat=False):
     folder.mkdir()
-    src = fixture(folder, bframes=count)
+    src = fixture(folder, hevc=codec == "hevc", bframes=count, flat=flat)
     sdp, mux = streams(src)
+    video_src = src
+    label = f"{codec} with -bf {count}"
+    if flat:
+        label += " without B-pyramid"
+    elif codec == "hevc" and count == 1:
+        # x265 can write two frames of decode delay to MP4 even though the
+        # VPS signals one. RTP carries no DTS. Let FFmpeg derive it from
+        # the same pictures and PTS via a video-only Matroska stream.
+        video_src = folder / "presentation.mkv"
+        run([*FF, "-i", src, "-map", "0:v", "-c", "copy", video_src])
+        original, remux = packets(src), packets(video_src)
+        assert remux[0][0] is None
+        assert [p[1:] for p in remux] == [p[1:] for p in original]
+        label += " with FFmpeg-derived DTS"
     # The fixture starts both RTP clocks at zero. Keep video edits (including
     # negative DTS) but include the AAC priming packet as the first sound.
     # At 0.9s with three B pictures the next reference crosses the
     # boundary before two pictures that still belong inside the cut.
     duration = "0.9" if count == 3 else "1"
     for ext in ["mp4", "mkv"]:
-        def check(ext=ext):
-            ref = folder / f"reference.{ext}"
-            run([*FF, "-i", src, "-ignore_editlist", "1", "-i", src,
-                 "-map", "0:v", "-map", "1:a", "-t", duration, "-c", "copy", ref])
-            video = packets(ref)
-            assert any(a[1] > b[1] for a, b in zip(video, video[1:])), video[:4]
-            assert video[0][1] == packets(ref, "a")[0][1] == 0
-            # FFmpeg copies by decode time. Some reference pictures in this
-            # prefix are presented beyond the requested boundary.
-            assert max(p[1] for p in video) >= float(duration) * 1000
-            got = exchange(folder, sdp, mux, "bframes", ext=ext, duration=duration)
-            compare_copy(got, ref)
-            shown = presentation(ref)
-            assert len(shown) == len(video) and any(kind == "B" for _, kind in shown)
-            assert presentation(got) == shown, ext
-        yield f"TCP H.264 with {count} B pictures + AAC to {ext}", check
+        ref = folder / f"reference.{ext}"
+        run([*FF, "-i", video_src, "-ignore_editlist", "1", "-i", src,
+             "-map", "0:v", "-map", "1:a", "-t", duration, "-c", "copy", ref])
+        video = packets(ref)
+        assert any(a[1] > b[1] for a, b in zip(video, video[1:])), video[:4]
+        assert video[0][1] == packets(ref, "a")[0][1] == 0
+        # FFmpeg copies by decode time. Some reference pictures in this
+        # prefix are presented beyond the requested boundary.
+        assert max(p[1] for p in video) >= float(duration) * 1000
+        shown = presentation(ref)
+        assert len(shown) == len(video) and any(kind == "B" for _, kind in shown)
+        for transport, mode in [("TCP", "bframes"), ("UDP", "udp_bframes")]:
+            def check(mode=mode, ext=ext, ref=ref, shown=shown):
+                got = exchange(folder, sdp, mux, mode, ext=ext, duration=duration)
+                # ffprobe expresses both containers' clocks in seconds. Require
+                # identical DTS and PTS, including absent leading MKV DTS.
+                compare_copy(got, ref, codec, tolerance=0)
+                assert presentation(got) == shown, ext
+            yield f"{transport} {label} + AAC to {ext}", check
 
 
 def checks(folder):
     for codec in ["h264", "hevc"]:
         yield from copies(folder / codec, codec)
-    for count in (1, 2, 3):
-        yield from b_copies(folder / f"b{count}", count)
+        for count in (1, 2, 3):
+            yield from b_copies(folder / f"{codec}-b{count}", codec, count)
+    yield from b_copies(folder / "hevc-flat", "hevc", 1, flat=True)
 
 
 if __name__ == "__main__":
