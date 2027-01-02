@@ -505,6 +505,23 @@ def hardware():
     print("PASS hardware transcode, filtering, AAC copy and native AAC in HLS")
 
 
+def opus_mp4():
+    # FFmpeg's native Opus encoder requires experimental compliance. bmpeg uses
+    # the same encoder for both accepted names, so compare decoded audio.
+    for n, opts in enumerate([("-c:a", "libopus"), ("-c:a", "opus", "-strict", "-2"),
+                              ("-strict", "experimental", "-c:a", "opus")]):
+        args = ["-i", "av2.mp4", *opts]
+        ref, out = f"ref-opus{n}.mp4", f"opus{n}.mp4"
+        ffmpeg(*args, ref)
+        convert(*args, out)
+        assert probe(out)[0] == probe(ref)[0], opts
+        assert [s["codec_name"] for s in probe(out)[0]] == ["h264", "opus"]
+        assert len(packets(out, "v")) == len(packets(ref, "v")) == 50
+        pcm = lambda path: ffmpeg("-i", path, "-map", "0:a", "-f", "s16le", "-")
+        assert pcm(out) == pcm(ref) == bytes(48000 * 2 * 2 * 2), opts
+    print("PASS MP4 Opus encoder selection and decoded duration")
+
+
 def incompatible():
     for args in [
         ("-b:v", "0", "bad.mp4"), ("-b:v", "2M", "-qp", "18", "bad.mp4"),
@@ -935,6 +952,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if os.environ.get("BMPEG_TEST_VT") == "1":
         hardware()
     incompatible()
+    opus_mp4()
     errors()
     timeline()
     workflows()
