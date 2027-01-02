@@ -201,6 +201,17 @@ bmpeg -i silent.mp4 -f lavfi -i anullsrc=r=48000:cl=stereo -shortest -c:v copy -
 bmpeg -f lavfi -i testsrc2=s=640x360:d=5 -f lavfi -i sine=440:r=48000:d=5 -c:a aac test.mp4
 ```
 
+A list of files joins them without a graph. With `-c copy` nothing is encoded again:
+
+```sh
+printf "file 'one.mp4'\nfile 'two.mp4'\n" > list.txt
+bmpeg -f concat -safe 0 -i list.txt -c copy joined.mp4
+bmpeg -stream_loop 2 -i loop.mp4 -c copy three-times.mp4
+bmpeg -i film.mp4 -stream_loop -1 -i music.mp3 -map 0:v -map 1:a -c:v copy -shortest scored.mp4
+```
+
+Names in the list are relative to the list. Without `-safe 0` they may hold only letters, digits, `_`, `-`, `.` and `/`. The files need the same picture size, codec and codec settings. `duration` sets how long a file lasts. `inpoint`, `outpoint`, pictures and URLs are refused. bmpeg writes the joined tracks to a temporary file next to the output and removes it afterwards. Sound that is not copied is decoded file by file, so nothing is heard where two files meet. `-stream_loop -1` needs `-t` or `-shortest`.
+
 A graph can also make only sound, for a sound file or a film file without pictures:
 
 ```sh
