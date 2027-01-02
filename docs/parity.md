@@ -95,6 +95,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | overlay, hstack, vstack over 2 to 16 inputs | done | `multi_input.py`, `graphs.py` | MP4, MOV, MKV, TS, PNG and JPEG inputs. Odd and moving overlay positions, `enable` |
 | concat with audio | done | `multi_input.py`, `graphs.py` | |
 | `-f concat` lists, `-stream_loop` | partial | `joins.py` | MP4, MOV, MKV, TS and sound files with equal codec settings, copied or encoded. No pictures, URLs, `inpoint` or `outpoint` |
+| `-c copy` of MP3, FLAC, WAV, AC-3, Opus and Ogg Vorbis files | partial | `sound_copies.py` | To a file of the same kind, whole or cut. Vorbis only whole. A cut FLAC or Opus file loses its tags |
 | amix | done | `mixing.py`, `graphs.py` | Also next to pictures in one graph |
 | Graphs with only sound | done | `sound_graphs.py` | Into every sound format, and into MP4 and MKV. 24-bit inputs become 16-bit, and the tags of the input are not copied |
 | volume, afade, highpass, lowpass, areverse | done | `audio_expansion.py` | |

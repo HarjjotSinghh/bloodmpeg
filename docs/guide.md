@@ -263,6 +263,12 @@ bmpeg -i out/track.m4a -c:a copy out/packets.aac
 bmpeg -i out/packets.aac out/untrimmed.wav
 ```
 
+A sound file can also be cut without encoding it again. The output must be of the same kind as the input:
+
+```bash
+bmpeg -ss 30 -t 10 -i song.mp3 -c copy part.mp3
+```
+
 Use M4A to preserve encoder delay and trailing padding. PCM conversion requires continuous AAC timestamps. Raw ADTS AAC has no equivalent trim metadata, so decoding an ADTS export can produce extra samples. WAV holds 16, 24 or 32-bit integers or 32-bit float, FLAC holds 16 or 24 bits. Pick the WAV format with `-c:a pcm_s24le` and similar names. You can convert between them in either direction. WAV and FLAC inputs are encoded to AAC-LC when the destination calls for AAC. Use `-c:a aac` or `-b:a` to re-encode an existing AAC track. The default target is 64 kb/s per channel or less at low sample rates. The encoder accepts one to eight channels at all 13 standard AAC rates. It targets an average bitrate across the whole input. Short clips can overshoot, and silence can use much less. The CLI reports the accepted range if a target is out of bounds.
 
 ### Stream video
