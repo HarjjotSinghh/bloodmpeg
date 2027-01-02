@@ -1,0 +1,75 @@
+namespace rtsp
+
+// Each track has two bounded windows. Retain the original wire bytes of
+// recent packets so a different payload cannot masquerade as a duplicate.
+const UDP_PACKETS: u64 = 32
+const UDP_BYTES: u64 = 524288
+
+struct Arrival { seq: u64, at: u64, data: Vec<u8> }
+
+priv fn udp_distance(first: u64, seq: u64) -> u64 { (seq + 65536 - first) % 65536 }
+
+priv fn udp_duplicate(window: [Arrival], seq: u64, data: [u8]) -> bool fails { Error } {
+    for p in window {
+        if p.seq == seq {
+            check(std.bytes.eq(p.data, data), "conflicting RTP duplicate")?
+            return true
+        }
+    }
+    false
+}
+
+/// Validate the header before admitting a datagram. Only the ordered
+/// decoder may advance the sequence, clock and fragment state.
+pub fn Track.queue(mut t: Track, data: [u8], now: u64) fails { Error } {
+    let _ = rtp_bounds(t, data)?
+    let source = num(data, 8, 4)
+    if t.next.is_some() || !t.waiting.is_empty() { check(source == t.source, "RTP source changed")? }
+    let seq = num(data, 2, 2)
+    if udp_duplicate(t.waiting, seq, data)? || udp_duplicate(t.recent, seq, data)? { return }
+    if t.next is .Some(expected) {
+        check(udp_distance(expected, seq) < UDP_PACKETS, "RTP sequence gap")?
+    } else {
+        // The first packet may itself have overtaken an earlier one.
+        for p in t.waiting {
+            check(udp_distance(p.seq, seq) < UDP_PACKETS || udp_distance(seq, p.seq) < UDP_PACKETS, "RTP sequence gap")?
+        }
+    }
+    check(t.waiting.len() < UDP_PACKETS, "RTP packet limit")?
+    check(data.len() <= 65535 && t.waiting_bytes + data.len() <= UDP_BYTES, "RTP byte limit")?
+    t.source = source
+    t.waiting.push(Arrival { seq, at: now, data: data.to_vec() })
+    t.waiting_bytes += data.len()
+}
+
+/// Drain until None after each arrival and during idle polls. An empty
+/// frame list means an in-order fragment advanced the stream. Wait up to
+/// 40 ms or four packets at startup, then at most 200 ms per hole.
+pub fn Track.receive(mut t: Track, now: u64, finish: bool) -> Option<Vec<Frame>> fails { Error } {
+    if t.waiting.is_empty() { return .None }
+    let age = now - std.num.min(now, t.waiting[0].at)
+    let want = t.next ?? t.waiting[0].seq
+    if t.next.is_none() {
+        if !finish && age < 40 && t.waiting.len() < 4 { return .None }
+        for p in t.waiting {
+            if udp_distance(p.seq, want) < UDP_PACKETS { want = p.seq }
+        }
+    }
+    for i in 0..t.waiting.len() {
+        if t.waiting[i].seq != want { continue }
+        let p = t.waiting.remove(i) ?? fail Error { reason: "missing queued RTP packet" }
+        t.waiting_bytes -= p.data.len()
+        let frames = t.packet(p.data)?
+        while t.recent.len() >= UDP_PACKETS || t.recent_bytes + p.data.len() > UDP_BYTES {
+            let old = t.recent.remove(0) ?? fail Error { reason: "missing recent RTP packet" }
+            t.recent_bytes -= old.data.len()
+        }
+        t.recent_bytes += p.data.len()
+        t.recent.push(move p)
+        return .Some(move frames)
+    }
+    // Removing packets preserves arrival order. The oldest blocked packet
+    // sets the deadline, even if later packets or retransmits keep arriving.
+    check(!finish && age < 200, "RTP sequence gap")?
+    .None
+}
