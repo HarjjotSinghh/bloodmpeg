@@ -930,6 +930,7 @@ def sound_tags():
 
 def raw_pixels():
     suite("raw_pixels.py")
+    suite("raw_yvyu.py")
 
 
 def segments():

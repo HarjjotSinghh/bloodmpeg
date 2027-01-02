@@ -450,7 +450,7 @@ def capture_fixture(w, h, padding=None):
     # Build planes independently. Each chroma pair belongs to two horizontal
     # pixels on the same row, including the last odd pixel. Give unused luma
     # a recognizable value when checking that packed copies preserve it.
-    streams = {name: bytearray() for name in ("yuyv422", "uyvy422", "yuv422p")}
+    streams = {name: bytearray() for name in ("yuyv422", "uyvy422", "yvyu422", "yuv422p")}
     pairs = (w+1)//2
     for frame in range(3):
         y = bytes((19*i + 23*frame + 1) % 256 for i in range(w*h))
@@ -463,6 +463,7 @@ def capture_fixture(w, h, padding=None):
                 second = y[i+1] if 2*col+1 < w else (y[i] if padding is None else padding)
                 streams["yuyv422"].extend((y[i], u[j], second, v[j]))
                 streams["uyvy422"].extend((u[j], y[i], v[j], second))
+                streams["yvyu422"].extend((y[i], v[j], second, u[j]))
     return streams
 
 
@@ -499,7 +500,7 @@ def capture_422():
                                             capture_output=True, timeout=45)
                     check((part.returncode, bool(part.stderr), part.stdout) ==
                           (oracle.returncode, bool(oracle.stderr), oracle.stdout), ("422 short", w, h, src, length))
-    for src in ("yuyv422", "uyvy422"):
+    for src in ("yuyv422", "uyvy422", "yvyu422"):
         args = [*raw, "-s", "16x16", "-pix_fmt", src, "-i", "-"]
         data = capture_fixture(16, 16)[src]
         for opts in (["-vf", "hflip"], ["-pix_fmt", "nv12"], ["-pix_fmt", "rgb24"]):
@@ -536,15 +537,24 @@ def capture_video():
         streams = capture_fixture(w, h)
         averaged = capture_average(w, h, streams["yuv422p"])
         size = w*h*3//2
-        for src in ("yuyv422", "uyvy422"):
+        for src in ("yuyv422", "uyvy422", "yvyu422"):
             data = streams[src]
             label = (src, w, h, rate)
             args = ["-f", "rawvideo", "-video_size", f"{w}x{h}", "-pixel_format", src,
                     "-framerate", str(rate), "-i"]
             expected = ff(*args, "-", *raw, "-", data=data)
-            compare(expected, averaged, ("422 row averages", label))
-            compare(ff("-cpuflags", "0", *args, "-", *raw, "-", data=data), expected,
-                    ("422 scalar oracle", label))
+            scalar = ff("-cpuflags", "0", *args, "-", *raw, "-", data=data)
+            if src == "yvyu422":
+                # Each FFmpeg scaler must treat YVYU exactly like its planar
+                # equivalent. Scalar and SIMD bicubic kernels round differently.
+                planar = raw_reference(w, h, "yuv422p", "yuv420p", streams["yuv422p"])
+                compare(expected, planar, ("YVYU planar scaler", label))
+                planar_args = ["-f", "rawvideo", "-s", f"{w}x{h}", "-pix_fmt", "yuv422p", "-i", "-"]
+                plain = ff("-cpuflags", "0", *planar_args, *raw, "-", data=streams["yuv422p"])
+                compare(scalar, plain, ("YVYU scalar planar scaler", label))
+            else:
+                compare(expected, averaged, ("422 row averages", label))
+                compare(scalar, expected, ("422 scalar oracle", label))
             check(len(expected) == 3*size, ("camera frame count", label))
             compare(run(bmpeg, *args, "pipe:0", *raw, "pipe:1", data=data), expected, ("420 pipe", label))
             Path("camera.422").write_bytes(data)
