@@ -235,6 +235,7 @@ bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:dur
 bmpeg -i one.mp4 -i music.wav -filter_complex "[0:v]hflip[v];[0:a][1:a]amix=inputs=2:duration=first[a]" -map "[v]" -map "[a]" scored.mp4
 bmpeg -i silent.mp4 -f lavfi -i anullsrc=r=48000:cl=stereo -shortest -c:v copy -c:a aac quiet.mp4
 bmpeg -f lavfi -i testsrc2=s=640x360:d=5 -f lavfi -i sine=440:r=48000:d=5 -c:a aac test.mp4
+bmpeg -f lavfi -i 'aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1' tone.wav
 ```
 
 A list of files joins them without a graph. With `-c copy` nothing is encoded again:
@@ -273,7 +274,7 @@ bmpeg -i one.wav -i two.wav -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1[a]" -m
 bmpeg -i talk.mp4 -i music.wav -filter_complex "[1:a]volume=0.2[m];[0:a][m]amix=inputs=2[a]" -map "[a]" talk.m4a
 ```
 
-Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. The sound sources `sine` and `anullsrc` work in the same two places. bmpeg writes their sound to a temporary WAV file next to the output and removes it afterwards. A source without `d` needs `-t`, `-to` or `-shortest`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
+Every branch can use the filters of `-vf` and `-af`. Graphs add `split`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`, `xfade`, `acrossfade` and `amix`. The sources `color`, `nullsrc`, `smptebars`, `testsrc` and `testsrc2` can start a branch, or be an input as in `-f lavfi -i testsrc2=s=640x360:d=2`. The sound sources `sine`, `anullsrc` and `aevalsrc` work in the same two places. bmpeg writes their sound to a temporary WAV file next to the output and removes it afterwards. A source without `d` needs `-t`, `-to` or `-shortest`. `xfade` knows every transition of FFmpeg, and `custom` with `expr`. `nullsink` and `anullsink` end a branch that no output needs. Joined clips need the same picture size, sample rate and channel count. Use `-ss`, `-t` and `-to` before each input, or after the inputs to cut the result. An output `-ss` between two pictures starts at the exact time, where FFmpeg rounds to the frame grid. Pictures need even sizes of at least 16. Pictures held in memory are limited to 1 GiB.
 
 To convert to limited range, use `-vf scale=out_range=tv -pix_fmt yuv420p`. The scaler reads the input range from stream metadata and preceding filters. Use `in_range=pc` to override missing or incorrect metadata for full-range samples.
 
