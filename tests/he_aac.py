@@ -644,11 +644,22 @@ def copy_sound(work, source, name, extra=()):
     return 2
 
 
+def matroska(work, source, name, form):
+    """Keep the AAC packets, including their original signaling, beside H.264 B pictures."""
+    path = Path(work, "film.mkv")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25:duration=0.4", "-i", source,
+           "-c:v", "libx264", "-bf", "2", "-pix_fmt", "yuv420p", "-c:a", "copy", path)
+    compare(work, path, ("Matroska", name), ["-vn"], form=form)
+    return 1
+
+
 def mp4(work):
     """The ways in which an MP4 file says that it holds HE-AAC, or does not say it."""
     count = 0
     for rate, channels, seed in ((22050, 2, 4000), (24000, 1, 4001)):
         source = make(work, rate, channels, seed, stereo=Stereo(4100) if channels == 1 else None)
+        count += matroska(work, source, ("ADTS", channels), (2, 2 * rate))
+        count += matroska(work, Path(work, "core.aac"), ("AAC-LC", channels), (channels, rate))
         count += copy_sound(work, source, ("ADTS", channels))
         count += copy_sound(work, source, ("tagged ADTS", channels), ["-metadata", "title=HE-AAC"])
         low, high = bits(RATES.index(rate), 4), bits(RATES.index(2 * rate), 4)
@@ -666,6 +677,8 @@ def mp4(work):
         }
         for name, (config, out, heard) in ways.items():
             path = boxed(source, Path(work, "he.m4a"), config)
+            if name in ("silent", "note", "a rate in full", "type 5" if channels == 2 else "type 29"):
+                count += matroska(work, path, (name, channels), (heard, out))
             if name == "note":
                 mp4_source = Path(work, "he.mp4")
                 mp4_source.write_bytes(path.read_bytes())
@@ -726,6 +739,7 @@ def main():
         for rate, seed in ((22050, 2200), (24000, 2201)):
             compare(work, surround(work, rate, seed), f"5.1 at {rate} Hz", form=(6, 2 * rate))
             count += 1
+        count += matroska(work, surround(work, 24000, 2201), "5.1", (6, 48000))
         count += copy_sound(work, surround(work, 24000, 2201), "ADTS 5.1")
         count += copy_sound(work, make(work, 48000, 2, 802), "ADTS 96 kHz")
         source = gaps(work, 22050, 2, 2300)
