@@ -3,6 +3,7 @@ import math
 import os
 import platform
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -137,6 +138,45 @@ def inputs():
         run(bmpeg, *raw, *opts, "-i", "-", *raw, "-", data=data, bad=True)
 
 
+def ten_bit():
+    ten, eight = "yuv420p10le", "yuv420p"
+    raw = ["-f", "rawvideo"]
+    for w, h in [(96, 64), (17, 13), (3, 3)]:
+        # Two independently rounded chroma planes. An odd stride cycles through
+        # all 1024 codes including all four low-bit patterns and clipping at 255.
+        samples = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
+        codes = [(i * 197 + 11) % 1024 for i in range(3 * samples)]
+        words = struct.pack(f"<{len(codes)}H", *codes)
+        narrow = bytes(v % 256 for v in codes)
+        for src, dst, data in [(ten, ten, words), (eight, ten, narrow), (ten, eight, words)]:
+            front = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", src, "-i"]
+            back = ["-pix_fmt", dst, *raw]
+            label = (w, h, src, dst)
+            ref = ff(*front, "-", *back, "-", data=data)
+            if src == dst:
+                compare(ref, words, ("oracle passthrough", label))
+                compare(run(bmpeg, *front, "pipe:0", *raw, "pipe:1", data=data), words, ("implicit", label))
+            compare(run(bmpeg, *front, "-", *back, "-", data=data), ref, ("pipe", label))
+            Path("ten.in").write_bytes(data)
+            run(bmpeg, "-y", *front, "ten.in", *back, "ten.out")
+            compare(Path("ten.out").read_bytes(), ref, ("file", label))
+            size = samples * (2 if dst == ten else 1)
+            compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
+                    ref[:size], ("one frame", label))
+        args = [*raw, "-s", f"{w}x{h}", "-pix_fmt", ten, "-i", "-", *raw, "-"]
+        for partial in (b"", words[:1], words[:2*samples-1], words[:2*samples+1], words[:-1]):
+            oracle = subprocess.run(["ffmpeg", "-v", "error", *args], input=partial, capture_output=True, timeout=45)
+            got = subprocess.run([bmpeg, *args], input=partial, capture_output=True, timeout=45)
+            check((got.returncode, got.stdout, bool(got.stderr)) ==
+                  (oracle.returncode, oracle.stdout, bool(oracle.stderr)), ("short ten", w, len(partial), got.stderr))
+    for size in ["0x2", "4097x2", "2x4097", "18446744073709551616x2"]:
+        run(bmpeg, *raw, "-pix_fmt", ten, "-s", size, "-i", "-", *raw, "-", data=words, bad=True)
+    for opts in (["-vf", "hflip"], ["-pix_fmt", "rgb24"]):
+        run(bmpeg, *raw, "-pix_fmt", ten, "-s", "3x3", "-i", "-", *opts, *raw, "-", data=words, bad=True)
+    run(bmpeg, *raw, "-pix_fmt", ten, "-s", "3x3", "-i", "-", *raw, "short-ten.yuv", data=words[:33], bad=True)
+    check(not Path("short-ten.yuv").exists(), "truncated first ten-bit frame left an output")
+
+
 def image_outputs():
     for codec in ("mjpeg", "png", "bmp"):
         args = ["-i", "film.mp4", "-frames:v", "3", "-c:v", codec, "-f", "image2pipe"]
@@ -195,6 +235,7 @@ with tempfile.TemporaryDirectory() as folder:
     os.chdir(folder)
     outputs()
     inputs()
+    ten_bit()
     image_outputs()
     image_inputs()
     graph()
