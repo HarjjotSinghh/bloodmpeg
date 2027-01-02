@@ -94,7 +94,7 @@ def verify(binary, folder):
                               env=ENV, capture_output=True, timeout=10)
 
     url = f"srt://127.0.0.1:{port()}"
-    for args in (["-i", url, "-c", "copy", folder / "in.mp4"],
+    for args in (["-i", url + "?mode=listener", "-c", "copy", folder / "in.mp4"],
                  ["-i", path, "-c", "copy", "-f", "flv", url]):
         result = subprocess.run([binary, *args], env=ENV, capture_output=True, timeout=5)
         assert result.returncode == 1 and b"network: srt" in result.stderr, result
