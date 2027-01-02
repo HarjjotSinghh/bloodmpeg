@@ -192,38 +192,33 @@ def p010_fixture(w, h):
     return bytes(planar), bytes(packed)
 
 
-def p010_odd_reference(w, h, planar):
-    # FFmpeg 9.1's direct odd-size pack disagrees with its own unpacker.
-    # Extend only the luma plane to even dimensions. The two chroma planes
-    # already have exactly the right size, so every UV word stays in the test.
-    width, height = w + w % 2, h + h % 2
-    stride = width * 2
-    frame = w * h * 2 + width * height
-    padded = bytearray()
-    for start in range(0, len(planar), frame):
-        for y in range(h):
-            row = start + y * w * 2
-            padded.extend(planar[row:row+w*2])
-            padded.extend(bytes(stride - w * 2))
-        padded.extend(bytes((height - h) * stride))
-        padded.extend(planar[start+w*h*2:start+frame])
-    packed = ff("-f", "rawvideo", "-video_size", f"{width}x{height}", "-pixel_format", "yuv420p10le",
-                "-i", "-", "-pix_fmt", "p010le", "-f", "rawvideo", "-", data=padded)
-    assert len(packed) == len(padded)
-    result = bytearray()
-    step = width * height * 3
-    for start in range(0, len(packed), step):
-        for y in range(h):
-            row = start + y * stride
-            result.extend(packed[row:row+w*2])
-        result.extend(packed[start+height*stride:start+step])
-    return bytes(result)
+def raw_reference(w, h, src, dst, data):
+    return ff("-f", "rawvideo", "-video_size", f"{w}x{h}", "-pixel_format", src, "-i", "-",
+              "-pix_fmt", dst, "-f", "rawvideo", "-", data=data)
+
+
+def check_p010_loss(w, h, planar, expected, ref):
+    # FFmpeg 9.1 zeroes the last U and V word of every chroma row when
+    # packing 17x12, 17x13, 3x3 and 3x2. Odd height alone is unaffected.
+    # Check the entire direct output, including the exact lost words. A
+    # corrected FFmpeg instead takes the ordinary equality branch below.
+    assert w % 2 == 1
+    frame = len(expected) // 3
+    stride = 4 * ((w + 1) // 2)
+    lost = bytearray(expected)
+    for start in range(0, len(expected), frame):
+        for end in range(start + 2*w*h + stride, start + frame + 1, stride):
+            lost[end-4:end] = bytes(4)
+    compare(ref, lost, ("FFmpeg 9.1 P010 right edge", w, h))
+    decoded = raw_reference(w, h, "p010le", "yuv420p10le", ref)
+    check(decoded != planar, ("expected FFmpeg chroma loss", w, h))
+    print(f"FFmpeg P010 packing loses the last UV pair at {w}x{h}. bmpeg preserves it.")
 
 
 def p010():
     ten, semi = "yuv420p10le", "p010le"
     raw = ["-f", "rawvideo"]
-    for w, h in [(96, 64), (17, 13), (3, 3)]:
+    for w, h in [(96, 64), (17, 12), (16, 13), (17, 13), (3, 3), (3, 2), (2, 3)]:
         planar, packed = p010_fixture(w, h)
         frame = len(packed) // 3
         for src, dst, data, expected in [(semi, semi, packed, packed), (ten, semi, planar, packed),
@@ -231,17 +226,22 @@ def p010():
             label = (w, h, src, dst)
             front = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", src, "-i"]
             back = ["-pix_fmt", dst, *raw]
-            if dst == semi and src == ten and (w % 2 or h % 2):
-                ref = p010_odd_reference(w, h, data)
+            ref = raw_reference(w, h, src, dst, data)
+            got = run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data)
+            compare(got, expected, ("P010 samples", label))
+            if dst == semi and src == ten:
+                reverse = [*raw, "-s", f"{w}x{h}", "-pix_fmt", semi, "-i", "-", "-pix_fmt", ten, *raw, "-"]
+                compare(run(bmpeg, *reverse, data=got), planar, ("P010 round trip", label))
+                compare(ff(*reverse, data=got), planar, ("P010 FFmpeg unpack", label))
+            if dst == semi and src == ten and ref != expected:
+                check_p010_loss(w, h, planar, expected, ref)
             else:
-                ref = ff(*front, "-", *back, "-", data=data)
-            compare(ref, expected, ("P010 oracle", label))
-            compare(run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data), ref, ("pipes", label))
+                compare(got, ref, ("P010 direct FFmpeg", label))
             Path("p010.in").write_bytes(data)
             run(bmpeg, "-y", *front, "p010.in", *back, "p010.out")
-            compare(Path("p010.out").read_bytes(), ref, ("file", label))
+            compare(Path("p010.out").read_bytes(), expected, ("file", label))
             compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
-                    ref[:frame], ("first P010 frame", label))
+                    expected[:frame], ("first P010 frame", label))
         args = [*raw, "-s", f"{w}x{h}", "-pix_fmt", semi, "-i", "-", *raw, "-"]
         padded = bytearray(packed)
         padded[::2] = bytes(x | 63 for x in padded[::2])
