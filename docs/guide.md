@@ -356,11 +356,12 @@ bmpeg -f rawvideo -pix_fmt bgr24 -s 640x480 -r 30 -i pipe:0 out.mp4
 bmpeg -i talk.mp4 -f rawvideo -pix_fmt rgb24 -s 640x360 pipe:1
 bmpeg -framerate 25 -f image2pipe -c:v png -i pipe:0 slides.mp4
 bmpeg -i talk.mp4 -r 1 -f image2pipe -c:v mjpeg pipe:1
+bmpeg -f image2pipe -c:v bmp -framerate 10 -i pipe:0 -c:v ppm -f image2pipe pipe:1
 ```
 
 The 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
 
-You can copy 10-bit raw frames or convert between planar `yuv420p10le` and interleaved `p010le` without losing samples. Use `yuv420p10le` to convert to or from 8-bit `yuv420p`. These conversions keep the original dimensions and accept files or pipes. Filters require 8-bit input.
+You can copy 10-bit raw frames or convert between planar `yuv420p10le` and interleaved `p010le` without losing samples. Both layouts convert to and from 8-bit `yuv420p`. You can also convert directly between `p010le` and `nv12`. These conversions keep the original dimensions and accept files or pipes. Filters require 8-bit input.
 
 ```sh
 bmpeg -f rawvideo -pix_fmt p010le -s 1920x1080 -i camera.yuv -pix_fmt yuv420p10le -f rawvideo planar.yuv
