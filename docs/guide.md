@@ -359,7 +359,7 @@ bmpeg -i talk.mp4 -r 1 -f image2pipe -c:v mjpeg pipe:1
 bmpeg -f image2pipe -c:v bmp -framerate 10 -i pipe:0 -c:v ppm -f image2pipe pipe:1
 ```
 
-The 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
+The 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. You can also copy packed camera frames in `yuyv422` and `uyvy422`, swap their byte order or convert to and from planar `yuv422p`. An odd-width packed row still uses four bytes for its last pair. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
 
 You can copy 10-bit raw frames or convert between planar `yuv420p10le` and interleaved `p010le` without losing samples. Both layouts convert to and from 8-bit `yuv420p`. You can also convert directly between `p010le` and `nv12`. These conversions keep the original dimensions and accept files or pipes. Filters require 8-bit input.
 
