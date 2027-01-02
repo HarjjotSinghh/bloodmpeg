@@ -357,7 +357,13 @@ bmpeg -framerate 25 -f image2pipe -c:v png -i pipe:0 slides.mp4
 bmpeg -i talk.mp4 -r 1 -f image2pipe -c:v mjpeg pipe:1
 ```
 
-The formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p and nv12. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
+The 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
+
+You can copy 10-bit raw frames or convert between planar `yuv420p10le` and interleaved `p010le` without losing samples. Use `yuv420p10le` to convert to or from 8-bit `yuv420p`. These conversions keep the original dimensions and accept files or pipes. Filters require 8-bit input.
+
+```sh
+bmpeg -f rawvideo -pix_fmt p010le -s 1920x1080 -i camera.yuv -pix_fmt yuv420p10le -f rawvideo planar.yuv
+```
 
 HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory. Use `-hls_segment_type fmp4` for fragmented MP4 segments, `-hls_playlist_type vod` for a finished playlist, or `-hls_list_size N` to keep only the last segments in it. Serve those files with a separate HTTP server. Segments start at IDR pictures, so use a regular keyframe interval close to `-hls_time` (1–60 seconds, default 2). An unexpectedly long keyframe gap can exceed the published target duration and stop the stream. Each segment is limited to 64 MiB, with up to 100,000 segments. MPEG-TS and HLS stop with the video. Fragmented MP4 keeps the full audio track. They can leave partial output if a later frame fails.
 
