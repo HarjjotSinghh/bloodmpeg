@@ -450,10 +450,64 @@ def capture_422():
     for src in ("yuyv422", "uyvy422"):
         args = [*raw, "-s", "16x16", "-pix_fmt", src, "-i", "-"]
         data = capture_fixture(16, 16)[src]
-        for opts in (["-vf", "hflip"], ["-pix_fmt", "yuv420p"], ["-pix_fmt", "rgb24"]):
+        for opts in (["-vf", "hflip"], ["-pix_fmt", "nv12"], ["-pix_fmt", "rgb24"]):
             run(bmpeg, *args, *opts, *raw, "-", data=data, bad=True)
-        run(bmpeg, *args, "-c:v", "libx264", "capture.mp4", data=data, bad=True)
+        run(bmpeg, *args, "-vf", "hflip", "-c:v", "libx264", "capture.mp4", data=data, bad=True)
+        run(bmpeg, *args, "-c:v", "ffv1", "capture.mkv", data=data, bad=True)
+        for w, h in [(17, 16), (16, 17)]:
+            odd = [*raw, "-s", f"{w}x{h}", "-pix_fmt", src, "-i", "-"]
+            frame = capture_fixture(w, h)[src]
+            run(bmpeg, *odd, "-pix_fmt", "yuv420p", *raw, "-", data=frame, bad=True)
+            run(bmpeg, *odd, "-c:v", "libx264", "-qp", "0", "odd.mp4", data=frame, bad=True)
         run(bmpeg, "-i", "film.mp4", "-pix_fmt", src, *raw, "-", bad=True)
+
+
+def capture_average(w, h, planar):
+    # FFmpeg uses a two-row box filter for packed camera input, whereas
+    # converting planar 422 directly to 420 uses a wider vertical kernel.
+    out = bytearray()
+    pixels = w*h
+    stride = w//2
+    for start in range(0, len(planar), 2*pixels):
+        out.extend(planar[start:start+pixels])
+        for plane in (start+pixels, start+pixels+pixels//2):
+            for row in range(0, h, 2):
+                first = plane + row*stride
+                out.extend((a+b+1)//2 for a, b in zip(planar[first:first+stride],
+                                                     planar[first+stride:first+w]))
+    return out
+
+
+def capture_video():
+    raw = ["-pix_fmt", "yuv420p", "-f", "rawvideo"]
+    for w, h, rate in [(18, 18, 25), (96, 64, 30), (640, 360, 30)]:
+        streams = capture_fixture(w, h)
+        averaged = capture_average(w, h, streams["yuv422p"])
+        size = w*h*3//2
+        for src in ("yuyv422", "uyvy422"):
+            data = streams[src]
+            label = (src, w, h, rate)
+            args = ["-f", "rawvideo", "-video_size", f"{w}x{h}", "-pixel_format", src,
+                    "-framerate", str(rate), "-i"]
+            expected = ff(*args, "-", *raw, "-", data=data)
+            compare(expected, averaged, ("422 row averages", label))
+            compare(ff("-cpuflags", "0", *args, "-", *raw, "-", data=data), expected,
+                    ("422 scalar oracle", label))
+            check(len(expected) == 3*size, ("camera frame count", label))
+            compare(run(bmpeg, *args, "pipe:0", *raw, "pipe:1", data=data), expected, ("420 pipe", label))
+            Path("camera.422").write_bytes(data)
+            run(bmpeg, "-y", *args, "camera.422", "-frames:v", "2", *raw, "camera.420")
+            compare(Path("camera.420").read_bytes(), expected[:2*size], ("420 file", label))
+            for source, frames in [("pipe:0", 2), ("camera.422", 3)]:
+                limit = ["-frames:v", str(frames)] if frames == 2 else []
+                path = "camera-lossless.mp4"
+                run(bmpeg, "-y", *args, source, *limit, "-c:v", "libx264", "-qp", "0",
+                    "-pix_fmt", "yuv420p", path, data=data if frames == 2 else None)
+                count(path, frames, f"{rate}/1")
+                info = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                           "stream=codec_name,width,height,pix_fmt", "-of", "csv=p=0", path)
+                check(info.strip() == f"h264,{w},{h},yuv420p".encode(), (label, info))
+                compare(ff("-i", path, *raw, "-"), expected[:frames*size], ("camera MP4", label, source))
 
 
 def image_outputs():
@@ -644,6 +698,7 @@ with tempfile.TemporaryDirectory() as folder:
     nv_camera()
     camera_p010()
     capture_422()
+    capture_video()
     image_outputs()
     image_inputs()
     bmp_inputs()
