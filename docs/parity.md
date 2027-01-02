@@ -16,7 +16,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | MKV with H.264, HEVC, AAC, Opus, MP3 and FLAC | done | `mkv_codecs.py`, `mkv_keep.py`, `mkv_sound.py` | Attachments are kept. H.264 when no encoder is named |
 | MKV with several tracks, chapters and tags | done | `mkv_subtitles.py`, `mkv_codecs.py` | `-map 0` keeps every track, MKV to MKV only. `-ss` after an MKV input with B-frames keeps the keyframe at that very time, where FFmpeg starts with the next one (`-i f.mkv -ss 1 -c copy`: 50 pictures against 25) |
 | MOV input and output | partial | `mov.py`, `mov_output.py`, `mp4_tracks.py`, `mjpeg.py`, `prores.py` | Files of any size, with tags, covers, chapters and rotation. H.264 or MJPEG output. The comment tag is written, `mov_finish.py` |
-| MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out. 5.1 Opus files are not read |
+| MP3, Opus, FLAC and AC-3 in MP4 | done | `mp4_tracks.py`, `ac3.py` | Copied in and out |
 | MPEG-TS output | done | `e2e.py` streaming | |
 | MPEG-TS input | done | `ts_input.py`, `large_ts.py` | Files of any size and stdin. Time stamps that go back are refused |
 | HEVC, MP2, AC-3 and E-AC-3 in MPEG-TS | partial | `ts_input.py`, `large_ts.py` | MP2 and AC-3 also go to MP4 |
@@ -74,7 +74,7 @@ One row per FFmpeg feature. `done` means the named test compares the result with
 | AAC-LC decoding | done | `e2e.py` aac, `long_audio.py`, `audio_formats.py` | Up to 7.1 with downmix |
 | AAC-LC encoding | partial | `e2e.py` encode_audio, `audio_formats.py` | Up to 8 channels. Raw ADTS cannot carry 2.1, quad or 6.1 |
 | WAV, RF64 and FLAC of any length | done | `long_audio.py` | Any sample coding, up to 8 channels |
-| MP3 and Opus | done | `audio_expansion.py` | Through C libraries |
+| MP3 and Opus | done | `audio_expansion.py`, `mp3_decode.py`, `opus_decode.py` | Decoding is native and at most 1 step of 65,536 from FFmpeg. Encoding goes through C libraries. MP3 in MPEG-TS is not read |
 | 24-bit, 32-bit and float WAV, 24-bit FLAC, 5.1 | done | `audio_formats.py` | 32-bit samples become 24-bit in FLAC |
 | HE-AAC v1 and v2 decoding | partial | `he_aac.py` | Tested with generated streams only. Not in MKV. No copy to MP4 or M4A |
 | AC-3 and E-AC-3 decoding | partial | `ac3.py` | Up to 256 MiB. E-AC-3 with spectral extension, without 7.1 extension streams, enhanced coupling or adaptive hybrid transform |

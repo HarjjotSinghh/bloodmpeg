@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds a small driver in a private directory and runs the mp3 package against the installed
-# mpg123 and LAME: exact lengths, sound quality, foreign files, damage and missing libraries.
+# Builds a small driver in a private directory and runs the mp3 package against the installed LAME:
+# exact lengths, sound quality, foreign files, damage, and decoding where LAME is missing.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 f=$(mktemp -d "${TMPDIR:-/tmp}/bmpeg-mp3.XXXXXXXX")
@@ -10,14 +10,15 @@ root=$(cd "$here/.." && pwd)
 
 # workspace DIR: copies of the packages and the driver.
 workspace() {
-    mkdir -p "$1/codec" "$1/sound" "$1/mp3" "$1/.blood"
+    mkdir -p "$1/codec" "$1/sound" "$1/mp2dec" "$1/mp3dec" "$1/mp3" "$1/.blood"
     cp -R "$here/src" "$here/c" "$here/package.blood" "$1/mp3/"
     cp -R "$root/sound/src" "$root/sound/package.blood" "$1/sound/"
-    rm -f "$1/sound/src/"*_tests.blood
+    for p in mp2dec mp3dec; do cp -R "$root/$p/src" "$root/$p/package.blood" "$1/$p/"; done
+    rm -f "$1/sound/src/"*_tests.blood "$1/mp2dec/src/"*_tests.blood "$1/mp3dec/src/"*_tests.blood
     cp "$here/tests/codec.blood.in" "$1/codec/codec.blood"
     [ ! -d "$root/.blood/pkgs" ] || cp -R "$root/.blood/pkgs" "$1/.blood/"
     [ ! -f "$root/package.lock" ] || cp "$root/package.lock" "$1/"
-    echo 'Workspace { toolchain: "0.0.21", members: ["sound", "mp3", "codec"] }' > "$1/workspace.blood"
+    echo 'Workspace { toolchain: "0.0.21", members: ["sound", "mp2dec", "mp3dec", "mp3", "codec"] }' > "$1/workspace.blood"
     echo 'Package { name: "codec", entry: "codec.main", deps: [Dep { name: "sound" }, Dep { name: "mp3", allow_ffi: true }] }' \
         > "$1/codec/package.blood"
 }

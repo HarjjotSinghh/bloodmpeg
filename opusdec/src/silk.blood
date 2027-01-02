@@ -1,0 +1,252 @@
+namespace opusdec
+
+/// The samples that are kept of the frames before: the longest lag of 288, two for the pitch filter, and 16
+/// for the prediction, rounded up.
+const KEPT: u64 = 322
+/// The most samples of a SILK frame of 20 ms.
+const FRAME: u64 = 320
+
+/// One channel of the SILK layer.
+struct Voice {
+    track: Track
+    lsf: [i64; 16]
+    has_lsf: bool
+    /// The sound before and after it is cut to -1 to 1: `KEPT` old samples and the new frame.
+    raw: Vec<f32>
+    cut: Vec<f32>
+    /// What the prediction leaves. Only for work inside a frame.
+    rest: Vec<f32>
+}
+
+/// The SILK layer: one or two channels at 8, 12 or 16 kHz.
+struct Silk {
+    middle: Voice
+    side: Voice
+    channels: u64
+    /// The stereo weights of the last frame, in 1/8192.
+    weights: [i64; 2]
+    /// The last frame had no side.
+    skipped: bool
+    /// The middle and the side of a frame, behind the last two samples and the last one of the frame before.
+    m: Vec<f32>
+    s: Vec<f32>
+    /// The sound of a packet: up to 960 samples for the left and then for the right channel.
+    sound: Vec<f32>
+}
+
+fn voice_new() -> Voice {
+    Voice {
+        track: track_new(), lsf: [0; 16], has_lsf: false, raw: Vec.filled<f32>(KEPT + FRAME, 0.0)
+        cut: Vec.filled<f32>(KEPT + FRAME, 0.0), rest: Vec.filled<f32>(KEPT + FRAME, 0.0)
+    }
+}
+
+fn Voice.reset(mut v: Voice) {
+    v.track = track_new()
+    v.has_lsf = false
+    std.slice.fill(mut v.raw, 0.0)
+    std.slice.fill(mut v.cut, 0.0)
+}
+
+fn silk_new() -> Silk {
+    Silk {
+        middle: voice_new(), side: voice_new(), channels: 0, weights: [0; 2], skipped: false
+        m: Vec.filled<f32>(FRAME + 2, 0.0), s: Vec.filled<f32>(FRAME + 1, 0.0), sound: Vec.filled<f32>(1920, 0.0)
+    }
+}
+
+/// Forgets all frames so far.
+fn Silk.reset(mut s: Silk) {
+    s.middle.reset()
+    s.channels = 0
+    std.slice.fill(mut s.m, 0.0)
+    s.reset_side()
+}
+
+fn Silk.reset_side(mut s: Silk) {
+    s.side.reset()
+    s.weights = [0; 2]
+    s.skipped = false
+    std.slice.fill(mut s.s, 0.0)
+}
+
+/// Makes the pulses into what the filters start from, with the signs of the noise.
+@overflow(wrap)
+fn excite(f: Speech, count: u64, mut out: [f32]) {
+    let high: i64 = if f.high { 1 } else { 0 }
+    let offset = if f.kind == 2 { 8 + 17 * high } else { 25 + 35 * high }
+    let seed = f.seed
+    for i in 0..count {
+        let p = f.pulses[i]
+        let v = p * 256 + offset
+        if p > 0 { v -= 20 } else if p < 0 { v += 20 }
+        seed = 907633515 + seed * 196314165
+        out[i] = (if seed >= 0x8000_0000 { -v } else { v }).to_f32() / 8388608.0
+        seed += p.to_u32()
+    }
+}
+
+/// Makes the sound of a frame of `parts` times `size` samples and puts it into `out` from `to` on.
+fn Voice.speak(mut v: Voice, f: Speech, wide: bool, size: u64, parts: u64, mut out: [f32], to: u64) {
+    let d: u64 = if wide { 16 } else { 10 }
+    let count = size * parts
+    let second = make_filter(f.lsf, d)
+    let first = second
+    let blend = f.blend < 4 && v.has_lsf
+    if blend {
+        let mixed: [i64; 16] = [0; 16]
+        for i in 0..d { mixed[i] = v.lsf[i] + (f.blend * (f.lsf[i] - v.lsf[i]) >> 2) }
+        first = make_filter(mixed, d)
+    }
+    v.lsf = f.lsf
+    v.has_lsf = true
+    let start: [f32; 320] = [0.0; 320]
+    excite(f, count, mut start)
+    for k in 0..parts {
+        let at = KEPT + k * size
+        let gain = f.gains[k].to_f32() / 65536.0
+        let a = if k < 2 { first } else { second }
+        if f.kind == 2 {
+            // Behind a change of the filter the samples from before it count as those of an old frame.
+            let changed = k >= 2 && blend
+            let old = if changed { KEPT + 2 * size } else { KEPT }
+            v.look_back(at, f.lags[k] + 2, old, a, if changed { 1.0 } else { f.scale } / gain, 1.0 / gain)
+            let from = at + 2 - f.lags[k]
+            for i in 0..size {
+                let sum = start[k * size + i]
+                for m in 0u64..5 { sum += v.rest[from + i - m] * f.taps[k * 5 + m] }
+                v.rest[at + i] = sum
+            }
+        } else { for i in 0..size { v.rest[at + i] = start[k * size + i] } }
+        for i in at..at + size {
+            let sample = gain * v.rest[i] + predict(v.raw, i, a)
+            v.raw[i] = sample
+            v.cut[i] = std.f32.clamp(sample, -1.0, 1.0)
+        }
+    }
+    for i in 0..count { out[to + i] = v.cut[KEPT + i] }
+    std.slice.copy_within<f32>(mut v.raw, 0, count, KEPT)
+    std.slice.copy_within<f32>(mut v.cut, 0, count, KEPT)
+}
+
+/// Computes what the filter `a` leaves of the `count` samples before `at`: of the cut sound for those
+/// before `old`, times `scale`, and of the raw sound for the others, times `by`.
+fn Voice.look_back(mut v: Voice, at: u64, count: u64, old: u64, a: [f32; 16], scale: f32, by: f32) {
+    for i in at - count..at {
+        v.rest[i] = if i < old { std.f32.clamp(v.cut[i] - predict(v.cut, i, a), -1.0, 1.0) * scale } else {
+            (v.raw[i] - predict(v.raw, i, a)) * by
+        }
+    }
+}
+
+/// Reads the stereo weights: RFC 6716, section 4.2.7.1.
+fn read_weights(mut r: Range) -> [i64; 2] {
+    let both = r.pick(STEREO_JOINT, 0, 8)
+    let a = r.pick(UNIFORM_3, 0, 8) + 3 * (both / 5)
+    let a_part = r.value_of(UNIFORM_5, 0)
+    let b = r.pick(UNIFORM_3, 0, 8) + 3 * (both % 5)
+    let b_part = r.value_of(UNIFORM_5, 0)
+    let first = weight(a, a_part)
+    let second = weight(b, b_part)
+    [first - second, second]
+}
+
+fn weight(i: u64, part: i64) -> i64 {
+    let here = STEREO_WEIGHTS[i].to_i64()
+    here + ((STEREO_WEIGHTS[i + 1].to_i64() - here) * 6554 >> 16) * (2 * part + 1)
+}
+
+const ONLY_MIDDLE: [u8; 2] = [64, 0]
+
+/// Reads which frames have speech, and passes over the spare copies of frames before. Gives the flags of the
+/// middle in bits 0 to 2 and those of the side from bit 4 on.
+fn read_start(mut r: Range, rate: u64, parts: u64, frames: u64, channels: u64) -> u64 {
+    let active: u64 = 0
+    let spare: [u64; 2] = [0; 2]
+    for c in 0..channels {
+        for i in 0..frames { if r.bit(1) { active = active | 1u64 << 4 * c + i } }
+        if r.bit(1) { spare[c] = 1 }
+    }
+    for c in 0..channels {
+        if spare[c] == 0 || frames == 1 { continue }
+        spare[c] = if frames == 2 { r.pick(SPARE_2, 0, 8) } else { r.pick(SPARE_3, 0, 8) } + 1
+    }
+    if spare[0] | spare[1] == 0 { return active }
+    let f = speech_new()
+    let tracks = [track_new(), track_new()]
+    for i in 0..frames {
+        for c in 0..channels {
+            if spare[c] >> i & 1 == 0 { continue }
+            if channels == 2 && c == 0 {
+                read_weights(mut r)
+                if spare[1] >> i & 1 == 0 { r.pick(ONLY_MIDDLE, 0, 8) }
+            }
+            let follows = i > 0 && spare[c] >> i - 1 & 1 == 1
+            if !follows { tracks[c] = track_new() }
+            tracks[c].read(mut r, rate, parts, true, if follows { .Frame } else { .None }, mut f)
+        }
+    }
+    active
+}
+
+/// Decodes the SILK part of a frame of 10, 20, 40 or 60 `ms` into `sound`, at `rate` samples a second. A
+/// change of the rate resets nothing, as in FFmpeg. With one output, only the middle of a stereo frame is made,
+/// and with two, both get the sound of a frame with one channel.
+fn Silk.frame(mut s: Silk, mut r: Range, rate: u64, ms: u64, channels: u64, outputs: u64) {
+    if channels > s.channels { s.reset_side() }
+    s.channels = channels
+    let frames = if ms > 20 { ms / 20 } else { 1 }
+    let parts: u64 = if ms == 10 { 2 } else { 4 }
+    let size = rate / 200
+    let count = size * parts
+    let active = read_start(mut r, rate, parts, frames, channels)
+    let f = speech_new()
+    for i in 0..frames {
+        let weights: [i64; 2] = [0; 2]
+        let only = false
+        let side_active = active >> 4 + i & 1 == 1
+        if channels == 2 {
+            weights = read_weights(mut r)
+            only = !side_active && r.pick(ONLY_MIDDLE, 0, 8) == 1
+        }
+        s.middle.track.read(mut r, rate, parts, active >> i & 1 == 1, if i > 0 { .Frame } else { .None }, mut f)
+        s.middle.speak(f, rate == 16000, size, parts, mut s.m, 2)
+        if channels == 2 {
+            if only {
+                // The last sample of the side goes too, as in FFmpeg.
+                std.slice.fill(mut s.s, 0.0)
+            } else {
+                if s.skipped { s.side.reset() }
+                let after: After = if i == 0 { .None } else if s.skipped { .Gap } else { .Frame }
+                s.side.track.read(mut r, rate, parts, side_active, after, mut f)
+                s.side.speak(f, rate == 16000, size, parts, mut s.s, 1)
+            }
+            s.skipped = only
+        }
+        if channels == 2 && outputs == 2 {
+            s.spread(i * count, count, rate / 125, weights)
+        } else {
+            for k in 0..outputs { for j in 0..count { s.sound[k * 960 + i * count + j] = s.m[j] } }
+        }
+        s.s[0] = s.s[count]
+        s.weights = weights
+        s.m[0] = s.m[count]
+        s.m[1] = s.m[count + 1]
+    }
+}
+
+/// Makes left and right of the middle and the side. The weights change in the first `fade` samples.
+fn Silk.spread(mut s: Silk, to: u64, count: u64, fade: u64, weights: [i64; 2]) {
+    let a = s.weights[0].to_f32() / 8192.0
+    let b = s.weights[1].to_f32() / 8192.0
+    let a_step = (weights[0] - s.weights[0]).to_f32() / 8192.0 / fade.to_f32()
+    let b_step = (weights[1] - s.weights[1]).to_f32() / 8192.0 / fade.to_f32()
+    for j in 0..count {
+        let part = std.num.min(j, fade).to_f32()
+        let smooth = (s.m[j] + 2.0 * s.m[j + 1] + s.m[j + 2]) * 0.25
+        let middle = s.m[j + 1]
+        let side = s.s[j] + (a + part * a_step) * smooth + (b + part * b_step) * middle
+        s.sound[to + j] = std.f32.clamp(middle + side, -1.0, 1.0)
+        s.sound[960 + to + j] = std.f32.clamp(middle - side, -1.0, 1.0)
+    }
+}

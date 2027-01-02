@@ -1,0 +1,529 @@
+namespace opusdec
+
+/// The table of codeword counts: up to 15 lines or pulses, and then up to 199 of the other.
+const COUNT_ROWS: u64 = 16
+const COUNT_COLUMNS: u64 = 200
+/// 2^14 times 2^(i / 8).
+const EXP_8: [i64; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+/// How little pulses are spread, by setting.
+const SPREADS: [f32; 4] = [0.0, 15.0, 10.0, 5.0]
+/// A bit for each of four short blocks becomes one for each pair, and back.
+const MERGE: [u8; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+const UNMERGE: [u8; 16] = [0, 3, 12, 15, 48, 51, 60, 63, 192, 195, 204, 207, 240, 243, 252, 255]
+
+/// Reads the shapes of the bands: vectors of length 1.
+struct Shape {
+    /// How many ways there are to put pulses on lines, for the recursion of RFC 6716, section 4.3.4.2.
+    counts: Vec<u32>
+    /// The bits left in the frame, in 1/8 bit.
+    left: i64
+    /// The state of the noise.
+    seed: u32
+    spread: u64
+    band: u64
+    joined: u64
+    /// The size of the frame.
+    size: i64
+    /// The shapes of the bands so far, which later bands without pulses are filled from. Two channels.
+    past: Vec<f32>
+}
+
+@overflow(wrap)
+fn shape_new() -> Shape {
+    let counts = Vec.filled<u32>(COUNT_ROWS * COUNT_COLUMNS, 0)
+    // The largest entries do not fit. No band and number of pulses that a frame can have needs them.
+    for k in 1..COUNT_COLUMNS {
+        counts[COUNT_COLUMNS + k] = 1
+        for n in 2..COUNT_ROWS {
+            let at = n * COUNT_COLUMNS + k
+            counts[at] = if k == 1 { 1 } else {
+                counts[at - COUNT_COLUMNS] + counts[at - 1] + counts[at - COUNT_COLUMNS - 1]
+            }
+        }
+    }
+    Shape {
+        counts: move counts, left: 0, seed: 0, spread: 0, band: 0, joined: 0, size: 0
+        past: Vec.filled<f32>(1920, 0.0)
+    }
+}
+
+/// The next noise value.
+@overflow(wrap)
+fn next_noise(seed: u32) -> u32 { 1664525 * seed + 1013904223 }
+
+@inline(always)
+fn mul_15(a: i64, b: i64) -> i64 { a * b + 16384 >> 15 }
+
+/// cos(pi x / 32768) in 1/32768, by the whole numbers of the specification.
+fn whole_cos(x: i64) -> i64 {
+    let t = x * x + 4096 >> 13
+    1 + 32767 - t + mul_15(t, mul_15(t, mul_15(-626, t) + 8277) - 7651)
+}
+
+/// The logarithm of s / c in 1/2048.
+fn log_tan(s: i64, c: i64) -> i64 {
+    let ls = bit_length(s.to_u32())
+    let lc = bit_length(c.to_u32())
+    let s = s << 15 - ls
+    let c = c << 15 - lc
+    (ls - lc) * 2048 + mul_15(s, mul_15(s, -2597) + 7932) - mul_15(c, mul_15(c, -2597) + 7932)
+}
+
+/// Sums and differences of neighbours, `step` apart.
+fn haar(mut x: [f32], n: u64, step: u64) {
+    for i in 0..step {
+        for j in 0..n / 2 {
+            let a = 0.70710678 * x[step * 2 * j + i]
+            let b = 0.70710678 * x[step * (2 * j + 1) + i]
+            x[step * 2 * j + i] = a + b
+            x[step * (2 * j + 1) + i] = a - b
+        }
+    }
+}
+
+/// Puts the lines of each of `blocks` blocks together, or takes them apart again with `back`.
+fn reorder(mut x: [f32], at: u64, n: u64, blocks: u64, turned: bool, back: bool) {
+    let t: [f32; 176] = [0.0; 176]
+    for i in 0..blocks {
+        let to = if turned { HADAMARD[blocks - 2 + i].to_u64() } else { i }
+        for j in 0..n {
+            if back { t[j * blocks + i] = x[at + to * n + j] } else { t[to * n + j] = x[at + j * blocks + i] }
+        }
+    }
+    for i in 0..n * blocks { x[at + i] = t[i] }
+}
+
+/// Turns pairs of lines that are `step` apart, there and back.
+fn rotate(mut x: [f32], step: u64, c: f32, s: f32) {
+    let n = x.len()
+    for i in 0..n - step { turn_pair(mut x, i, step, c, s) }
+    if n <= 2 * step { return }
+    let i = n - 2 * step
+    while i > 0 {
+        i -= 1
+        turn_pair(mut x, i, step, c, s)
+    }
+}
+
+@inline(always)
+fn turn_pair(mut x: [f32], i: u64, step: u64, c: f32, s: f32) {
+    let a = x[i]
+    let b = x[i + step]
+    x[i + step] = c * b + s * a
+    x[i] = c * a - s * b
+}
+
+/// Spreads the pulses over the lines around them.
+fn spread_pulses(mut x: [f32], at: u64, n: u64, blocks: u64, pulses: u64, spread: u64) {
+    if 2 * pulses >= n || spread == 0 { return }
+    let gain = n.to_f32() / (n.to_f32() + SPREADS[spread] * pulses.to_f32())
+    let angle = (0.5 * gain * gain).to_f64() * PI / 2.0
+    let c = std.f64.cos(angle).to_f32()
+    let s = std.f64.sin(angle).to_f32()
+    let step: u64 = 0
+    if n >= 8 * blocks {
+        step = 1
+        while (step * step + step) * blocks + (blocks >> 2) < n { step += 1 }
+    }
+    let size = n / blocks
+    for i in 0..blocks {
+        if step > 0 { rotate(mut x[at + i * size..at + (i + 1) * size], step, s, c) }
+        rotate(mut x[at + i * size..at + (i + 1) * size], 1, c, s)
+    }
+}
+
+/// Makes the length of the lines `gain`.
+fn set_length(mut x: [f32], gain: f32) {
+    let n = x.len()
+    let sum: f32 = 1e-15
+    for i in 0..n { sum += x[i] * x[i] }
+    let by = gain / std.f32.sqrt(sum)
+    for i in 0..n { x[i] = x[i] * by }
+}
+
+@inline(always)
+fn Shape.ways(s: Shape, n: u64, k: u64) -> u32 {
+    s.counts[if n < k { n * COUNT_COLUMNS + k } else { k * COUNT_COLUMNS + n }]
+}
+
+/// Reads where `pulses` pulses are on the lines `x`. Gives a bit for each of `blocks` blocks that has some.
+@overflow(wrap)
+fn Shape.pulses(
+    s: Shape, mut r: Range, mut x: [f32], pulses: u64, blocks: u64, gain: f32
+) -> u64 {
+    let n = x.len()
+    let index = r.even(s.ways(n, pulses) + s.ways(n, pulses + 1))
+    let k = pulses
+    let energy: f32 = 0.0
+    for j in 0..n {
+        // All lines after the last pulse are zero.
+        if k == 0 {
+            x[j] = 0.0
+            continue
+        }
+        let rest = n - j
+        let half = s.ways(rest, k + 1)
+        let negative = index >= half
+        if negative { index -= half }
+        let before = k
+        let v = s.ways(rest, k)
+        while v > index {
+            k -= 1
+            v = s.ways(rest, k)
+        }
+        index -= v
+        let size = (before - k).to_f32()
+        energy += size * size
+        x[j] = if negative { -size } else { size }
+    }
+    let size = n / blocks
+    let some: u64 = 0
+    for b in 0..blocks {
+        for j in 0..size { if x[b * size + j] != 0.0 { some = some | 1 << b } }
+    }
+    let by = gain / std.f32.sqrt(energy)
+    for j in 0..n { x[j] = x[j] * by }
+    spread_pulses(mut x, 0, n, blocks, pulses, s.spread)
+    some
+}
+
+/// How a band is split in two halves or into the middle and the side.
+struct Split {
+    mid: f32
+    side: f32
+    /// How many bits more the first part gets.
+    more: i64
+    /// The angle between both, from 0 to 16384.
+    angle: i64
+    cost: i64
+    /// The side has the opposite sign.
+    opposite: bool
+}
+
+/// The number of steps for the angle, and 1 for no angle at all.
+fn Shape.angle_steps(s: Shape, n: i64, bits: i64, size: i64, stereo: bool) -> i64 {
+    if stereo && s.band >= s.joined { return 1 }
+    let most = WIDTH_BITS[s.band].to_i64() + size * 8
+    let pair = stereo && n == 2
+    let offset = (most >> 1) - if pair { 16 } else { 4 }
+    let parts = 2 * n - if pair { 2 } else { 1 }
+    let b = std.num.min(std.num.min((bits + parts * offset) / parts, bits - most - 32), 64)
+    if b < 4 { return 1 }
+    (EXP_8[(b & 7).to_u64()] >> 14 - (b >> 3)) + 1 >> 1 << 1
+}
+
+/// Reads the angle. Its steps are equally likely, or their chances form a triangle or have a step.
+fn read_angle(mut r: Range, steps: i64, n: i64, before: u64, stereo: bool) -> i64 {
+    if stereo && n > 2 {
+        let half = steps / 2
+        let total = (3 * (half + 1) + half).to_u32()
+        let at = r.peek(total).to_i64()
+        let edge = 3 * (half + 1)
+        if at < edge {
+            let v = at / 3
+            r.take((3 * v).to_u32(), (3 * v + 3).to_u32(), total)
+            return v
+        }
+        r.take(at.to_u32(), (at + 1).to_u32(), total)
+        return half + 1 + at - edge
+    }
+    if before > 1 || stereo { return r.even((steps + 1).to_u32()).to_i64() }
+    let half = steps >> 1
+    let total = (half + 1) * (half + 1)
+    let at = r.peek(total.to_u32()).to_i64()
+    if at < half * (half + 1) >> 1 {
+        let v = whole_root(8 * at + 1) - 1 >> 1
+        let low = v * (v + 1) >> 1
+        r.take(low.to_u32(), (low + v + 1).to_u32(), total.to_u32())
+        return v
+    }
+    let v = 2 * (steps + 1) - whole_root(8 * (total - at - 1) + 1) >> 1
+    let low = total - ((steps + 1 - v) * (steps + 2 - v) >> 1)
+    r.take(low.to_u32(), (low + steps + 1 - v).to_u32(), total.to_u32())
+    v
+}
+
+/// The square root of a small number, rounded down.
+fn whole_root(v: i64) -> i64 {
+    let root = std.f64.sqrt(v.to_f64()).to_i64()
+    if root * root > v { root - 1 } else { root }
+}
+
+/// Reads how a band of `n` lines is split. Takes the cost out of `bits` and blocks without energy out of `fill`.
+fn Shape.split(
+    s: Shape, mut r: Range, n: u64, mut bits: i64, blocks: u64, before: u64, size: i64, stereo: bool, mut fill: u64
+) -> Split {
+    let n = n.to_i64()
+    let start = r.used_8()
+    let steps = s.angle_steps(n, bits, size, stereo)
+    let t = Split { mid: 0.0, side: 0.0, more: 0, angle: 0, cost: 0, opposite: false }
+    if steps != 1 { t.angle = read_angle(mut r, steps, n, before, stereo) * 16384 / steps } else if stereo {
+        t.opposite = bits > 16 && s.left > 16 && r.bit(2)
+    }
+    t.cost = r.used_8() - start
+    bits -= t.cost
+    let all = (1u64 << blocks) - 1
+    if t.angle == 0 {
+        t.mid = 32767.0 / 32768.0
+        t.more = -16384
+        fill = fill & all
+    } else if t.angle == 16384 {
+        t.side = 32767.0 / 32768.0
+        t.more = 16384
+        fill = fill & all << blocks
+    } else {
+        let mid = whole_cos(t.angle)
+        let side = whole_cos(16384 - t.angle)
+        t.mid = mid.to_f32() / 32768.0
+        t.side = side.to_f32() / 32768.0
+        t.more = mul_15(n - 1 << 7, log_tan(side, mid))
+    }
+    t
+}
+
+/// How many bits the second part of a band gets more when the first one left some: `took` is what that
+/// one had and really used.
+@inline(always)
+fn left_over(given: i64, used: i64, sure: bool) -> i64 {
+    let rest = given - used
+    if rest > 24 && !sure { rest - 24 } else { 0 }
+}
+
+/// Reads the shape of `n` lines from `at` on with `bits` bits, in halves when there are too many. Without
+/// bits the lines come from `low`, or are noise. Gives a bit for each of `blocks` blocks that is not empty.
+fn Shape.lines(
+    mut s: Shape, mut r: Range, mut x: [f32], at: u64, n: u64, bits: i64, blocks: u64, low: [f32], size: i64
+    gain: f32, fill: u64
+) -> u64 {
+    let row = CACHE_INDEX[(size + 1).to_u64() * 21 + s.band].to_u64()
+    let count = CACHE_BITS[row].to_u64()
+    if size == -1 || bits <= CACHE_BITS[row + count].to_i64() + 12 || n <= 2 {
+        return s.few_lines(mut r, mut x, at, n, bits, blocks, low, gain, fill, row)
+    }
+    let half = n / 2
+    let bits = bits
+    let fill = if blocks == 1 { fill & 1 | fill << 1 } else { fill }
+    let part = (blocks + 1) / 2
+    let size = size - 1
+    let t = s.split(mut r, half, mut bits, part, blocks, size, false, mut fill)
+    let more = t.more
+    if blocks > 1 && t.angle & 0x3fff != 0 {
+        if t.angle > 8192 { more -= more >> 4 - size } else {
+            more = std.num.min(more + (half.to_i64() << 3 >> 5 - size), 0)
+        }
+    }
+    let mid = std.num.max(std.num.min((bits - more) / 2, bits), 0)
+    let side = bits - mid
+    s.left -= t.cost
+    let start = s.left
+    let high: [f32] = if low.len() > 0 { low[half..] } else { low }
+    let shift = blocks / 2
+    if mid >= side {
+        let a = s.lines(mut r, mut x, at, half, mid, part, low, size, gain * t.mid, fill)
+        side += left_over(mid, start - s.left, t.angle == 0)
+        return a | s.lines(mut r, mut x, at + half, half, side, part, high, size, gain * t.side, fill >> part) << shift
+    }
+    let b = s.lines(mut r, mut x, at + half, half, side, part, high, size, gain * t.side, fill >> part)
+    mid += left_over(side, start - s.left, t.angle == 16384)
+    b << shift | s.lines(mut r, mut x, at, half, mid, part, low, size, gain * t.mid, fill)
+}
+
+/// The number of pulses that comes closest to `bits`.
+fn pulses_for(row: u64, bits: i64) -> u64 {
+    let low: u64 = 0
+    let high = CACHE_BITS[row].to_u64()
+    let want = bits - 1
+    for i in 0u64..6 {
+        let middle = low + high + 1 >> 1
+        if CACHE_BITS[row + middle].to_i64() >= want { high = middle } else { low = middle }
+    }
+    let below: i64 = if low > 0 { CACHE_BITS[row + low].to_i64() } else { -1 }
+    if want - below <= CACHE_BITS[row + high].to_i64() - want { low } else { high }
+}
+
+/// The part of `lines` that does not split any more.
+@overflow(wrap)
+fn Shape.few_lines(
+    mut s: Shape, mut r: Range, mut x: [f32], at: u64, n: u64, bits: i64, blocks: u64, low: [f32], gain: f32
+    fill: u64, row: u64
+) -> u64 {
+    let p = pulses_for(row, bits)
+    let cost = if p > 0 { CACHE_BITS[row + p].to_i64() + 1 } else { 0 }
+    while s.left < cost && p > 0 {
+        p -= 1
+        cost = if p > 0 { CACHE_BITS[row + p].to_i64() + 1 } else { 0 }
+    }
+    s.left -= cost
+    if p > 0 {
+        let pulses = if p < 8 { p } else { 8 + (p & 7) << (p >> 3) - 1 }
+        return s.pulses(mut r, mut x[at..at + n], pulses, blocks, gain)
+    }
+    let all = (1u64 << blocks) - 1
+    let fill = fill & all
+    if fill == 0 {
+        for j in 0..n { x[at + j] = 0.0 }
+        return 0
+    }
+    for j in 0..n {
+        s.seed = next_noise(s.seed)
+        x[at + j] = if low.len() == 0 { (s.seed.to_i32() >> 20).to_f32() } else {
+            low[j] + if s.seed & 0x8000 != 0 { 0.00390625 } else { -0.00390625 }
+        }
+    }
+    set_length(mut x[at..at + n], gain)
+    if low.len() == 0 { all } else { fill }
+}
+
+/// A band of one line has only a sign.
+fn Shape.sign(mut s: Shape, mut r: Range) -> f32 {
+    if s.left < 8 { return 1.0 }
+    s.left -= 8
+    if r.bits(1) == 1 { -1.0 } else { 1.0 }
+}
+
+/// A band of one channel: where its lines are, how long they get and what they may be filled from.
+struct Band {
+    at: u64
+    n: u64
+    blocks: u64
+    /// Where the lines to fill it with start in `past`.
+    low: Option<u64>
+    /// Where `past` keeps this band.
+    keep: Option<u64>
+    gain: f32
+    /// The change between time and frequency resolution.
+    change: i64
+}
+
+/// Reads the shape of one band. `fill` has a bit for each block that `low` has something in, and the
+/// result one for each block that the band has something in.
+fn Shape.one(mut s: Shape, mut r: Range, mut x: [f32], b: Band, bits: i64, fill: u64) -> u64 {
+    if b.n == 1 {
+        x[b.at] = s.sign(mut r)
+        if b.keep is .Some(to) { s.past[to] = x[b.at] }
+        return 1
+    }
+    let low: [f32; 176] = [0.0; 176]
+    let count: u64 = 0
+    if b.low is .Some(from) {
+        count = b.n
+        for i in 0..count { low[i] = s.past[from + i] }
+    }
+    let merges: u64 = if b.change > 0 { b.change.to_u64() } else { 0 }
+    let fill = fill
+    for k in 0..merges {
+        if count > 0 { haar(mut low, b.n >> k, 1u64 << k) }
+        fill = (MERGE[fill & 15] | MERGE[fill >> 4 & 15] << 2).to_u64()
+    }
+    let blocks = b.blocks >> merges
+    let size = b.n / b.blocks << merges
+    let splits: u64 = 0
+    let change = b.change
+    while size & 1 == 0 && change < 0 {
+        if count > 0 { haar(mut low, size, blocks) }
+        fill = fill | fill << blocks
+        blocks = blocks * 2
+        size = size / 2
+        splits += 1
+        change += 1
+    }
+    let turned = b.blocks == 1
+    let sorted = blocks > 1
+    if sorted && count > 0 { reorder(mut low, 0, size >> merges, blocks << merges, turned, false) }
+    let some = s.lines(mut r, mut x, b.at, b.n, bits, blocks, low[0..count], s.size, b.gain, fill)
+    if sorted { reorder(mut x, b.at, size >> merges, blocks << merges, turned, true) }
+    for k in 0..splits {
+        blocks = blocks / 2
+        size = size * 2
+        some = some | some >> blocks
+        haar(mut x[b.at..], size, blocks)
+    }
+    for k in 0..merges {
+        some = UNMERGE[some & 15].to_u64()
+        haar(mut x[b.at..], b.n >> k, 1u64 << k)
+    }
+    if b.keep is .Some(to) {
+        let by = std.f32.sqrt(b.n.to_f32())
+        for i in 0..b.n { s.past[to + i] = by * x[b.at + i] }
+    }
+    some & (1u64 << (blocks << merges)) - 1
+}
+
+/// Reads the shape of a band of two channels as their middle and their side. `b` is the band of the left
+/// channel, and the right one is 960 lines behind.
+fn Shape.two(mut s: Shape, mut r: Range, mut x: [f32], b: Band, bits: i64, fill: u64) -> u64 {
+    let right = b.at + 960
+    if b.n == 1 {
+        x[b.at] = s.sign(mut r)
+        x[right] = s.sign(mut r)
+        if b.keep is .Some(to) { s.past[to] = x[b.at] }
+        return 1
+    }
+    let both = fill
+    let bits = bits
+    let fill = fill
+    let t = s.split(mut r, b.n, mut bits, b.blocks, b.blocks, s.size, true, mut fill)
+    let other = Band { at: right, n: b.n, blocks: b.blocks, low: .None, keep: .None, gain: t.side, change: b.change }
+    let some: u64 = 0
+    if b.n == 2 {
+        // The side is the middle turned by a quarter, so that it takes only a sign.
+        let cost: i64 = if t.angle != 0 && t.angle != 16384 { 8 } else { 0 }
+        s.left -= t.cost + cost
+        let sign: f32 = if cost > 0 && r.bits(1) == 1 { -1.0 } else { 1.0 }
+        let first = if t.angle > 8192 { right } else { b.at }
+        let second = if t.angle > 8192 { b.at } else { right }
+        let main = Band { at: first, n: 2, blocks: b.blocks, low: b.low, keep: b.keep, gain: 1.0, change: b.change }
+        some = s.one(mut r, mut x, main, bits - cost, both)
+        x[second] = -sign * x[first + 1]
+        x[second + 1] = sign * x[first]
+        for i in 0u64..2 {
+            let mid = x[b.at + i] * t.mid
+            let side = x[right + i] * t.side
+            x[b.at + i] = mid - side
+            x[right + i] = mid + side
+        }
+    } else {
+        let mid = std.num.max(std.num.min((bits - t.more) / 2, bits), 0)
+        let side = bits - mid
+        s.left -= t.cost
+        let start = s.left
+        let rest = fill >> b.blocks
+        if mid >= side {
+            some = s.one(mut r, mut x, b, mid, fill)
+            side += left_over(mid, start - s.left, t.angle == 0)
+            some = some | s.one(mut r, mut x, other, side, rest)
+        } else {
+            some = s.one(mut r, mut x, other, side, rest)
+            mid += left_over(side, start - s.left, t.angle == 16384)
+            some = some | s.one(mut r, mut x, b, mid, fill)
+        }
+        apart(mut x, b.at, right, b.n, t.mid)
+    }
+    if t.opposite { for i in 0..b.n { x[right + i] = -x[right + i] } }
+    some
+}
+
+/// Turns the middle, of length 1, and the side into left and right, both of length 1.
+fn apart(mut x: [f32], left: u64, right: u64, n: u64, mid: f32) {
+    let cross: f32 = 0.0
+    let energy: f32 = 0.0
+    for i in 0..n {
+        cross += x[left + i] * x[right + i]
+        energy += x[right + i] * x[right + i]
+    }
+    cross = cross * mid
+    let l = mid * mid + energy - 2.0 * cross
+    let r = mid * mid + energy + 2.0 * cross
+    if l < 6e-4 || r < 6e-4 {
+        for i in 0..n { x[right + i] = x[left + i] }
+        return
+    }
+    let l = 1.0 / std.f32.sqrt(l)
+    let r = 1.0 / std.f32.sqrt(r)
+    for i in 0..n {
+        let a = mid * x[left + i]
+        let b = x[right + i]
+        x[left + i] = l * (a - b)
+        x[right + i] = r * (a + b)
+    }
+}

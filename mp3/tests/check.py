@@ -159,5 +159,7 @@ for seed in range(1, 40):
 print("ok: damaged files")
 
 refused("MP3 encoding needs LAME", "encode", source, bad, 0, program=codec_none)
-refused("MP3 decoding needs mpg123", "decode", coded, bad, program=codec_none)
-print("ok: missing libraries are reported")
+code, said = run(codec_none, "decode", coded, bad)
+ok("decode", coded, result)
+assert code == 0 and read(bad) == read(result), (code, said)
+print("ok: without LAME files are still decoded, and encoding says what is missing")

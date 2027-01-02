@@ -1,0 +1,189 @@
+namespace mp3dec
+
+const PI: f64 = 3.14159265358979323846
+
+/// The factors that take the aliases between neighbouring subbands out, from ISO 11172-3, table B.9.
+const ALIAS: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+
+/// The tables of the inverse transform from 18 frequency lines to 18 samples in each of 32 subbands.
+struct Hybrid {
+    alias_keep: [f32; 8]
+    alias_cross: [f32; 8]
+    /// The 18 point transform, cos((2n + 1)(2k + 1) pi / 72), by k in rows of n.
+    long: [f32; 324]
+    /// The 6 point transform, cos((2n + 1)(2k + 1) pi / 24).
+    short: [f32; 36]
+    /// Windows for eight neighbouring subbands: by kind, then 36 samples, then subbands. The upside-down
+    /// samples of the odd subbands are part of them, for both halves. The last four have the window of a
+    /// long block in the first two subbands, for mixed blocks.
+    windows: Vec<f32>
+    /// 1 or -1 for the odd samples of eight subbands.
+    signs: [f32; 8]
+    /// The window over the 12 samples of a short block.
+    short_window: [f32; 12]
+}
+
+fn hybrid_new() -> Hybrid {
+    let h = Hybrid {
+        alias_keep: [0.0; 8], alias_cross: [0.0; 8], long: [0.0; 324], short: [0.0; 36]
+        windows: Vec.with_capacity<f32>(8 * 36 * 8), signs: [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+        short_window: [0.0; 12]
+    }
+    for i in 0u64..12 { h.short_window[i] = std.f64.sin(PI / 12.0 * (i.to_f64() + 0.5)).to_f32() }
+    for i in 0u64..8 {
+        let root = std.f64.sqrt(1.0 + ALIAS[i] * ALIAS[i])
+        h.alias_keep[i] = (1.0 / root).to_f32()
+        h.alias_cross[i] = (ALIAS[i] / root).to_f32()
+    }
+    for k in 0u64..18 {
+        for n in 0u64..18 { h.long[k * 18 + n] = std.f64.cos(((2 * n + 1) * (2 * k + 1)).to_f64() * PI / 72.0).to_f32() }
+    }
+    for k in 0u64..6 {
+        for n in 0u64..6 { h.short[k * 6 + n] = std.f64.cos(((2 * n + 1) * (2 * k + 1)).to_f64() * PI / 24.0).to_f32() }
+    }
+    for kind in 0u64..8 {
+        for i in 0u64..36 {
+            for band in 0u64..8 {
+                let v = window_at(if kind >= 4 && band < 2 { LONG } else { kind & 3 }, i)
+                h.windows.push(if i & 1 == 1 && band & 1 == 1 { -v } else { v }.to_f32())
+            }
+        }
+    }
+    move h
+}
+
+/// The window over 36 samples of a long block, a start block (1) or a stop block (3).
+fn window_at(kind: u64, i: u64) -> f64 {
+    let long = std.f64.sin(PI / 36.0 * (i.to_f64() + 0.5))
+    let j = if kind == 3 { 35 - i } else { i }
+    if (kind != 1 && kind != 3) || j < 18 { return long }
+    if j < 24 { return 1.0 }
+    if j < 30 { return std.f64.sin(PI / 12.0 * (j.to_f64() - 18.0 + 0.5)) }
+    0.0
+}
+
+/// Puts the lines of the short windows, which come one window after the other, next to each other.
+fn reorder(g: Granule, bands: u64, mut lines: [f32]) {
+    if g.kind != SHORT { return }
+    let copy: [f32; 576] = [0.0; 576]
+    let long = g.long_lines(bands)
+    for i in long..576 { copy[i] = lines[i] }
+    for s in (if long == 0 { 0u64 } else { 3 })..13 {
+        let from = SHORT_BANDS[bands][s] * 3
+        let wide = SHORT_BANDS[bands][s + 1] - SHORT_BANDS[bands][s]
+        for i in 0..wide {
+            for w in 0u64..3 { lines[from + i * 3 + w] = copy[from + w * wide + i] }
+        }
+    }
+}
+
+/// Takes the aliases out between the subbands of long blocks, of which the first `used` have sound.
+fn Hybrid.unalias(h: Hybrid, g: Granule, used: u64, mut lines: [f32]) {
+    let edges = if g.kind != SHORT { std.num.min(used, 31) } else if g.mixed { 1 } else { 0 }
+    for edge in 1..edges + 1 {
+        let at = edge * 18
+        for i in 0u64..8 {
+            let below = lines[at - 1 - i]
+            let above = lines[at + i]
+            lines[at - 1 - i] = below * h.alias_keep[i] - above * h.alias_cross[i]
+            lines[at + i] = above * h.alias_keep[i] + below * h.alias_cross[i]
+        }
+    }
+}
+
+@inline(always)
+fn row(v: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, at) }
+
+/// Turns the lines of all subbands into samples: `out` gets 18 rows of 32 subbands. `past` holds the
+/// second halves of the granule before, in the same order. Subbands from `used` on have no sound.
+fn Hybrid.transform(h: Hybrid, g: Granule, used: u64, lines: [f32], mut past: [f32], mut out: [f32]) {
+    for group in 0u64..4 {
+        let from = group * 8
+        if from >= used {
+            for n in 0u64..18 {
+                std.simd.f32x8.store_slice(row(past, n * 32 + from), mut out, n * 32 + from)
+                std.simd.f32x8.store_slice(std.simd.f32x8.splat(0.0), mut past, n * 32 + from)
+            }
+            continue
+        }
+        // The same line of eight subbands side by side.
+        let x: [f32; 144] = [0.0; 144]
+        for band in 0u64..8 {
+            for k in 0u64..18 { x[k * 8 + band] = lines[(from + band) * 18 + k] }
+        }
+        let mixed = g.mixed && group == 0
+        if g.kind != SHORT {
+            h.long_group(if mixed { g.kind + 4 } else { g.kind }, x, from, mut past, mut out)
+        } else if mixed {
+            h.mixed_group(x, mut past, mut out)
+        } else {
+            h.short_group(x, from, mut past, mut out)
+        }
+    }
+}
+
+/// Eight subbands with long blocks.
+fn Hybrid.long_group(h: Hybrid, kind: u64, x: [f32; 144], from: u64, mut past: [f32], mut out: [f32]) {
+    let y: [f32; 144] = [0.0; 144]
+    for n in 0u64..18 {
+        let sum = std.simd.f32x8.mul(row(x, 0), std.simd.f32x8.splat(h.long[n]))
+        for k in 1u64..18 { sum = std.simd.f32x8.fma(row(x, k * 8), std.simd.f32x8.splat(h.long[k * 18 + n]), sum) }
+        std.simd.f32x8.store_slice(sum, mut y, n * 8)
+    }
+    let windows = h.windows.view_of()[kind * 288..kind * 288 + 288]
+    for n in 0u64..18 {
+        let at = n * 32 + from
+        // The 36 samples are the 18 of the transform, mirrored around both ends.
+        let first = if n < 9 { row(y, (9 + n) * 8) } else { std.simd.f32x8.neg(row(y, (26 - n) * 8)) }
+        let second = std.simd.f32x8.neg(row(y, if n < 9 { (8 - n) * 8 } else { (n - 9) * 8 }))
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(first, row(windows, n * 8), row(past, at)), mut out, at)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(second, row(windows, (18 + n) * 8)), mut past, at)
+    }
+}
+
+/// Eight subbands with three short blocks each.
+fn Hybrid.short_group(h: Hybrid, x: [f32; 144], from: u64, mut past: [f32], mut out: [f32]) {
+    let z: [f32; 288] = [0.0; 288]
+    for w in 0u64..3 {
+        let y: [f32; 48] = [0.0; 48]
+        for n in 0u64..6 {
+            let sum = std.simd.f32x8.splat(0.0)
+            for k in 0u64..6 { sum = std.simd.f32x8.fma(row(x, (k * 3 + w) * 8), std.simd.f32x8.splat(h.short[k * 6 + n]), sum) }
+            std.simd.f32x8.store_slice(sum, mut y, n * 8)
+        }
+        for i in 0u64..12 {
+            let v = if i < 3 { row(y, (3 + i) * 8) } else { std.simd.f32x8.neg(row(y, if i < 9 { (8 - i) * 8 } else { (i - 9) * 8 })) }
+            let at = (6 + w * 6 + i) * 8
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, std.simd.f32x8.splat(h.short_window[i]), row(z, at)), mut z, at)
+        }
+    }
+    let signs = std.simd.f32x8.from_array(h.signs)
+    for n in 0u64..18 {
+        let at = n * 32 + from
+        let first = row(z, n * 8)
+        let second = row(z, (18 + n) * 8)
+        if n & 1 == 1 {
+            first = std.simd.f32x8.mul(first, signs)
+            second = std.simd.f32x8.mul(second, signs)
+        }
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(first, row(past, at)), mut out, at)
+        std.simd.f32x8.store_slice(second, mut past, at)
+    }
+}
+
+/// The lowest eight subbands of a mixed block: the first two are long, the others short.
+fn Hybrid.mixed_group(h: Hybrid, x: [f32; 144], mut past: [f32], mut out: [f32]) {
+    let past_long: [f32; 576] = [0.0; 576]
+    for n in 0u64..18 {
+        for i in 0u64..2 { past_long[n * 32 + i] = past[n * 32 + i] }
+    }
+    let out_long: [f32; 576] = [0.0; 576]
+    h.long_group(LONG, x, 0, mut past_long, mut out_long)
+    h.short_group(x, 0, mut past, mut out)
+    for n in 0u64..18 {
+        for i in 0u64..2 {
+            past[n * 32 + i] = past_long[n * 32 + i]
+            out[n * 32 + i] = out_long[n * 32 + i]
+        }
+    }
+}

@@ -1,0 +1,347 @@
+namespace opusdec
+
+/// The samples that are kept behind each channel for the comb filter, which looks back 1024 at most.
+const PAST: u64 = 1088
+/// The most samples of a CELT frame.
+const LONGEST: u64 = 960
+/// The three taps of the comb filter in the middle and on each side, by kind.
+const COMBS: [f32; 9] = [
+    0.3066406250, 0.2170410156, 0.1296386719, 0.4638671875, 0.2680664062, 0.0, 0.7998046875, 0.1000976562, 0.0
+]
+
+/// The comb filter that brings out the pitch.
+struct Comb {
+    period: u64
+    gain: f32
+    kind: u64
+}
+
+const NO_COMB: Comb = Comb { period: 0, gain: 0.0, kind: 0 }
+
+/// The state of the CELT layer, for one or two channels.
+struct Celt {
+    /// The energies of the 21 bands, 1 for 6 dB, of the left and then the right channel. Then those of the
+    /// two frames before.
+    energy: [f32; 42]
+    before: [f32; 42]
+    older: [f32; 42]
+    /// The second halves of the last blocks, `LAP` for each channel.
+    over: Vec<f32>
+    /// `PAST` old samples and the new frame, for each channel.
+    sound: Vec<f32>
+    /// The state of the filter that undoes the emphasis of high frequencies.
+    emphasis: [f32; 2]
+    comb: Comb
+    comb_old: Comb
+    shape: Shape
+    wave: Wave
+    /// The frequency lines of the left and then the right channel.
+    lines: Vec<f32>
+}
+
+fn celt_new() -> Celt {
+    let c = Celt {
+        energy: [0.0; 42], before: [0.0; 42], older: [0.0; 42], over: Vec.filled<f32>(2 * LAP, 0.0)
+        sound: Vec.filled<f32>(2 * (PAST + LONGEST), 0.0), emphasis: [0.0; 2], comb: NO_COMB, comb_old: NO_COMB
+        shape: shape_new(), wave: wave_new(), lines: Vec.filled<f32>(2 * LONGEST, 0.0)
+    }
+    c.reset()
+    move c
+}
+
+/// Forgets all frames so far.
+fn Celt.reset(mut c: Celt) {
+    c.energy = [0.0; 42]
+    c.before = [SILENT; 42]
+    c.older = [SILENT; 42]
+    std.slice.fill(mut c.over, 0.0)
+    std.slice.fill(mut c.sound, 0.0)
+    c.emphasis = [0.0; 2]
+    c.comb = NO_COMB
+    c.comb_old = NO_COMB
+    c.shape.seed = 0
+}
+
+fn read_comb(mut r: Range, total: i64) -> Comb {
+    let octave = r.even(6).to_u64()
+    let period = (16u64 << octave) + r.bits(4 + octave).to_u64() - 1
+    let gain = 0.09375 * (r.bits(3) + 1).to_f32()
+    let kind = if r.used() + 2 <= total { r.pick(TAPS, 0, 2) } else { 0 }
+    Comb { period: std.num.max(period, 15), gain, kind }
+}
+
+/// Reads how each band trades time for frequency resolution.
+fn read_changes(mut r: Range, p: Plan) -> [i64; 21] {
+    let changes: [i64; 21] = [0; 21]
+    let cost: u32 = if p.short { 2 } else { 4 }
+    let choice: i64 = if p.size > 0 && r.used() + cost.to_i64() + 1 <= p.total { 1 } else { 0 }
+    let now: u64 = 0
+    let some: u64 = 0
+    for i in p.start..p.end {
+        if r.used() + cost.to_i64() <= p.total - choice {
+            if r.bit(cost) { now = 1 - now }
+            some = some | now
+        }
+        changes[i] = now.to_i64()
+        cost = if p.short { 4 } else { 5 }
+    }
+    let row = p.size * 8 + if p.short { 4 } else { 0 }
+    if choice == 1 && TIME_CHANGE[row + some] != TIME_CHANGE[row + 2 + some] && r.bit(1) { row += 2 }
+    for i in p.start..p.end { changes[i] = TIME_CHANGE[row + changes[i].to_u64()].to_i64() }
+    changes
+}
+
+/// Decodes a frame from `r`, whose `size` bytes it may use, into `out`: 120 << `size_log` samples for each of
+/// `outputs` channels, the second one 960 behind the first. `channels` is what the frame has.
+fn Celt.frame(
+    mut c: Celt, mut r: Range, size: u64, channels: u64, outputs: u64, size_log: u64, start: u64, end: u64
+    mut out: [f32]
+) {
+    let p = Plan { total: size.to_i64() * 8, channels, size: size_log, start, end, short: false }
+    if channels == 1 { for i in 0u64..21 { c.energy[i] = std.f32.max(c.energy[i], c.energy[21 + i]) } }
+    let used = r.used()
+    let silent = used >= p.total || (used == 1 && r.bit(15))
+    if silent { r.total += p.total - r.used() }
+    let comb = NO_COMB
+    if start == 0 && r.used() + 16 <= p.total && r.bit(1) { comb = read_comb(mut r, p.total) }
+    p.short = p.size > 0 && r.used() + 3 <= p.total && r.bit(3)
+    read_energy(mut r, p, mut c.energy)
+    let changes = read_changes(mut r, p)
+    c.shape.spread = if r.used() + 4 <= p.total { r.pick(SPREAD, 0, 5) } else { 2 }
+    let most = most_bits(p)
+    let boosts: [i64; 21] = [0; 21]
+    let left = p.total << 3
+    read_boosts(mut r, p, most, mut boosts, mut left)
+    let trim: i64 = if r.used_8() + 48 <= left { r.pick(TRIM, 0, 7).to_i64() } else { 5 }
+    let bits = (p.total << 3) - r.used_8() - 1
+    let spare: i64 = if p.short && p.size >= 2 && bits >= (p.size.to_i64() + 2) << 3 { 8 } else { 0 }
+    let shared = share_bits(mut r, p, most, boosts, trim, bits - spare)
+    read_fine(mut r, p, shared.fine, mut c.energy)
+    let some = c.shapes(mut r, p, shared, changes, (p.total << 3) - spare)
+    let fill = spare > 0 && r.bits(1) == 1
+    read_last(mut r, p, shared.fine, shared.first, mut c.energy)
+    if fill { c.fill_gaps(p, shared.pulses, some) }
+    if silent { for i in start..end { for k in 0..channels { c.energy[k * 21 + i] = SILENT } } }
+    c.scale(p, silent)
+    c.join(p, outputs)
+    for k in 0..outputs { c.synthesis(p, k, comb, mut out) }
+    c.comb_old = if p.size > 0 { comb } else { c.comb }
+    c.comb = comb
+    c.remember(p)
+    c.shape.seed = r.range
+}
+
+/// Reads the shapes of all bands into `lines`. Gives for each band and channel a bit for each short block
+/// that has something in.
+fn Celt.shapes(mut c: Celt, mut r: Range, p: Plan, shared: Shared, changes: [i64; 21], total: i64) -> [u64; 42] {
+    let some: [u64; 42] = [0; 42]
+    let blocks = if p.short { 1u64 << p.size } else { 1 }
+    let base = BANDS[p.start].to_u64() << p.size
+    let last = p.channels - 1
+    let balance = shared.spare
+    let dual = shared.dual
+    let low: u64 = 0
+    let fresh = true
+    std.slice.fill(mut c.lines, 0.0)
+    c.shape.joined = shared.joined
+    c.shape.size = p.size.to_i64()
+    for i in p.start..p.end {
+        c.shape.band = i
+        let at = BANDS[i].to_u64() << p.size
+        let n = p.width(i)
+        let used = r.used_8()
+        if i != p.start { balance -= used }
+        c.shape.left = total - used - 1
+        let bits: i64 = 0
+        if i < shared.coded {
+            let share = balance / std.num.min(shared.coded - i, 3).to_i64()
+            bits = std.num.max(std.num.min(std.num.min(shared.pulses[i] + share, c.shape.left + 1), 16383), 0)
+        }
+        if (at >= base + n || i == p.start + 1) && (fresh || low == 0) { low = i }
+        if i == p.start + 1 { c.shape.widen_first(p, dual) }
+        let from: Option<u64> = .None
+        let fill = [(1u64 << blocks) - 1; 2]
+        if low > 0 && (c.shape.spread != 3 || blocks > 1 || changes[i] < 0) {
+            let lowest = BANDS[low].to_u64() << p.size
+            let start = if lowest > base + n { lowest - base - n } else { 0 }
+            from = .Some(start)
+            fill = gather(p, some, low, i, start + base, n)
+        }
+        if dual && i == shared.joined {
+            dual = false
+            for j in 0..at - base { c.shape.past[j] = 0.5 * (c.shape.past[j] + c.shape.past[960 + j]) }
+        }
+        let b = Band {
+            at, n, blocks, low: from, keep: if i + 1 == p.end { .None } else { .Some(at - base) }, gain: 1.0
+            change: changes[i]
+        }
+        if dual {
+            some[i] = c.shape.one(mut r, mut c.lines, b, bits / 2, fill[0])
+            b.at += 960
+            if b.low is .Some(v) { b.low = .Some(v + 960) }
+            if b.keep is .Some(v) { b.keep = .Some(v + 960) }
+            some[21 + i] = c.shape.one(mut r, mut c.lines, b, bits / 2, fill[1])
+        } else {
+            let both = fill[0] | fill[1]
+            some[i] = if p.channels == 2 { c.shape.two(mut r, mut c.lines, b, bits, both) } else {
+                c.shape.one(mut r, mut c.lines, b, bits, both)
+            }
+            some[21 * last + i] = some[i]
+        }
+        balance += shared.pulses[i] + used
+        fresh = bits > n.to_i64() << 3
+    }
+    some
+}
+
+/// The second band of a hybrid frame is wider than the first, so the first one is used in part twice.
+fn Shape.widen_first(mut s: Shape, p: Plan, dual: bool) {
+    let first = p.width(p.start)
+    let second = p.width(p.start + 1)
+    if second <= first { return }
+    for k in 0u64..if dual { 2 } else { 1 } {
+        std.slice.copy_within<f32>(mut s.past, k * 960 + first, k * 960 + 2 * first - second, second - first)
+    }
+}
+
+/// Which blocks have something in the bands that touch the `n` lines from `from` on.
+fn gather(p: Plan, some: [u64; 42], low: u64, band: u64, from: u64, n: u64) -> [u64; 2] {
+    let first = low - 1
+    while BANDS[first].to_u64() << p.size > from { first -= 1 }
+    let last = low
+    while last < band && BANDS[last].to_u64() << p.size < from + n { last += 1 }
+    let fill: [u64; 2] = [0; 2]
+    for i in first..last {
+        fill[0] = fill[0] | some[i]
+        fill[1] = fill[1] | some[21 * (p.channels - 1) + i]
+    }
+    fill
+}
+
+/// Puts noise into the short blocks that got nothing, not louder than the frames before. The noise runs
+/// through all bands of one channel first, as in FFmpeg.
+fn Celt.fill_gaps(mut c: Celt, p: Plan, pulses: [i64; 21], some: [u64; 42]) {
+    for k in 0..p.channels {
+        for i in p.start..p.end {
+            let n = p.width(i)
+            let depth = (1 + pulses[i]) / (n >> p.size).to_i64() >> p.size.to_i64()
+            let before = c.before[k * 21 + i]
+            let older = c.older[k * 21 + i]
+            if p.channels == 1 {
+                before = std.f32.max(before, c.before[21 + i])
+                older = std.f32.max(older, c.older[21 + i])
+            }
+            let fall = std.f32.max(c.energy[k * 21 + i] - std.f32.min(before, older), 0.0)
+            let loud = 2.0 * std.f32.exp2(-fall) * if p.size == 3 { 1.41421356 } else { 1.0 }
+            let size = std.f32.min(loud, 0.5 * std.f32.exp2(-0.125 * depth.to_f32())) / std.f32.sqrt(n.to_f32())
+            let at = k * 960 + (BANDS[i].to_u64() << p.size)
+            let filled = false
+            for b in 0..1u64 << p.size {
+                if some[k * 21 + i] >> b & 1 == 1 { continue }
+                filled = true
+                for j in 0..n >> p.size {
+                    c.shape.seed = next_noise(c.shape.seed)
+                    c.lines[at + (j << p.size) + b] = if c.shape.seed & 0x8000 != 0 { size } else { -size }
+                }
+            }
+            if filled { set_length(mut c.lines.slice_mut(at, at + n), 1.0) }
+        }
+    }
+}
+
+/// Gives the bands their energy.
+fn Celt.scale(mut c: Celt, p: Plan, silent: bool) {
+    for k in 0..p.channels {
+        for i in p.start..p.end {
+            let energy = c.energy[k * 21 + i] + MEANS[i].to_f32() / 16.0
+            let gain: f32 = if silent { 0.0 } else { std.f32.exp2(std.f32.min(energy, 32.0)) }
+            let at = k * 960 + (BANDS[i].to_u64() << p.size)
+            for j in at..at + p.width(i) { c.lines[j] = c.lines[j] * gain }
+        }
+    }
+}
+
+/// Makes as many channels as are wanted.
+fn Celt.join(mut c: Celt, p: Plan, outputs: u64) {
+    if outputs == p.channels { return }
+    for j in 0..120u64 << p.size {
+        if outputs == 2 { c.lines[960 + j] = c.lines[j] } else {
+            c.lines[j] = 0.5 * (c.lines[j] + c.lines[960 + j])
+        }
+    }
+}
+
+/// Turns the lines of a channel into samples.
+fn Celt.synthesis(mut c: Celt, p: Plan, k: u64, comb: Comb, mut out: [f32]) {
+    let n = 120u64 << p.size
+    let from = k * (PAST + LONGEST)
+    let at = from + PAST
+    if p.short {
+        for b in 0..1u64 << p.size {
+            c.wave.block(c.lines, k * 960 + b, 1u64 << p.size, 0, mut c.sound, at + 120 * b, mut c.over, k * LAP)
+        }
+    } else { c.wave.block(c.lines, k * 960, 1, p.size, mut c.sound, at, mut c.over, k * LAP) }
+    let x = c.sound.slice_mut(from, from + PAST + LONGEST)
+    run_comb(mut x, PAST, 120, c.comb_old, c.comb, c.wave.window)
+    if p.size > 0 { run_comb(mut x, PAST + 120, n - 120, c.comb, comb, c.wave.window) }
+    let last = c.emphasis[k]
+    for i in 0..n {
+        let v = x[PAST + i] + last
+        last = 0.85000610 * v
+        out[k * 960 + i] = v / 32768.0
+    }
+    c.emphasis[k] = last
+    std.slice.copy_within<f32>(mut x, 0, n, PAST)
+}
+
+/// Adds earlier samples to `n` samples, a multiple of 8, and goes from one filter to the other in the first
+/// 120. The periods are at least 15, so eight samples never need each other.
+fn run_comb(mut x: [f32], at: u64, n: u64, old: Comb, now: Comb, window: [f32; 120]) {
+    if old.gain == 0.0 && now.gain == 0.0 { return }
+    let one = std.simd.f32x8.splat(1.0)
+    for i in 0..n / 8 {
+        let i = i * 8
+        let sum = std.simd.f32x8.load_slice(x, at + i)
+        let part = one
+        if i < 120 {
+            let w = std.simd.f32x8.load_slice(window, i)
+            part = std.simd.f32x8.mul(w, w)
+            if old.gain != 0.0 {
+                let less = std.simd.f32x8.mul(std.simd.f32x8.sub(one, part), std.simd.f32x8.splat(old.gain))
+                sum = std.simd.f32x8.fma(less, comb_at(x, at + i, old), sum)
+            }
+        }
+        if now.gain != 0.0 {
+            let more = std.simd.f32x8.mul(part, std.simd.f32x8.splat(now.gain))
+            sum = std.simd.f32x8.fma(more, comb_at(x, at + i, now), sum)
+        }
+        std.simd.f32x8.store_slice(sum, mut x, at + i)
+    }
+}
+
+@inline(always)
+fn comb_at(x: [f32], at: u64, comb: Comb) -> simd<f32, 8> {
+    let from = at - comb.period
+    let near = std.simd.f32x8.add(std.simd.f32x8.load_slice(x, from - 1), std.simd.f32x8.load_slice(x, from + 1))
+    let far = std.simd.f32x8.add(std.simd.f32x8.load_slice(x, from - 2), std.simd.f32x8.load_slice(x, from + 2))
+    let v = std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, from), std.simd.f32x8.splat(COMBS[comb.kind * 3]))
+    let v = std.simd.f32x8.fma(near, std.simd.f32x8.splat(COMBS[comb.kind * 3 + 1]), v)
+    std.simd.f32x8.fma(far, std.simd.f32x8.splat(COMBS[comb.kind * 3 + 2]), v)
+}
+
+/// Keeps the energies for the next frames.
+fn Celt.remember(mut c: Celt, p: Plan) {
+    if p.channels == 1 { for i in 0u64..21 { c.energy[21 + i] = c.energy[i] } }
+    if p.short { for i in 0u64..42 { c.before[i] = std.f32.min(c.before[i], c.energy[i]) } } else {
+        c.older = c.before
+        c.before = c.energy
+    }
+    for i in 0u64..42 {
+        let band = i % 21
+        if band < p.start || band >= p.end {
+            c.energy[i] = 0.0
+            c.before[i] = SILENT
+            c.older[i] = SILENT
+        }
+    }
+}
