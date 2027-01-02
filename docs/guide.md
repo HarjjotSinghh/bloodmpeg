@@ -359,6 +359,8 @@ bmpeg -i talk.mp4 -r 1 -f image2pipe -c:v mjpeg pipe:1
 bmpeg -f image2pipe -c:v bmp -framerate 10 -i pipe:0 -c:v ppm -f image2pipe pipe:1
 ```
 
+For concatenated PAM images, use `-f image2pipe -c:v pam` before `-i` or before the output name. Direct PAM copies preserve alpha and 16-bit samples. Keep the same dimensions, channel count and bit depth throughout. Each header can be up to 64 KiB and a complete picture up to 256 MiB.
+
 The 8-bit formats are rgb24, bgr24, rgba, bgra, gray, yuv420p, yuv422p, yuv444p, nv12 and nv21. You can also copy packed camera frames in `yuyv422`, `yvyu422` and `uyvy422`, swap their byte order or convert to and from planar `yuv422p`. An odd-width packed row still uses four bytes for its last pair. Files named `.yuv` and `.rgb` are written the same way. Memory does not grow with the length of the video.
 
 You can copy 10-bit raw frames or convert between planar `yuv420p10le` and interleaved `p010le` without losing samples. Both layouts convert to and from 8-bit `yuv420p`. You can also convert directly between `p010le` and `nv12`. These conversions keep the original dimensions and accept files or pipes. You can encode unfiltered packed 4:2:2 or 10-bit camera input to 8-bit H.264 in MP4 when both dimensions are even. Filters require 8-bit input.
