@@ -194,6 +194,41 @@ for name in files:
     assert [s["codec_name"] for s in probe["streams"]] == [s["codec_name"] for s in want], (name, probe["streams"])
     checks += 1
 
+# ---- Single logical Ogg Vorbis streams
+
+def vorbis_probe(name, samples):
+    global checks
+    args = [*ALL, "-count_packets", "-of", "json", name]
+    want = json.loads(ffprobe(*args))
+    got = json.loads(shown(*args))
+    assert len(got["streams"]) == 1
+    stream = got["streams"][0]
+    assert stream["codec_name"] == "vorbis"
+    assert stream == want["streams"][0], (name, stream, want["streams"][0])
+    assert got["format"] == want["format"], (name, got["format"], want["format"])
+    assert len(got["packets"]) == int(stream["nb_read_packets"])
+    for i, (packet, ref) in enumerate(zip(got["packets"], want["packets"], strict=True)):
+        assert packet == ref, (name, i, packet, ref)
+    # Vorbis reports full block durations. The stream granule gives the
+    # playable length, even if a short clip discards more than one block.
+    assert stream["duration_ts"] == samples, (name, stream, samples)
+    checks += 1
+
+
+for rate, channels, duration in [(48000, 1, "0.35"), (44100, 2, "3.123"), (8000, 1, "0.3"), (48000, 1, "0.002")]:
+    name = f"vorbis-{rate}-{duration}.ogg"
+    ffmpeg("-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={rate}:duration={duration}",
+           "-ac", str(channels), "-metadata", "title=Ça va", "-metadata", "artist=Me",
+           "-c:a", "libvorbis", name)
+    vorbis_probe(name, round(rate * float(duration)))
+shown("-i", "a.wav", "native.ogg")
+vorbis_probe("native.ogg", int(json.loads(ffprobe("-show_streams", "-of", "json", "a.wav"))["streams"][0]["duration_ts"]))
+ogg = Path("vorbis-44100-3.123.ogg").read_bytes()
+for broken in (ogg[:40], ogg[:-1], ogg + ogg, ogg[:-1] + bytes([ogg[-1] ^ 1])):
+    Path("broken.ogg").write_bytes(broken)
+    refuse("-show_packets", "-of", "json", "broken.ogg", say=b"Ogg:")
+
+
 # ---- Damaged and unsupported input
 
 Path("empty").write_bytes(b"")
