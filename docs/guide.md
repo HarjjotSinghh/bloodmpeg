@@ -371,9 +371,17 @@ HLS writes an EVENT playlist and numbered MPEG-TS segments in the same directory
 
 `-var_stream_map` writes several HLS playlists from one input, with `%v` in the output name, and `-master_pl_name` adds the master playlist. `agroup:NAME` makes a group of separate sound. `-hls_key_info_file` encrypts MPEG-TS segments with AES-128. The rate of a variant in the master playlist includes the sound of its group.
 
-DASH output is a static manifest that appears when everything is written, with fragmented MP4 segments for each stream. `udp://`, `rtp://` and `tcp://` addresses carry MPEG-TS, and a TCP input may also be Matroska. A UDP or RTP input ends after five seconds of silence. These MPEG-TS outputs are made in full before the first byte is sent.
+DASH output is a static manifest that appears when everything is written, with fragmented MP4 segments for each stream. `udp://`, `rtp://` and `tcp://` addresses carry MPEG-TS, and a TCP input may also be Matroska or MP4. A UDP or RTP input ends after five seconds of silence. These MPEG-TS outputs are made in full before the first byte is sent.
 
-RTMP sends packets as they are read or encoded. Use `-re` for real-time pacing. Packet copy supports H.264 and HEVC. Live H.264 encoding needs an indexed H.264 MP4 source. RTMP input records a temporary FLV before conversion, up to 16 GiB. Set `-t` for a live source. Put `-listen 1` before the input or output URL to accept a connection. RTMPS and SRT are unavailable.
+On x86-64 and arm64 Linux with the system `libsrt-gnutls.so.1.5`, an SRT caller can send a completed MPEG-TS file to a listener. Start the listener first. Use a numeric IPv4 or bracketed IPv6 address, or `localhost`. Only unencrypted caller output is supported. SRT input, listener mode and passphrases are refused.
+
+```sh
+bmpeg -re -i out/source.mp4 -c copy -f mpegts 'srt://127.0.0.1:9000?mode=caller&pkt_size=1316'
+```
+
+Use `pkt_size` or `payload_size` for multiples of 188 bytes up to 1316. The connection timeout (`connect_timeout`) is in milliseconds. The send timeout (`timeout` or `rw_timeout`) is in microseconds. Both have a 10-second maximum. Peer latency above two seconds is refused.
+
+RTMP sends packets as they are read or encoded. Use `-re` for real-time pacing. Packet copy supports H.264 and HEVC. Live H.264 encoding needs an indexed H.264 MP4 source. RTMP input records a temporary FLV before conversion, up to 16 GiB. Set `-t` for a live source. Put `-listen 1` before the input or output URL to accept a connection. RTMPS is unavailable.
 
 For a camera that sends H.264 or HEVC with AAC over RTSP, use `bmpeg -rtsp_transport tcp -i rtsp://127.0.0.1:8554/movie -t 5 -c copy out.mp4`. The input is recorded to a temporary file before conversion. Use a local output file. TCP is the default. For unicast UDP use `-rtsp_transport udp` before `-i`. The camera must send each track from the same host as the control connection, using consecutive RTP and RTCP ports. For UDP, bmpeg can put packets back in order and ignore identical duplicates. Each track can hold 32 waiting packets up to 512 KiB in total. Recording stops if a gap lasts 200 ms or a duplicate carries different data. Login and publishing are unavailable.
 
