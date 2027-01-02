@@ -1,4 +1,4 @@
-"""Compare the sound sources sine and anullsrc with FFmpeg, as inputs (`-f lavfi -i`) and at the
+"""Compare the sound sources sine, anullsrc and aevalsrc with FFmpeg, as inputs (`-f lavfi -i`) and at the
 start of filter graphs.
 
 Usage: python3 tests/sound_sources.py /absolute/path/to/bmpeg
@@ -20,6 +20,21 @@ TONES = [
     ("slow", "sine=f=1.3458:d=0.8"), ("high", "sine=f=30000:d=0.1"), ("short", "sine=d=0.00003"), ("still", "sine=f=0:d=0.2"),
     ("quiet", "anullsrc=d=1"), ("quiet_mono", "anullsrc=r=48000:cl=mono:d=0.5"), ("quiet_named", "anullsrc=channel_layout=5.1:sample_rate=48000:d=0.4"),
     ("quiet_part", "anullsrc=r=8000:cl=stereo:d=0.33333"), ("quiet_order", "anullsrc=stereo:32000:d=0.25"),
+]
+
+
+AEVAL = [
+    ("eval_zero", "aevalsrc=0:d=1:s=48000"),
+    ("eval_sine", "aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=1"),
+    ("eval_default", "aevalsrc=0.125:d=0.1"),
+    ("eval_both", "aevalsrc=0.25*sin(2*PI*440*t):c=stereo:d=0.1"),
+    ("eval_stereo", "aevalsrc=0.4*sin(2*PI*300*t)|0.25*cos(2*PI*600*t):s=44100:d=0.12"),
+    ("eval_index", "aevalsrc=sin(2*PI*880*n/s):n=13:s=32000:d=0.07"),
+    ("eval_clock", "aevalsrc=exprs=n/4096|-t:sample_rate=8000:duration=0.33333:channel_layout=stereo"),
+    ("eval_layout", "aevalsrc=0|0.125|-0.25|0.5|0.25|-0.5:c=5.1:d=0.05"),
+    ("eval_ties", "aevalsrc=(n-2.5)/32768:s=1000:d=6ms"),
+    ("eval_clip", "aevalsrc=2|-2:s=8000:c=stereo:d=0.01"),
+    ("eval_condition", "aevalsrc='if(lt(t,0.01),0.125,-0.125)':d=0.02:c=mono"),
 ]
 
 
@@ -85,8 +100,11 @@ def every(title, check, cases):
 
 
 def inputs():
-    every("sound sources as inputs", exact, [(name, lavfi(spec)) for name, spec in TONES]
-          + [("cut", lavfi("sine"), ("-t", "0.7")), ("front", ["-t", "0.5", *lavfi("sine=r=48000")]),
+    every("sound sources as inputs", exact, [(name, lavfi(spec)) for name, spec in TONES + AEVAL]
+          + [("eval_end", lavfi("aevalsrc=0.5*sin(2*PI*440*t):s=48000"), ("-t", "0.125")),
+             ("eval_front", ["-t", "0.25", *lavfi("aevalsrc=0|0:s=48000")]),
+             ("eval_shorter", lavfi("aevalsrc=t:d=0.5"), ("-t", "0.1")),
+             ("cut", lavfi("sine"), ("-t", "0.7")), ("front", ["-t", "0.5", *lavfi("sine=r=48000")]),
              ("cut_quiet", lavfi("anullsrc"), ("-t", "0.31")), ("later", lavfi("sine=d=1"), ("-ss", "0.4")),
              ("until", lavfi("sine"), ("-to", "0.6"))])
 
@@ -119,15 +137,18 @@ def graph():
 def refusals():
     bad = ["sine=f=-1:d=1", "sine=f=x:d=1", "sine=r=0:d=1", "sine=bogus=1:d=1", "sine=b=-1:d=1", "sine=d=x", "sine=d=9999999",
            "anullsrc=cl=nosuch:d=1", "anullsrc=r=0:d=1", "sine=d=1,nosuch", "sine=d=1[a];[a]anull"]
+    bad += ["aevalsrc", "aevalsrc=nosuch:d=0.1", "aevalsrc=sin(:d=1", "aevalsrc=0|0:c=mono:d=1",
+            "aevalsrc=0:s=0:d=1", "aevalsrc=0:n=0:d=1", "aevalsrc=0:d=bogus", "aevalsrc=0:fake=1:d=1",
+            "aevalsrc=0/0:d=1", "aevalsrc='while(1,0)':d=1", "aevalsrc=0:d=1000000"]
     for spec in bad:
         base.refuse(*lavfi(spec), "bad.wav", output="bad.wav")
         tidy(spec)
-    for spec in ("sine", "anullsrc"):
+    for spec in ("sine", "anullsrc", "aevalsrc=0"):
         base.refuse(*lavfi(spec), "bad.wav", output="bad.wav", text="never ends")
     # The output cannot be written: the generated sound must still be removed.
     base.refuse(*lavfi("sine=d=1"), "nowhere/bad.wav", output="nowhere/bad.wav")
     tidy("unwritable output")
-    print(f"PASS {len(bad) + 3} wrong sound sources are refused", flush=True)
+    print(f"PASS {len(bad) + 4} wrong sound sources are refused", flush=True)
 
 
 if __name__ == "__main__":
