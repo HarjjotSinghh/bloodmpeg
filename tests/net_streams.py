@@ -141,6 +141,25 @@ def test_receive_tcp(tmp):
         assert decoded(tmp / f"o{i}.mp4") == decoded(src)
 
 
+def test_split_tcp_header(tmp):
+    """A TCP read may end in the middle of the Matroska or MP4 signature."""
+    for ext, split in (("mkv", 1), ("mp4", 6)):
+        src = tmp / f"in.{ext}"
+        out = tmp / f"from-{ext}.mp4"
+        ffmpeg("-i", source(tmp), "-t", "1", "-c", "copy", src)
+        data = src.read_bytes()
+        n = port(socket.SOCK_STREAM)
+        ours = start("-i", f"tcp://127.0.0.1:{n}?listen=1&timeout=5000000", "-c", "copy", out)
+        heard(n, True)
+        with socket.create_connection(("127.0.0.1", n), timeout=5) as peer:
+            peer.sendall(data[:split])
+            time.sleep(0.1)
+            peer.sendall(data[split:])
+        finish(ours)
+        assert decoded(out) == decoded(src), ext
+        assert not list(tmp.glob("*.tmp.*"))
+
+
 def test_send_udp(tmp):
     n = port()
     theirs = start("-v", "error", "-i", f"udp://127.0.0.1:{n}?timeout=3000000&fifo_size=100000", "-c", "copy", tmp / "f.ts", program="ffmpeg")
@@ -197,7 +216,7 @@ def test_hostile_senders(tmp):
     """Noise, a stream that stops inside a packet, and a connection that closes at once."""
     good = stream(tmp).read_bytes()
     noise = random.Random(9).randbytes(50000)
-    for data in (b"", noise, b"\x47" * 40000, good[:1000], noise[:1000] + b"ftyp" * 100):
+    for data in (b"", b"\x1a\x45", b"\0\0\0\x20fty", noise, b"\x47" * 40000, good[:1000], noise[:1000] + b"ftyp" * 100):
         n = port(socket.SOCK_STREAM)
         ours = start("-i", f"tcp://127.0.0.1:{n}?listen=1", "-c", "copy", tmp / "x.mp4")
         heard(n, True)
