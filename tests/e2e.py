@@ -850,6 +850,10 @@ def opus_decode():
     suite("opus_decode.py")
 
 
+def stream_choice():
+    suite("stream_choice.py")
+
+
 def ffprobe_output():
     suite("ffprobe_output.py")
 
@@ -951,6 +955,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ffprobe_output()
     joins()
     sound_copies()
+    stream_choice()
     if os.environ.get("BMPEG_TEST_CODECS") == "1":
         new_video()
         webm_audio()

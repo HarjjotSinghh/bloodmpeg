@@ -82,6 +82,14 @@ bmpeg -i show.mkv -map 0 -c copy same-tracks.mkv
 bmpeg -i show.mkv -map 0:s:0 captions.srt
 ```
 
+A map can also name a stream by its place in the file, ask for one that may be missing, or leave some out. `-map_metadata -1` drops the tags, and `-map_chapters -1` the chapters.
+
+```sh
+bmpeg -i clip.mp4 -map 0:v -map '0:a?' -c copy out.mkv
+bmpeg -i show.mkv -map 0 -map -0:s -c copy no-subtitles.mkv
+bmpeg -i clip.mp4 -map_metadata -1 -c copy untagged.mp4
+```
+
 MP4, fragmented MP4, MOV and MPEG-TS files can have any size. From a URL, fragmented MP4 is limited to 256 MiB. MOV carries AAC or PCM audio, with tags, covers, chapters and rotation. MP4 also takes copied MP3, Opus, FLAC and AC-3 tracks, and `-map 0` keeps every track. MKV holds H.264 or HEVC with AAC, Opus, MP3 or FLAC, and copied cuts start at a keyframe. `-map 0` keeps every track, chapter and tag from MKV to MKV. Text subtitles in MKV also go to SRT, WebVTT or ASS files.
 
 ### Use AVI, Motion JPEG and older video
@@ -196,7 +204,7 @@ bmpeg -i main.mp4 -i logo.mp4 -filter_complex "[0:v][1:v]overlay=10:10" marked.m
 bmpeg -i one.mp4 -i two.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]" -map "[v]" -map "[a]" joined.mp4
 ```
 
-Graphs take 1 to 16 inputs. An input is an MP4, MOV, MKV or MPEG-TS video, a PNG or JPEG picture, or a sound file. Repeat a picture with `-loop 1 -t SECONDS` before its `-i`. PNG alpha is kept, so a logo can be transparent.
+Graphs take 1 to 16 inputs. An input is an MP4, MOV, MKV or MPEG-TS video, a PNG or JPEG picture, or a sound file. Repeat a picture with `-loop 1 -t SECONDS` before its `-i`, or use `-shortest` to hold it until the sound ends. PNG alpha is kept, so a logo can be transparent.
 
 ```sh
 bmpeg -i main.mp4 -i logo.png -filter_complex "[0:v][1:v]overlay=W-w-10:H-h-10:enable='between(t,1,4)'" logo.mp4
@@ -265,7 +273,7 @@ bmpeg -i out/packets.aac out/untrimmed.wav
 
 A sound file can also be cut without encoding it again. The output must be of the same kind as the input:
 
-```bash
+```sh
 bmpeg -ss 30 -t 10 -i song.mp3 -c copy part.mp3
 ```
 
