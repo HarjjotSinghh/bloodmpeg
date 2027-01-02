@@ -3,12 +3,13 @@ import math
 import os
 import platform
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 
 bmpeg = str(Path(sys.argv[1]).resolve())
-formats = "rgb24 bgr24 rgba bgra gray yuv420p yuv422p yuv444p nv12".split()
+formats = "rgb24 bgr24 rgba bgra gray yuv420p yuv422p yuv444p nv12 nv21".split()
 cases = 0
 
 
@@ -74,7 +75,7 @@ def outputs():
     for name in formats:
         args = [*src, "-an", "-c:v", "rawvideo", *raw, "-pix_fmt", name]
         want = ff(*args, "-")
-        limit = 0 if name in ("yuv420p", "nv12") else 4
+        limit = 0 if name in ("yuv420p", "nv12", "nv21") else 4
         compare(run(bmpeg, *args, "pipe:1"), want, name, limit)
         run(bmpeg, *args, name + ".bin")
         compare(Path(name + ".bin").read_bytes(), want, name, limit)
@@ -137,6 +138,170 @@ def inputs():
         run(bmpeg, *raw, *opts, "-i", "-", *raw, "-", data=data, bad=True)
 
 
+def ten_bit():
+    ten, eight = "yuv420p10le", "yuv420p"
+    raw = ["-f", "rawvideo"]
+    for w, h in [(96, 64), (17, 13), (3, 3)]:
+        # Two independently rounded chroma planes. An odd stride cycles through
+        # all 1024 codes including all four low-bit patterns and clipping at 255.
+        samples = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
+        codes = [(i * 197 + 11) % 1024 for i in range(3 * samples)]
+        words = struct.pack(f"<{len(codes)}H", *codes)
+        narrow = bytes(v % 256 for v in codes)
+        for src, dst, data in [(ten, ten, words), (eight, ten, narrow), (ten, eight, words)]:
+            front = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", src, "-i"]
+            back = ["-pix_fmt", dst, *raw]
+            label = (w, h, src, dst)
+            ref = ff(*front, "-", *back, "-", data=data)
+            if src == dst:
+                compare(ref, words, ("oracle passthrough", label))
+                compare(run(bmpeg, *front, "pipe:0", *raw, "pipe:1", data=data), words, ("implicit", label))
+            compare(run(bmpeg, *front, "-", *back, "-", data=data), ref, ("pipe", label))
+            Path("ten.in").write_bytes(data)
+            run(bmpeg, "-y", *front, "ten.in", *back, "ten.out")
+            compare(Path("ten.out").read_bytes(), ref, ("file", label))
+            size = samples * (2 if dst == ten else 1)
+            compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
+                    ref[:size], ("one frame", label))
+        args = [*raw, "-s", f"{w}x{h}", "-pix_fmt", ten, "-i", "-", *raw, "-"]
+        for partial in (b"", words[:1], words[:2*samples-1], words[:2*samples+1], words[:-1]):
+            oracle = subprocess.run(["ffmpeg", "-v", "error", *args], input=partial, capture_output=True, timeout=45)
+            got = subprocess.run([bmpeg, *args], input=partial, capture_output=True, timeout=45)
+            check((got.returncode, got.stdout, bool(got.stderr)) ==
+                  (oracle.returncode, oracle.stdout, bool(oracle.stderr)), ("short ten", w, len(partial), got.stderr))
+    for size in ["0x2", "4097x2", "2x4097", "18446744073709551616x2"]:
+        run(bmpeg, *raw, "-pix_fmt", ten, "-s", size, "-i", "-", *raw, "-", data=words, bad=True)
+    for opts in (["-vf", "hflip"], ["-pix_fmt", "rgb24"]):
+        run(bmpeg, *raw, "-pix_fmt", ten, "-s", "3x3", "-i", "-", *opts, *raw, "-", data=words, bad=True)
+    run(bmpeg, *raw, "-pix_fmt", ten, "-s", "3x3", "-i", "-", *raw, "short-ten.yuv", data=words[:33], bad=True)
+    check(not Path("short-ten.yuv").exists(), "truncated first ten-bit frame left an output")
+
+
+def p010_fixture(w, h):
+    # Distinct U and V patterns expose a swapped pair even when the plane size
+    # is a multiple of 1024. Exercise both low bits of every ten-bit code.
+    planar, packed = bytearray(), bytearray()
+    n = ((w + 1) // 2) * ((h + 1) // 2)
+    for frame in range(3):
+        y = [(i * 197 + frame * 31) % 1024 for i in range(w * h)]
+        u = [(i * 73 + frame + 1) % 1024 for i in range(n)]
+        v = [1023 - x for x in u]
+        uv = [x for pair in zip(u, v) for x in pair]
+        planar.extend(struct.pack(f"<{len(y)+2*n}H", *y, *u, *v))
+        packed.extend(struct.pack(f"<{len(y)+2*n}H", *(x << 6 for x in y + uv)))
+    return bytes(planar), bytes(packed)
+
+
+def raw_reference(w, h, src, dst, data):
+    return ff("-f", "rawvideo", "-video_size", f"{w}x{h}", "-pixel_format", src, "-i", "-",
+              "-pix_fmt", dst, "-f", "rawvideo", "-", data=data)
+
+
+def nv_fixture(w, h):
+    streams = {name: bytearray() for name in ("yuv420p", "nv12", "nv21")}
+    count = ((w + 1) // 2) * ((h + 1) // 2)
+    for frame in range(3):
+        y = bytes((i * 19 + frame) % 256 for i in range(w * h))
+        u = bytes((i * 37 + frame + 1) % 256 for i in range(count))
+        v = bytes(255 - x for x in u)
+        streams["yuv420p"].extend(y + u + v)
+        for name, first, second in [("nv12", u, v), ("nv21", v, u)]:
+            streams[name].extend(y + bytes(x for pair in zip(first, second) for x in pair))
+    return streams
+
+
+def nv_camera():
+    raw = ["-f", "rawvideo"]
+    for w, h in [(96, 64), (17, 12), (16, 13), (17, 13), (3, 3), (3, 2), (2, 3)]:
+        streams = nv_fixture(w, h)
+        frame = len(streams["nv21"]) // 3
+        for src, data in streams.items():
+            front = [*raw, "-s", f"{w}x{h}", "-pix_fmt", src, "-i"]
+            Path("camera.in").write_bytes(data)
+            for dst, expected in streams.items():
+                label = (w, h, src, dst)
+                back = ["-pix_fmt", dst, *raw]
+                ref = raw_reference(w, h, src, dst, data)
+                compare(ref, expected, ("NV oracle", label))
+                compare(run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data), ref, ("NV pipes", label))
+                run(bmpeg, "-y", *front, "camera.in", *back, "camera.out")
+                compare(Path("camera.out").read_bytes(), ref, ("NV file", label))
+                compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
+                        ref[:frame], ("NV first frame", label))
+        args = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", "nv21", "-i", "-", *raw, "-"]
+        data = streams["nv21"]
+        compare(run(bmpeg, *args, data=data), data, "implicit NV21 layout")
+        for length in (0, 1, frame - 1, frame + 1, len(data) - 1):
+            partial = data[:length]
+            ref = subprocess.run(["ffmpeg", "-v", "error", *args], input=partial, capture_output=True, timeout=45)
+            got = subprocess.run([bmpeg, *args], input=partial, capture_output=True, timeout=45)
+            check((got.returncode, got.stdout, bool(got.stderr)) ==
+                  (ref.returncode, ref.stdout, bool(ref.stderr)), ("short NV21", w, h, length, got.stderr))
+    Path("short.nv21").write_bytes(data[:frame-1])
+    run(bmpeg, *raw, "-s", "3x3", "-pix_fmt", "nv21", "-i", "short.nv21", "-pix_fmt", "nv12",
+        *raw, "short.nv12", bad=True)
+    check(not Path("short.nv12").exists(), "truncated NV21 left a file")
+
+
+def check_p010_loss(w, h, planar, expected, ref):
+    # FFmpeg 9.1 zeroes the last U and V word of every chroma row when
+    # packing 17x12, 17x13, 3x3 and 3x2. Odd height alone is unaffected.
+    # Check the entire direct output, including the exact lost words. A
+    # corrected FFmpeg instead takes the ordinary equality branch below.
+    assert w % 2 == 1
+    frame = len(expected) // 3
+    stride = 4 * ((w + 1) // 2)
+    lost = bytearray(expected)
+    for start in range(0, len(expected), frame):
+        for end in range(start + 2*w*h + stride, start + frame + 1, stride):
+            lost[end-4:end] = bytes(4)
+    compare(ref, lost, ("FFmpeg 9.1 P010 right edge", w, h))
+    decoded = raw_reference(w, h, "p010le", "yuv420p10le", ref)
+    check(decoded != planar, ("expected FFmpeg chroma loss", w, h))
+    print(f"FFmpeg P010 packing loses the last UV pair at {w}x{h}. bmpeg preserves it.")
+
+
+def p010():
+    ten, semi = "yuv420p10le", "p010le"
+    raw = ["-f", "rawvideo"]
+    for w, h in [(96, 64), (17, 12), (16, 13), (17, 13), (3, 3), (3, 2), (2, 3)]:
+        planar, packed = p010_fixture(w, h)
+        frame = len(packed) // 3
+        for src, dst, data, expected in [(semi, semi, packed, packed), (ten, semi, planar, packed),
+                                          (semi, ten, packed, planar)]:
+            label = (w, h, src, dst)
+            front = [*raw, "-video_size", f"{w}x{h}", "-pixel_format", src, "-i"]
+            back = ["-pix_fmt", dst, *raw]
+            ref = raw_reference(w, h, src, dst, data)
+            got = run(bmpeg, *front, "pipe:0", *back, "pipe:1", data=data)
+            compare(got, expected, ("P010 samples", label))
+            if dst == semi and src == ten:
+                reverse = [*raw, "-s", f"{w}x{h}", "-pix_fmt", semi, "-i", "-", "-pix_fmt", ten, *raw, "-"]
+                compare(run(bmpeg, *reverse, data=got), planar, ("P010 round trip", label))
+                compare(ff(*reverse, data=got), planar, ("P010 FFmpeg unpack", label))
+            if dst == semi and src == ten and ref != expected:
+                check_p010_loss(w, h, planar, expected, ref)
+            else:
+                compare(got, ref, ("P010 direct FFmpeg", label))
+            Path("p010.in").write_bytes(data)
+            run(bmpeg, "-y", *front, "p010.in", *back, "p010.out")
+            compare(Path("p010.out").read_bytes(), expected, ("file", label))
+            compare(run(bmpeg, *front, "-", "-frames:v", "1", *back, "-", data=data),
+                    expected[:frame], ("first P010 frame", label))
+        args = [*raw, "-s", f"{w}x{h}", "-pix_fmt", semi, "-i", "-", *raw, "-"]
+        padded = bytearray(packed)
+        padded[::2] = bytes(x | 63 for x in padded[::2])
+        compare(run(bmpeg, *args, data=padded), padded, "implicit P010 preserves padding")
+        for partial in (b"", packed[:1], packed[:frame-1], packed[:frame+1], packed[:-1]):
+            ref = subprocess.run(["ffmpeg", "-v", "error", *args], input=partial, capture_output=True, timeout=45)
+            got = subprocess.run([bmpeg, *args], input=partial, capture_output=True, timeout=45)
+            check((got.returncode, got.stdout, bool(got.stderr)) ==
+                  (ref.returncode, ref.stdout, bool(ref.stderr)), ("short P010", label, len(partial), got.stderr))
+    for src, opts in [(semi, ["-vf", "hflip"]), (semi, ["-pix_fmt", "yuv420p"]),
+                      ("nv12", ["-pix_fmt", semi]), (ten, ["-vf", "vflip", "-pix_fmt", semi])]:
+        run(bmpeg, *raw, "-pix_fmt", src, "-s", "3x3", "-i", "-", *opts, *raw, "-", data=packed, bad=True)
+
+
 def image_outputs():
     for codec in ("mjpeg", "png", "bmp"):
         args = ["-i", "film.mp4", "-frames:v", "3", "-c:v", codec, "-f", "image2pipe"]
@@ -195,6 +360,9 @@ with tempfile.TemporaryDirectory() as folder:
     os.chdir(folder)
     outputs()
     inputs()
+    ten_bit()
+    p010()
+    nv_camera()
     image_outputs()
     image_inputs()
     graph()
