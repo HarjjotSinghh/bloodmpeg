@@ -78,7 +78,7 @@ run("-progress", "a.y4m", *args, "bad.mp4", refusal="-progress")
 # FFmpeg reports a stream quality only for video. Audio-only jobs still
 # report elapsed media time and the actual size of the output file.
 ff("-f", "lavfi", "-i", "sine=r=48000:d=1", "tone.wav")
-for suffix in ("wav", "flac", "m4a", "mp3", "opus"):
+for suffix in ("wav", "flac", "m4a", "mp3", "opus", "ogg"):
     args = ["-i", "tone.wav"]
     ff("-progress", f"oracle-{suffix}.txt", *args, f"ref.{suffix}")
     oracle = report(Path(f"oracle-{suffix}.txt").read_bytes())
